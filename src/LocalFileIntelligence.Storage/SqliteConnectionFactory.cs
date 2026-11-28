@@ -67,9 +67,9 @@ public sealed class SqliteConnectionFactory : IDisposable
                     storageGuard.ValidateBeforeOpen();
                     await using SqliteConnection connection = new(factory._connectionString);
                     await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
+                    storageGuard.PinDatabaseFile();
                     await ConfigureConnectionAsync(connection, setWal: true, readOnly: false, cancellationToken)
                         .ConfigureAwait(false);
-                    storageGuard.PinDatabaseFile();
 
                     return factory;
                 }

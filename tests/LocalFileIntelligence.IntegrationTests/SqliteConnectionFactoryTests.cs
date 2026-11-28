@@ -52,6 +52,35 @@ public sealed class SqliteConnectionFactoryTests
     }
 
     [WindowsFact]
+    public async Task ReopeningWalPreventsDatabaseReplacementDuringRetry()
+    {
+        using TemporaryDirectory directory = new();
+        using MemoryMappedFile mapping = await HoldSharedMemoryMappingAsync(directory.Path);
+        using MemoryMappedViewAccessor view = mapping.CreateViewAccessor(0, 0, MemoryMappedFileAccess.Read);
+        string databasePath = Path.Combine(directory.Path, "index.db");
+        string movedPath = Path.Combine(directory.Path, "moved.db");
+        string replacementPath = Path.Combine(directory.Path, "replacement.db");
+        await File.WriteAllTextAsync(replacementPath, "synthetic replacement");
+
+        Task<SqliteConnectionFactory> opening = SqliteConnectionFactory.CreateAsync(directory.Path);
+        Assert.False(opening.IsCompleted);
+        await Task.Delay(100);
+        Exception? replacementFailure = Record.Exception(() => File.Move(databasePath, movedPath));
+        if (replacementFailure is null)
+        {
+            File.Move(replacementPath, databasePath);
+        }
+
+        view.Dispose();
+        mapping.Dispose();
+        using SqliteConnectionFactory reopened = await opening.WaitAsync(TimeSpan.FromSeconds(10));
+        await using SqliteConnectionLease reader = await reopened.OpenReaderAsync();
+
+        Assert.IsAssignableFrom<IOException>(replacementFailure);
+        Assert.Equal("preserved", await ScalarAsync<string>(reader.Connection, "SELECT value FROM recovery_data;"));
+    }
+
+    [WindowsFact]
     public async Task ReopeningWalWithPersistentMappingFailsWithinBoundedWait()
     {
         using TemporaryDirectory directory = new();
