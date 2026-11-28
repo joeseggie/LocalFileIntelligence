@@ -1,4 +1,5 @@
 using System.ComponentModel;
+using System.IO.MemoryMappedFiles;
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
 using System.Security.AccessControl;
@@ -30,6 +31,76 @@ public sealed class SqliteConnectionFactoryTests
         SqliteException exception = await Assert.ThrowsAsync<SqliteException>(
             () => ExecuteAsync(reader.Connection, "CREATE TABLE forbidden (id INTEGER);"));
         Assert.Equal(8, exception.SqliteErrorCode);
+    }
+
+    [WindowsFact]
+    public async Task ReopeningWalWaitsForSharedMemoryMappingToBeReleased()
+    {
+        using TemporaryDirectory directory = new();
+        using MemoryMappedFile mapping = await HoldSharedMemoryMappingAsync(directory.Path);
+        using MemoryMappedViewAccessor view = mapping.CreateViewAccessor(0, 0, MemoryMappedFileAccess.Read);
+
+        Task<SqliteConnectionFactory> opening = SqliteConnectionFactory.CreateAsync(directory.Path);
+        Assert.False(opening.IsCompleted);
+        view.Dispose();
+        mapping.Dispose();
+
+        using SqliteConnectionFactory reopened = await opening.WaitAsync(TimeSpan.FromSeconds(10));
+        await using SqliteConnectionLease reader = await reopened.OpenReaderAsync();
+        Assert.Equal("preserved", await ScalarAsync<string>(reader.Connection, "SELECT value FROM recovery_data;"));
+        Assert.Equal("wal", await ScalarAsync<string>(reader.Connection, "PRAGMA journal_mode;"));
+    }
+
+    [WindowsFact]
+    public async Task ReopeningWalWithPersistentMappingFailsWithinBoundedWait()
+    {
+        using TemporaryDirectory directory = new();
+        using MemoryMappedFile mapping = await HoldSharedMemoryMappingAsync(directory.Path);
+        using MemoryMappedViewAccessor view = mapping.CreateViewAccessor(0, 0, MemoryMappedFileAccess.Read);
+
+        SqliteException exception = await Assert.ThrowsAsync<SqliteException>(
+            () => SqliteConnectionFactory.CreateAsync(directory.Path).WaitAsync(TimeSpan.FromSeconds(10)));
+
+        Assert.Equal(SQLitePCL.raw.SQLITE_IOERR_TRUNCATE, exception.SqliteExtendedErrorCode);
+        view.Dispose();
+        mapping.Dispose();
+        using SqliteConnectionFactory reopened = await SqliteConnectionFactory.CreateAsync(directory.Path);
+        await using SqliteConnectionLease reader = await reopened.OpenReaderAsync();
+        Assert.Equal("preserved", await ScalarAsync<string>(reader.Connection, "SELECT value FROM recovery_data;"));
+    }
+
+    [WindowsFact]
+    public async Task CancellingWalReopenReleasesStorageGuard()
+    {
+        using TemporaryDirectory directory = new();
+        using MemoryMappedFile mapping = await HoldSharedMemoryMappingAsync(directory.Path);
+        using MemoryMappedViewAccessor view = mapping.CreateViewAccessor(0, 0, MemoryMappedFileAccess.Read);
+        using CancellationTokenSource cancellation = new();
+
+        Task<SqliteConnectionFactory> opening = SqliteConnectionFactory.CreateAsync(
+            directory.Path, cancellationToken: cancellation.Token);
+        Assert.False(opening.IsCompleted);
+        cancellation.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => opening.WaitAsync(TimeSpan.FromSeconds(10)));
+
+        view.Dispose();
+        mapping.Dispose();
+        File.Move(Path.Combine(directory.Path, "index.db"), Path.Combine(directory.Path, "moved.db"));
+    }
+
+    [WindowsFact]
+    [SupportedOSPlatform("windows")]
+    public async Task WalReopenRevalidatesAccessWhileWaitingForMapping()
+    {
+        using TemporaryDirectory directory = new();
+        using MemoryMappedFile mapping = await HoldSharedMemoryMappingAsync(directory.Path);
+        using MemoryMappedViewAccessor view = mapping.CreateViewAccessor(0, 0, MemoryMappedFileAccess.Read);
+
+        Task<SqliteConnectionFactory> opening = SqliteConnectionFactory.CreateAsync(directory.Path);
+        Assert.False(opening.IsCompleted);
+        AddAccessForEveryone(directory.Path, isDirectory: true);
+
+        await Assert.ThrowsAsync<UnauthorizedAccessException>(() => opening.WaitAsync(TimeSpan.FromSeconds(10)));
     }
 
     [Fact]
@@ -238,6 +309,28 @@ public sealed class SqliteConnectionFactoryTests
 
         await Assert.ThrowsAnyAsync<IOException>(
             () => SqliteConnectionFactory.CreateAsync(Path.Combine(filePath, "database")));
+    }
+
+    private static async Task<MemoryMappedFile> HoldSharedMemoryMappingAsync(string directory)
+    {
+        using SqliteConnectionFactory factory = await SqliteConnectionFactory.CreateAsync(directory);
+        await using SqliteConnectionLease writer = await factory.OpenWriterAsync();
+        await ExecuteAsync(
+            writer.Connection,
+            "CREATE TABLE recovery_data (value TEXT); INSERT INTO recovery_data VALUES ('preserved');");
+
+        // Retain the mapping, but not SQLite's DMS lock, to reproduce crash teardown deterministically.
+        FileStream file = new(Path.Combine(directory, "index.db-shm"), FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+        try
+        {
+            return MemoryMappedFile.CreateFromFile(
+                file, null, 0, MemoryMappedFileAccess.Read, HandleInheritability.None, leaveOpen: false);
+        }
+        catch
+        {
+            file.Dispose();
+            throw;
+        }
     }
 
     private static async Task<T> ScalarAsync<T>(SqliteConnection connection, string sql)
