@@ -10,6 +10,7 @@ public sealed class SqliteIndexRootRepositoryTests
     private const string FixtureProfileId = "33333333-3333-4333-8333-333333333333";
     private const string FixtureSessionId = "synthetic-session";
     private const string RootSequenceSql = "SELECT seq FROM sqlite_sequence WHERE name = 'index_roots';";
+    private const string RootUpdatedAtSql = "SELECT updated_at FROM index_roots WHERE id = $id;";
     private const string FtsCountSql = "SELECT count(*) FROM file_contents_fts WHERE file_contents_fts MATCH $term;";
     private const string AttachedAuditCountSql = "SELECT count(*) FROM audit_events WHERE id = $id AND root_id = $root_id;";
     private const string DetachedAuditCountSql = "SELECT count(*) FROM audit_events WHERE id = $id AND root_id IS NULL;";
@@ -106,8 +107,10 @@ public sealed class SqliteIndexRootRepositoryTests
         }
 
         long sequence = await ScalarAsync(factory, RootSequenceSql);
-        await Assert.ThrowsAsync<InvalidOperationException>(() => repository.AddAsync(candidate));
+        InvalidOperationException error = await Assert.ThrowsAsync<InvalidOperationException>(
+            () => repository.AddAsync(candidate));
 
+        Assert.Contains("overlaps an existing root", error.Message);
         Assert.Equal(existing, Assert.Single(await repository.ListAsync()));
         Assert.Equal(sequence, await ScalarAsync(factory, RootSequenceSql));
     }
@@ -352,6 +355,24 @@ public sealed class SqliteIndexRootRepositoryTests
     }
 
     [Fact]
+    public async Task DetailsUpdateTruncatesTimestampToMilliseconds()
+    {
+        using TemporaryDirectory directory = new();
+        using SqliteConnectionFactory factory = await CreateMigratedFactoryAsync(directory.Path);
+        SqliteIndexRootRepository repository = new(factory);
+        IndexRoot root = await repository.AddAsync(CreateRegistration());
+        DateTimeOffset expected = root.UpdatedAt.AddMinutes(1).AddMilliseconds(1);
+        DateTimeOffset requested = expected.AddTicks(TimeSpan.TicksPerMillisecond - 1);
+
+        IndexRoot renamed = Assert.IsType<IndexRoot>(
+            await repository.UpdateDetailsAsync(root.Id, "Renamed root", requested));
+
+        Assert.Equal(expected, renamed.UpdatedAt);
+        Assert.Equal("2026-01-01T00:01:00.001Z",
+            await ScalarTextAsync(factory, RootUpdatedAtSql, ("$id", root.Id)));
+    }
+
+    [Fact]
     public async Task RootStateSurvivesReopenAndIdempotentReplay()
     {
         const string newName = "Renamed Alpha";
@@ -418,11 +439,11 @@ public sealed class SqliteIndexRootRepositoryTests
                     IndexRootRegistration candidate = CreateRegistration(@"C:\Synthetic\Gamma", directoryIdentity: "directory-3");
                     await ExecuteWriterAsync(factory,
                         """
-                    CREATE TRIGGER corrupt_root_insert AFTER INSERT ON index_roots
-                    BEGIN
-                        UPDATE index_roots SET created_at = '2026-02-30T00:00:00.000Z' WHERE id = NEW.id;
-                    END;
-                    """);
+                        CREATE TRIGGER corrupt_root_insert AFTER INSERT ON index_roots
+                        BEGIN
+                            UPDATE index_roots SET created_at = '2026-02-30T00:00:00.000Z' WHERE id = NEW.id;
+                        END;
+                        """);
 
                     await Assert.ThrowsAsync<FormatException>(() => repository.AddAsync(candidate));
 
@@ -434,22 +455,21 @@ public sealed class SqliteIndexRootRepositoryTests
                 }
             case "details":
                 {
-                    const string timestampSql = "SELECT updated_at FROM index_roots WHERE id = $id;";
-                    string originalTimestamp = await ScalarTextAsync(factory, timestampSql, ("$id", seed.Id));
+                    string originalTimestamp = await ScalarTextAsync(factory, RootUpdatedAtSql, ("$id", seed.Id));
                     await ExecuteWriterAsync(factory,
                         """
-                    CREATE TRIGGER corrupt_root_details AFTER UPDATE OF display_name ON index_roots
-                    BEGIN
-                        UPDATE index_roots SET updated_at = '2026-02-30T00:00:00.000Z' WHERE id = NEW.id;
-                    END;
-                    """);
+                        CREATE TRIGGER corrupt_root_details AFTER UPDATE OF display_name ON index_roots
+                        BEGIN
+                            UPDATE index_roots SET updated_at = '2026-02-30T00:00:00.000Z' WHERE id = NEW.id;
+                        END;
+                        """);
 
                     await Assert.ThrowsAsync<FormatException>(() => repository.UpdateDetailsAsync(
                         seed.Id, "Renamed", seed.UpdatedAt.AddMinutes(1)));
 
                     await ExecuteWriterAsync(factory, "DROP TRIGGER corrupt_root_details;");
                     Assert.Equal(seed, await repository.GetByIdAsync(seed.Id));
-                    Assert.Equal(originalTimestamp, await ScalarTextAsync(factory, timestampSql, ("$id", seed.Id)));
+                    Assert.Equal(originalTimestamp, await ScalarTextAsync(factory, RootUpdatedAtSql, ("$id", seed.Id)));
                     break;
                 }
             default:
@@ -803,30 +823,8 @@ public sealed class SqliteIndexRootRepositoryTests
         using TemporaryDirectory directory = new();
         using SqliteConnectionFactory factory = await CreateMigratedFactoryAsync(directory.Path);
         SqliteIndexRootRepository repository = new(factory);
-        // Unpaired surrogates do not survive encoding as attribute string arguments.
-        string? value = input switch
-        {
-            "null" => null,
-            "too-long" => new string('x', field == nameof(IndexRootRegistration.DisplayName) ? 257 : 1025),
-            "whitespace" => " ",
-            "control" => "name\u0001",
-            "lone-low-surrogate" => "x" + '\uDC00',
-            "reversed-surrogates" => new string(['\uDC00', '\uD800']),
-            _ => throw new ArgumentOutOfRangeException(nameof(input)),
-        };
-        if (input == "lone-low-surrogate")
-        {
-            Assert.NotNull(value);
-            Assert.Equal('x', value[0]);
-            Assert.True(char.IsLowSurrogate(value[1]));
-        }
-        else if (input == "reversed-surrogates")
-        {
-            Assert.NotNull(value);
-            Assert.True(char.IsLowSurrogate(value[0]));
-            Assert.True(char.IsHighSurrogate(value[1]));
-        }
-
+        int maximumLength = field == nameof(IndexRootRegistration.DisplayName) ? 256 : 1024;
+        string? value = CreateMalformedText(input, maximumLength);
         IndexRootRegistration valid = CreateRegistration();
         IndexRootRegistration invalid = field switch
         {
@@ -838,6 +836,27 @@ public sealed class SqliteIndexRootRepositoryTests
 
         await Assert.ThrowsAsync<ArgumentException>(field, () => repository.AddAsync(invalid));
         Assert.Empty(await repository.ListAsync());
+    }
+
+    [Theory]
+    [InlineData("null")]
+    [InlineData("whitespace")]
+    [InlineData("too-long")]
+    [InlineData("control")]
+    [InlineData("lone-high-surrogate")]
+    [InlineData("reversed-surrogates")]
+    public async Task RejectsMalformedDisplayNameOnUpdate(string input)
+    {
+        using TemporaryDirectory directory = new();
+        using SqliteConnectionFactory factory = await CreateMigratedFactoryAsync(directory.Path);
+        SqliteIndexRootRepository repository = new(factory);
+        IndexRoot root = await repository.AddAsync(CreateRegistration());
+        string? value = CreateMalformedText(input, 256);
+
+        await Assert.ThrowsAsync<ArgumentException>("displayName",
+            () => repository.UpdateDetailsAsync(root.Id, value!, root.UpdatedAt.AddMinutes(1)));
+
+        Assert.Equal(root, await repository.GetByIdAsync(root.Id));
     }
 
     [Fact]
@@ -858,6 +877,12 @@ public sealed class SqliteIndexRootRepositoryTests
         Assert.Equal(registration.DisplayName, stored.DisplayName);
         Assert.Equal(registration.VolumeIdentity, stored.VolumeIdentity);
         Assert.Equal(registration.DirectoryIdentity, stored.DirectoryIdentity);
+
+        string newName = new('r', 256);
+        IndexRoot renamed = Assert.IsType<IndexRoot>(
+            await repository.UpdateDetailsAsync(stored.Id, newName, stored.UpdatedAt.AddMinutes(1)));
+        Assert.Equal(newName, renamed.DisplayName);
+        Assert.Equal(renamed, await repository.GetByIdAsync(stored.Id));
     }
 
     [Theory]
@@ -881,8 +906,7 @@ public sealed class SqliteIndexRootRepositoryTests
         {
             "created_at" => ("UPDATE index_roots SET created_at = $value WHERE id = $id;",
                 "SELECT created_at FROM index_roots WHERE id = $id;"),
-            "updated_at" => ("UPDATE index_roots SET updated_at = $value WHERE id = $id;",
-                "SELECT updated_at FROM index_roots WHERE id = $id;"),
+            "updated_at" => ("UPDATE index_roots SET updated_at = $value WHERE id = $id;", RootUpdatedAtSql),
             "last_scan_at" => ("UPDATE index_roots SET last_scan_at = $value WHERE id = $id;",
                 "SELECT last_scan_at FROM index_roots WHERE id = $id;"),
             _ => throw new ArgumentOutOfRangeException(nameof(column)),
@@ -939,6 +963,41 @@ public sealed class SqliteIndexRootRepositoryTests
             DateTimeOffset.Parse("2026-01-01T00:00:00.000Z", CultureInfo.InvariantCulture));
     }
 
+    private static string? CreateMalformedText(string input, int maximumLength)
+    {
+        // Unpaired surrogates do not survive encoding as attribute string arguments.
+        string? value = input switch
+        {
+            "null" => null,
+            "too-long" => new string('x', maximumLength + 1),
+            "whitespace" => " ",
+            "control" => "name\u0001",
+            "lone-high-surrogate" => new string(['x', '\uD800']),
+            "lone-low-surrogate" => new string(['x', '\uDC00']),
+            "reversed-surrogates" => new string(['\uDC00', '\uD800']),
+            _ => throw new ArgumentOutOfRangeException(nameof(input)),
+        };
+        if (input == "lone-high-surrogate")
+        {
+            Assert.NotNull(value);
+            Assert.True(char.IsHighSurrogate(value[^1]));
+        }
+        else if (input == "lone-low-surrogate")
+        {
+            Assert.NotNull(value);
+            Assert.Equal('x', value[0]);
+            Assert.True(char.IsLowSurrogate(value[1]));
+        }
+        else if (input == "reversed-surrogates")
+        {
+            Assert.NotNull(value);
+            Assert.True(char.IsLowSurrogate(value[0]));
+            Assert.True(char.IsHighSurrogate(value[1]));
+        }
+
+        return value;
+    }
+
     private static async Task<SqliteConnectionFactory> CreateMigratedFactoryAsync(string path)
     {
         SqliteConnectionFactory factory = await SqliteConnectionFactory.CreateAsync(path);
@@ -957,7 +1016,7 @@ public sealed class SqliteIndexRootRepositoryTests
             allQueued = writes.All(task => !task.IsCompleted);
         }
 
-        T[] results = await Task.WhenAll(writes);
+        T[] results = await Task.WhenAll(writes).WaitAsync(TimeSpan.FromSeconds(10));
         Assert.True(allQueued, "All writes must wait until the held writer lease is released.");
         return results;
     }
