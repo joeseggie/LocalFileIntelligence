@@ -32,7 +32,7 @@ public sealed class SqliteMigrationRunnerTests
             snapshot,
             File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "Fixtures", "schema.sql")));
         Assert.Equal(4, await ScalarAsync<long>(lease.Connection, "SELECT count(*) FROM schema_migrations;"));
-        var migrated = await GetSchemaObjectsAsync(lease.Connection);
+        (string Type, string Name, string? Sql)[] migrated = await GetSchemaObjectsAsync(lease.Connection);
         Assert.Equal(35, migrated.Length);
         Assert.Equal(await GetSchemaObjectsAsync(snapshot), migrated);
     }
@@ -191,6 +191,23 @@ public sealed class SqliteMigrationRunnerTests
         await AssertFtsIntegrityAsync(connection);
     }
 
+    [Fact]
+    public async Task FtsIntegrityCheckDetectsAnIndexRowWithoutContent()
+    {
+        using TemporaryDirectory directory = new();
+        using SqliteConnectionFactory factory = await SqliteConnectionFactory.CreateAsync(directory.Path);
+        await SqliteMigrationRunner.ApplyAsync(factory);
+        await using SqliteConnectionLease writer = await factory.OpenWriterAsync();
+        SqliteConnection connection = writer.Connection;
+        await ExecuteAsync(connection,
+            "INSERT INTO file_contents_fts(rowid, extracted_text) VALUES (99, 'ghost');");
+
+        SqliteException corruption = await Assert.ThrowsAsync<SqliteException>(
+            () => AssertFtsIntegrityAsync(connection));
+
+        Assert.Equal(267, corruption.SqliteExtendedErrorCode); // SQLITE_CORRUPT_VTAB
+    }
+
     [Theory]
     [InlineData("INSERT", "")]
     [InlineData("INSERT OR REPLACE", "")]
@@ -287,8 +304,11 @@ public sealed class SqliteMigrationRunnerTests
         await AssertFtsIntegrityAsync(connection);
     }
 
-    [Fact]
-    public async Task ReplacingParentEntryCascadesOldContentAndFtsTerms()
+    [Theory]
+    [InlineData("insert-primary-key")]
+    [InlineData("insert-path-key")]
+    [InlineData("update-path-key")]
+    public async Task ReplacingParentEntryCascadesOldContentAndFtsTerms(string conflict)
     {
         using TemporaryDirectory directory = new();
         using SqliteConnectionFactory factory = await SqliteConnectionFactory.CreateAsync(directory.Path);
@@ -302,17 +322,40 @@ public sealed class SqliteMigrationRunnerTests
         Assert.Equal(new[] { 1L }, await FtsRowIdsAsync(connection, "alpha"));
         Assert.Equal(new[] { 2L }, await FtsRowIdsAsync(connection, "control"));
 
+        (int id, int rootId, string name, string pathKey) = conflict switch
+        {
+            "insert-primary-key" => (1, 2, "replaced.txt", "REPLACED.TXT"),
+            "insert-path-key" => (3, 1, "notes.txt", "NOTES.TXT"),
+            "update-path-key" => (3, 1, "replaced.txt", "REPLACED.TXT"),
+            _ => throw new ArgumentOutOfRangeException(nameof(conflict), conflict, "Unknown conflict case."),
+        };
         await ExecuteAsync(connection,
             """
             INSERT OR REPLACE INTO file_entries
                 (id, root_id, relative_path, path_key, parent_path_key, name, extension, entry_type, size_bytes,
                  created_at_fs, modified_at_fs, last_seen_at, extraction_status, indexing_status, revision)
-            SELECT id, 2, 'replaced.txt', 'REPLACED.TXT', '', 'replaced.txt', extension, entry_type, size_bytes,
+            SELECT $id, $root_id, $name, $path_key, '', $name, extension, entry_type, size_bytes,
                    created_at_fs, modified_at_fs, last_seen_at, extraction_status, indexing_status, revision
             FROM file_entries WHERE id = 1;
-            """);
+            """,
+            ("$id", id),
+            ("$root_id", rootId),
+            ("$name", name),
+            ("$path_key", pathKey));
+        if (conflict == "update-path-key")
+        {
+            Assert.Equal(new[] { 1L }, await FtsRowIdsAsync(connection, "alpha"));
+            await ExecuteAsync(connection,
+                """
+                UPDATE OR REPLACE file_entries
+                SET relative_path = 'notes.txt', path_key = 'NOTES.TXT', name = 'notes.txt'
+                WHERE id = 3;
+                """);
+        }
 
-        Assert.Equal(2, await ScalarAsync<long>(connection, "SELECT root_id FROM file_entries WHERE id = 1;"));
+        Assert.Equal(1, await ScalarAsync<long>(connection, "SELECT count(*) FROM file_entries WHERE id <> 2;"));
+        Assert.Equal(id, await ScalarAsync<long>(connection, "SELECT id FROM file_entries WHERE id <> 2;"));
+        Assert.Equal(rootId, await ScalarAsync<long>(connection, "SELECT root_id FROM file_entries WHERE id <> 2;"));
         Assert.Equal(0, await ScalarAsync<long>(connection, "SELECT count(*) FROM file_contents WHERE file_id = 1;"));
         Assert.Empty(await FtsRowIdsAsync(connection, "alpha"));
         Assert.Equal(new[] { 2L }, await FtsRowIdsAsync(connection, "control"));

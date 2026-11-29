@@ -35,6 +35,7 @@ internal static class FtsAssertions
     internal static async Task AssertFtsIntegrityAsync(SqliteConnection writer)
     {
         await using SqliteCommand command = writer.CreateCommand();
+        // Rank 1 compares the index to its external content but does not check the content's foreign keys.
         command.CommandText = "INSERT INTO file_contents_fts(file_contents_fts, rank) VALUES('integrity-check', 1);";
         await command.ExecuteNonQueryAsync();
 

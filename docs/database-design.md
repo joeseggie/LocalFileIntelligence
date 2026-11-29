@@ -130,8 +130,9 @@ Inserting a second row for the same file fails before conflict resolution, even 
 on insert and update; the composite FK rejects mismatched revisions. A content row
 cannot change its file ID, even through a rowid alias, and a file entry cannot change
 its root in place. Entry invalidation deletes cached content; FTS triggers remove
-indexed terms. With foreign keys enabled, a parent `REPLACE` conflict cascades the
-old content deletion, so the replacement cannot inherit the old terms.
+indexed terms. With foreign keys enabled, `REPLACE` conflict resolution on
+`file_entries` cascades deletion of displaced content and its terms whether the
+conflict is on the file ID or `(root_id, path_key)`.
 
 **Root state:** disabling or losing access hides data immediately, cancels active jobs,
 and removes cached content. Pausing cancels the root's active jobs and rejects new work
