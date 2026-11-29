@@ -166,11 +166,12 @@ public sealed class SqliteIndexRootRepositoryTests
         Assert.Contains(expectedConflict, conflict.Message);
         Assert.Equal(winner, Assert.Single(await repository.ListAsync()));
 
-        async Task<(IndexRoot? Root, InvalidOperationException? Error)> AddCandidateAsync(int index)
+        async Task<(IndexRoot? Root, InvalidOperationException? Error)> AddCandidateAsync(
+            int index, CancellationToken cancellationToken)
         {
             try
             {
-                return (await repository.AddAsync(registrations[index]), null);
+                return (await repository.AddAsync(registrations[index], cancellationToken), null);
             }
             catch (InvalidOperationException error)
             {
@@ -396,7 +397,8 @@ public sealed class SqliteIndexRootRepositoryTests
             DateTimeOffset pausedAt = enabled.UpdatedAt.AddMinutes(1);
 
             IndexRoot?[] results = await RunQueuedWritesAsync(factory, 4,
-                _ => repository.UpdateStateAsync(added.Id, enabled: false, IndexRootStatus.Paused, pausedAt));
+                (_, cancellationToken) => repository.UpdateStateAsync(
+                    added.Id, enabled: false, IndexRootStatus.Paused, pausedAt, cancellationToken));
 
             paused = Assert.IsType<IndexRoot>(results[0]);
             Assert.All(results, result => Assert.Equal(paused, result));
@@ -530,7 +532,8 @@ public sealed class SqliteIndexRootRepositoryTests
             Assert.Equal(1, await ScalarAsync(factory, FtsCountSql, ("$term", "alphaword")));
             Assert.Equal(1, await ScalarAsync(factory, FtsCountSql, ("$term", "betaword")));
 
-            bool[] results = await RunQueuedWritesAsync(factory, 4, _ => repository.RemoveAsync(removed.Id));
+            bool[] results = await RunQueuedWritesAsync(factory, 4,
+                (_, cancellationToken) => repository.RemoveAsync(removed.Id, cancellationToken));
             Assert.Single(results, result => result);
 
             await AssertDependentCountsAsync(factory, removed.Id, removedFileId, 0);
@@ -771,13 +774,17 @@ public sealed class SqliteIndexRootRepositoryTests
             Assert.Equal(@"C:\SYNTHETIC\" + "CAFE\u0301", nfd.PathKey);
 
             const string pathPrefix = @"C:\Synthetic\";
-            const string supplementaryPath = pathPrefix + "\U0001F4C1" + " Files";
+            const string supplementaryName = "\U0001F4C1 Files";
+            const string supplementaryPath = pathPrefix + supplementaryName;
+            const string directoryIdentity = "directory-4-e\u0301";
             IndexRoot supplementary = await repository.AddAsync(
-                CreateRegistration(supplementaryPath, directoryIdentity: "directory-4"));
+                CreateRegistration(supplementaryPath, displayName: supplementaryName, directoryIdentity: directoryIdentity));
             IndexRoot stored = Assert.IsType<IndexRoot>(await repository.GetByIdAsync(supplementary.Id));
             Assert.True(char.IsSurrogatePair(stored.Path, pathPrefix.Length));
             Assert.Equal(supplementaryPath, stored.Path);
             Assert.Equal(@"C:\SYNTHETIC\" + "\U0001F4C1" + " FILES", stored.PathKey);
+            Assert.Equal(supplementaryName, stored.DisplayName);
+            Assert.Equal(directoryIdentity, stored.DirectoryIdentity);
             Assert.Equal([istanbul, nfc, nfd, stored], await repository.ListAsync());
         }
         finally
@@ -814,6 +821,9 @@ public sealed class SqliteIndexRootRepositoryTests
     [InlineData(nameof(IndexRootRegistration.DisplayName), "too-long")]
     [InlineData(nameof(IndexRootRegistration.VolumeIdentity), "too-long")]
     [InlineData(nameof(IndexRootRegistration.DirectoryIdentity), "too-long")]
+    [InlineData(nameof(IndexRootRegistration.DisplayName), "too-many-code-units")]
+    [InlineData(nameof(IndexRootRegistration.VolumeIdentity), "too-many-code-units")]
+    [InlineData(nameof(IndexRootRegistration.DirectoryIdentity), "too-many-code-units")]
     [InlineData(nameof(IndexRootRegistration.VolumeIdentity), "whitespace")]
     [InlineData(nameof(IndexRootRegistration.DisplayName), "control")]
     [InlineData(nameof(IndexRootRegistration.VolumeIdentity), "lone-low-surrogate")]
@@ -842,6 +852,7 @@ public sealed class SqliteIndexRootRepositoryTests
     [InlineData("null")]
     [InlineData("whitespace")]
     [InlineData("too-long")]
+    [InlineData("too-many-code-units")]
     [InlineData("control")]
     [InlineData("lone-high-surrogate")]
     [InlineData("reversed-surrogates")]
@@ -865,10 +876,11 @@ public sealed class SqliteIndexRootRepositoryTests
         using TemporaryDirectory directory = new();
         using SqliteConnectionFactory factory = await CreateMigratedFactoryAsync(directory.Path);
         SqliteIndexRootRepository repository = new(factory);
+        string identitySuffix = RepeatFolderSymbol(511);
         IndexRootRegistration registration = CreateRegistration(
-            displayName: new string('n', 256),
-            volumeIdentity: new string('v', 1024),
-            directoryIdentity: new string('d', 1024));
+            displayName: RepeatFolderSymbol(128),
+            volumeIdentity: "v-" + identitySuffix,
+            directoryIdentity: "d-" + identitySuffix);
 
         IndexRoot added = await repository.AddAsync(registration);
 
@@ -878,7 +890,7 @@ public sealed class SqliteIndexRootRepositoryTests
         Assert.Equal(registration.VolumeIdentity, stored.VolumeIdentity);
         Assert.Equal(registration.DirectoryIdentity, stored.DirectoryIdentity);
 
-        string newName = new('r', 256);
+        string newName = "r-" + RepeatFolderSymbol(127);
         IndexRoot renamed = Assert.IsType<IndexRoot>(
             await repository.UpdateDetailsAsync(stored.Id, newName, stored.UpdatedAt.AddMinutes(1)));
         Assert.Equal(newName, renamed.DisplayName);
@@ -970,6 +982,7 @@ public sealed class SqliteIndexRootRepositoryTests
         {
             "null" => null,
             "too-long" => new string('x', maximumLength + 1),
+            "too-many-code-units" => RepeatFolderSymbol(maximumLength / 2) + "x",
             "whitespace" => " ",
             "control" => "name\u0001",
             "lone-high-surrogate" => new string(['x', '\uD800']),
@@ -998,6 +1011,8 @@ public sealed class SqliteIndexRootRepositoryTests
         return value;
     }
 
+    private static string RepeatFolderSymbol(int count) => string.Concat(Enumerable.Repeat("\U0001F4C1", count));
+
     private static async Task<SqliteConnectionFactory> CreateMigratedFactoryAsync(string path)
     {
         SqliteConnectionFactory factory = await SqliteConnectionFactory.CreateAsync(path);
@@ -1006,17 +1021,19 @@ public sealed class SqliteIndexRootRepositoryTests
     }
 
     private static async Task<T[]> RunQueuedWritesAsync<T>(
-        SqliteConnectionFactory factory, int count, Func<int, Task<T>> write)
+        SqliteConnectionFactory factory, int count, Func<int, CancellationToken, Task<T>> write)
     {
+        using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(10));
         Task<T>[] writes;
         bool allQueued;
-        await using (SqliteConnectionLease writer = await factory.OpenWriterAsync())
+        await using (SqliteConnectionLease writer = await factory.OpenWriterAsync(deadline.Token))
         {
-            writes = Enumerable.Range(0, count).Select(write).ToArray();
+            writes = Enumerable.Range(0, count).Select(index => write(index, deadline.Token)).ToArray();
             allQueued = writes.All(task => !task.IsCompleted);
         }
 
-        T[] results = await Task.WhenAll(writes).WaitAsync(TimeSpan.FromSeconds(10));
+        // Give canceled writes time to release their leases before the hard timeout.
+        T[] results = await Task.WhenAll(writes).WaitAsync(TimeSpan.FromSeconds(15));
         Assert.True(allQueued, "All writes must wait until the held writer lease is released.");
         return results;
     }
