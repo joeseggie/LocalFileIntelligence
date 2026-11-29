@@ -90,6 +90,13 @@ and database handles to prevent replacement while it is in use. It cannot detect
 arbitrary unregistered sync software; service enrollment must add a trusted per-owner
 location policy before claiming that such locations are excluded.
 
+On Windows, factory initialization retries only `SQLITE_IOERR_TRUNCATE` up to 60
+times with cancellable 50 ms waits. This accommodates SQLite's WAL shared-memory
+reset when Windows retains a terminated process's mapping after signaling exit.
+Each attempt disposes its SQLite connection and revalidates storage access and
+identity; persistent errors are returned, and sidecars are never manually removed.
+See the [upstream Windows WAL report](https://sqlite.org/forum/info/ba7afbd0e81501118563617430fe06d0aca052e55ece2b0d457f8e16fcf85bba).
+
 Migrations are ordered, immutable, and SHA-256 checksummed over their UTF-8 SQL.
 `schema_migrations` is owned by the runner. It takes the serialized writer lease, makes
 a same-directory SQLite backup before upgrading a database with an applied version, and

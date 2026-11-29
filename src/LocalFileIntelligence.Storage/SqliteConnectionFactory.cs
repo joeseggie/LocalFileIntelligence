@@ -5,6 +5,8 @@ namespace LocalFileIntelligence.Storage;
 public sealed class SqliteConnectionFactory : IDisposable
 {
     private const int BusyTimeoutMilliseconds = 5000;
+    private const int WalReopenMaxRetries = 60;
+    private const int WalReopenRetryDelayMilliseconds = 50;
     private readonly string _databasePath;
     private readonly string _connectionString;
     private readonly string _readOnlyConnectionString;
@@ -56,16 +58,30 @@ public sealed class SqliteConnectionFactory : IDisposable
         SqliteStorageGuard storageGuard = SqliteStorageGuard.Create(fullPath, databasePath);
         try
         {
-            storageGuard.ValidateBeforeOpen();
-
             SqliteConnectionFactory factory = new(databasePath, maxReaders, storageGuard);
-            await using SqliteConnection connection = new(factory._connectionString);
-            await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
-            await ConfigureConnectionAsync(connection, setWal: true, readOnly: false, cancellationToken)
-                .ConfigureAwait(false);
-            storageGuard.PinDatabaseFile();
+            for (int attempt = 0; ; attempt++)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                try
+                {
+                    storageGuard.ValidateBeforeOpen();
+                    await using SqliteConnection connection = new(factory._connectionString);
+                    await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
+                    storageGuard.PinDatabaseFile();
+                    await ConfigureConnectionAsync(connection, setWal: true, readOnly: false, cancellationToken)
+                        .ConfigureAwait(false);
 
-            return factory;
+                    return factory;
+                }
+                catch (SqliteException exception) when (
+                    OperatingSystem.IsWindows()
+                    && exception.SqliteExtendedErrorCode == SQLitePCL.raw.SQLITE_IOERR_TRUNCATE
+                    && attempt < WalReopenMaxRetries)
+                {
+                    // Windows can retain a crashed process's SHM mapping after its exit is signaled.
+                    await Task.Delay(WalReopenRetryDelayMilliseconds, cancellationToken).ConfigureAwait(false);
+                }
+            }
         }
         catch
         {
