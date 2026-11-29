@@ -7,6 +7,13 @@ namespace LocalFileIntelligence.IntegrationTests;
 
 public sealed class SqliteIndexRootRepositoryTests
 {
+    private const string FixtureProfileId = "33333333-3333-4333-8333-333333333333";
+    private const string FixtureSessionId = "synthetic-session";
+    private const string RootSequenceSql = "SELECT seq FROM sqlite_sequence WHERE name = 'index_roots';";
+    private const string FtsCountSql = "SELECT count(*) FROM file_contents_fts WHERE file_contents_fts MATCH $term;";
+    private const string AttachedAuditCountSql = "SELECT count(*) FROM audit_events WHERE id = $id AND root_id = $root_id;";
+    private const string DetachedAuditCountSql = "SELECT count(*) FROM audit_events WHERE id = $id AND root_id IS NULL;";
+
     [Fact]
     public async Task StartsEmptyAndAddIsIdempotentForUnicodeNormalizedPath()
     {
@@ -69,8 +76,111 @@ public sealed class SqliteIndexRootRepositoryTests
     }
 
     [Theory]
+    [InlineData(@"C:\Synthetic\A", "volume-1", "directory-1", @"C:\Synthetic\B", "volume-1", "directory-1", false)]
+    [InlineData(@"C:\A", "volume-1", "directory-1", @"D:\A\B", "volume-1", "directory-2", false)]
+    [InlineData(@"C:\A", "volume-1", "directory-1", @"D:\AB", "volume-1", "directory-2", true)]
+    [InlineData(@"C:\A", "volume-1", "directory-1", @"D:\A", "volume-2", "directory-2", true)]
+    [InlineData(@"C:\A", "volume-1", "directory-1", @"D:\B", "volume-2", "directory-1", true)]
+    public async Task EnforcesSelectionUniquenessAndOverlap(
+        string existingPath,
+        string existingVolume,
+        string existingDirectory,
+        string candidatePath,
+        string candidateVolume,
+        string candidateDirectory,
+        bool accepted)
+    {
+        using TemporaryDirectory directory = new();
+        using SqliteConnectionFactory factory = await CreateMigratedFactoryAsync(directory.Path);
+        SqliteIndexRootRepository repository = new(factory);
+        IndexRoot existing = await repository.AddAsync(CreateRegistration(
+            existingPath, volumeIdentity: existingVolume, directoryIdentity: existingDirectory));
+        IndexRootRegistration candidate = CreateRegistration(
+            candidatePath, volumeIdentity: candidateVolume, directoryIdentity: candidateDirectory);
+
+        if (accepted)
+        {
+            IndexRoot added = await repository.AddAsync(candidate);
+            Assert.Equal([existing, added], await repository.ListAsync());
+            return;
+        }
+
+        long sequence = await ScalarAsync(factory, RootSequenceSql);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => repository.AddAsync(candidate));
+
+        Assert.Equal(existing, Assert.Single(await repository.ListAsync()));
+        Assert.Equal(sequence, await ScalarAsync(factory, RootSequenceSql));
+    }
+
+    [Fact]
+    public async Task RejectsRootBeyondMaximumSelectedFolders()
+    {
+        const int maximumRoots = 32;
+        using TemporaryDirectory directory = new();
+        using SqliteConnectionFactory factory = await CreateMigratedFactoryAsync(directory.Path);
+        SqliteIndexRootRepository repository = new(factory);
+
+        for (int i = 0; i < maximumRoots; i++)
+        {
+            string suffix = i.ToString("D2", CultureInfo.InvariantCulture);
+            await repository.AddAsync(CreateRegistration(
+                $@"C:\Synthetic\Root{suffix}", directoryIdentity: $"directory-{suffix}"));
+        }
+
+        IReadOnlyList<IndexRoot> before = await repository.ListAsync();
+        Assert.Equal(maximumRoots, before.Count);
+        long sequence = await ScalarAsync(factory, RootSequenceSql);
+        IndexRootRegistration extra = CreateRegistration(@"C:\Synthetic\Root32", directoryIdentity: "directory-32");
+
+        InvalidOperationException error = await Assert.ThrowsAsync<InvalidOperationException>(
+            () => repository.AddAsync(extra));
+
+        Assert.Contains("At most 32 folders", error.Message);
+        Assert.Equal(before, await repository.ListAsync());
+        Assert.Equal(sequence, await ScalarAsync(factory, RootSequenceSql));
+    }
+
+    [Theory]
+    [InlineData(@"C:\Synthetic\Parent", "already associated with another directory identity")]
+    [InlineData(@"C:\Synthetic\Parent\Child", "overlaps an existing root")]
+    public async Task ConflictingAddsPersistOnlyOneRoot(string candidatePath, string expectedConflict)
+    {
+        using TemporaryDirectory directory = new();
+        using SqliteConnectionFactory factory = await CreateMigratedFactoryAsync(directory.Path);
+        SqliteIndexRootRepository repository = new(factory);
+        IndexRootRegistration[] registrations =
+        [
+            CreateRegistration(@"C:\Synthetic\Parent", directoryIdentity: "directory-1"),
+            CreateRegistration(candidatePath, directoryIdentity: "directory-2"),
+        ];
+
+        (IndexRoot? Root, InvalidOperationException? Error)[] results = await RunQueuedWritesAsync(
+            factory, registrations.Length, AddCandidateAsync);
+
+        IndexRoot winner = Assert.IsType<IndexRoot>(Assert.Single(results, result => result.Root is not null).Root);
+        InvalidOperationException conflict = Assert.IsType<InvalidOperationException>(
+            Assert.Single(results, result => result.Error is not null).Error);
+        Assert.Contains(expectedConflict, conflict.Message);
+        Assert.Equal(winner, Assert.Single(await repository.ListAsync()));
+
+        async Task<(IndexRoot? Root, InvalidOperationException? Error)> AddCandidateAsync(int index)
+        {
+            try
+            {
+                return (await repository.AddAsync(registrations[index]), null);
+            }
+            catch (InvalidOperationException error)
+            {
+                return (null, error);
+            }
+        }
+    }
+
+    [Theory]
     [InlineData(true, IndexRootStatus.Offline)]
     [InlineData(false, IndexRootStatus.Paused)]
+    [InlineData(true, IndexRootStatus.AccessDenied)]
+    [InlineData(true, IndexRootStatus.Paused)]
     public async Task FailedStateInvalidationRollsBackAllChanges(bool enabled, IndexRootStatus status)
     {
         using TemporaryDirectory directory = new();
@@ -118,6 +228,7 @@ public sealed class SqliteIndexRootRepositoryTests
         Assert.Contains("synthetic invalidation failure", exception.Message);
         Assert.Equal(root, await repository.GetByIdAsync(root.Id));
         Assert.Equal("data", await ScalarTextAsync(factory, "SELECT extracted_text FROM file_contents;"));
+        Assert.Equal(1, await ScalarAsync(factory, FtsCountSql, ("$term", "data")));
         Assert.Equal("extracted", await ScalarTextAsync(factory, "SELECT extraction_status FROM file_entries;"));
         Assert.Equal(1, await ScalarAsync(factory,
             "SELECT count(*) FROM index_jobs WHERE status = 'queued' AND completed_at IS NULL AND lease_owner IS NULL AND lease_until IS NULL;"));
@@ -241,6 +352,112 @@ public sealed class SqliteIndexRootRepositoryTests
     }
 
     [Fact]
+    public async Task RootStateSurvivesReopenAndIdempotentReplay()
+    {
+        const string newName = "Renamed Alpha";
+        using TemporaryDirectory directory = new();
+        IndexRootRegistration alpha = CreateRegistration(@"C:\Synthetic\Alpha", directoryIdentity: "directory-1");
+        IndexRootRegistration beta = CreateRegistration(@"C:\Synthetic\Beta", directoryIdentity: "directory-2");
+        IndexRoot paused;
+        IndexRoot untouched;
+        IReadOnlyList<IndexRoot> snapshot;
+
+        using (SqliteConnectionFactory factory = await CreateMigratedFactoryAsync(directory.Path))
+        {
+            SqliteIndexRootRepository repository = new(factory);
+            IndexRoot added = await repository.AddAsync(alpha);
+            untouched = await repository.AddAsync(beta);
+            IndexRoot renamed = Assert.IsType<IndexRoot>(
+                await repository.UpdateDetailsAsync(added.Id, newName, added.CreatedAt.AddMinutes(1)));
+            Assert.Equal(newName, renamed.DisplayName);
+            IndexRoot enabled = Assert.IsType<IndexRoot>(await repository.UpdateStateAsync(
+                added.Id, enabled: true, IndexRootStatus.Ready, renamed.UpdatedAt.AddMinutes(1)));
+            DateTimeOffset pausedAt = enabled.UpdatedAt.AddMinutes(1);
+
+            IndexRoot?[] results = await RunQueuedWritesAsync(factory, 4,
+                _ => repository.UpdateStateAsync(added.Id, enabled: false, IndexRootStatus.Paused, pausedAt));
+
+            paused = Assert.IsType<IndexRoot>(results[0]);
+            Assert.All(results, result => Assert.Equal(paused, result));
+            Assert.False(paused.Enabled);
+            Assert.Equal(IndexRootStatus.Paused, paused.Status);
+            Assert.Equal(enabled.PolicyRevision + 1, paused.PolicyRevision);
+            Assert.Equal(enabled.IndexRevision + 1, paused.IndexRevision);
+            Assert.Equal(pausedAt, paused.UpdatedAt);
+            snapshot = await repository.ListAsync();
+            Assert.Equal([paused, untouched], snapshot);
+        }
+
+        using SqliteConnectionFactory reopenedFactory = await CreateMigratedFactoryAsync(directory.Path);
+        SqliteIndexRootRepository reopened = new(reopenedFactory);
+        Assert.Empty(Directory.GetFiles(directory.Path, "*.pre-upgrade-*.bak"));
+        Assert.Equal(snapshot, await reopened.ListAsync());
+
+        DateTimeOffset replayAt = paused.UpdatedAt.AddHours(1);
+        Assert.Equal(paused, await reopened.AddAsync(alpha));
+        Assert.Equal(untouched, await reopened.AddAsync(beta));
+        Assert.Equal(paused, await reopened.UpdateDetailsAsync(paused.Id, newName, replayAt));
+        Assert.Equal(paused, await reopened.UpdateStateAsync(paused.Id, enabled: false, IndexRootStatus.Paused, replayAt));
+        Assert.Equal(snapshot, await reopened.ListAsync());
+    }
+
+    [Theory]
+    [InlineData("insert")]
+    [InlineData("details")]
+    public async Task FailedInsertOrDetailsUpdateRollsBack(string operation)
+    {
+        using TemporaryDirectory directory = new();
+        using SqliteConnectionFactory factory = await CreateMigratedFactoryAsync(directory.Path);
+        SqliteIndexRootRepository repository = new(factory);
+        IndexRoot seed = await repository.AddAsync(CreateRegistration(@"C:\Synthetic\Seed", directoryIdentity: "directory-1"));
+
+        switch (operation)
+        {
+            case "insert":
+                {
+                    IndexRootRegistration candidate = CreateRegistration(@"C:\Synthetic\Gamma", directoryIdentity: "directory-3");
+                    await ExecuteWriterAsync(factory,
+                        """
+                    CREATE TRIGGER corrupt_root_insert AFTER INSERT ON index_roots
+                    BEGIN
+                        UPDATE index_roots SET created_at = '2026-02-30T00:00:00.000Z' WHERE id = NEW.id;
+                    END;
+                    """);
+
+                    await Assert.ThrowsAsync<FormatException>(() => repository.AddAsync(candidate));
+
+                    await ExecuteWriterAsync(factory, "DROP TRIGGER corrupt_root_insert;");
+                    Assert.Equal(seed, Assert.Single(await repository.ListAsync()));
+                    Assert.Equal(seed.Id, await ScalarAsync(factory, RootSequenceSql));
+                    Assert.Equal(seed.Id + 1, (await repository.AddAsync(candidate)).Id);
+                    break;
+                }
+            case "details":
+                {
+                    const string timestampSql = "SELECT updated_at FROM index_roots WHERE id = $id;";
+                    string originalTimestamp = await ScalarTextAsync(factory, timestampSql, ("$id", seed.Id));
+                    await ExecuteWriterAsync(factory,
+                        """
+                    CREATE TRIGGER corrupt_root_details AFTER UPDATE OF display_name ON index_roots
+                    BEGIN
+                        UPDATE index_roots SET updated_at = '2026-02-30T00:00:00.000Z' WHERE id = NEW.id;
+                    END;
+                    """);
+
+                    await Assert.ThrowsAsync<FormatException>(() => repository.UpdateDetailsAsync(
+                        seed.Id, "Renamed", seed.UpdatedAt.AddMinutes(1)));
+
+                    await ExecuteWriterAsync(factory, "DROP TRIGGER corrupt_root_details;");
+                    Assert.Equal(seed, await repository.GetByIdAsync(seed.Id));
+                    Assert.Equal(originalTimestamp, await ScalarTextAsync(factory, timestampSql, ("$id", seed.Id)));
+                    break;
+                }
+            default:
+                throw new ArgumentOutOfRangeException(nameof(operation));
+        }
+    }
+
+    [Fact]
     public async Task RemoveIsIdempotentAndDoesNotReuseRootIds()
     {
         using TemporaryDirectory directory = new();
@@ -255,6 +472,130 @@ public sealed class SqliteIndexRootRepositoryTests
         IndexRoot replacement = await repository.AddAsync(CreateRegistration());
         Assert.True(replacement.Id > original.Id);
         Assert.Single(await repository.ListAsync());
+    }
+
+    [Fact]
+    public async Task RemovingPopulatedRootCascadesAndPreservesOtherRoot()
+    {
+        using TemporaryDirectory directory = new();
+        IndexRootRegistration alpha = CreateRegistration(@"C:\Synthetic\Alpha", directoryIdentity: "directory-1");
+        IndexRootRegistration beta = CreateRegistration(@"C:\Synthetic\Beta", directoryIdentity: "directory-2");
+        IndexRoot removed;
+        IndexRoot survivor;
+        long removedAuditId;
+
+        using (SqliteConnectionFactory factory = await CreateMigratedFactoryAsync(directory.Path))
+        {
+            SqliteIndexRootRepository repository = new(factory);
+            IndexRoot beforeBeta = await repository.AddAsync(beta);
+            IndexRoot beforeAlpha = await repository.AddAsync(alpha);
+            survivor = Assert.IsType<IndexRoot>(await repository.UpdateStateAsync(
+                beforeBeta.Id, enabled: true, IndexRootStatus.Ready, beforeBeta.CreatedAt.AddMinutes(1)));
+            removed = Assert.IsType<IndexRoot>(await repository.UpdateStateAsync(
+                beforeAlpha.Id, enabled: true, IndexRootStatus.Ready, beforeAlpha.CreatedAt.AddMinutes(1)));
+            Assert.True(removed.Id > survivor.Id);
+
+            await using (SqliteConnectionLease writer = await factory.OpenWriterAsync())
+            {
+                await SeedClientSessionAsync(writer.Connection, removed.UpdatedAt);
+                await SeedDependentsAsync(writer.Connection, removed, "alphaword");
+                await SeedDependentsAsync(writer.Connection, survivor, "betaword");
+            }
+
+            (long removedFileId, long alphaAuditId) = await ReadDependentIdsAsync(factory, removed.Id);
+            removedAuditId = alphaAuditId;
+            (long survivorFileId, long survivorAuditId) = await ReadDependentIdsAsync(factory, survivor.Id);
+            await AssertDependentCountsAsync(factory, removed.Id, removedFileId, 1);
+            await AssertDependentCountsAsync(factory, survivor.Id, survivorFileId, 1);
+            Assert.Equal(1, await ScalarAsync(factory, FtsCountSql, ("$term", "alphaword")));
+            Assert.Equal(1, await ScalarAsync(factory, FtsCountSql, ("$term", "betaword")));
+
+            bool[] results = await RunQueuedWritesAsync(factory, 4, _ => repository.RemoveAsync(removed.Id));
+            Assert.Single(results, result => result);
+
+            await AssertDependentCountsAsync(factory, removed.Id, removedFileId, 0);
+            await AssertDependentCountsAsync(factory, survivor.Id, survivorFileId, 1);
+            Assert.Equal(1, await ScalarAsync(factory, DetachedAuditCountSql, ("$id", removedAuditId)));
+            Assert.Equal(1, await ScalarAsync(factory, AttachedAuditCountSql,
+                ("$id", survivorAuditId), ("$root_id", survivor.Id)));
+            Assert.Equal(0, await ScalarAsync(factory, FtsCountSql, ("$term", "alphaword")));
+            Assert.Equal(1, await ScalarAsync(factory, FtsCountSql, ("$term", "betaword")));
+            Assert.Equal(0, await ScalarAsync(factory, "SELECT count(*) FROM pragma_foreign_key_check;"));
+            Assert.Equal(1, await ScalarAsync(factory,
+                "SELECT count(*) FROM mcp_clients WHERE profile_id = $profile_id;", ("$profile_id", FixtureProfileId)));
+            Assert.Equal(1, await ScalarAsync(factory,
+                "SELECT count(*) FROM agent_sessions WHERE id = $id;", ("$id", FixtureSessionId)));
+
+            DateTimeOffset later = removed.UpdatedAt.AddMinutes(1);
+            Assert.Null(await repository.UpdateStateAsync(removed.Id, enabled: false, IndexRootStatus.Paused, later));
+            Assert.Null(await repository.UpdateDetailsAsync(removed.Id, "Missing", later));
+            Assert.Null(await repository.GetByIdAsync(removed.Id));
+            Assert.Equal(survivor, Assert.Single(await repository.ListAsync()));
+            Assert.False(await repository.RemoveAsync(removed.Id));
+        }
+
+        using SqliteConnectionFactory reopenedFactory = await CreateMigratedFactoryAsync(directory.Path);
+        SqliteIndexRootRepository reopened = new(reopenedFactory);
+        Assert.Equal(removed.Id, await ScalarAsync(reopenedFactory, RootSequenceSql));
+
+        IndexRoot replacement = await reopened.AddAsync(alpha);
+        Assert.Equal(removed.Id + 1, replacement.Id);
+        Assert.False(replacement.Enabled);
+        Assert.Equal(IndexRootStatus.Pending, replacement.Status);
+        Assert.Equal(1, replacement.PolicyRevision);
+        Assert.Equal(0, replacement.IndexRevision);
+        Assert.Equal([survivor, replacement], await reopened.ListAsync());
+        Assert.Equal(0, await ScalarAsync(reopenedFactory,
+            "SELECT count(*) FROM client_root_grants WHERE root_id = $root_id;", ("$root_id", replacement.Id)));
+        Assert.Equal(0, await ScalarAsync(reopenedFactory,
+            "SELECT count(*) FROM file_entries WHERE root_id = $root_id;", ("$root_id", replacement.Id)));
+        Assert.Equal(0, await ScalarAsync(reopenedFactory,
+            "SELECT count(*) FROM excluded_paths WHERE root_id = $root_id;", ("$root_id", replacement.Id)));
+        Assert.Equal(1, await ScalarAsync(reopenedFactory, DetachedAuditCountSql, ("$id", removedAuditId)));
+    }
+
+    [Fact]
+    public async Task FailedRemoveRollsBackRootAndDependents()
+    {
+        const string term = "alphaword";
+        using TemporaryDirectory directory = new();
+        using SqliteConnectionFactory factory = await CreateMigratedFactoryAsync(directory.Path);
+        SqliteIndexRootRepository repository = new(factory);
+        IndexRoot added = await repository.AddAsync(CreateRegistration(@"C:\Synthetic\Alpha", directoryIdentity: "directory-1"));
+        IndexRoot root = Assert.IsType<IndexRoot>(await repository.UpdateStateAsync(
+            added.Id, enabled: true, IndexRootStatus.Ready, added.CreatedAt.AddMinutes(1)));
+        await using (SqliteConnectionLease writer = await factory.OpenWriterAsync())
+        {
+            await SeedClientSessionAsync(writer.Connection, root.UpdatedAt);
+            await SeedDependentsAsync(writer.Connection, root, term);
+        }
+
+        (long fileId, long auditId) = await ReadDependentIdsAsync(factory, root.Id);
+        await AssertDependentCountsAsync(factory, root.Id, fileId, 1);
+        Assert.Equal(1, await ScalarAsync(factory, FtsCountSql, ("$term", term)));
+
+        // FK cascades run before AFTER DELETE triggers; only fault once the entry has been deleted.
+        await ExecuteWriterAsync(factory,
+            """
+            CREATE TRIGGER fail_root_delete AFTER DELETE ON index_roots
+            WHEN NOT EXISTS (SELECT 1 FROM file_entries WHERE root_id = OLD.id)
+            BEGIN
+                SELECT RAISE(ABORT, 'synthetic remove failure');
+            END;
+            """);
+
+        SqliteException error = await Assert.ThrowsAsync<SqliteException>(() => repository.RemoveAsync(root.Id));
+
+        Assert.Contains("synthetic remove failure", error.Message);
+        Assert.Equal(root, await repository.GetByIdAsync(root.Id));
+        await AssertDependentCountsAsync(factory, root.Id, fileId, 1);
+        Assert.Equal(1, await ScalarAsync(factory, FtsCountSql, ("$term", term)));
+        Assert.Equal(1, await ScalarAsync(factory, AttachedAuditCountSql, ("$id", auditId), ("$root_id", root.Id)));
+
+        await ExecuteWriterAsync(factory, "DROP TRIGGER fail_root_delete;");
+        Assert.True(await repository.RemoveAsync(root.Id));
+        Assert.Empty(await repository.ListAsync());
+        await AssertDependentCountsAsync(factory, root.Id, fileId, 0);
     }
 
     [Fact]
@@ -363,7 +704,7 @@ public sealed class SqliteIndexRootRepositoryTests
     }
 
     [Fact]
-    public async Task RejectsMalformedPathTimestampAndStoredCalendarDate()
+    public async Task RejectsMalformedPathsDisplayNamesAndUtcTimestamps()
     {
         using TemporaryDirectory directory = new();
         using SqliteConnectionFactory factory = await CreateMigratedFactoryAsync(directory.Path);
@@ -377,17 +718,196 @@ public sealed class SqliteIndexRootRepositoryTests
             () => repository.AddAsync(CreateRegistration(displayName: "Invalid " + '\uD800')));
         Assert.Throws<FormatException>(() => UtcTimestamp.Parse("2026-02-30T00:00:00.000Z"));
         Assert.Throws<FormatException>(() => UtcTimestamp.Parse("2026-01-01T03:00:00+03:00"));
+    }
 
-        IndexRoot root = await repository.AddAsync(CreateRegistration());
-        await using (SqliteConnectionLease lease = await factory.OpenWriterAsync())
+    [Fact]
+    public async Task NormalizesUnicodeKeysWithoutCultureOrCompositionChanges()
+    {
+        using TemporaryDirectory directory = new();
+        using SqliteConnectionFactory factory = await CreateMigratedFactoryAsync(directory.Path);
+        SqliteIndexRootRepository repository = new(factory);
+        CultureInfo previousCulture = CultureInfo.CurrentCulture;
+        CultureInfo previousUiCulture = CultureInfo.CurrentUICulture;
+
+        try
         {
-            await ExecuteAsync(
-                lease.Connection,
-                "UPDATE index_roots SET updated_at = '2026-02-30T00:00:00.000Z' WHERE id = $id;",
-                ("$id", root.Id));
+            CultureInfo turkish = CultureInfo.GetCultureInfo("tr-TR");
+            CultureInfo.CurrentCulture = turkish;
+            CultureInfo.CurrentUICulture = turkish;
+
+            IndexRoot istanbul = await repository.AddAsync(CreateRegistration(@"C:\Synthetic\istanbul"));
+            Assert.Equal(istanbul, await repository.AddAsync(CreateRegistration(@"C:\SYNTHETIC\ISTANBUL")));
+            Assert.Equal(@"C:\Synthetic\istanbul", istanbul.Path);
+            Assert.Equal(@"C:\SYNTHETIC\ISTANBUL", istanbul.PathKey);
+
+            const string nfcPath = @"C:\Synthetic\" + "Caf\u00E9";
+            const string nfdPath = @"C:\Synthetic\" + "Cafe\u0301";
+            IndexRoot nfc = await repository.AddAsync(CreateRegistration(nfcPath, directoryIdentity: "directory-2"));
+            IndexRoot nfd = await repository.AddAsync(CreateRegistration(nfdPath, directoryIdentity: "directory-3"));
+            Assert.NotEqual(nfc.Id, nfd.Id);
+            Assert.Equal(nfcPath, nfc.Path);
+            Assert.Equal(nfdPath, nfd.Path);
+            Assert.Equal(@"C:\SYNTHETIC\" + "CAF\u00C9", nfc.PathKey);
+            Assert.Equal(@"C:\SYNTHETIC\" + "CAFE\u0301", nfd.PathKey);
+
+            const string pathPrefix = @"C:\Synthetic\";
+            const string supplementaryPath = pathPrefix + "\U0001F4C1" + " Files";
+            IndexRoot supplementary = await repository.AddAsync(
+                CreateRegistration(supplementaryPath, directoryIdentity: "directory-4"));
+            IndexRoot stored = Assert.IsType<IndexRoot>(await repository.GetByIdAsync(supplementary.Id));
+            Assert.True(char.IsSurrogatePair(stored.Path, pathPrefix.Length));
+            Assert.Equal(supplementaryPath, stored.Path);
+            Assert.Equal(@"C:\SYNTHETIC\" + "\U0001F4C1" + " FILES", stored.PathKey);
+            Assert.Equal([istanbul, nfc, nfd, stored], await repository.ListAsync());
+        }
+        finally
+        {
+            CultureInfo.CurrentCulture = previousCulture;
+            CultureInfo.CurrentUICulture = previousUiCulture;
+        }
+    }
+
+    [Theory]
+    [InlineData(0L)]
+    [InlineData(-1L)]
+    public async Task RejectsNonPositiveRootIds(long id)
+    {
+        using TemporaryDirectory directory = new();
+        using SqliteConnectionFactory factory = await CreateMigratedFactoryAsync(directory.Path);
+        SqliteIndexRootRepository repository = new(factory);
+        IndexRoot root = await repository.AddAsync(CreateRegistration());
+        DateTimeOffset later = root.UpdatedAt.AddMinutes(1);
+
+        await Assert.ThrowsAsync<ArgumentOutOfRangeException>("id", () => repository.GetByIdAsync(id));
+        await Assert.ThrowsAsync<ArgumentOutOfRangeException>("id", () => repository.UpdateDetailsAsync(id, "Renamed", later));
+        await Assert.ThrowsAsync<ArgumentOutOfRangeException>("id",
+            () => repository.UpdateStateAsync(id, enabled: true, IndexRootStatus.Ready, later));
+        await Assert.ThrowsAsync<ArgumentOutOfRangeException>("id", () => repository.RemoveAsync(id));
+
+        Assert.Equal(root, Assert.Single(await repository.ListAsync()));
+    }
+
+    [Theory]
+    [InlineData(nameof(IndexRootRegistration.DisplayName), "null")]
+    [InlineData(nameof(IndexRootRegistration.VolumeIdentity), "null")]
+    [InlineData(nameof(IndexRootRegistration.DirectoryIdentity), "null")]
+    [InlineData(nameof(IndexRootRegistration.DisplayName), "too-long")]
+    [InlineData(nameof(IndexRootRegistration.VolumeIdentity), "too-long")]
+    [InlineData(nameof(IndexRootRegistration.DirectoryIdentity), "too-long")]
+    [InlineData(nameof(IndexRootRegistration.VolumeIdentity), "whitespace")]
+    [InlineData(nameof(IndexRootRegistration.DisplayName), "control")]
+    [InlineData(nameof(IndexRootRegistration.VolumeIdentity), "lone-low-surrogate")]
+    [InlineData(nameof(IndexRootRegistration.DirectoryIdentity), "reversed-surrogates")]
+    public async Task RejectsMalformedIdentityAndDisplayName(string field, string input)
+    {
+        using TemporaryDirectory directory = new();
+        using SqliteConnectionFactory factory = await CreateMigratedFactoryAsync(directory.Path);
+        SqliteIndexRootRepository repository = new(factory);
+        // Unpaired surrogates do not survive encoding as attribute string arguments.
+        string? value = input switch
+        {
+            "null" => null,
+            "too-long" => new string('x', field == nameof(IndexRootRegistration.DisplayName) ? 257 : 1025),
+            "whitespace" => " ",
+            "control" => "name\u0001",
+            "lone-low-surrogate" => "x" + '\uDC00',
+            "reversed-surrogates" => new string(['\uDC00', '\uD800']),
+            _ => throw new ArgumentOutOfRangeException(nameof(input)),
+        };
+        if (input == "lone-low-surrogate")
+        {
+            Assert.NotNull(value);
+            Assert.Equal('x', value[0]);
+            Assert.True(char.IsLowSurrogate(value[1]));
+        }
+        else if (input == "reversed-surrogates")
+        {
+            Assert.NotNull(value);
+            Assert.True(char.IsLowSurrogate(value[0]));
+            Assert.True(char.IsHighSurrogate(value[1]));
         }
 
+        IndexRootRegistration valid = CreateRegistration();
+        IndexRootRegistration invalid = field switch
+        {
+            nameof(IndexRootRegistration.DisplayName) => valid with { DisplayName = value! },
+            nameof(IndexRootRegistration.VolumeIdentity) => valid with { VolumeIdentity = value! },
+            nameof(IndexRootRegistration.DirectoryIdentity) => valid with { DirectoryIdentity = value! },
+            _ => throw new ArgumentOutOfRangeException(nameof(field)),
+        };
+
+        await Assert.ThrowsAsync<ArgumentException>(field, () => repository.AddAsync(invalid));
+        Assert.Empty(await repository.ListAsync());
+    }
+
+    [Fact]
+    public async Task AcceptsDisplayNameAndIdentityAtMaximumLengths()
+    {
+        using TemporaryDirectory directory = new();
+        using SqliteConnectionFactory factory = await CreateMigratedFactoryAsync(directory.Path);
+        SqliteIndexRootRepository repository = new(factory);
+        IndexRootRegistration registration = CreateRegistration(
+            displayName: new string('n', 256),
+            volumeIdentity: new string('v', 1024),
+            directoryIdentity: new string('d', 1024));
+
+        IndexRoot added = await repository.AddAsync(registration);
+
+        IndexRoot stored = Assert.Single(await repository.ListAsync());
+        Assert.Equal(added.Id, stored.Id);
+        Assert.Equal(registration.DisplayName, stored.DisplayName);
+        Assert.Equal(registration.VolumeIdentity, stored.VolumeIdentity);
+        Assert.Equal(registration.DirectoryIdentity, stored.DirectoryIdentity);
+    }
+
+    [Theory]
+    [InlineData("created_at", "2026-02-30T00:00:00.000Z")]
+    [InlineData("created_at", "abcd-ef-ghTij:kl:mn.opqZ")]
+    [InlineData("created_at", "2026-01-01T25:00:00.000Z")]
+    [InlineData("updated_at", "2026-02-30T00:00:00.000Z")]
+    [InlineData("updated_at", "abcd-ef-ghTij:kl:mn.opqZ")]
+    [InlineData("updated_at", "2026-01-01T25:00:00.000Z")]
+    [InlineData("last_scan_at", "2026-02-30T00:00:00.000Z")]
+    [InlineData("last_scan_at", "abcd-ef-ghTij:kl:mn.opqZ")]
+    [InlineData("last_scan_at", "2026-01-01T25:00:00.000Z")]
+    public async Task RejectsMalformedStoredTimestamps(string column, string invalidTimestamp)
+    {
+        using TemporaryDirectory directory = new();
+        using SqliteConnectionFactory factory = await CreateMigratedFactoryAsync(directory.Path);
+        SqliteIndexRootRepository repository = new(factory);
+        IndexRootRegistration registration = CreateRegistration();
+        IndexRoot root = await repository.AddAsync(registration);
+        (string corrupt, string read) = column switch
+        {
+            "created_at" => ("UPDATE index_roots SET created_at = $value WHERE id = $id;",
+                "SELECT created_at FROM index_roots WHERE id = $id;"),
+            "updated_at" => ("UPDATE index_roots SET updated_at = $value WHERE id = $id;",
+                "SELECT updated_at FROM index_roots WHERE id = $id;"),
+            "last_scan_at" => ("UPDATE index_roots SET last_scan_at = $value WHERE id = $id;",
+                "SELECT last_scan_at FROM index_roots WHERE id = $id;"),
+            _ => throw new ArgumentOutOfRangeException(nameof(column)),
+        };
+        await ExecuteWriterAsync(factory, corrupt, ("$id", root.Id), ("$value", invalidTimestamp));
+
+        DateTimeOffset later = root.UpdatedAt.AddMinutes(1);
         await Assert.ThrowsAsync<FormatException>(() => repository.GetByIdAsync(root.Id));
+        await Assert.ThrowsAsync<FormatException>(() => repository.ListAsync());
+        await Assert.ThrowsAsync<FormatException>(() => repository.AddAsync(registration));
+        await Assert.ThrowsAsync<FormatException>(() => repository.UpdateDetailsAsync(root.Id, "Renamed", later));
+        await Assert.ThrowsAsync<FormatException>(
+            () => repository.UpdateStateAsync(root.Id, enabled: true, IndexRootStatus.Ready, later));
+
+        Assert.Equal(invalidTimestamp, await ScalarTextAsync(factory, read, ("$id", root.Id)));
+        Assert.Equal(1, await ScalarAsync(factory, "SELECT count(*) FROM index_roots;"));
+        Assert.Equal(1, await ScalarAsync(factory,
+            """
+            SELECT count(*) FROM index_roots WHERE id = $id AND display_name = $name
+                AND enabled = 0 AND status = 'pending' AND policy_revision = 1 AND index_revision = 0;
+            """,
+            ("$id", root.Id), ("$name", root.DisplayName)));
+
+        Assert.True(await repository.RemoveAsync(root.Id));
+        Assert.Empty(await repository.ListAsync());
     }
 
     [Fact]
@@ -426,36 +946,143 @@ public sealed class SqliteIndexRootRepositoryTests
         return factory;
     }
 
+    private static async Task<T[]> RunQueuedWritesAsync<T>(
+        SqliteConnectionFactory factory, int count, Func<int, Task<T>> write)
+    {
+        Task<T>[] writes;
+        bool allQueued;
+        await using (SqliteConnectionLease writer = await factory.OpenWriterAsync())
+        {
+            writes = Enumerable.Range(0, count).Select(write).ToArray();
+            allQueued = writes.All(task => !task.IsCompleted);
+        }
+
+        T[] results = await Task.WhenAll(writes);
+        Assert.True(allQueued, "All writes must wait until the held writer lease is released.");
+        return results;
+    }
+
+    private static Task SeedClientSessionAsync(SqliteConnection connection, DateTimeOffset startedAt)
+    {
+        return ExecuteAsync(
+            connection,
+            """
+            INSERT INTO mcp_clients (profile_id, display_name, capability_sha256, enabled, created_at)
+            VALUES ($profile_id, 'Synthetic client', zeroblob(32), 1, $timestamp);
+            INSERT INTO agent_sessions (id, client_id, owner_sid, started_at, last_seen_at)
+            VALUES ($session_id, last_insert_rowid(), 'S-1-5-21-0-0-0-1001', $timestamp, $timestamp);
+            """,
+            ("$profile_id", FixtureProfileId),
+            ("$session_id", FixtureSessionId),
+            ("$timestamp", UtcTimestamp.Format(startedAt)));
+    }
+
+    private static Task SeedDependentsAsync(SqliteConnection connection, IndexRoot root, string term)
+    {
+        Assert.True(root.Enabled);
+        return ExecuteAsync(
+            connection,
+            """
+            INSERT INTO file_entries (root_id, relative_path, path_key, parent_path_key, name, extension,
+                                      entry_type, size_bytes, created_at_fs, modified_at_fs, last_seen_at,
+                                      extraction_status, indexing_status)
+            VALUES ($root_id, 'note.txt', 'NOTE.TXT', '', 'note.txt', '.txt', 'file', $length,
+                    $timestamp, $timestamp, $timestamp, 'extracted', 'indexed');
+            INSERT INTO file_contents (file_id, file_revision, extracted_text, extractor, extractor_version,
+                                        extracted_at, content_length)
+            VALUES (last_insert_rowid(), 1, $term, 'plain-text', '1', $timestamp, $length);
+            INSERT INTO scan_runs (root_id, generation, scan_type, status, started_at, completed_at)
+            VALUES ($root_id, 1, 'initial', 'completed', $timestamp, $timestamp);
+            INSERT INTO index_jobs (root_id, job_type, dedupe_key, status, created_at, next_attempt_at,
+                                    expected_policy_revision)
+            VALUES ($root_id, 'scan', 'queued-scan', 'queued', $timestamp, $timestamp, $revision);
+            INSERT INTO excluded_paths (root_id, relative_path, path_key, created_at)
+            VALUES ($root_id, 'excluded', 'EXCLUDED', $timestamp);
+            INSERT INTO pending_operations (root_id, requested_by_session, operation_type, payload_json,
+                                            status, requested_at, expires_at)
+            VALUES ($root_id, $session_id, 'synthetic-operation', '{}', 'pending_approval', $timestamp, $expiry);
+            INSERT INTO client_root_grants (client_id, root_id, allow_metadata, allow_content, granted_at)
+            SELECT client_id, $root_id, 1, 1, $timestamp FROM agent_sessions WHERE id = $session_id;
+            INSERT INTO audit_events (client_id, session_id, root_id, operation, outcome, correlation_id, created_at)
+            SELECT client_id, id, $root_id, 'synthetic-query', 'allowed', $correlation_id, $timestamp
+            FROM agent_sessions WHERE id = $session_id;
+            """,
+            ("$root_id", root.Id),
+            ("$term", term),
+            ("$length", term.Length),
+            ("$timestamp", UtcTimestamp.Format(root.UpdatedAt)),
+            ("$expiry", UtcTimestamp.Format(root.UpdatedAt.AddMinutes(1))),
+            ("$revision", root.PolicyRevision),
+            ("$session_id", FixtureSessionId),
+            ("$correlation_id", Guid.NewGuid().ToString("D")));
+    }
+
+    private static async Task<(long FileId, long AuditId)> ReadDependentIdsAsync(
+        SqliteConnectionFactory factory, long rootId)
+    {
+        return (
+            await ScalarAsync(factory, "SELECT id FROM file_entries WHERE root_id = $root_id;", ("$root_id", rootId)),
+            await ScalarAsync(factory, "SELECT id FROM audit_events WHERE root_id = $root_id;", ("$root_id", rootId)));
+    }
+
+    private static async Task AssertDependentCountsAsync(
+        SqliteConnectionFactory factory, long rootId, long fileId, long count)
+    {
+        (string Name, object Value) root = ("$root_id", rootId);
+        Assert.Equal(count, await ScalarAsync(factory, "SELECT count(*) FROM file_entries WHERE root_id = $root_id;", root));
+        Assert.Equal(count, await ScalarAsync(factory, "SELECT count(*) FROM file_contents WHERE file_id = $file_id;",
+            ("$file_id", fileId)));
+        Assert.Equal(count, await ScalarAsync(factory, "SELECT count(*) FROM scan_runs WHERE root_id = $root_id;", root));
+        Assert.Equal(count, await ScalarAsync(factory, "SELECT count(*) FROM index_jobs WHERE root_id = $root_id;", root));
+        Assert.Equal(count, await ScalarAsync(factory, "SELECT count(*) FROM excluded_paths WHERE root_id = $root_id;", root));
+        Assert.Equal(count, await ScalarAsync(factory, "SELECT count(*) FROM pending_operations WHERE root_id = $root_id;", root));
+        Assert.Equal(count, await ScalarAsync(factory, "SELECT count(*) FROM client_root_grants WHERE root_id = $root_id;", root));
+    }
+
+    private static async Task ExecuteWriterAsync(
+        SqliteConnectionFactory factory,
+        string sql,
+        params (string Name, object Value)[] parameters)
+    {
+        await using SqliteConnectionLease writer = await factory.OpenWriterAsync();
+        await ExecuteAsync(writer.Connection, sql, parameters);
+    }
+
     private static async Task ExecuteAsync(
         SqliteConnection connection,
         string sql,
         params (string Name, object Value)[] parameters)
     {
         await using SqliteCommand command = connection.CreateCommand();
+        ConfigureCommand(command, sql, parameters);
+        await command.ExecuteNonQueryAsync();
+    }
+
+    private static void ConfigureCommand(
+        SqliteCommand command, string sql, (string Name, object Value)[] parameters)
+    {
         command.CommandText = sql;
         foreach ((string name, object value) in parameters)
         {
             command.Parameters.AddWithValue(name, value);
         }
-
-        await command.ExecuteNonQueryAsync();
     }
 
-    private static async Task<long> ScalarAsync(SqliteConnectionFactory factory, string sql)
+    private static Task<long> ScalarAsync(
+        SqliteConnectionFactory factory, string sql, params (string Name, object Value)[] parameters) =>
+        ReadScalarAsync<long>(factory, sql, parameters);
+
+    private static Task<string> ScalarTextAsync(
+        SqliteConnectionFactory factory, string sql, params (string Name, object Value)[] parameters) =>
+        ReadScalarAsync<string>(factory, sql, parameters);
+
+    private static async Task<T> ReadScalarAsync<T>(
+        SqliteConnectionFactory factory, string sql, (string Name, object Value)[] parameters)
     {
         await using SqliteConnectionLease lease = await factory.OpenReaderAsync();
         await using SqliteCommand command = lease.Connection.CreateCommand();
-        command.CommandText = sql;
-        return Convert.ToInt64(await command.ExecuteScalarAsync(), CultureInfo.InvariantCulture);
-    }
-
-    private static async Task<string> ScalarTextAsync(SqliteConnectionFactory factory, string sql)
-    {
-        await using SqliteConnectionLease lease = await factory.OpenReaderAsync();
-        await using SqliteCommand command = lease.Connection.CreateCommand();
-        command.CommandText = sql;
-        return Convert.ToString(await command.ExecuteScalarAsync(), CultureInfo.InvariantCulture)
-            ?? throw new InvalidOperationException("The test query returned no text value.");
+        ConfigureCommand(command, sql, parameters);
+        return Assert.IsType<T>(await command.ExecuteScalarAsync());
     }
 
     private sealed class TemporaryDirectory : IDisposable
