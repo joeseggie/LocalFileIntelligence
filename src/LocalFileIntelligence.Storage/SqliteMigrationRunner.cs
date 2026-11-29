@@ -140,6 +140,7 @@ public static class SqliteMigrationRunner
             LoadMigration(1, "initial_schema"),
             LoadMigration(2, "directory_paging"),
             LoadMigration(3, "offline_content_invalidation"),
+            LoadMigration(4, "fts_content_consistency"),
         ];
     }
 

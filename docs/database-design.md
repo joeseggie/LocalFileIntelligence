@@ -1,11 +1,13 @@
 # Database design
 
 Status: initial-release schema and persistence baseline. `database/schema.sql` is
-normative and is checked against the embedded migration. LFI-010 through LFI-013
-implement the connection factory, checksummed SQL migration runner, root repository,
-and root-scoped file-entry repository. LFI-014 adds scan-run and index-job repositories,
-tested against this snapshot. The repositories are not wired into service startup;
-file-path validation is lexical and does not authorize or verify filesystem access.
+normative and is checked against the cumulative embedded migrations and the
+runner-created ledger. LFI-010 through LFI-013 implement the connection factory,
+checksummed SQL migration runner, root repository, and root-scoped file-entry
+repository. LFI-014 adds scan-run and index-job repositories, tested against this
+snapshot. LFI-015 adds external-content FTS5 consistency guards and migration-backed
+tests. The repositories are not wired into service startup; file-path validation
+is lexical and does not authorize or verify filesystem access.
 
 ## Data dictionary
 
@@ -98,11 +100,11 @@ version gaps, checksum mismatch, unknown schema objects, corruption, and unsuppo
 newer versions fail without resetting the database. Backups are retained; cleanup and
 retention policy are not implemented.
 
-The embedded initial migration matches the design snapshot (the runner creates the
-ledger table); integration tests compare their schema objects and exercise fresh/repeat/
-upgrade/rollback/reopen/concurrent-lock cases on actual temporary files. In-memory
-design tests do not prove WAL or production migrations. The runner is not wired into
-service startup.
+The design snapshot matches the cumulative schema from embedded migrations 0001-0004
+plus the runner-created ledger table. Integration tests compare normalized SQL for
+each object and exercise fresh/repeat/upgrade/rollback/reopen/concurrent-lock cases
+on actual temporary files. In-memory design tests do not prove WAL or production
+migrations. The runner is not wired into service startup.
 
 ## Transaction invariants
 
@@ -121,9 +123,15 @@ file revision on change, clear stale SHA-256, and invalidate content in the same
 transaction. A hash/extraction job rechecks expected revisions before committing.
 
 **Content:** set the current file to indexed/extracted and insert the matching
-file_contents revision in one transaction. Replacements update extractor/version,
-text, length, and timestamp together. The composite FK rejects mismatched revisions.
-Entry invalidation deletes cached content; FTS triggers remove indexed terms.
+`file_contents` revision in one transaction. Replace extractor/version, text, length,
+and timestamp together with `UPDATE`, or delete and reinsert in one transaction.
+Inserting a second row for the same file fails before conflict resolution, even with
+`REPLACE`, upsert, `OR IGNORE`, or `ON CONFLICT DO NOTHING`. Eligibility is enforced
+on insert and update; the composite FK rejects mismatched revisions. A content row
+cannot change its file ID, even through a rowid alias, and a file entry cannot change
+its root in place. Entry invalidation deletes cached content; FTS triggers remove
+indexed terms. With foreign keys enabled, a parent `REPLACE` conflict cascades the
+old content deletion, so the replacement cannot inherit the old terms.
 
 **Root state:** disabling or losing access hides data immediately, cancels active jobs,
 and removes cached content. Pausing cancels the root's active jobs and rejects new work
@@ -144,14 +152,18 @@ provides expectedIndexRevision; mismatches require restarting.
 
 ## FTS5
 
-file_contents_fts is an external-content FTS5 index over file_contents.extracted_text,
-with file_id as rowid and `unicode61 remove_diacritics 2`. Insert/update/delete triggers
-keep index and base table synchronized. Tests must query actual MATCH results after
-updates, deletion, revision changes, disabled roots, and root purges.
+`file_contents_fts` is an external-content FTS5 index over `file_contents.extracted_text`,
+with `file_id` as rowid and `unicode61 remove_diacritics 2`. Insert/update/delete triggers
+keep the index and base table synchronized; application code must not write directly
+to the virtual table. Tests must query actual MATCH results after updates, deletion,
+revision changes, and root revocation or removal. The external-content `rank = 1`
+integrity check verifies the index against the base table.
 
-Query through current file/root/grant filters, not a global match followed by UI-only
-filtering. Content-based matching/excerpts require content consent. Bind SQL parameters
-and escape/parse literal FTS terms; parameters alone do not disable FTS syntax.
+LFI-075 must join MATCH rowids through `file_contents`, `file_entries`, `index_roots`,
+and `client_root_grants`, filtering on current revision, eligibility, and per-client
+content grants before returning matches or excerpts. Do not rely on UI-only filtering.
+Bind SQL parameters and escape/parse literal FTS terms; parameters alone do not
+disable FTS syntax.
 Use bounded BM25 ranking, stable ID tie-breaks, plain-text excerpts, and explicit
 freshness/partial-result metadata.
 

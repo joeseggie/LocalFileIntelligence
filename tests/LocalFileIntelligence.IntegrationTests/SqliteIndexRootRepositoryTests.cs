@@ -2,6 +2,7 @@ using System.Globalization;
 using LocalFileIntelligence.Application.Persistence;
 using LocalFileIntelligence.Storage;
 using Microsoft.Data.Sqlite;
+using static LocalFileIntelligence.IntegrationTests.FtsAssertions;
 
 namespace LocalFileIntelligence.IntegrationTests;
 
@@ -83,16 +84,10 @@ public sealed class SqliteIndexRootRepositoryTests
 
         await using (SqliteConnectionLease lease = await factory.OpenWriterAsync())
         {
+            await SeedIndexedContentAsync(lease.Connection, root, fileId: 1, "data");
             await ExecuteAsync(
                 lease.Connection,
                 """
-                INSERT INTO file_entries (root_id, relative_path, path_key, parent_path_key, name, extension,
-                                          entry_type, size_bytes, created_at_fs, modified_at_fs, last_seen_at,
-                                          extraction_status, indexing_status)
-                VALUES ($root_id, 'note.txt', 'NOTE.TXT', '', 'note.txt', '.txt', 'file', 4,
-                        $timestamp, $timestamp, $timestamp, 'extracted', 'indexed');
-                INSERT INTO file_contents
-                VALUES (last_insert_rowid(), 1, 'data', 'plain-text', '1', $timestamp, 4);
                 INSERT INTO index_jobs (root_id, job_type, dedupe_key, status, created_at, next_attempt_at,
                                         expected_policy_revision, started_at, lease_owner, lease_until)
                 VALUES ($root_id, 'scan', 'queued-scan', 'queued', $timestamp, $timestamp,
@@ -112,6 +107,7 @@ public sealed class SqliteIndexRootRepositoryTests
                 ("$lease_until", leaseUntil));
         }
 
+        Assert.Equal(new[] { 1L }, await FtsRowIdsAsync(factory, "data"));
         SqliteException exception = await Assert.ThrowsAsync<SqliteException>(() => repository.UpdateStateAsync(
             root.Id, enabled, status, root.CreatedAt.AddMinutes(1)));
 
@@ -125,6 +121,8 @@ public sealed class SqliteIndexRootRepositoryTests
             "SELECT count(*) FROM index_jobs WHERE status = 'running' AND completed_at IS NULL AND lease_owner = 'worker-1';"));
         Assert.Equal(leaseUntil, await ScalarTextAsync(factory,
             "SELECT lease_until FROM index_jobs WHERE status = 'running';"));
+        Assert.Equal(new[] { 1L }, await FtsRowIdsAsync(factory, "data"));
+        await AssertFtsIntegrityAsync(factory);
     }
 
     [Theory]
@@ -255,6 +253,57 @@ public sealed class SqliteIndexRootRepositoryTests
         IndexRoot replacement = await repository.AddAsync(CreateRegistration());
         Assert.True(replacement.Id > original.Id);
         Assert.Single(await repository.ListAsync());
+    }
+
+    [Theory]
+    [InlineData(false, IndexRootStatus.Paused)]
+    [InlineData(true, IndexRootStatus.Offline)]
+    [InlineData(true, IndexRootStatus.AccessDenied)]
+    [InlineData(false, null)]
+    public async Task RevokingOrRemovingRootPurgesOnlyItsFtsRows(bool enabled, IndexRootStatus? status)
+    {
+        using TemporaryDirectory directory = new();
+        using SqliteConnectionFactory factory = await CreateMigratedFactoryAsync(directory.Path);
+        SqliteIndexRootRepository repository = new(factory);
+        IndexRoot target = await repository.AddAsync(CreateRegistration());
+        IndexRoot control = await repository.AddAsync(CreateRegistration(
+            path: @"C:\SyntheticControl",
+            displayName: "Control root",
+            directoryIdentity: "control-directory"));
+        await repository.UpdateStateAsync(target.Id, enabled: true, IndexRootStatus.Ready, target.CreatedAt);
+        await repository.UpdateStateAsync(control.Id, enabled: true, IndexRootStatus.Ready, control.CreatedAt);
+
+        await using (SqliteConnectionLease writer = await factory.OpenWriterAsync())
+        {
+            await SeedIndexedContentAsync(writer.Connection, target, fileId: 1, "target");
+            await SeedIndexedContentAsync(writer.Connection, control, fileId: 2, "control");
+        }
+
+        Assert.Equal(new[] { 1L }, await FtsRowIdsAsync(factory, "target"));
+        Assert.Equal(new[] { 2L }, await FtsRowIdsAsync(factory, "control"));
+
+        if (status is IndexRootStatus revokedStatus)
+        {
+            Assert.NotNull(await repository.UpdateStateAsync(
+                target.Id, enabled, revokedStatus, target.CreatedAt.AddMinutes(1)));
+        }
+        else
+        {
+            Assert.True(await repository.RemoveAsync(target.Id));
+        }
+
+        Assert.Empty(await FtsRowIdsAsync(factory, "target"));
+        Assert.Equal(new[] { 2L }, await FtsRowIdsAsync(factory, "control"));
+        await AssertFtsIntegrityAsync(factory);
+
+        if (status.HasValue)
+        {
+            Assert.NotNull(await repository.UpdateStateAsync(
+                target.Id, enabled: true, IndexRootStatus.Ready, target.CreatedAt.AddMinutes(2)));
+            Assert.Empty(await FtsRowIdsAsync(factory, "target"));
+            Assert.Equal(new[] { 2L }, await FtsRowIdsAsync(factory, "control"));
+            await AssertFtsIntegrityAsync(factory);
+        }
     }
 
     [Fact]
@@ -424,6 +473,26 @@ public sealed class SqliteIndexRootRepositoryTests
         SqliteConnectionFactory factory = await SqliteConnectionFactory.CreateAsync(path);
         await SqliteMigrationRunner.ApplyAsync(factory);
         return factory;
+    }
+
+    private static Task SeedIndexedContentAsync(SqliteConnection connection, IndexRoot root, long fileId, string text)
+    {
+        return ExecuteAsync(
+            connection,
+            """
+            INSERT INTO file_entries (id, root_id, relative_path, path_key, parent_path_key, name, extension,
+                                      entry_type, size_bytes, created_at_fs, modified_at_fs, last_seen_at,
+                                      extraction_status, indexing_status)
+            VALUES ($file_id, $root_id, 'note.txt', 'NOTE.TXT', '', 'note.txt', '.txt', 'file', $length,
+                    $timestamp, $timestamp, $timestamp, 'extracted', 'indexed');
+            INSERT INTO file_contents
+            VALUES ($file_id, 1, $text, 'plain-text', '1', $timestamp, $length);
+            """,
+            ("$file_id", fileId),
+            ("$root_id", root.Id),
+            ("$text", text),
+            ("$length", text.Length),
+            ("$timestamp", UtcTimestamp.Format(root.CreatedAt)));
     }
 
     private static async Task ExecuteAsync(

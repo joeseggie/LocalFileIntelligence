@@ -21,6 +21,7 @@ disabled until an explicit state update; it does not verify physical folders or 
 roots. LFI-013 adds root-scoped file-entry upsert, rename, tombstone, and direct-child
 lookup operations over the initial schema. LFI-014 adds Application contracts and
 Storage repositories for scan runs and index jobs, tested against the schema snapshot.
+LFI-015 adds FTS5 consistency guards and verifies them against the embedded migrations.
 LFI-020 adds `RootEnrollment.RegisterAsync` for explicitly selected folders on fixed
 local NTFS. It verifies the opened directory and its ancestors, then persists its
 canonical path and physical identity. New registrations are disabled; configuration
