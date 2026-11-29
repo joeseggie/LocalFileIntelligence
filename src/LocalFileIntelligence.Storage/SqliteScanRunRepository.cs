@@ -148,7 +148,7 @@ public sealed class SqliteScanRunRepository : IScanRunRepository
             """
             UPDATE scan_runs
             SET status = $status, completed_at = $completed_at, error_message = $error_message
-            WHERE id = $scan_run_id AND status = 'running'
+            WHERE id = $scan_run_id AND status = 'running' AND started_at <= $completed_at
             RETURNING root_id, generation, files_discovered, files_processed, files_failed;
             """;
         finishCommand.Parameters.AddWithValue("$status", status.ToString().ToLowerInvariant());
@@ -159,7 +159,15 @@ public sealed class SqliteScanRunRepository : IScanRunRepository
             .ConfigureAwait(false);
         if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
         {
-            throw new InvalidOperationException("The scan is not active.");
+            await reader.DisposeAsync().ConfigureAwait(false);
+            await using SqliteCommand activeCommand = connection.CreateCommand();
+            activeCommand.Transaction = transaction;
+            activeCommand.CommandText = "SELECT 1 FROM scan_runs WHERE id = $scan_run_id AND status = 'running';";
+            activeCommand.Parameters.AddWithValue("$scan_run_id", scanRunId);
+            bool isActive = await activeCommand.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is not null;
+            throw new InvalidOperationException(isActive
+                ? "The scan completion time precedes its start."
+                : "The scan is not active.");
         }
 
         long rootId = reader.GetInt64(0);
@@ -260,7 +268,7 @@ public sealed class SqliteScanRunRepository : IScanRunRepository
             """
             UPDATE scan_runs
             SET status = 'incomplete', completed_at = $recovered_at, error_message = 'interrupted'
-            WHERE root_id = $root_id AND status = 'running'
+            WHERE root_id = $root_id AND status = 'running' AND started_at <= $recovered_at
             RETURNING id;
             """;
         recoverCommand.Parameters.AddWithValue("$recovered_at", timestamp);
@@ -280,6 +288,17 @@ public sealed class SqliteScanRunRepository : IScanRunRepository
             rootCommand.Parameters.AddWithValue("$recovered_at", timestamp);
             rootCommand.Parameters.AddWithValue("$root_id", rootId);
             await rootCommand.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+        }
+        else
+        {
+            await using SqliteCommand activeCommand = connection.CreateCommand();
+            activeCommand.Transaction = transaction;
+            activeCommand.CommandText = "SELECT 1 FROM scan_runs WHERE root_id = $root_id AND status = 'running' LIMIT 1;";
+            activeCommand.Parameters.AddWithValue("$root_id", rootId);
+            if (await activeCommand.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is not null)
+            {
+                throw new InvalidOperationException("The recovery time precedes the running scan's start.");
+            }
         }
 
         await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);

@@ -4,7 +4,8 @@ Status: initial-release schema and persistence baseline. `database/schema.sql` i
 normative and is checked against the embedded migration. LFI-010 through LFI-013
 implement the connection factory, checksummed SQL migration runner, root repository,
 and root-scoped file-entry repository. LFI-014 adds scan-run and index-job repositories,
-tested against this snapshot. The repositories are not wired into service startup;
+tested on the migrated database for recovery, transaction rollback, and FTS invalidation.
+The repositories are not wired into service startup;
 file-path validation is lexical and does not authorize or verify filesystem access.
 
 ## Data dictionary
@@ -107,14 +108,32 @@ service startup.
 ## Transaction invariants
 
 **Scan:** persist a new generation/run, stream idempotent batches, and update progress.
-Only complete successful enumeration may mark unseen entries deleted; those tombstones
-increment the file revision and reset its hash, index timestamp, and processing states.
-Access failure, depth/resource exhaustion, cancellation, and offline roots produce
-incomplete runs. Incomplete or interrupted runs record the root's last error but return
-it to `ready` (or `pending` before any completed scan) so queued work is kept; only failed
-runs mark the root `error`, where only root-level scan/reconcile work stays eligible so
-bounded retries can rescan it. Starting, finishing, and recovering a scan each increment
-the root's index_revision.
+Only a completed scan with no failures, all reported discoveries processed, and a
+root that is enabled and `scanning` may mark unseen entries deleted. Tombstones
+increment the file revision and reset its hash, index timestamp, and processing
+states. Counters are caller-reported, not cross-checked against observed rows.
+Access failure, depth/resource exhaustion, cancellation, and offline roots must
+not be reported as successful enumeration.
+
+Starting a scan advances the root's `index_revision`. Finishing or recovering it
+advances the revision and updates the root's last error only if the root is still
+enabled and `scanning`. For such a root, an incomplete or interrupted run returns it
+to `ready` (or `pending` before any completed scan) without discarding queued work.
+A failed run sets `error`, where only root-level scan/reconcile work remains eligible.
+If the root changed state, that change already advanced its revision; a non-successful
+finish or recovery can record a scan error without copying it to the root.
+
+Finish and recovery reject times before the recorded start. If the clock moves
+backwards, the run remains active and blocks a new scan for that root; scans do not
+expire. Startup recovery (LFI-030) must handle the error per root and retry when UTC
+reaches the recorded start.
+
+Completion checks current root state, not its history. Explicitly returning a root
+to enabled `scanning` through `UpdateStateAsync` can let a still-running scan complete
+if its counters qualify. A policy-revision snapshot alone would miss a pause/resume
+with no change to `enabled`. LFI-025 should address this lifecycle gap by restricting
+entry to `scanning` to a new scan or marking the old scan incomplete when the root
+leaves `scanning`.
 
 **Metadata/hash:** verify actual file identity/size/time and root policy. Increment the
 file revision on change, clear stale SHA-256, and invalidate content in the same
@@ -132,9 +151,17 @@ grants/pending requests. Logical purging is not physical secure erase.
 
 **Jobs:** active work is unique by root/type/dedupe key. File-specific jobs cannot name
 a file belonging to another root. Only running jobs hold a lease; claims and lease
-recovery are atomic. Retries are bounded and stale/policy-revoked work is discarded,
-including when it finishes: completion rechecks the root policy and file revision and
-cancels stale work instead of recording success.
+recovery are atomic. Lease durations range from 1 ms to one hour. Completion and retry
+require the current lease owner and attempt, with `started_at <= transition_time < lease_until`
+at the stored UTC millisecond precision. With a valid lease, both transitions recheck
+root state, policy and file revision, cancelling stale work even on its final attempt.
+
+A retry schedule must be at or after the failure time, even on the final attempt when
+it will not be used. An initial enqueue may specify an already-due time. The limit of
+three attempts applies per job row; expiry of the final attempt of current work marks
+it failed with `lease_expired`. Re-enqueueing work after terminal failure creates a
+new row; the scheduler (LFI-043) must avoid hot loops. Explicit cancellation does not
+require a lease or an ordered timestamp, so clock skew does not prevent revocation.
 
 **Scoped revisions:** increment each affected index_roots.index_revision in the same
 transaction as query-visible changes. API indexRevision is the sum for the requested,
