@@ -7,8 +7,10 @@ namespace LocalFileIntelligence.Storage;
 public sealed class SqliteIndexJobRepository : IIndexJobRepository
 {
     public const int MaximumAttempts = 3;
+    private const string LeaseExpiredError = "lease_expired";
     private const string ClaimableRootStatuses = "'pending', 'scanning', 'ready'";
     private const string RetainedRootStatuses = "'pending', 'scanning', 'ready', 'paused'";
+    private static readonly TimeSpan MinimumLeaseDuration = TimeSpan.FromMilliseconds(1);
     private static readonly TimeSpan MaximumLeaseDuration = TimeSpan.FromHours(1);
     private static readonly string ClaimableJobPredicate = CurrentWorkPredicate("j", ClaimableRootStatuses);
     private static readonly string RetainedJobPredicate = CurrentWorkPredicate("index_jobs", RetainedRootStatuses);
@@ -174,7 +176,7 @@ public sealed class SqliteIndexJobRepository : IIndexJobRepository
             SET status = CASE WHEN {RetainedJobPredicate} THEN 'completed' ELSE 'cancelled' END,
                 completed_at = $completed_at, lease_owner = NULL, lease_until = NULL
             WHERE id = $job_id AND status = 'running' AND lease_owner = $lease_owner
-              AND attempts = $attempt_number AND lease_until > $completed_at
+              AND attempts = $attempt_number AND started_at <= $completed_at AND lease_until > $completed_at
             RETURNING status;
             """;
         command.Parameters.AddWithValue("$completed_at", timestamp);
@@ -182,16 +184,7 @@ public sealed class SqliteIndexJobRepository : IIndexJobRepository
         command.Parameters.AddWithValue("$lease_owner", leaseOwner);
         command.Parameters.AddWithValue("$attempt_number", attemptNumber);
         object? status = await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
-        if (status is null)
-        {
-            throw new InvalidOperationException("The job does not have a valid lease for this owner.");
-        }
-
-        if (!string.Equals(Convert.ToString(status, CultureInfo.InvariantCulture), "completed", StringComparison.Ordinal))
-        {
-            throw new InvalidOperationException(
-                "The job's root, policy, or file revision changed while it ran; the stale job was cancelled.");
-        }
+        EnsureWorkerTransitionSucceeded(status);
     }
 
     public async Task RetryAsync(
@@ -209,18 +202,29 @@ public sealed class SqliteIndexJobRepository : IIndexJobRepository
         SqliteRepositoryValues.ValidateErrorMessage(errorMessage);
         string failedTimestamp = SqliteRepositoryValues.FormatTimestamp(failedAt);
         string nextAttemptTimestamp = SqliteRepositoryValues.FormatTimestamp(nextAttemptAt);
+        if (string.CompareOrdinal(nextAttemptTimestamp, failedTimestamp) < 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(nextAttemptAt), "A retry cannot be scheduled before the failure.");
+        }
+
         await using SqliteConnectionLease lease = await _connectionFactory.OpenWriterAsync(cancellationToken)
             .ConfigureAwait(false);
         await using SqliteCommand command = lease.Connection.CreateCommand();
+        string canRequeue = $"attempts < $maximum_attempts AND {RetainedJobPredicate}";
         command.CommandText =
-            """
+            $"""
             UPDATE index_jobs
-            SET status = CASE WHEN attempts < $maximum_attempts THEN 'queued' ELSE 'failed' END,
-                next_attempt_at = CASE WHEN attempts < $maximum_attempts THEN $next_attempt_at ELSE next_attempt_at END,
-                completed_at = CASE WHEN attempts < $maximum_attempts THEN NULL ELSE $failed_at END,
+            SET status = CASE
+                    WHEN NOT {RetainedJobPredicate} THEN 'cancelled'
+                    WHEN attempts < $maximum_attempts THEN 'queued'
+                    ELSE 'failed'
+                END,
+                next_attempt_at = CASE WHEN {canRequeue} THEN $next_attempt_at ELSE next_attempt_at END,
+                completed_at = CASE WHEN {canRequeue} THEN NULL ELSE $failed_at END,
                 error_message = $error_message, lease_owner = NULL, lease_until = NULL
             WHERE id = $job_id AND status = 'running' AND lease_owner = $lease_owner
-              AND attempts = $attempt_number AND lease_until > $failed_at;
+              AND attempts = $attempt_number AND started_at <= $failed_at AND lease_until > $failed_at
+            RETURNING status;
             """;
         command.Parameters.AddWithValue("$maximum_attempts", MaximumAttempts);
         command.Parameters.AddWithValue("$next_attempt_at", nextAttemptTimestamp);
@@ -229,10 +233,8 @@ public sealed class SqliteIndexJobRepository : IIndexJobRepository
         command.Parameters.AddWithValue("$job_id", jobId);
         command.Parameters.AddWithValue("$lease_owner", leaseOwner);
         command.Parameters.AddWithValue("$attempt_number", attemptNumber);
-        if (await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false) != 1)
-        {
-            throw new InvalidOperationException("The job does not have a valid lease for this owner.");
-        }
+        object? status = await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
+        EnsureWorkerTransitionSucceeded(status);
     }
 
     public async Task CancelAsync(
@@ -273,12 +275,14 @@ public sealed class SqliteIndexJobRepository : IIndexJobRepository
             SET status = CASE WHEN attempts < $maximum_attempts THEN 'queued' ELSE 'failed' END,
                 next_attempt_at = CASE WHEN attempts < $maximum_attempts THEN $now ELSE next_attempt_at END,
                 completed_at = CASE WHEN attempts < $maximum_attempts THEN NULL ELSE $now END,
+                error_message = CASE WHEN attempts < $maximum_attempts THEN error_message ELSE $lease_expired END,
                 lease_owner = NULL, lease_until = NULL
             WHERE status = 'running' AND lease_until <= $now
               AND {RetainedJobPredicate};
             """;
         recoverCommand.Parameters.AddWithValue("$maximum_attempts", MaximumAttempts);
         recoverCommand.Parameters.AddWithValue("$now", timestamp);
+        recoverCommand.Parameters.AddWithValue("$lease_expired", LeaseExpiredError);
         int recovered = await recoverCommand.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
 
         await using SqliteCommand cancelCommand = connection.CreateCommand();
@@ -377,6 +381,22 @@ public sealed class SqliteIndexJobRepository : IIndexJobRepository
             DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal);
     }
 
+    private static void EnsureWorkerTransitionSucceeded(object? status)
+    {
+        switch (status)
+        {
+            case "completed" or "queued" or "failed":
+                return;
+            case "cancelled":
+                throw new InvalidOperationException(
+                    "The job's root, policy, or file revision changed while it ran; the stale job was cancelled.");
+            case null:
+                throw new InvalidOperationException("The job does not have a valid lease for this owner.");
+            default:
+                throw new InvalidOperationException("The job transition returned an unexpected status.");
+        }
+    }
+
     private static void ValidateRequest(IndexJobRequest request)
     {
         if (request.RootId <= 0)
@@ -417,11 +437,11 @@ public sealed class SqliteIndexJobRepository : IIndexJobRepository
 
     private static void ValidateLeaseDuration(TimeSpan leaseDuration)
     {
-        if (leaseDuration <= TimeSpan.Zero || leaseDuration > MaximumLeaseDuration)
+        if (leaseDuration < MinimumLeaseDuration || leaseDuration > MaximumLeaseDuration)
         {
             throw new ArgumentOutOfRangeException(
                 nameof(leaseDuration),
-                $"Lease duration must be greater than zero and at most {MaximumLeaseDuration}.");
+                $"Lease duration must be at least one millisecond and at most {MaximumLeaseDuration}.");
         }
     }
 

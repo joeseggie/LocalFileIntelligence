@@ -20,7 +20,8 @@ service startup. LFI-012 adds an opt-in Storage root repository that persists ro
 disabled until an explicit state update; it does not verify physical folders or enroll
 roots. LFI-013 adds root-scoped file-entry upsert, rename, tombstone, and direct-child
 lookup operations over the initial schema. LFI-014 adds Application contracts and
-Storage repositories for scan runs and index jobs, tested against the schema snapshot.
+Storage repositories for scan runs and leased index jobs, with migration-backed tests
+for recovery, atomic transitions, and FTS cleanup on successful reconciliation.
 LFI-020 adds `RootEnrollment.RegisterAsync` for explicitly selected folders on fixed
 local NTFS. It verifies the opened directory and its ancestors, then persists its
 canonical path and physical identity. New registrations are disabled; configuration

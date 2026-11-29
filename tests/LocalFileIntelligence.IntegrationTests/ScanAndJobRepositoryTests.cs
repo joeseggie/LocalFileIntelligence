@@ -6,7 +6,15 @@ namespace LocalFileIntelligence.IntegrationTests;
 
 public sealed class ScanAndJobRepositoryTests
 {
+    private const string RootRows = "SELECT * FROM index_roots ORDER BY id;";
+    private const string EntryRows = "SELECT * FROM file_entries ORDER BY id;";
+    private const string ScanRows = "SELECT * FROM scan_runs ORDER BY id;";
+    private const string JobRows = "SELECT * FROM index_jobs ORDER BY id;";
+    private const string Worker = "worker";
+    private const string InvalidLeaseMessage = "The job does not have a valid lease for this owner.";
     private static readonly DateTimeOffset StartTime = new(2026, 1, 1, 0, 0, 0, TimeSpan.Zero);
+    private static readonly TimeSpan JobLease = TimeSpan.FromMinutes(1);
+    private static readonly TimeSpan WriterWaitTimeout = TimeSpan.FromSeconds(5);
 
     [Fact]
     public async Task IncompleteScanDoesNotTombstoneUnseenEntriesOrDiscardQueuedWork()
@@ -35,18 +43,19 @@ public sealed class ScanAndJobRepositoryTests
     {
         await using DatabaseFixture fixture = await DatabaseFixture.CreateAsync();
         SqliteScanRunRepository scans = new(fixture.Factory);
-        await fixture.ExecuteAsync(
-            """
-            UPDATE file_entries
-            SET sha256 = lower(hex(zeroblob(32))), last_indexed_at = '2026-01-01T00:00:00.000Z',
-                extraction_status = 'extracted', indexing_status = 'indexed', last_error = 'synthetic'
-            WHERE id = 1;
-            INSERT INTO file_contents (file_id, file_revision, extracted_text, extractor, extractor_version,
-                                       extracted_at, content_length)
-            VALUES (1, 1, 'synthetic text', 'plain-text', '1', '2026-01-01T00:00:00.000Z', 14);
-            """);
+        SqliteFileEntryRepository entries = new(fixture.Factory);
+        await fixture.SeedContentAsync(1, "unseenterm");
+        await fixture.SeedContentAsync(2, "otherrootterm");
         ScanRun scan = await scans.StartAsync(1, ScanType.Reconciliation, StartTime);
         Assert.Equal(1, await fixture.ScalarAsync("SELECT index_revision FROM index_roots WHERE id = 1;"));
+        FileEntry seen = await entries.UpsertAsync(1, Observation("seen.txt", scan.Generation));
+        await fixture.SeedContentAsync(seen.Id, "seenterm");
+        await scans.RecordProgressAsync(scan.Id, new ScanProgress(1, 1, 0, seen.RelativePath));
+        long revisionBeforeFinish = await fixture.ScalarAsync("SELECT index_revision FROM index_roots WHERE id = 1;");
+        FileEntry? otherRootEntry = await entries.GetByIdAsync(2, 2);
+        Assert.NotNull(otherRootEntry);
+        Assert.Equal(1, await fixture.FtsMatchesAsync("unseenterm"));
+        Assert.Equal(1, await fixture.FtsMatchesAsync("seenterm"));
 
         await scans.FinishAsync(scan.Id, ScanStatus.Completed, StartTime.AddMinutes(1));
 
@@ -58,10 +67,160 @@ public sealed class ScanAndJobRepositoryTests
             WHERE id = 1 AND sha256 IS NULL AND last_indexed_at IS NULL AND last_error IS NULL
               AND extraction_status = 'pending' AND indexing_status = 'pending';
             """));
-        Assert.Equal(0, await fixture.ScalarAsync("SELECT count(*) FROM file_contents;"));
-        Assert.Equal(2, await fixture.ScalarAsync("SELECT index_revision FROM index_roots WHERE id = 1;"));
+        Assert.False(Assert.IsType<FileEntry>(await entries.GetByIdAsync(1, seen.Id)).IsDeleted);
+        Assert.Equal(otherRootEntry, await entries.GetByIdAsync(2, 2));
+        Assert.Equal(0, await fixture.ScalarAsync("SELECT count(*) FROM file_contents WHERE file_id = 1;"));
+        Assert.Equal(1, await fixture.ScalarAsync("SELECT count(*) FROM file_contents WHERE file_id = $id;", seen.Id));
+        Assert.Equal(0, await fixture.FtsMatchesAsync("unseenterm"));
+        Assert.Equal(1, await fixture.FtsMatchesAsync("seenterm"));
+        Assert.Equal(1, await fixture.FtsMatchesAsync("otherrootterm"));
+        Assert.Equal(revisionBeforeFinish + 1,
+            await fixture.ScalarAsync("SELECT index_revision FROM index_roots WHERE id = 1;"));
         Assert.Equal("ready", await fixture.ScalarTextAsync("SELECT status FROM index_roots WHERE id = 1;"));
         Assert.Equal(1, await fixture.ScalarAsync("SELECT generation FROM scan_runs WHERE id = $id;", scan.Id));
+    }
+
+    [Fact]
+    public async Task FailedFinalRootUpdateRollsBackScanFinishAndContentInvalidation()
+    {
+        await using DatabaseFixture fixture = await DatabaseFixture.CreateAsync();
+        SqliteScanRunRepository scans = new(fixture.Factory);
+        await fixture.SeedContentAsync(1, "rollbackterm");
+        ScanRun scan = await scans.StartAsync(1, ScanType.Reconciliation, StartTime);
+        DateTimeOffset completedAt = StartTime.AddMinutes(1);
+        object[][] rootsBefore = await fixture.ReadRowsAsync(RootRows);
+        object[][] entriesBefore = await fixture.ReadRowsAsync(EntryRows);
+        object[][] scansBefore = await fixture.ReadRowsAsync(ScanRows);
+        await fixture.ExecuteAsync(
+            """
+            CREATE TRIGGER lfi_test_abort_scan_finish
+            BEFORE UPDATE OF status ON index_roots
+            WHEN OLD.status = 'scanning' AND NEW.status = 'ready'
+            BEGIN
+                SELECT RAISE(ABORT, 'synthetic scan finalization failure');
+            END;
+            """);
+
+        SqliteException error = await Assert.ThrowsAsync<SqliteException>(
+            () => scans.FinishAsync(scan.Id, ScanStatus.Completed, completedAt));
+
+        Assert.Contains("synthetic scan finalization failure", error.Message);
+        Assert.Equal(scansBefore, await fixture.ReadRowsAsync(ScanRows));
+        Assert.Equal(rootsBefore, await fixture.ReadRowsAsync(RootRows));
+        Assert.Equal(entriesBefore, await fixture.ReadRowsAsync(EntryRows));
+        Assert.Equal("rollbackterm", await fixture.ScalarTextAsync(
+            "SELECT extracted_text FROM file_contents WHERE file_id = 1;"));
+        Assert.Equal(1, await fixture.FtsMatchesAsync("rollbackterm"));
+        await fixture.ExecuteAsync("DROP TRIGGER lfi_test_abort_scan_finish;");
+
+        await scans.FinishAsync(scan.Id, ScanStatus.Completed, completedAt);
+        Assert.Equal("completed",
+            await fixture.ScalarTextAsync("SELECT status FROM scan_runs WHERE id = $id;", scan.Id));
+        Assert.Equal(0, await fixture.FtsMatchesAsync("rollbackterm"));
+    }
+
+    [Theory]
+    [InlineData(true, IndexRootStatus.Paused)]
+    [InlineData(true, IndexRootStatus.Offline)]
+    [InlineData(false, IndexRootStatus.Paused)]
+    public async Task RootStateChangeBlocksCompletionWithoutTombstoning(bool enabled, IndexRootStatus status)
+    {
+        await using DatabaseFixture fixture = await DatabaseFixture.CreateAsync();
+        SqliteScanRunRepository scans = new(fixture.Factory);
+        SqliteIndexRootRepository roots = new(fixture.Factory);
+        await fixture.ExecuteAsync("UPDATE index_roots SET last_error = 'synthetic root error' WHERE id = 1;");
+        ScanRun scan = await scans.StartAsync(1, ScanType.Reconciliation, StartTime);
+        IndexRoot changed = Assert.IsType<IndexRoot>(
+            await roots.UpdateStateAsync(1, enabled, status, StartTime.AddSeconds(1)));
+        object[][] entriesBefore = await fixture.ReadRowsAsync(EntryRows);
+        object[][] scansBefore = await fixture.ReadRowsAsync(ScanRows);
+        DateTimeOffset completedAt = StartTime.AddMinutes(1);
+
+        InvalidOperationException error = await Assert.ThrowsAsync<InvalidOperationException>(
+            () => scans.FinishAsync(scan.Id, ScanStatus.Completed, completedAt));
+
+        Assert.Equal("The root changed state while the scan was running.", error.Message);
+        Assert.Equal(scansBefore, await fixture.ReadRowsAsync(ScanRows));
+        Assert.Equal(entriesBefore, await fixture.ReadRowsAsync(EntryRows));
+        Assert.Equal(changed, await roots.GetByIdAsync(1));
+
+        Assert.True(await scans.RecoverInterruptedAsync(1, completedAt));
+        Assert.Equal("incomplete",
+            await fixture.ScalarTextAsync("SELECT status FROM scan_runs WHERE id = $id;", scan.Id));
+        Assert.Equal(entriesBefore, await fixture.ReadRowsAsync(EntryRows));
+        Assert.Equal(changed, await roots.GetByIdAsync(1));
+    }
+
+    [Theory]
+    [InlineData(ScanStatus.Completed, null)]
+    [InlineData(ScanStatus.Incomplete, "synthetic incomplete scan")]
+    [InlineData(ScanStatus.Cancelled, null)]
+    [InlineData(ScanStatus.Failed, "synthetic failed scan")]
+    [InlineData(null, null)]
+    public async Task ScanFinishAndRecoveryRejectTimestampsBeforeStart(ScanStatus? finishStatus, string? errorMessage)
+    {
+        await using DatabaseFixture fixture = await DatabaseFixture.CreateAsync();
+        SqliteScanRunRepository scans = new(fixture.Factory);
+        await fixture.ExecuteAsync("UPDATE index_roots SET last_error = 'synthetic root error' WHERE id = 1;");
+        ScanRun scan = await scans.StartAsync(1, ScanType.Initial, StartTime);
+        object[][] rootsBefore = await fixture.ReadRowsAsync(RootRows);
+        object[][] entriesBefore = await fixture.ReadRowsAsync(EntryRows);
+        object[][] scansBefore = await fixture.ReadRowsAsync(ScanRows);
+        DateTimeOffset beforeStart = StartTime.AddMilliseconds(-1);
+
+        InvalidOperationException error = await Assert.ThrowsAsync<InvalidOperationException>(() => finishStatus is { } status
+            ? scans.FinishAsync(scan.Id, status, beforeStart, errorMessage)
+            : scans.RecoverInterruptedAsync(1, beforeStart));
+
+        Assert.Equal(finishStatus.HasValue
+            ? "The scan completion time precedes its start."
+            : "The recovery time precedes the running scan's start.", error.Message);
+        Assert.Equal(rootsBefore, await fixture.ReadRowsAsync(RootRows));
+        Assert.Equal(entriesBefore, await fixture.ReadRowsAsync(EntryRows));
+        Assert.Equal(scansBefore, await fixture.ReadRowsAsync(ScanRows));
+
+        Assert.True(await scans.RecoverInterruptedAsync(1, StartTime));
+        Assert.Equal("incomplete",
+            await fixture.ScalarTextAsync("SELECT status FROM scan_runs WHERE id = $id;", scan.Id));
+        Assert.Equal(UtcTimestamp.Format(StartTime),
+            await fixture.ScalarTextAsync("SELECT completed_at FROM scan_runs WHERE id = $id;", scan.Id));
+        Assert.Equal(entriesBefore, await fixture.ReadRowsAsync(EntryRows));
+        ScanRun restarted = await scans.StartAsync(1, ScanType.Reconciliation, StartTime.AddSeconds(1));
+        Assert.Equal(scan.Generation + 1, restarted.Generation);
+    }
+
+    [Fact]
+    public async Task SuccessfulFinishUsesReportedProgressAndRetainsEntriesSeenInTheGeneration()
+    {
+        await using DatabaseFixture fixture = await DatabaseFixture.CreateAsync();
+        SqliteScanRunRepository scans = new(fixture.Factory);
+        SqliteFileEntryRepository entries = new(fixture.Factory);
+        ScanRun scan = await scans.StartAsync(1, ScanType.Reconciliation, StartTime);
+        FileEntry first = await entries.UpsertAsync(1, Observation("first-seen.txt", scan.Generation));
+        FileEntry second = await entries.UpsertAsync(1, Observation("second-seen.txt", scan.Generation));
+
+        await scans.FinishAsync(scan.Id, ScanStatus.Completed, StartTime.AddMinutes(1));
+
+        Assert.Equal(first, await entries.GetByIdAsync(1, first.Id));
+        Assert.Equal(second, await entries.GetByIdAsync(1, second.Id));
+        Assert.True(Assert.IsType<FileEntry>(await entries.GetByIdAsync(1, 1)).IsDeleted);
+        Assert.Equal("completed",
+            await fixture.ScalarTextAsync("SELECT status FROM scan_runs WHERE id = $id;", scan.Id));
+    }
+
+    [Fact]
+    public async Task EmptyRootScanCanCompleteWithoutProgress()
+    {
+        await using DatabaseFixture fixture = await DatabaseFixture.CreateAsync();
+        await fixture.ExecuteAsync("DELETE FROM file_entries WHERE root_id = 1;");
+        SqliteScanRunRepository scans = new(fixture.Factory);
+        ScanRun scan = await scans.StartAsync(1, ScanType.Initial, StartTime);
+
+        await scans.FinishAsync(scan.Id, ScanStatus.Completed, StartTime.AddMinutes(1));
+
+        Assert.Equal("completed",
+            await fixture.ScalarTextAsync("SELECT status FROM scan_runs WHERE id = $id;", scan.Id));
+        Assert.Equal("ready", await fixture.ScalarTextAsync("SELECT status FROM index_roots WHERE id = 1;"));
     }
 
     [Fact]
@@ -185,45 +344,299 @@ public sealed class ScanAndJobRepositoryTests
         Assert.Equal(1, claimed.Attempts);
     }
 
-    [Fact]
-    public async Task ExpiredLeasesRecoverAndRetriesStopAtTheConfiguredAttemptLimit()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ExpiredLeasesRecoverAndRetriesStopAtTheConfiguredAttemptLimit(bool expireFinalAttempt)
     {
         await using DatabaseFixture fixture = await DatabaseFixture.CreateAsync();
         SqliteIndexJobRepository jobs = new(fixture.Factory);
         long id = await jobs.EnqueueAsync(JobRequest("retry", 50));
-        IndexJob? first = await jobs.ClaimNextAsync("worker", StartTime, TimeSpan.FromMinutes(1));
-        Assert.NotNull(first);
+        IndexJob first = await ClaimJobAsync(jobs, StartTime);
+        DateTimeOffset retryAt = StartTime.AddMinutes(2);
+        await jobs.RetryAsync(id, Worker, first.Attempts, StartTime.AddSeconds(30), retryAt, "synthetic_code");
+        Assert.Null(await jobs.ClaimNextAsync(Worker, retryAt.AddMilliseconds(-1), JobLease));
+        IndexJob second = await ClaimJobAsync(jobs, retryAt);
+        Assert.Equal(id, second.Id);
+        Assert.Equal(2, second.Attempts);
 
-        Assert.Equal(0, await jobs.RecoverExpiredLeasesAsync(StartTime.AddSeconds(59)));
-        Assert.Equal(1, await jobs.RecoverExpiredLeasesAsync(StartTime.AddMinutes(1)));
-        Assert.Equal("queued", await fixture.ScalarTextAsync("SELECT status FROM index_jobs WHERE id = $id;", id));
+        DateTimeOffset secondExpiry = retryAt + JobLease;
+        Assert.Equal(0, await jobs.RecoverExpiredLeasesAsync(secondExpiry.AddMilliseconds(-1)));
+        Assert.Equal(1, await jobs.RecoverExpiredLeasesAsync(secondExpiry));
+        await AssertJobTransitionAsync(fixture, id, "queued", second.Attempts, null, "synthetic_code");
+        Assert.Equal(UtcTimestamp.Format(secondExpiry),
+            await fixture.ScalarTextAsync("SELECT next_attempt_at FROM index_jobs WHERE id = $id;", id));
 
-        DateTimeOffset attemptTime = StartTime.AddMinutes(1);
-        for (int attempt = 2; attempt <= SqliteIndexJobRepository.MaximumAttempts; attempt++)
+        IndexJob final = await ClaimJobAsync(jobs, secondExpiry);
+        Assert.Equal(id, final.Id);
+        Assert.Equal(SqliteIndexJobRepository.MaximumAttempts, final.Attempts);
+        DateTimeOffset finalExpiry = secondExpiry + JobLease;
+        DateTimeOffset failedAt;
+        string expectedError;
+        if (expireFinalAttempt)
         {
-            IndexJob? job = await jobs.ClaimNextAsync("worker", attemptTime, TimeSpan.FromMinutes(1));
-            Assert.NotNull(job);
-            Assert.Equal(attempt, job.Attempts);
-            if (attempt == 2)
-            {
-                await Assert.ThrowsAsync<InvalidOperationException>(
-                    () => jobs.CompleteAsync(id, "worker", first.Attempts, attemptTime.AddSeconds(30)));
-            }
-
-            await jobs.RetryAsync(
-                job.Id,
-                "worker",
-                job.Attempts,
-                attemptTime.AddSeconds(30),
-                attemptTime.AddMinutes(1),
-                "synthetic failure");
-            attemptTime = attemptTime.AddMinutes(1);
+            failedAt = finalExpiry;
+            expectedError = "lease_expired";
+            Assert.Equal(1, await jobs.RecoverExpiredLeasesAsync(failedAt));
+        }
+        else
+        {
+            failedAt = finalExpiry.AddSeconds(-1);
+            expectedError = "synthetic_final_failure";
+            await jobs.RetryAsync(id, Worker, final.Attempts, failedAt, failedAt, expectedError);
         }
 
-        Assert.Equal("failed", await fixture.ScalarTextAsync("SELECT status FROM index_jobs WHERE id = $id;", id));
-        Assert.Equal(SqliteIndexJobRepository.MaximumAttempts,
-            await fixture.ScalarAsync("SELECT attempts FROM index_jobs WHERE id = $id;", id));
-        Assert.Null(await jobs.ClaimNextAsync("worker", attemptTime, TimeSpan.FromMinutes(1)));
+        await AssertJobTransitionAsync(fixture, id, "failed", final.Attempts, failedAt, expectedError);
+        Assert.Equal(0, await jobs.RecoverExpiredLeasesAsync(finalExpiry));
+        Assert.Null(await jobs.ClaimNextAsync(Worker, finalExpiry, JobLease));
+    }
+
+    [Fact]
+    public async Task SubmillisecondClaimsDoNotMutateJobsAndOneMillisecondIsValid()
+    {
+        await using DatabaseFixture fixture = await DatabaseFixture.CreateAsync();
+        SqliteIndexJobRepository jobs = new(fixture.Factory);
+        long expiredId = await jobs.EnqueueAsync(JobRequest("expire", 10));
+        Assert.Equal(expiredId, (await ClaimJobAsync(jobs, StartTime)).Id);
+        long dueId = await jobs.EnqueueAsync(JobRequest("due", 50));
+        DateTimeOffset storedStart = StartTime + JobLease;
+        DateTimeOffset claimAt = storedStart.AddTicks(7_500);
+        object[][] before = await fixture.ReadRowsAsync(JobRows);
+
+        foreach (TimeSpan duration in new[] { TimeSpan.Zero, TimeSpan.FromTicks(5_000) })
+        {
+            ArgumentOutOfRangeException error = await Assert.ThrowsAsync<ArgumentOutOfRangeException>(
+                () => jobs.ClaimNextAsync(Worker, claimAt, duration));
+            Assert.Equal("leaseDuration", error.ParamName);
+            Assert.Equal(before, await fixture.ReadRowsAsync(JobRows));
+        }
+
+        IndexJob claimed = Assert.IsType<IndexJob>(
+            await jobs.ClaimNextAsync(Worker, claimAt, TimeSpan.FromMilliseconds(1)));
+        Assert.Equal(dueId, claimed.Id);
+        DateTimeOffset expiresAt = storedStart.AddMilliseconds(1);
+        Assert.Equal(expiresAt, claimed.LeaseUntil);
+        object[][] runningRows = await fixture.ReadRowsAsync(JobRows);
+        InvalidOperationException expired = await Assert.ThrowsAsync<InvalidOperationException>(
+            () => jobs.CompleteAsync(dueId, Worker, claimed.Attempts, expiresAt));
+        Assert.Equal(InvalidLeaseMessage, expired.Message);
+        Assert.Equal(runningRows, await fixture.ReadRowsAsync(JobRows));
+
+        await jobs.CompleteAsync(dueId, Worker, claimed.Attempts, storedStart);
+        await AssertJobTransitionAsync(fixture, dueId, "completed", claimed.Attempts, storedStart, null);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task WorkerTransitionsRequireTheCurrentAttemptAndTimeWithinItsLease(bool retry)
+    {
+        await using DatabaseFixture fixture = await DatabaseFixture.CreateAsync();
+        SqliteIndexJobRepository jobs = new(fixture.Factory);
+        long id = await jobs.EnqueueAsync(JobRequest("lease-window", 50));
+        IndexJob first = await ClaimJobAsync(jobs, StartTime);
+        DateTimeOffset reclaimedAt = StartTime + JobLease;
+        IndexJob reclaimed = await ClaimJobAsync(jobs, reclaimedAt);
+        Assert.Equal(id, reclaimed.Id);
+        Assert.Equal(first.Attempts + 1, reclaimed.Attempts);
+        DateTimeOffset expiresAt = reclaimedAt + JobLease;
+        object[][] before = await fixture.ReadRowsAsync(JobRows);
+        (string Owner, int Attempt, DateTimeOffset Time)[] rejected =
+        [
+            ("other-worker", reclaimed.Attempts, reclaimedAt),
+            (Worker, first.Attempts, reclaimedAt),
+            (Worker, reclaimed.Attempts, expiresAt),
+            (Worker, reclaimed.Attempts, reclaimedAt.AddMilliseconds(-1)),
+        ];
+
+        foreach ((string owner, int attempt, DateTimeOffset time) in rejected)
+        {
+            InvalidOperationException error = await Assert.ThrowsAsync<InvalidOperationException>(
+                () => TransitionAsync(owner, attempt, time));
+            Assert.Equal(InvalidLeaseMessage, error.Message);
+            Assert.Equal(before, await fixture.ReadRowsAsync(JobRows));
+        }
+
+        DateTimeOffset validAt = expiresAt.AddMilliseconds(-1);
+        await TransitionAsync(Worker, reclaimed.Attempts, validAt);
+        await AssertJobTransitionAsync(
+            fixture, id, retry ? "queued" : "completed", reclaimed.Attempts, retry ? null : validAt, null);
+        if (retry)
+        {
+            Assert.Equal(UtcTimestamp.Format(validAt),
+                await fixture.ScalarTextAsync("SELECT next_attempt_at FROM index_jobs WHERE id = $id;", id));
+        }
+
+        Task TransitionAsync(string owner, int attempt, DateTimeOffset time) => retry
+            ? jobs.RetryAsync(id, owner, attempt, time, time)
+            : jobs.CompleteAsync(id, owner, attempt, time);
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(SqliteIndexJobRepository.MaximumAttempts)]
+    public async Task RetryRejectsSchedulesBeforeFailureWithoutChangingTheLease(int attempt)
+    {
+        await using DatabaseFixture fixture = await DatabaseFixture.CreateAsync();
+        SqliteIndexJobRepository jobs = new(fixture.Factory);
+        long id = await jobs.EnqueueAsync(JobRequest("backwards-retry", 50));
+        IndexJob claimed = await ClaimAttemptAsync(jobs, attempt);
+        DateTimeOffset failedAt = StartTime.AddMinutes(attempt - 1).AddSeconds(10);
+        object[][] before = await fixture.ReadRowsAsync(JobRows);
+
+        ArgumentOutOfRangeException error = await Assert.ThrowsAsync<ArgumentOutOfRangeException>(
+            () => jobs.RetryAsync(id, Worker, claimed.Attempts, failedAt, failedAt.AddMilliseconds(-1)));
+
+        Assert.Equal("nextAttemptAt", error.ParamName);
+        Assert.Equal(before, await fixture.ReadRowsAsync(JobRows));
+    }
+
+    [Theory]
+    [InlineData("file-revision", 1)]
+    [InlineData("tombstone", 1)]
+    [InlineData("policy-revision", 1)]
+    [InlineData("file-revision", SqliteIndexJobRepository.MaximumAttempts)]
+    public async Task RetryCancelsStaleWorkEvenOnTheFinalAttempt(string staleness, int attempt)
+    {
+        await using DatabaseFixture fixture = await DatabaseFixture.CreateAsync();
+        SqliteIndexJobRepository jobs = new(fixture.Factory);
+        long id = await jobs.EnqueueAsync(staleness == "policy-revision"
+            ? JobRequest("stale-retry", 50)
+            : FileJobRequest(fileRevision: 1));
+        IndexJob claimed = await ClaimAttemptAsync(jobs, attempt);
+        DateTimeOffset failedAt = StartTime.AddMinutes(attempt - 1).AddSeconds(10);
+        await fixture.ExecuteAsync(staleness switch
+        {
+            "file-revision" => "UPDATE file_entries SET revision = 2 WHERE id = 1;",
+            "tombstone" => "UPDATE file_entries SET is_deleted = 1, deleted_at = $timestamp WHERE id = 1;",
+            "policy-revision" => "UPDATE index_roots SET policy_revision = 2 WHERE id = 1;",
+            _ => throw new ArgumentOutOfRangeException(nameof(staleness)),
+        }, ("$timestamp", UtcTimestamp.Format(failedAt)));
+
+        InvalidOperationException error = await Assert.ThrowsAsync<InvalidOperationException>(
+            () => jobs.RetryAsync(id, Worker, claimed.Attempts, failedAt, failedAt.AddMinutes(1), "synthetic_retry"));
+
+        Assert.Equal("The job's root, policy, or file revision changed while it ran; the stale job was cancelled.",
+            error.Message);
+        await AssertJobTransitionAsync(fixture, id, "cancelled", attempt, failedAt, "synthetic_retry");
+        Assert.Equal(UtcTimestamp.Format(StartTime.AddMinutes(attempt - 1)),
+            await fixture.ScalarTextAsync("SELECT next_attempt_at FROM index_jobs WHERE id = $id;", id));
+    }
+
+    [Fact]
+    public async Task ScanProgressAndJobSchedulesAndLeasesSurviveReopen()
+    {
+        await using DatabaseFixture fixture = await DatabaseFixture.CreateAsync();
+        SqliteScanRunRepository scans = new(fixture.Factory);
+        SqliteIndexJobRepository jobs = new(fixture.Factory);
+        ScanRun scan = await scans.StartAsync(1, ScanType.Initial, StartTime);
+        await scans.RecordProgressAsync(scan.Id, new ScanProgress(3, 1, 0, @"folder\one.txt"));
+        long retryId = await jobs.EnqueueAsync(JobRequest("scheduled-retry", 50));
+        IndexJob retry = await ClaimJobAsync(jobs, StartTime);
+        Assert.Equal(retryId, retry.Id);
+        DateTimeOffset claimAt = StartTime.AddSeconds(10);
+        await jobs.RetryAsync(retryId, Worker, retry.Attempts, claimAt, StartTime.AddMinutes(10), "synthetic_retry");
+        long leasedId = await jobs.EnqueueAsync(JobRequest("leased", 50));
+        IndexJob leased = await ClaimJobAsync(jobs, claimAt);
+        Assert.Equal(leasedId, leased.Id);
+        object[][] scansBefore = await fixture.ReadRowsAsync(ScanRows);
+        object[][] jobsBefore = await fixture.ReadRowsAsync(JobRows);
+        object[][] entriesBefore = await fixture.ReadRowsAsync(EntryRows);
+
+        await fixture.ReopenAsync();
+
+        Assert.Equal(scansBefore, await fixture.ReadRowsAsync(ScanRows));
+        Assert.Equal(jobsBefore, await fixture.ReadRowsAsync(JobRows));
+        Assert.Empty(fixture.UpgradeBackups());
+        scans = new SqliteScanRunRepository(fixture.Factory);
+        jobs = new SqliteIndexJobRepository(fixture.Factory);
+        DateTimeOffset recoveredAt = claimAt + JobLease;
+        Assert.True(await scans.RecoverInterruptedAsync(1, recoveredAt));
+        Assert.Equal("incomplete",
+            await fixture.ScalarTextAsync("SELECT status FROM scan_runs WHERE id = $id;", scan.Id));
+        Assert.Equal("interrupted",
+            await fixture.ScalarTextAsync("SELECT error_message FROM scan_runs WHERE id = $id;", scan.Id));
+        Assert.Equal(entriesBefore, await fixture.ReadRowsAsync(EntryRows));
+        ScanRun next = await scans.StartAsync(1, ScanType.Reconciliation, recoveredAt);
+        Assert.Equal(scan.Generation + 1, next.Generation);
+
+        IndexJob reclaimed = await ClaimJobAsync(jobs, recoveredAt, "new-worker");
+        Assert.Equal(leasedId, reclaimed.Id);
+        Assert.Equal(leased.Attempts + 1, reclaimed.Attempts);
+        InvalidOperationException formerLease = await Assert.ThrowsAsync<InvalidOperationException>(
+            () => jobs.CompleteAsync(leasedId, Worker, leased.Attempts, recoveredAt));
+        Assert.Equal(InvalidLeaseMessage, formerLease.Message);
+    }
+
+    [Fact]
+    public async Task FailedClaimRollsBackExpiryRecoveryAndStaleQueueCancellation()
+    {
+        await using DatabaseFixture fixture = await DatabaseFixture.CreateAsync();
+        SqliteIndexJobRepository jobs = new(fixture.Factory);
+        long expiredId = await jobs.EnqueueAsync(JobRequest("expired-current", 50, rootId: 2));
+        IndexJob expired = await ClaimJobAsync(jobs, StartTime);
+        long staleId = await jobs.EnqueueAsync(FileJobRequest(fileRevision: 1));
+        await fixture.ExecuteAsync("UPDATE file_entries SET revision = 2 WHERE id = 1;");
+        object[][] before = await fixture.ReadRowsAsync(JobRows);
+        DateTimeOffset now = StartTime + JobLease;
+        await fixture.ExecuteAsync(
+            """
+            CREATE TRIGGER lfi_test_abort_claim
+            BEFORE UPDATE OF status ON index_jobs
+            WHEN OLD.status = 'queued' AND NEW.status = 'running'
+            BEGIN
+                SELECT RAISE(ABORT, 'synthetic claim failure');
+            END;
+            """);
+
+        SqliteException error = await Assert.ThrowsAsync<SqliteException>(
+            () => jobs.ClaimNextAsync(Worker, now, JobLease));
+
+        Assert.Contains("synthetic claim failure", error.Message);
+        Assert.Equal(before, await fixture.ReadRowsAsync(JobRows));
+        await fixture.ExecuteAsync("DROP TRIGGER lfi_test_abort_claim;");
+
+        IndexJob reclaimed = await ClaimJobAsync(jobs, now);
+        Assert.Equal(expiredId, reclaimed.Id);
+        Assert.Equal(expired.Attempts + 1, reclaimed.Attempts);
+        await AssertJobTransitionAsync(fixture, staleId, "cancelled", 0, now, null);
+    }
+
+    [Fact]
+    public async Task FailedStaleExpiryCancellationRollsBackPublicLeaseRecovery()
+    {
+        await using DatabaseFixture fixture = await DatabaseFixture.CreateAsync();
+        SqliteIndexJobRepository jobs = new(fixture.Factory);
+        long currentId = await jobs.EnqueueAsync(JobRequest("expired-current", 50, rootId: 2));
+        IndexJob current = await ClaimJobAsync(jobs, StartTime);
+        Assert.Equal(currentId, current.Id);
+        long staleId = await jobs.EnqueueAsync(FileJobRequest(fileRevision: 1));
+        IndexJob stale = await ClaimJobAsync(jobs, StartTime);
+        Assert.Equal(staleId, stale.Id);
+        await fixture.ExecuteAsync("UPDATE file_entries SET revision = 2 WHERE id = 1;");
+        object[][] before = await fixture.ReadRowsAsync(JobRows);
+        DateTimeOffset now = StartTime + JobLease;
+        await fixture.ExecuteAsync(
+            """
+            CREATE TRIGGER lfi_test_abort_stale_expiry
+            BEFORE UPDATE OF status ON index_jobs
+            WHEN OLD.status = 'running' AND NEW.status = 'cancelled'
+            BEGIN
+                SELECT RAISE(ABORT, 'synthetic expiry failure');
+            END;
+            """);
+
+        SqliteException error = await Assert.ThrowsAsync<SqliteException>(() => jobs.RecoverExpiredLeasesAsync(now));
+
+        Assert.Contains("synthetic expiry failure", error.Message);
+        Assert.Equal(before, await fixture.ReadRowsAsync(JobRows));
+        await fixture.ExecuteAsync("DROP TRIGGER lfi_test_abort_stale_expiry;");
+
+        Assert.Equal(2, await jobs.RecoverExpiredLeasesAsync(now));
+        await AssertJobTransitionAsync(fixture, currentId, "queued", current.Attempts, null, null);
+        Assert.Equal(UtcTimestamp.Format(now),
+            await fixture.ScalarTextAsync("SELECT next_attempt_at FROM index_jobs WHERE id = $id;", currentId));
+        await AssertJobTransitionAsync(fixture, staleId, "cancelled", stale.Attempts, now, null);
     }
 
     [Fact]
@@ -246,6 +659,147 @@ public sealed class ScanAndJobRepositoryTests
         await Assert.ThrowsAsync<InvalidOperationException>(
             () => jobs.CompleteAsync(id, "worker-a", job.Attempts, StartTime.AddSeconds(20)));
         await Assert.ThrowsAsync<InvalidOperationException>(() => jobs.CancelAsync(id, StartTime.AddSeconds(20)));
+    }
+
+    [Theory]
+    [InlineData("start-scan")]
+    [InlineData("record-progress")]
+    [InlineData("finish-scan")]
+    [InlineData("recover-scan")]
+    [InlineData("enqueue")]
+    [InlineData("claim")]
+    [InlineData("complete")]
+    [InlineData("retry")]
+    [InlineData("cancel")]
+    [InlineData("recover-expiry")]
+    public async Task MutationWaitingForWriterLeaseHonorsCancellation(string operation)
+    {
+        await using DatabaseFixture fixture = await DatabaseFixture.CreateAsync();
+        IScanRunRepository scans = new SqliteScanRunRepository(fixture.Factory);
+        IIndexJobRepository jobs = new SqliteIndexJobRepository(fixture.Factory);
+        ScanRun scan = await scans.StartAsync(1, ScanType.Initial, StartTime);
+        long id = await jobs.EnqueueAsync(JobRequest("running", 50));
+        IndexJob running = Assert.IsType<IndexJob>(await jobs.ClaimNextAsync(Worker, StartTime, JobLease));
+        Assert.Equal(id, running.Id);
+        await jobs.EnqueueAsync(JobRequest("queued", 50));
+        DateTimeOffset now = StartTime.AddSeconds(10);
+        DateTimeOffset expiry = StartTime + JobLease;
+
+        await using (SqliteConnectionLease writer = await fixture.Factory.OpenWriterAsync())
+        {
+            object[][] rootsBefore = await fixture.ReadRowsAsync(RootRows);
+            object[][] entriesBefore = await fixture.ReadRowsAsync(EntryRows);
+            object[][] scansBefore = await fixture.ReadRowsAsync(ScanRows);
+            object[][] jobsBefore = await fixture.ReadRowsAsync(JobRows);
+            using CancellationTokenSource cancellation = new();
+            CancellationToken token = cancellation.Token;
+            Task mutation = operation switch
+            {
+                "start-scan" => scans.StartAsync(2, ScanType.Initial, now, token),
+                "record-progress" => scans.RecordProgressAsync(scan.Id, new ScanProgress(1, 1, 0, "one.txt"), token),
+                "finish-scan" => scans.FinishAsync(scan.Id, ScanStatus.Completed, now, cancellationToken: token),
+                "recover-scan" => scans.RecoverInterruptedAsync(1, now, token),
+                "enqueue" => jobs.EnqueueAsync(JobRequest("new-job", 50), token),
+                "claim" => jobs.ClaimNextAsync(Worker, now, JobLease, token),
+                "complete" => jobs.CompleteAsync(id, Worker, running.Attempts, now, token),
+                "retry" => jobs.RetryAsync(id, Worker, running.Attempts, now, now, cancellationToken: token),
+                "cancel" => jobs.CancelAsync(id, now, token),
+                "recover-expiry" => jobs.RecoverExpiredLeasesAsync(expiry, token),
+                _ => throw new ArgumentOutOfRangeException(nameof(operation)),
+            };
+
+            Assert.False(mutation.IsCompleted);
+            cancellation.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => mutation.WaitAsync(WriterWaitTimeout));
+            Assert.Equal(rootsBefore, await fixture.ReadRowsAsync(RootRows));
+            Assert.Equal(entriesBefore, await fixture.ReadRowsAsync(EntryRows));
+            Assert.Equal(scansBefore, await fixture.ReadRowsAsync(ScanRows));
+            Assert.Equal(jobsBefore, await fixture.ReadRowsAsync(JobRows));
+        }
+
+        Assert.Equal(1, await jobs.RecoverExpiredLeasesAsync(expiry).WaitAsync(WriterWaitTimeout));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ConcurrentCancellationAndWorkerTransitionsHaveValidSerializedOutcomes(bool retry)
+    {
+        await using DatabaseFixture fixture = await DatabaseFixture.CreateAsync();
+        SqliteIndexJobRepository jobs = new(fixture.Factory);
+        long id = await jobs.EnqueueAsync(JobRequest("race", 50));
+        IndexJob running = await ClaimJobAsync(jobs, StartTime);
+        DateTimeOffset workerAt = StartTime.AddSeconds(10);
+        DateTimeOffset cancelledAt = StartTime.AddSeconds(20);
+        Task cancel;
+        Task worker;
+        await using (SqliteConnectionLease writer = await fixture.Factory.OpenWriterAsync())
+        {
+            cancel = jobs.CancelAsync(id, cancelledAt);
+            worker = retry
+                ? jobs.RetryAsync(id, Worker, running.Attempts, workerAt, workerAt)
+                : jobs.CompleteAsync(id, Worker, running.Attempts, workerAt);
+            Assert.False(cancel.IsCompleted);
+            Assert.False(worker.IsCompleted);
+        }
+
+        Exception?[] outcomes = await Task.WhenAll(
+            Record.ExceptionAsync(() => cancel),
+            Record.ExceptionAsync(() => worker)).WaitAsync(WriterWaitTimeout);
+        if (!retry)
+        {
+            Assert.Single(outcomes, outcome => outcome is null);
+        }
+
+        if (retry || outcomes[0] is null)
+        {
+            Assert.Null(outcomes[0]);
+            if (!retry || outcomes[1] is not null)
+            {
+                Assert.Equal(InvalidLeaseMessage, Assert.IsType<InvalidOperationException>(outcomes[1]).Message);
+            }
+
+            await AssertJobTransitionAsync(fixture, id, "cancelled", running.Attempts, cancelledAt, null);
+        }
+        else
+        {
+            Assert.IsType<InvalidOperationException>(outcomes[0]);
+            Assert.Null(outcomes[1]);
+            await AssertJobTransitionAsync(fixture, id, "completed", running.Attempts, workerAt, null);
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task CancellationAfterWorkerTransitionRespectsJobStatus(bool retry)
+    {
+        await using DatabaseFixture fixture = await DatabaseFixture.CreateAsync();
+        SqliteIndexJobRepository jobs = new(fixture.Factory);
+        long id = await jobs.EnqueueAsync(JobRequest("worker-first", 50));
+        IndexJob running = await ClaimJobAsync(jobs, StartTime);
+        DateTimeOffset workerAt = StartTime.AddSeconds(10);
+        DateTimeOffset cancelledAt = StartTime.AddSeconds(20);
+
+        if (retry)
+        {
+            await jobs.RetryAsync(id, Worker, running.Attempts, workerAt, workerAt);
+            await AssertJobTransitionAsync(fixture, id, "queued", running.Attempts, null, null);
+
+            await jobs.CancelAsync(id, cancelledAt);
+
+            await AssertJobTransitionAsync(fixture, id, "cancelled", running.Attempts, cancelledAt, null);
+        }
+        else
+        {
+            await jobs.CompleteAsync(id, Worker, running.Attempts, workerAt);
+
+            InvalidOperationException error = await Assert.ThrowsAsync<InvalidOperationException>(
+                () => jobs.CancelAsync(id, cancelledAt));
+
+            Assert.Equal("Only a queued or running job can be cancelled.", error.Message);
+            await AssertJobTransitionAsync(fixture, id, "completed", running.Attempts, workerAt, null);
+        }
     }
 
     [Fact]
@@ -289,6 +843,37 @@ public sealed class ScanAndJobRepositoryTests
             await fixture.ScalarTextAsync("SELECT status FROM index_jobs WHERE id = $id;", staleFileJob));
     }
 
+    [Theory]
+    [InlineData("extract", 2, "wrong-root", "queued", 787)] // SQLITE_CONSTRAINT_FOREIGNKEY
+    [InlineData("reconcile", null, "no-lease", "running", 275)] // SQLITE_CONSTRAINT_CHECK
+    [InlineData("reconcile", null, "same-key", "queued", 2067)] // SQLITE_CONSTRAINT_UNIQUE
+    public async Task MigratedJobConstraintsRejectInvalidRows(
+        string jobType, int? fileId, string dedupeKey, string status, int expectedErrorCode)
+    {
+        await using DatabaseFixture fixture = await DatabaseFixture.CreateAsync();
+        SqliteIndexJobRepository jobs = new(fixture.Factory);
+        await jobs.EnqueueAsync(JobRequest("same-key", 50));
+        object[][] before = await fixture.ReadRowsAsync(JobRows);
+
+        SqliteException error = await Assert.ThrowsAsync<SqliteException>(() => fixture.ExecuteAsync(
+            """
+            INSERT INTO index_jobs (
+                root_id, file_id, job_type, dedupe_key, status, created_at, started_at,
+                next_attempt_at, expected_file_revision, expected_policy_revision
+            )
+            VALUES (
+                1, $file_id, $job_type, $dedupe_key, $status, $timestamp,
+                CASE WHEN $status = 'running' THEN $timestamp END, $timestamp,
+                CASE WHEN $file_id IS NOT NULL THEN 1 END, 1
+            );
+            """,
+            ("$file_id", (object?)fileId ?? DBNull.Value), ("$job_type", jobType), ("$dedupe_key", dedupeKey),
+            ("$status", status), ("$timestamp", UtcTimestamp.Format(StartTime))));
+
+        Assert.Equal(expectedErrorCode, error.SqliteExtendedErrorCode);
+        Assert.Equal(before, await fixture.ReadRowsAsync(JobRows));
+    }
+
     [Fact]
     public async Task EnqueueReplacesStaleActiveWorkAndInvalidatesItsLease()
     {
@@ -306,6 +891,10 @@ public sealed class ScanAndJobRepositoryTests
         Assert.NotNull(running);
         Assert.Equal(currentId, running.Id);
         Assert.Equal(2, running.ExpectedFileRevision);
+
+        object[][] beforeRejectedReplacement = await fixture.ReadRowsAsync(JobRows);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => jobs.EnqueueAsync(FileJobRequest(fileRevision: 3)));
+        Assert.Equal(beforeRejectedReplacement, await fixture.ReadRowsAsync(JobRows));
 
         await fixture.ExecuteAsync("UPDATE file_entries SET revision = 3 WHERE id = 1;");
         long replacementId = await jobs.EnqueueAsync(FileJobRequest(fileRevision: 3));
@@ -429,6 +1018,54 @@ public sealed class ScanAndJobRepositoryTests
         Assert.Equal(resumedId, resumed.Id);
     }
 
+    private static async Task<IndexJob> ClaimJobAsync(
+        IIndexJobRepository jobs,
+        DateTimeOffset now,
+        string owner = Worker)
+    {
+        return Assert.IsType<IndexJob>(await jobs.ClaimNextAsync(owner, now, JobLease));
+    }
+
+    private static async Task<IndexJob> ClaimAttemptAsync(IIndexJobRepository jobs, int attempt)
+    {
+        for (int i = 0; i < attempt - 1; i++)
+        {
+            _ = await ClaimJobAsync(jobs, StartTime + i * JobLease);
+        }
+
+        IndexJob claimed = await ClaimJobAsync(jobs, StartTime + (attempt - 1) * JobLease);
+        Assert.Equal(attempt, claimed.Attempts);
+        return claimed;
+    }
+
+    private static async Task AssertJobTransitionAsync(
+        DatabaseFixture fixture,
+        long id,
+        string status,
+        int attempts,
+        DateTimeOffset? completedAt,
+        string? errorMessage)
+    {
+        object[] actual = Assert.Single(await fixture.ReadRowsAsync(
+            """
+            SELECT status, attempts, completed_at, error_message, lease_owner, lease_until
+            FROM index_jobs WHERE id = $id;
+            """,
+            ("$id", id)));
+        object[] expected =
+        [
+            status, (long)attempts, completedAt is { } time ? UtcTimestamp.Format(time) : DBNull.Value,
+            (object?)errorMessage ?? DBNull.Value, DBNull.Value, DBNull.Value,
+        ];
+        Assert.Equal(expected, actual);
+    }
+
+    private static FileEntryObservation Observation(string relativePath, long generation)
+    {
+        return new FileEntryObservation(
+            relativePath, IndexEntryType.File, 3, StartTime, StartTime, StartTime, LastSeenGeneration: generation);
+    }
+
     private static IndexJobRequest JobRequest(string dedupeKey, int priority, long rootId = 1, long policyRevision = 1)
     {
         return new IndexJobRequest(
@@ -467,7 +1104,7 @@ public sealed class ScanAndJobRepositoryTests
             Factory = factory;
         }
 
-        public SqliteConnectionFactory Factory { get; }
+        public SqliteConnectionFactory Factory { get; private set; }
 
         public static async Task<DatabaseFixture> CreateAsync()
         {
@@ -478,14 +1115,8 @@ public sealed class ScanAndJobRepositoryTests
             DatabaseFixture fixture = new(directory, factory);
             try
             {
+                await SqliteMigrationRunner.ApplyAsync(factory);
                 await using SqliteConnectionLease lease = await factory.OpenWriterAsync();
-                await using (SqliteCommand schema = lease.Connection.CreateCommand())
-                {
-                    schema.CommandText = await File.ReadAllTextAsync(
-                        Path.Combine(AppContext.BaseDirectory, "Fixtures", "schema.sql"));
-                    await schema.ExecuteNonQueryAsync();
-                }
-
                 await using SqliteCommand seed = lease.Connection.CreateCommand();
                 seed.CommandText =
                     """
@@ -517,9 +1148,65 @@ public sealed class ScanAndJobRepositoryTests
             }
         }
 
+        public async Task ReopenAsync()
+        {
+            Factory.Dispose();
+            Factory = await SqliteConnectionFactory.CreateAsync(_directory);
+            await SqliteMigrationRunner.ApplyAsync(Factory);
+        }
+
+        public IEnumerable<string> UpgradeBackups()
+        {
+            return Directory.EnumerateFiles(_directory, "*.pre-upgrade-*.bak");
+        }
+
+        public async Task<object[][]> ReadRowsAsync(string sql, params (string Name, object Value)[] parameters)
+        {
+            await using SqliteConnectionLease lease = await Factory.OpenReaderAsync();
+            await using SqliteCommand command = lease.Connection.CreateCommand();
+            command.CommandText = sql;
+            foreach ((string name, object value) in parameters)
+            {
+                command.Parameters.AddWithValue(name, value);
+            }
+
+            List<object[]> rows = [];
+            await using SqliteDataReader reader = await command.ExecuteReaderAsync();
+            while (await reader.ReadAsync())
+            {
+                object[] row = new object[reader.FieldCount];
+                _ = reader.GetValues(row);
+                rows.Add(row);
+            }
+
+            return rows.ToArray();
+        }
+
+        public Task SeedContentAsync(long id, string term)
+        {
+            return ExecuteAsync(
+                """
+                UPDATE file_entries
+                SET sha256 = lower(hex(zeroblob(32))), last_indexed_at = $timestamp,
+                    extraction_status = 'extracted', indexing_status = 'indexed', last_error = 'synthetic'
+                WHERE id = $id;
+                INSERT INTO file_contents (file_id, file_revision, extracted_text, extractor, extractor_version,
+                                           extracted_at, content_length)
+                SELECT id, revision, $term, 'plain-text', '1', $timestamp, $length FROM file_entries WHERE id = $id;
+                """,
+                ("$id", id), ("$term", term), ("$length", term.Length), ("$timestamp", UtcTimestamp.Format(StartTime)));
+        }
+
+        public async Task<int> FtsMatchesAsync(string term)
+        {
+            return (await ReadRowsAsync(
+                "SELECT rowid FROM file_contents_fts WHERE file_contents_fts MATCH $term;",
+                ("$term", term))).Length;
+        }
+
         public async Task<long> ScalarAsync(string sql, long? id = null)
         {
-            await using SqliteConnectionLease lease = await Factory.OpenWriterAsync();
+            await using SqliteConnectionLease lease = await Factory.OpenReaderAsync();
             await using SqliteCommand command = lease.Connection.CreateCommand();
             command.CommandText = sql;
             if (id is not null)
@@ -532,7 +1219,7 @@ public sealed class ScanAndJobRepositoryTests
 
         public async Task<string?> ScalarTextAsync(string sql, long? id = null)
         {
-            await using SqliteConnectionLease lease = await Factory.OpenWriterAsync();
+            await using SqliteConnectionLease lease = await Factory.OpenReaderAsync();
             await using SqliteCommand command = lease.Connection.CreateCommand();
             command.CommandText = sql;
             if (id is not null)
@@ -544,11 +1231,16 @@ public sealed class ScanAndJobRepositoryTests
             return value is DBNull or null ? null : Convert.ToString(value);
         }
 
-        public async Task ExecuteAsync(string sql)
+        public async Task ExecuteAsync(string sql, params (string Name, object Value)[] parameters)
         {
             await using SqliteConnectionLease lease = await Factory.OpenWriterAsync();
             await using SqliteCommand command = lease.Connection.CreateCommand();
             command.CommandText = sql;
+            foreach ((string name, object value) in parameters)
+            {
+                command.Parameters.AddWithValue(name, value);
+            }
+
             await command.ExecuteNonQueryAsync();
         }
 
