@@ -112,6 +112,9 @@ Only a completed scan with no failures, all reported discoveries processed, and 
 root that is enabled and `scanning` may mark unseen entries deleted. Tombstones
 increment the file revision and reset its hash, index timestamp, and processing
 states. Counters are caller-reported, not cross-checked against observed rows.
+`Completed` with default zero counters can tombstone every live entry if none were
+observed in the current generation. Before wiring a caller to report `Completed`,
+LFI-021/LFI-025 must define a positive signal that enumeration finished successfully.
 Access failure, depth/resource exhaustion, cancellation, and offline roots must
 not be reported as successful enumeration.
 
@@ -119,6 +122,7 @@ Starting a scan advances the root's `index_revision`. Finishing or recovering it
 advances the revision and updates the root's last error only if the root is still
 enabled and `scanning`. For such a root, an incomplete or interrupted run returns it
 to `ready` (or `pending` before any completed scan) without discarding queued work.
+A cancelled run returns it to `pending` even if an earlier scan completed.
 A failed run sets `error`, where only root-level scan/reconcile work remains eligible.
 If the root changed state, that change already advanced its revision; a non-successful
 finish or recovery can record a scan error without copying it to the root.
@@ -159,9 +163,12 @@ root state, policy and file revision, cancelling stale work even on its final at
 A retry schedule must be at or after the failure time, even on the final attempt when
 it will not be used. An initial enqueue may specify an already-due time. The limit of
 three attempts applies per job row; expiry of the final attempt of current work marks
-it failed with `lease_expired`. Re-enqueueing work after terminal failure creates a
-new row; the scheduler (LFI-043) must avoid hot loops. Explicit cancellation does not
-require a lease or an ordered timestamp, so clock skew does not prevent revocation.
+it failed with `lease_expired`. A non-final expiry requeues current work without
+changing `error_message`. That field stores the last recorded failure reason when
+available and is not cleared by successful completion; `status` gives the current
+outcome. Re-enqueueing work after terminal failure creates a new row; the scheduler
+(LFI-043) must avoid hot loops. Explicit cancellation does not require a lease or an
+ordered timestamp, so clock skew does not prevent revocation.
 
 **Scoped revisions:** increment each affected index_roots.index_revision in the same
 transaction as query-visible changes. API indexRevision is the sum for the requested,

@@ -152,23 +152,29 @@ public sealed class ScanAndJobRepositoryTests
     }
 
     [Theory]
-    [InlineData(false, "The scan completion time precedes its start.")]
-    [InlineData(true, "The recovery time precedes the running scan's start.")]
-    public async Task ScanFinishAndRecoveryRejectTimestampsBeforeStart(bool recover, string expectedMessage)
+    [InlineData(ScanStatus.Completed, null)]
+    [InlineData(ScanStatus.Incomplete, "synthetic incomplete scan")]
+    [InlineData(ScanStatus.Cancelled, null)]
+    [InlineData(ScanStatus.Failed, "synthetic failed scan")]
+    [InlineData(null, null)]
+    public async Task ScanFinishAndRecoveryRejectTimestampsBeforeStart(ScanStatus? finishStatus, string? errorMessage)
     {
         await using DatabaseFixture fixture = await DatabaseFixture.CreateAsync();
         SqliteScanRunRepository scans = new(fixture.Factory);
+        await fixture.ExecuteAsync("UPDATE index_roots SET last_error = 'synthetic root error' WHERE id = 1;");
         ScanRun scan = await scans.StartAsync(1, ScanType.Initial, StartTime);
         object[][] rootsBefore = await fixture.ReadRowsAsync(RootRows);
         object[][] entriesBefore = await fixture.ReadRowsAsync(EntryRows);
         object[][] scansBefore = await fixture.ReadRowsAsync(ScanRows);
         DateTimeOffset beforeStart = StartTime.AddMilliseconds(-1);
 
-        InvalidOperationException error = await Assert.ThrowsAsync<InvalidOperationException>(() => recover
-            ? scans.RecoverInterruptedAsync(1, beforeStart)
-            : scans.FinishAsync(scan.Id, ScanStatus.Completed, beforeStart));
+        InvalidOperationException error = await Assert.ThrowsAsync<InvalidOperationException>(() => finishStatus is { } status
+            ? scans.FinishAsync(scan.Id, status, beforeStart, errorMessage)
+            : scans.RecoverInterruptedAsync(1, beforeStart));
 
-        Assert.Equal(expectedMessage, error.Message);
+        Assert.Equal(finishStatus.HasValue
+            ? "The scan completion time precedes its start."
+            : "The recovery time precedes the running scan's start.", error.Message);
         Assert.Equal(rootsBefore, await fixture.ReadRowsAsync(RootRows));
         Assert.Equal(entriesBefore, await fixture.ReadRowsAsync(EntryRows));
         Assert.Equal(scansBefore, await fixture.ReadRowsAsync(ScanRows));
@@ -717,7 +723,7 @@ public sealed class ScanAndJobRepositoryTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public async Task CancellationAndWorkerTransitionsHaveValidSerializedOutcomes(bool retry)
+    public async Task ConcurrentCancellationAndWorkerTransitionsHaveValidSerializedOutcomes(bool retry)
     {
         await using DatabaseFixture fixture = await DatabaseFixture.CreateAsync();
         SqliteIndexJobRepository jobs = new(fixture.Factory);
@@ -759,6 +765,39 @@ public sealed class ScanAndJobRepositoryTests
         {
             Assert.IsType<InvalidOperationException>(outcomes[0]);
             Assert.Null(outcomes[1]);
+            await AssertJobTransitionAsync(fixture, id, "completed", running.Attempts, workerAt, null);
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task CancellationAfterWorkerTransitionRespectsJobStatus(bool retry)
+    {
+        await using DatabaseFixture fixture = await DatabaseFixture.CreateAsync();
+        SqliteIndexJobRepository jobs = new(fixture.Factory);
+        long id = await jobs.EnqueueAsync(JobRequest("worker-first", 50));
+        IndexJob running = await ClaimJobAsync(jobs, StartTime);
+        DateTimeOffset workerAt = StartTime.AddSeconds(10);
+        DateTimeOffset cancelledAt = StartTime.AddSeconds(20);
+
+        if (retry)
+        {
+            await jobs.RetryAsync(id, Worker, running.Attempts, workerAt, workerAt);
+            await AssertJobTransitionAsync(fixture, id, "queued", running.Attempts, null, null);
+
+            await jobs.CancelAsync(id, cancelledAt);
+
+            await AssertJobTransitionAsync(fixture, id, "cancelled", running.Attempts, cancelledAt, null);
+        }
+        else
+        {
+            await jobs.CompleteAsync(id, Worker, running.Attempts, workerAt);
+
+            InvalidOperationException error = await Assert.ThrowsAsync<InvalidOperationException>(
+                () => jobs.CancelAsync(id, cancelledAt));
+
+            Assert.Equal("Only a queued or running job can be cancelled.", error.Message);
             await AssertJobTransitionAsync(fixture, id, "completed", running.Attempts, workerAt, null);
         }
     }
