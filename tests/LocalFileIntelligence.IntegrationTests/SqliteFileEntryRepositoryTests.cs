@@ -2,6 +2,7 @@ using System.Globalization;
 using LocalFileIntelligence.Application.Persistence;
 using LocalFileIntelligence.Storage;
 using Microsoft.Data.Sqlite;
+using static LocalFileIntelligence.IntegrationTests.FtsAssertions;
 
 namespace LocalFileIntelligence.IntegrationTests;
 
@@ -19,6 +20,7 @@ public sealed class SqliteFileEntryRepositoryTests
         SqliteFileEntryRepository repository = new(factory);
         FileEntry inserted = await repository.UpsertAsync(rootId, Observation("notes.txt"));
         await SetCurrentContentAsync(factory, inserted);
+        Assert.Equal(new[] { inserted.Id }, await FtsRowIdsAsync(factory, "stale"));
 
         FileEntry repeated = await repository.UpsertAsync(
             rootId,
@@ -29,6 +31,8 @@ public sealed class SqliteFileEntryRepositoryTests
         Assert.Equal(2, repeated.LastSeenGeneration);
         Assert.Equal(new string('a', 64), repeated.Sha256);
         Assert.Equal(1, await ScalarAsync(factory, "SELECT count(*) FROM file_contents;"));
+        Assert.Equal(new[] { inserted.Id }, await FtsRowIdsAsync(factory, "stale"));
+        await AssertFtsIntegrityAsync(factory);
         long afterRepeatRevision = await ScalarAsync(
             factory,
             "SELECT index_revision FROM index_roots WHERE id = $id;",
@@ -46,7 +50,8 @@ public sealed class SqliteFileEntryRepositoryTests
         Assert.Equal(FileEntryExtractionStatus.Pending, changed.ExtractionStatus);
         Assert.Equal(FileEntryIndexingStatus.Pending, changed.IndexingStatus);
         Assert.Equal(0, await ScalarAsync(factory, "SELECT count(*) FROM file_contents;"));
-        Assert.Equal(0, await MatchesAsync(factory, "stale"));
+        Assert.Empty(await FtsRowIdsAsync(factory, "stale"));
+        await AssertFtsIntegrityAsync(factory);
         Assert.Equal(
             afterRepeatRevision + 1,
             await ScalarAsync(factory, "SELECT index_revision FROM index_roots WHERE id = $id;", rootId));
@@ -78,7 +83,7 @@ public sealed class SqliteFileEntryRepositoryTests
         Assert.False(seen.IsDeleted);
         Assert.Equal(current.Generation, seen.LastSeenGeneration);
         Assert.Equal(size, seen.SizeBytes);
-        Assert.Equal(1, await MatchesAsync(factory, "indexed"));
+        Assert.Equal(new[] { updated.Id }, await FtsRowIdsAsync(factory, "indexed"));
     }
 
     [Fact]
@@ -91,6 +96,7 @@ public sealed class SqliteFileEntryRepositoryTests
         FileEntry original = await repository.UpsertAsync(rootId, Observation("old.txt"));
         FileEntry occupied = await repository.UpsertAsync(rootId, Observation("occupied.txt"));
         await SetCurrentContentAsync(factory, original);
+        Assert.Equal(new[] { original.Id }, await FtsRowIdsAsync(factory, "stale"));
 
         FileEntry renamed = Assert.IsType<FileEntry>(
             await repository.RenameAsync(rootId, "old.txt", Observation("new.txt")));
@@ -101,7 +107,11 @@ public sealed class SqliteFileEntryRepositoryTests
         Assert.Null(renamed.Sha256);
         Assert.Null(await repository.GetByPathAsync(rootId, "old.txt"));
         Assert.Equal(0, await ScalarAsync(factory, "SELECT count(*) FROM file_contents;"));
+        Assert.Empty(await FtsRowIdsAsync(factory, "stale"));
+        await AssertFtsIntegrityAsync(factory);
 
+        await SetCurrentContentAsync(factory, renamed, "fresh text");
+        Assert.Equal(new[] { renamed.Id }, await FtsRowIdsAsync(factory, "fresh"));
         await Assert.ThrowsAsync<SqliteException>(
             () => repository.RenameAsync(rootId, "new.txt", Observation("occupied.txt")));
 
@@ -110,6 +120,8 @@ public sealed class SqliteFileEntryRepositoryTests
         Assert.Equal(renamed.Revision, unchanged.Revision);
         Assert.Equal(occupied.Id, Assert.IsType<FileEntry>(
             await repository.GetByPathAsync(rootId, "occupied.txt")).Id);
+        Assert.Equal(new[] { renamed.Id }, await FtsRowIdsAsync(factory, "fresh"));
+        await AssertFtsIntegrityAsync(factory);
     }
 
     [Fact]
@@ -183,9 +195,11 @@ public sealed class SqliteFileEntryRepositoryTests
         SqliteFileEntryRepository repository = new(factory);
         FileEntry inserted = await repository.UpsertAsync(rootId, Observation("delete-me.txt"));
         await SetCurrentContentAsync(factory, inserted);
+        Assert.Equal(new[] { inserted.Id }, await FtsRowIdsAsync(factory, "stale"));
 
         FileEntry tombstone = Assert.IsType<FileEntry>(
             await repository.TombstoneAsync(rootId, "delete-me.txt", Timestamp.AddMinutes(1)));
+        Assert.Empty(await FtsRowIdsAsync(factory, "stale"));
         FileEntry repeatedTombstone = Assert.IsType<FileEntry>(
             await repository.TombstoneAsync(rootId, "delete-me.txt", Timestamp.AddMinutes(2)));
 
@@ -194,6 +208,7 @@ public sealed class SqliteFileEntryRepositoryTests
         Assert.Equal(tombstone.Revision, repeatedTombstone.Revision);
         Assert.Empty(await repository.ListChildrenAsync(rootId, string.Empty, null, 10));
         Assert.Equal(0, await ScalarAsync(factory, "SELECT count(*) FROM file_contents;"));
+        await AssertFtsIntegrityAsync(factory);
 
         FileEntry resurrected = await repository.UpsertAsync(
             rootId,
@@ -204,6 +219,13 @@ public sealed class SqliteFileEntryRepositoryTests
         Assert.False(resurrected.IsDeleted);
         Assert.Null(resurrected.DeletedAt);
         Assert.Null(resurrected.Sha256);
+        Assert.Empty(await FtsRowIdsAsync(factory, "stale"));
+        await AssertFtsIntegrityAsync(factory);
+
+        await SetCurrentContentAsync(factory, resurrected, "fresh text");
+        Assert.Equal(new[] { resurrected.Id }, await FtsRowIdsAsync(factory, "fresh"));
+        Assert.Empty(await FtsRowIdsAsync(factory, "stale"));
+        await AssertFtsIntegrityAsync(factory);
     }
 
     [Fact]
@@ -366,7 +388,10 @@ public sealed class SqliteFileEntryRepositoryTests
         return root.Id;
     }
 
-    private static async Task SetCurrentContentAsync(SqliteConnectionFactory factory, FileEntry entry)
+    private static async Task SetCurrentContentAsync(
+        SqliteConnectionFactory factory,
+        FileEntry entry,
+        string text = "stale indexed content")
     {
         await using SqliteConnectionLease lease = await factory.OpenWriterAsync();
         await using SqliteTransaction transaction = lease.Connection.BeginTransaction(deferred: false);
@@ -392,12 +417,13 @@ public sealed class SqliteFileEntryRepositoryTests
             """
             INSERT INTO file_contents (file_id, file_revision, extracted_text, extractor, extractor_version,
                                        extracted_at, content_length)
-            VALUES ($file_id, $revision, 'stale indexed content', 'synthetic', '1',
-                    $extracted_at, 21);
+            VALUES ($file_id, $revision, $text, 'synthetic', '1', $extracted_at, $length);
             """;
         insert.Parameters.AddWithValue("$file_id", entry.Id);
         insert.Parameters.AddWithValue("$revision", entry.Revision);
+        insert.Parameters.AddWithValue("$text", text);
         insert.Parameters.AddWithValue("$extracted_at", UtcTimestamp.Format(Timestamp));
+        insert.Parameters.AddWithValue("$length", text.Length);
         await insert.ExecuteNonQueryAsync();
         await transaction.CommitAsync();
     }
@@ -422,15 +448,6 @@ public sealed class SqliteFileEntryRepositoryTests
             command.Parameters.AddWithValue("$id", value.Value);
         }
 
-        return Convert.ToInt64(await command.ExecuteScalarAsync(), CultureInfo.InvariantCulture);
-    }
-
-    private static async Task<long> MatchesAsync(SqliteConnectionFactory factory, string term)
-    {
-        await using SqliteConnectionLease lease = await factory.OpenReaderAsync();
-        await using SqliteCommand command = lease.Connection.CreateCommand();
-        command.CommandText = "SELECT count(*) FROM file_contents_fts WHERE file_contents_fts MATCH $term;";
-        command.Parameters.AddWithValue("$term", term);
         return Convert.ToInt64(await command.ExecuteScalarAsync(), CultureInfo.InvariantCulture);
     }
 

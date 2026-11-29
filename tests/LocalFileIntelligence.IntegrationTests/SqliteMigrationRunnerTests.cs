@@ -4,13 +4,18 @@ using System.Security.AccessControl;
 using System.Security.Cryptography;
 using System.Security.Principal;
 using System.Text;
+using System.Text.RegularExpressions;
 using LocalFileIntelligence.Storage;
 using Microsoft.Data.Sqlite;
+using static LocalFileIntelligence.IntegrationTests.FtsAssertions;
 
 namespace LocalFileIntelligence.IntegrationTests;
 
 public sealed class SqliteMigrationRunnerTests
 {
+    private const string ContentInsertValues =
+        "INTO file_contents VALUES ($file_id, 1, $text, 'plain-text', '1', '2026-01-01T00:00:00.000Z', $length)";
+
     [Fact]
     public async Task AppliesSchemaAndIsIdempotent()
     {
@@ -26,8 +31,27 @@ public sealed class SqliteMigrationRunnerTests
         await ExecuteAsync(
             snapshot,
             File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "Fixtures", "schema.sql")));
-        Assert.Equal(3, await ScalarAsync<long>(lease.Connection, "SELECT count(*) FROM schema_migrations;"));
-        Assert.Equal(await GetObjectNamesAsync(snapshot), await GetObjectNamesAsync(lease.Connection));
+        Assert.Equal(4, await ScalarAsync<long>(lease.Connection, "SELECT count(*) FROM schema_migrations;"));
+        (string Type, string Name, string? Sql)[] migrated = await GetSchemaObjectsAsync(lease.Connection);
+        Assert.Equal(35, migrated.Length);
+        Assert.Equal(await GetSchemaObjectsAsync(snapshot), migrated);
+    }
+
+    [Fact]
+    public async Task PhaseOneMigrationsExcludeDeferredSearchObjects()
+    {
+        using TemporaryDirectory directory = new();
+        using SqliteConnectionFactory factory = await SqliteConnectionFactory.CreateAsync(directory.Path);
+        SqliteMigrationRunner.SqliteMigrationDefinition[] migrations = await LoadPhaseOneMigrationsAsync();
+        await SqliteMigrationRunner.ApplyAsync(factory, migrations);
+        await using SqliteConnectionLease reader = await factory.OpenReaderAsync();
+
+        Regex deferredSearchObject = new(
+            @"(?<![A-Za-z0-9])(?:chunks?|embeddings?|vectors?|vec0|vss|models?)(?![A-Za-z0-9])",
+            RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+        Assert.All(migrations, migration => Assert.DoesNotMatch(deferredSearchObject, migration.Sql));
+        Assert.All(await GetSchemaObjectsAsync(reader.Connection),
+            item => Assert.DoesNotMatch(deferredSearchObject, item.Name));
     }
 
     [Fact]
@@ -35,33 +59,14 @@ public sealed class SqliteMigrationRunnerTests
     {
         using TemporaryDirectory directory = new();
         using SqliteConnectionFactory factory = await SqliteConnectionFactory.CreateAsync(directory.Path);
-        const string resourceName = "LocalFileIntelligence.Storage.Migrations.0001_initial_schema.sql";
-        using Stream migrationStream = typeof(SqliteMigrationRunner).Assembly.GetManifestResourceStream(resourceName)
-            ?? throw new InvalidOperationException($"Embedded migration resource '{resourceName}' was not found.");
-        using StreamReader migrationReader = new(migrationStream);
-        await SqliteMigrationRunner.ApplyAsync(
-            factory,
-            [Migration(1, "initial_schema", await migrationReader.ReadToEndAsync())]);
-
-        await using (SqliteConnectionLease writer = await factory.OpenWriterAsync())
-        {
-            await SeedIndexedFileAsync(writer.Connection, 1);
-            await SeedIndexedFileAsync(writer.Connection, 2);
-            await ExecuteAsync(writer.Connection,
-                """
-                INSERT INTO file_contents VALUES
-                    (1, 1, 'former', 'plain-text', '1', '2026-01-01T00:00:00.000Z', 6),
-                    (2, 1, 'current', 'plain-text', '1', '2026-01-01T00:00:00.000Z', 7);
-                UPDATE index_roots SET status = 'offline' WHERE id = 1;
-                """);
-        }
+        await SeedOfflineUpgradeAsync(factory, await LoadEmbeddedMigrationAsync(1, "initial_schema"));
 
         await SqliteMigrationRunner.ApplyAsync(factory);
 
         await using SqliteConnectionLease lease = await factory.OpenReaderAsync();
-        Assert.Equal(3, await ScalarAsync<long>(lease.Connection, "SELECT count(*) FROM schema_migrations;"));
-        Assert.Equal(0, await FtsMatchesAsync(lease.Connection, "former"));
-        Assert.Equal(1, await FtsMatchesAsync(lease.Connection, "current"));
+        Assert.Equal(4, await ScalarAsync<long>(lease.Connection, "SELECT count(*) FROM schema_migrations;"));
+        Assert.Empty(await FtsRowIdsAsync(lease.Connection, "former"));
+        Assert.Equal(new[] { 2L }, await FtsRowIdsAsync(lease.Connection, "current"));
         Assert.Equal("pending", await ScalarAsync<string>(lease.Connection, "SELECT extraction_status FROM file_entries WHERE id = 1;"));
         Assert.Equal(
             1,
@@ -76,28 +81,101 @@ public sealed class SqliteMigrationRunnerTests
     }
 
     [Fact]
+    public async Task CancellationAfterFtsGuardMigrationRollsBackTermsAndTriggersAndCanRetry()
+    {
+        using TemporaryDirectory directory = new();
+        SqliteMigrationRunner.SqliteMigrationDefinition[] migrations = await LoadPhaseOneMigrationsAsync();
+        using CancellationTokenSource cancellation = new();
+        int migrationSqlCompletions = 0;
+
+        using (SqliteConnectionFactory factory = await SqliteConnectionFactory.CreateAsync(directory.Path))
+        {
+            await SeedOfflineUpgradeAsync(factory, migrations[0]);
+            await AssertFtsUpgradeStateAsync(factory, upgraded: false);
+
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(
+                () => SqliteMigrationRunner.ApplyAsync(
+                    factory,
+                    migrations,
+                    cancellation.Token,
+                    afterMigrationSql: _ =>
+                    {
+                        if (++migrationSqlCompletions == 3)
+                        {
+                            cancellation.Cancel();
+                        }
+
+                        return Task.CompletedTask;
+                    }));
+
+            Assert.Equal(3, migrationSqlCompletions);
+            await AssertFtsUpgradeStateAsync(factory, upgraded: false);
+        }
+
+        string backupPath = Assert.Single(Directory.GetFiles(directory.Path, "index.db.pre-upgrade-1-to-4-*.bak"));
+        await using (SqliteConnection backup = new(new SqliteConnectionStringBuilder
+        {
+            DataSource = backupPath,
+            Mode = SqliteOpenMode.ReadOnly,
+            Pooling = false,
+        }.ToString()))
+        {
+            await backup.OpenAsync();
+            Assert.Equal(new[] { 1L }, await FtsRowIdsAsync(backup, "former"));
+            Assert.Equal(new[] { 2L }, await FtsRowIdsAsync(backup, "current"));
+        }
+
+        using SqliteConnectionFactory reopened = await SqliteConnectionFactory.CreateAsync(directory.Path);
+        await AssertFtsUpgradeStateAsync(reopened, upgraded: false);
+        await SqliteMigrationRunner.ApplyAsync(reopened);
+        await AssertFtsUpgradeStateAsync(reopened, upgraded: true);
+    }
+
+    [Fact]
     public async Task MigratedSchemaEnforcesConstraintsAndFtsTriggers()
     {
         using TemporaryDirectory directory = new();
         using SqliteConnectionFactory factory = await SqliteConnectionFactory.CreateAsync(directory.Path);
         await SqliteMigrationRunner.ApplyAsync(factory);
         await using SqliteConnectionLease writer = await factory.OpenWriterAsync();
-        await SeedIndexedFileAsync(writer.Connection, 1);
-        await ExecuteAsync(
-            writer.Connection,
-            """
-            INSERT INTO file_contents
-            VALUES (1, 1, 'café', 'plain-text', '1', '2026-01-01T00:00:00.000Z', 4);
-            """);
+        SqliteConnection connection = writer.Connection;
+        await SeedIndexedFileAsync(connection, 1);
+        // The precomposed character has two diacritics; settings 0 and 1 do not fold it to 'o'.
+        const string text = "b\u1ED9 \u1ED9";
+        await InsertContentAsync(connection, 1, text);
 
-        Assert.Equal(1, await FtsMatchesAsync(writer.Connection, "cafe"));
-        await ExecuteAsync(writer.Connection, "UPDATE file_contents SET extracted_text = 'updated', content_length = 7;");
-        Assert.Equal(0, await FtsMatchesAsync(writer.Connection, "cafe"));
-        Assert.Equal(1, await FtsMatchesAsync(writer.Connection, "updated"));
+        Assert.Equal(new[] { 1L }, await FtsRowIdsAsync(connection, "bo"));
+        Assert.Equal(new[] { 1L }, await FtsRowIdsAsync(connection, "o"));
+        Assert.Equal(text, await ScalarAsync<string>(connection, "SELECT extracted_text FROM file_contents WHERE file_id = 1;"));
+        await AssertFtsIntegrityAsync(connection);
+
+        await ExecuteAsync(connection,
+            "UPDATE file_contents SET rowid = file_id, extracted_text = 'updated', content_length = 7 WHERE file_id = 1;");
+        Assert.Empty(await FtsRowIdsAsync(connection, "bo"));
+        Assert.Empty(await FtsRowIdsAsync(connection, "o"));
+        Assert.Equal(new[] { 1L }, await FtsRowIdsAsync(connection, "updated"));
+        await AssertFtsIntegrityAsync(connection);
+
+        await using (SqliteTransaction transaction = connection.BeginTransaction(deferred: false))
+        {
+            await using SqliteCommand replace = connection.CreateCommand();
+            replace.Transaction = transaction;
+            replace.CommandText =
+                """
+                DELETE FROM file_contents WHERE file_id = 1;
+                INSERT INTO file_contents VALUES (1, 1, 'renewed', 'plain-text', '1', '2026-01-01T00:00:00.000Z', 7);
+                """;
+            await replace.ExecuteNonQueryAsync();
+            await transaction.CommitAsync();
+        }
+
+        Assert.Empty(await FtsRowIdsAsync(connection, "updated"));
+        Assert.Equal(new[] { 1L }, await FtsRowIdsAsync(connection, "renewed"));
+        await AssertFtsIntegrityAsync(connection);
 
         SqliteException constraint = await Assert.ThrowsAsync<SqliteException>(
             () => ExecuteAsync(
-                writer.Connection,
+                connection,
                 """
                 INSERT INTO file_entries (root_id, relative_path, path_key, parent_path_key, name, extension,
                                           entry_type, size_bytes, created_at_fs, modified_at_fs, last_seen_at,
@@ -108,8 +186,238 @@ public sealed class SqliteMigrationRunnerTests
                 """));
         Assert.Equal(19, constraint.SqliteErrorCode);
 
-        await ExecuteAsync(writer.Connection, "DELETE FROM index_roots WHERE id = 1;");
-        Assert.Equal(0, await FtsMatchesAsync(writer.Connection, "updated"));
+        await ExecuteAsync(connection, "DELETE FROM index_roots WHERE id = 1;");
+        Assert.Empty(await FtsRowIdsAsync(connection, "renewed"));
+        await AssertFtsIntegrityAsync(connection);
+    }
+
+    [Fact]
+    public async Task FtsIntegrityCheckDetectsAnIndexRowWithoutContent()
+    {
+        using TemporaryDirectory directory = new();
+        using SqliteConnectionFactory factory = await SqliteConnectionFactory.CreateAsync(directory.Path);
+        await SqliteMigrationRunner.ApplyAsync(factory);
+        await using SqliteConnectionLease writer = await factory.OpenWriterAsync();
+        SqliteConnection connection = writer.Connection;
+        await ExecuteAsync(connection,
+            "INSERT INTO file_contents_fts(rowid, extracted_text) VALUES (99, 'ghost');");
+
+        SqliteException corruption = await Assert.ThrowsAsync<SqliteException>(
+            () => AssertFtsIntegrityAsync(connection));
+
+        Assert.Equal(267, corruption.SqliteExtendedErrorCode); // SQLITE_CORRUPT_VTAB
+    }
+
+    [Theory]
+    [InlineData("INSERT", "")]
+    [InlineData("INSERT OR REPLACE", "")]
+    [InlineData("REPLACE", "")]
+    [InlineData("INSERT", "ON CONFLICT(file_id) DO UPDATE SET extracted_text = excluded.extracted_text, content_length = excluded.content_length")]
+    [InlineData("INSERT", "ON CONFLICT DO NOTHING")]
+    [InlineData("INSERT OR IGNORE", "")]
+    public async Task DuplicateContentInsertCannotChangeFtsMatches(string insert, string conflictClause)
+    {
+        using TemporaryDirectory directory = new();
+        using SqliteConnectionFactory factory = await SqliteConnectionFactory.CreateAsync(directory.Path);
+        await SqliteMigrationRunner.ApplyAsync(factory);
+        await using SqliteConnectionLease writer = await factory.OpenWriterAsync();
+        SqliteConnection connection = writer.Connection;
+        await SeedIndexedFileAsync(connection, 1);
+        await SeedIndexedFileAsync(connection, 2);
+        await InsertContentAsync(connection, 1, "alpha");
+        await InsertContentAsync(connection, 2, "control");
+        Assert.Equal(new[] { 1L }, await FtsRowIdsAsync(connection, "alpha"));
+        Assert.Equal(new[] { 2L }, await FtsRowIdsAsync(connection, "control"));
+
+        SqliteException rejected = await Assert.ThrowsAsync<SqliteException>(
+            () => InsertContentAsync(connection, 1, "bravo", insert, conflictClause));
+
+        Assert.Equal(1811, rejected.SqliteExtendedErrorCode);
+        Assert.Contains("content replacement must update the existing row", rejected.Message, StringComparison.Ordinal);
+        Assert.Equal("alpha", await ScalarAsync<string>(connection, "SELECT extracted_text FROM file_contents WHERE file_id = 1;"));
+        Assert.Equal(new[] { 1L }, await FtsRowIdsAsync(connection, "alpha"));
+        Assert.Empty(await FtsRowIdsAsync(connection, "bravo"));
+        Assert.Equal(new[] { 2L }, await FtsRowIdsAsync(connection, "control"));
+        await AssertFtsIntegrityAsync(connection);
+    }
+
+    [Theory]
+    [InlineData("UPDATE OR REPLACE file_contents SET file_id = 2 WHERE file_id = 1;")]
+    [InlineData("UPDATE OR REPLACE file_contents SET rowid = 2 WHERE file_id = 1;")]
+    [InlineData("UPDATE OR REPLACE file_contents SET _rowid_ = 2 WHERE file_id = 1;")]
+    [InlineData("UPDATE OR REPLACE file_contents SET oid = 2 WHERE file_id = 1;")]
+    [InlineData("UPDATE file_contents SET rowid = 3 WHERE file_id = 1;")]
+    public async Task ContentCannotChangeFileIdThroughAnyRowIdAlias(string update)
+    {
+        using TemporaryDirectory directory = new();
+        using SqliteConnectionFactory factory = await SqliteConnectionFactory.CreateAsync(directory.Path);
+        await SqliteMigrationRunner.ApplyAsync(factory);
+        await using SqliteConnectionLease writer = await factory.OpenWriterAsync();
+        SqliteConnection connection = writer.Connection;
+        foreach (int id in new[] { 1, 2, 3, 4 })
+        {
+            await SeedIndexedFileAsync(connection, id);
+        }
+
+        await InsertContentAsync(connection, 1, "alpha");
+        await InsertContentAsync(connection, 2, "echo");
+        await InsertContentAsync(connection, 4, "control");
+        Assert.Equal(new[] { 1L }, await FtsRowIdsAsync(connection, "alpha"));
+        Assert.Equal(new[] { 2L }, await FtsRowIdsAsync(connection, "echo"));
+        Assert.Equal(new[] { 4L }, await FtsRowIdsAsync(connection, "control"));
+
+        SqliteException rejected = await Assert.ThrowsAsync<SqliteException>(() => ExecuteAsync(connection, update));
+
+        Assert.Equal(1811, rejected.SqliteExtendedErrorCode);
+        Assert.Contains("content cannot move to another file", rejected.Message, StringComparison.Ordinal);
+        Assert.Equal(0, await ScalarAsync<long>(connection, "SELECT count(*) FROM file_contents WHERE file_id = 3;"));
+        Assert.Equal(new[] { 1L }, await FtsRowIdsAsync(connection, "alpha"));
+        Assert.Equal(new[] { 2L }, await FtsRowIdsAsync(connection, "echo"));
+        Assert.Equal(new[] { 4L }, await FtsRowIdsAsync(connection, "control"));
+        await AssertFtsIntegrityAsync(connection);
+    }
+
+    [Fact]
+    public async Task EntryCannotMoveToAnotherRootInPlace()
+    {
+        using TemporaryDirectory directory = new();
+        using SqliteConnectionFactory factory = await SqliteConnectionFactory.CreateAsync(directory.Path);
+        await SqliteMigrationRunner.ApplyAsync(factory);
+        await using SqliteConnectionLease writer = await factory.OpenWriterAsync();
+        SqliteConnection connection = writer.Connection;
+        await SeedIndexedFileAsync(connection, 1);
+        await SeedIndexedFileAsync(connection, 2, enabled: false);
+        await SeedIndexedFileAsync(connection, 3);
+        await InsertContentAsync(connection, 1, "alpha");
+        await InsertContentAsync(connection, 3, "control");
+        Assert.Equal(new[] { 1L }, await FtsRowIdsAsync(connection, "alpha"));
+        Assert.Equal(new[] { 3L }, await FtsRowIdsAsync(connection, "control"));
+
+        SqliteException rejected = await Assert.ThrowsAsync<SqliteException>(() => ExecuteAsync(connection,
+            "UPDATE file_entries SET root_id = 2, path_key = 'MOVED.TXT' WHERE id = 1;"));
+
+        Assert.Equal(1811, rejected.SqliteExtendedErrorCode);
+        Assert.Contains("file entries cannot move between roots", rejected.Message, StringComparison.Ordinal);
+        Assert.Equal(1, await ScalarAsync<long>(connection, "SELECT root_id FROM file_entries WHERE id = 1;"));
+        Assert.Equal(new[] { 1L }, await FtsRowIdsAsync(connection, "alpha"));
+        Assert.Equal(new[] { 3L }, await FtsRowIdsAsync(connection, "control"));
+        await AssertFtsIntegrityAsync(connection);
+    }
+
+    [Theory]
+    [InlineData("insert-primary-key")]
+    [InlineData("insert-path-key")]
+    [InlineData("update-path-key")]
+    public async Task ReplacingParentEntryCascadesOldContentAndFtsTerms(string conflict)
+    {
+        using TemporaryDirectory directory = new();
+        using SqliteConnectionFactory factory = await SqliteConnectionFactory.CreateAsync(directory.Path);
+        await SqliteMigrationRunner.ApplyAsync(factory);
+        await using SqliteConnectionLease writer = await factory.OpenWriterAsync();
+        SqliteConnection connection = writer.Connection;
+        await SeedIndexedFileAsync(connection, 1);
+        await SeedIndexedFileAsync(connection, 2);
+        await InsertContentAsync(connection, 1, "alpha");
+        await InsertContentAsync(connection, 2, "control");
+        Assert.Equal(new[] { 1L }, await FtsRowIdsAsync(connection, "alpha"));
+        Assert.Equal(new[] { 2L }, await FtsRowIdsAsync(connection, "control"));
+
+        (int id, int rootId, string name, string pathKey) = conflict switch
+        {
+            "insert-primary-key" => (1, 2, "replaced.txt", "REPLACED.TXT"),
+            "insert-path-key" => (3, 1, "notes.txt", "NOTES.TXT"),
+            "update-path-key" => (3, 1, "replaced.txt", "REPLACED.TXT"),
+            _ => throw new ArgumentOutOfRangeException(nameof(conflict), conflict, "Unknown conflict case."),
+        };
+        await ExecuteAsync(connection,
+            """
+            INSERT OR REPLACE INTO file_entries
+                (id, root_id, relative_path, path_key, parent_path_key, name, extension, entry_type, size_bytes,
+                 created_at_fs, modified_at_fs, last_seen_at, extraction_status, indexing_status, revision)
+            SELECT $id, $root_id, $name, $path_key, '', $name, extension, entry_type, size_bytes,
+                   created_at_fs, modified_at_fs, last_seen_at, extraction_status, indexing_status, revision
+            FROM file_entries WHERE id = 1;
+            """,
+            ("$id", id),
+            ("$root_id", rootId),
+            ("$name", name),
+            ("$path_key", pathKey));
+        if (conflict == "update-path-key")
+        {
+            Assert.Equal(new[] { 1L }, await FtsRowIdsAsync(connection, "alpha"));
+            await ExecuteAsync(connection,
+                """
+                UPDATE OR REPLACE file_entries
+                SET relative_path = 'notes.txt', path_key = 'NOTES.TXT', name = 'notes.txt'
+                WHERE id = 3;
+                """);
+        }
+
+        Assert.Equal(1, await ScalarAsync<long>(connection, "SELECT count(*) FROM file_entries WHERE id <> 2;"));
+        Assert.Equal(id, await ScalarAsync<long>(connection, "SELECT id FROM file_entries WHERE id <> 2;"));
+        Assert.Equal(rootId, await ScalarAsync<long>(connection, "SELECT root_id FROM file_entries WHERE id <> 2;"));
+        Assert.Equal(0, await ScalarAsync<long>(connection, "SELECT count(*) FROM file_contents WHERE file_id = 1;"));
+        Assert.Empty(await FtsRowIdsAsync(connection, "alpha"));
+        Assert.Equal(new[] { 2L }, await FtsRowIdsAsync(connection, "control"));
+        await AssertFtsIntegrityAsync(connection);
+    }
+
+    [Theory]
+    [InlineData(true, "ready", "UPDATE file_entries SET entry_type = 'directory', size_bytes = 0 WHERE id = 1;")]
+    [InlineData(true, "ready", "UPDATE file_entries SET is_deleted = 1, deleted_at = '2026-01-01T00:00:00.000Z' WHERE id = 1;")]
+    [InlineData(true, "ready", "UPDATE file_entries SET indexing_status = 'pending' WHERE id = 1;")]
+    [InlineData(true, "ready", "UPDATE file_entries SET extraction_status = 'pending' WHERE id = 1;")]
+    [InlineData(false, "ready", null)]
+    [InlineData(true, "offline", null)]
+    [InlineData(true, "access_denied", null)]
+    public async Task IneligibleFileCannotInsertContent(bool enabled, string rootStatus, string? entryChange)
+    {
+        using TemporaryDirectory directory = new();
+        using SqliteConnectionFactory factory = await SqliteConnectionFactory.CreateAsync(directory.Path);
+        await SqliteMigrationRunner.ApplyAsync(factory);
+        await using SqliteConnectionLease writer = await factory.OpenWriterAsync();
+        SqliteConnection connection = writer.Connection;
+        await SeedIndexedFileAsync(connection, 1, enabled, rootStatus);
+        await SeedIndexedFileAsync(connection, 2);
+        await InsertContentAsync(connection, 2, "control");
+        Assert.Equal(new[] { 2L }, await FtsRowIdsAsync(connection, "control"));
+        if (entryChange is not null)
+        {
+            await ExecuteAsync(connection, entryChange);
+        }
+
+        SqliteException rejected = await Assert.ThrowsAsync<SqliteException>(
+            () => InsertContentAsync(connection, 1, "alpha"));
+
+        Assert.Equal(1811, rejected.SqliteExtendedErrorCode);
+        Assert.Contains("content requires a current authorized file revision", rejected.Message, StringComparison.Ordinal);
+        Assert.Empty(await FtsRowIdsAsync(connection, "alpha"));
+        Assert.Equal(new[] { 2L }, await FtsRowIdsAsync(connection, "control"));
+        await AssertFtsIntegrityAsync(connection);
+    }
+
+    [Fact]
+    public async Task ConvertingFileToDirectoryInvalidatesOnlyItsFtsContent()
+    {
+        using TemporaryDirectory directory = new();
+        using SqliteConnectionFactory factory = await SqliteConnectionFactory.CreateAsync(directory.Path);
+        await SqliteMigrationRunner.ApplyAsync(factory);
+        await using SqliteConnectionLease writer = await factory.OpenWriterAsync();
+        SqliteConnection connection = writer.Connection;
+        await SeedIndexedFileAsync(connection, 1);
+        await SeedIndexedFileAsync(connection, 2);
+        await InsertContentAsync(connection, 1, "alpha");
+        await InsertContentAsync(connection, 2, "control");
+        Assert.Equal(new[] { 1L }, await FtsRowIdsAsync(connection, "alpha"));
+        Assert.Equal(new[] { 2L }, await FtsRowIdsAsync(connection, "control"));
+
+        await ExecuteAsync(connection,
+            "UPDATE file_entries SET entry_type = 'directory', size_bytes = 0, sha256 = NULL WHERE id = 1;");
+
+        Assert.Equal(0, await ScalarAsync<long>(connection, "SELECT count(*) FROM file_contents WHERE file_id = 1;"));
+        Assert.Empty(await FtsRowIdsAsync(connection, "alpha"));
+        Assert.Equal(new[] { 2L }, await FtsRowIdsAsync(connection, "control"));
+        await AssertFtsIntegrityAsync(connection);
     }
 
     [Theory]
@@ -125,17 +433,15 @@ public sealed class SqliteMigrationRunnerTests
         SqliteConnection connection = writer.Connection;
         await SeedIndexedFileAsync(connection, 1);
         await SeedIndexedFileAsync(connection, 2, enabled, status);
-        await ExecuteAsync(connection,
-            "INSERT INTO file_contents VALUES (1, 1, 'hello', 'plain-text', '1', '2026-01-01T00:00:00.000Z', 5);");
+        await InsertContentAsync(connection, 1, "hello");
 
         SqliteException rejected = await Assert.ThrowsAsync<SqliteException>(
             () => ExecuteAsync(connection, "UPDATE file_contents SET file_id = 2 WHERE file_id = 1;"));
 
         Assert.Equal(1811, rejected.SqliteExtendedErrorCode); // SQLITE_CONSTRAINT_TRIGGER
         Assert.Equal(1, await ScalarAsync<long>(connection, "SELECT file_id FROM file_contents;"));
-        Assert.Equal(1, await FtsMatchesAsync(connection, "hello"));
-        Assert.Equal(1, await ScalarAsync<long>(connection,
-            "SELECT rowid FROM file_contents_fts WHERE file_contents_fts MATCH 'hello';"));
+        Assert.Equal(new[] { 1L }, await FtsRowIdsAsync(connection, "hello"));
+        await AssertFtsIntegrityAsync(connection);
     }
 
     [Fact]
@@ -171,6 +477,15 @@ public sealed class SqliteMigrationRunnerTests
 
         Assert.Equal(
             "fb5f0ea2b3bb035ba314bf610c5b167448fc4f5223c32443d054ef2b9f4e80a0",
+            Convert.ToHexStringLower(SHA256.HashData(migration)));
+    }
+
+    [Fact]
+    public void FtsContentConsistencyMigrationChecksumIsImmutable()
+    {
+        using Stream migration = OpenEmbeddedMigration(4, "fts_content_consistency");
+        Assert.Equal(
+            "9f016c4654a2e3327750ea05c32ce6c6346182662381ee502d07aeb1a67ccf15",
             Convert.ToHexStringLower(SHA256.HashData(migration)));
     }
 
@@ -315,7 +630,7 @@ public sealed class SqliteMigrationRunnerTests
         await Assert.ThrowsAsync<ArgumentException>(() => SqliteMigrationRunner.ApplyAsync(factory, migrations));
 
         await using SqliteConnectionLease reader = await factory.OpenReaderAsync();
-        Assert.Empty(await GetObjectNamesAsync(reader.Connection));
+        Assert.Empty(await GetSchemaObjectsAsync(reader.Connection));
     }
 
     [Fact]
@@ -854,23 +1169,24 @@ public sealed class SqliteMigrationRunnerTests
         await firstMigration.WaitAsync(TimeSpan.FromSeconds(10));
     }
 
-    private static async Task<string[]> GetObjectNamesAsync(SqliteConnection connection)
+    private static async Task<(string Type, string Name, string? Sql)[]> GetSchemaObjectsAsync(SqliteConnection connection)
     {
         await using SqliteCommand command = connection.CreateCommand();
         command.CommandText =
             """
-            SELECT type || ':' || name FROM sqlite_master
+            SELECT type, name, sql FROM sqlite_master
             WHERE substr(name, 1, 7) <> 'sqlite_'
             ORDER BY type, name;
             """;
         await using SqliteDataReader reader = await command.ExecuteReaderAsync();
-        List<string> objectNames = [];
+        List<(string Type, string Name, string? Sql)> objects = [];
         while (await reader.ReadAsync())
         {
-            objectNames.Add(reader.GetString(0));
+            string? normalizedSql = reader.IsDBNull(2) ? null : Regex.Replace(reader.GetString(2), @"\s+", " ").Trim();
+            objects.Add((reader.GetString(0), reader.GetString(1), normalizedSql));
         }
 
-        return objectNames.ToArray();
+        return objects.ToArray();
     }
 
     private static async Task<T> ScalarAsync<T>(SqliteConnection connection, string sql)
@@ -883,12 +1199,73 @@ public sealed class SqliteMigrationRunnerTests
         return (T)converted;
     }
 
-    private static async Task<long> FtsMatchesAsync(SqliteConnection connection, string term)
+    private static async Task<SqliteMigrationRunner.SqliteMigrationDefinition[]> LoadPhaseOneMigrationsAsync()
     {
-        await using SqliteCommand command = connection.CreateCommand();
-        command.CommandText = "SELECT count(*) FROM file_contents_fts WHERE file_contents_fts MATCH $term;";
-        command.Parameters.AddWithValue("$term", term);
-        return Convert.ToInt64(await command.ExecuteScalarAsync());
+        return
+        [
+            await LoadEmbeddedMigrationAsync(1, "initial_schema"),
+            await LoadEmbeddedMigrationAsync(2, "directory_paging"),
+            await LoadEmbeddedMigrationAsync(3, "offline_content_invalidation"),
+            await LoadEmbeddedMigrationAsync(4, "fts_content_consistency"),
+        ];
+    }
+
+    private static async Task<SqliteMigrationRunner.SqliteMigrationDefinition> LoadEmbeddedMigrationAsync(int version, string name)
+    {
+        using Stream stream = OpenEmbeddedMigration(version, name);
+        using StreamReader reader = new(stream, new UTF8Encoding(false, true), detectEncodingFromByteOrderMarks: false);
+        return Migration(version, name, await reader.ReadToEndAsync());
+    }
+
+    private static Stream OpenEmbeddedMigration(int version, string name)
+    {
+        string resourceName = $"LocalFileIntelligence.Storage.Migrations.{version:D4}_{name}.sql";
+        return typeof(SqliteMigrationRunner).Assembly.GetManifestResourceStream(resourceName)
+            ?? throw new InvalidOperationException($"Embedded migration resource '{resourceName}' was not found.");
+    }
+
+    private static async Task SeedOfflineUpgradeAsync(
+        SqliteConnectionFactory factory,
+        SqliteMigrationRunner.SqliteMigrationDefinition initialMigration)
+    {
+        await SqliteMigrationRunner.ApplyAsync(factory, [initialMigration]);
+        await using SqliteConnectionLease writer = await factory.OpenWriterAsync();
+        await SeedIndexedFileAsync(writer.Connection, 1);
+        await SeedIndexedFileAsync(writer.Connection, 2);
+        await InsertContentAsync(writer.Connection, 1, "former");
+        await InsertContentAsync(writer.Connection, 2, "current");
+        await ExecuteAsync(writer.Connection, "UPDATE index_roots SET status = 'offline' WHERE id = 1;");
+    }
+
+    private static async Task AssertFtsUpgradeStateAsync(SqliteConnectionFactory factory, bool upgraded)
+    {
+        await using SqliteConnectionLease writer = await factory.OpenWriterAsync();
+        SqliteConnection connection = writer.Connection;
+        long[] former = upgraded ? [] : [1];
+        Assert.Equal(former, await FtsRowIdsAsync(connection, "former"));
+        Assert.Equal(new[] { 2L }, await FtsRowIdsAsync(connection, "current"));
+        Assert.Equal(upgraded ? 3 : 0, await ScalarAsync<long>(connection,
+            """
+            SELECT count(*) FROM sqlite_master
+            WHERE type = 'trigger' AND name IN (
+                'content_insert_requires_absent_row', 'content_file_id_immutable', 'entry_root_id_immutable');
+            """));
+        await AssertFtsIntegrityAsync(connection);
+    }
+
+    private static Task InsertContentAsync(
+        SqliteConnection connection,
+        int fileId,
+        string text,
+        string insert = "INSERT",
+        string conflictClause = "")
+    {
+        return ExecuteAsync(
+            connection,
+            $"{insert} {ContentInsertValues} {conflictClause};",
+            ("$file_id", fileId),
+            ("$text", text),
+            ("$length", text.Length));
     }
 
     private static async Task SeedIndexedFileAsync(SqliteConnection connection, int id, bool enabled = true, string status = "ready")
@@ -913,10 +1290,18 @@ public sealed class SqliteMigrationRunnerTests
         await command.ExecuteNonQueryAsync();
     }
 
-    private static async Task ExecuteAsync(SqliteConnection connection, string sql)
+    private static async Task ExecuteAsync(
+        SqliteConnection connection,
+        string sql,
+        params (string Name, object Value)[] parameters)
     {
         await using SqliteCommand command = connection.CreateCommand();
         command.CommandText = sql;
+        foreach ((string name, object value) in parameters)
+        {
+            command.Parameters.AddWithValue(name, value);
+        }
+
         await command.ExecuteNonQueryAsync();
     }
 
