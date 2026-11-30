@@ -90,8 +90,10 @@ until the read and final check end; it is closed before waiting for SQLite. The
 non-waiting oplock option can still initiate a break, and synchronous native calls
 can delay cancellation. Existing writable mappings and attribute-only handles
 are not excluded by share mode. Known file-level I/O failures defer or discard
-work for that file; unclassified errors stop the walk. No retry follows a link
-or hydrates a placeholder.
+work for that file. Recognized volume failures, including an unrecognized volume
+(`STATUS_UNRECOGNIZED_VOLUME` `0xC000014F` or `ERROR_UNRECOGNIZED_VOLUME` `1005`),
+stop the walk even if the per-file deadline has elapsed. Other unclassified
+errors also stop the walk. No retry follows a link or hydrates a placeholder.
 
 Until LFI-024 implements exclusion matching, persisted rules block hashing for
 the entire root. Exclusion lookups and policy checks fail closed; publication

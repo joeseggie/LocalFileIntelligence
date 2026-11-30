@@ -22,6 +22,7 @@ internal static class StreamingSha256
                 token.ThrowIfCancellationRequested();
                 int count = (int)Math.Min(BufferSize, expectedLength - offset);
                 int readCount = await read(buffer.AsMemory(0, count), offset, token).ConfigureAwait(false);
+                ValidateReadCount(readCount, count);
                 if (readCount == 0)
                 {
                     return null;
@@ -33,12 +34,21 @@ internal static class StreamingSha256
 
             token.ThrowIfCancellationRequested();
             int extra = await read(buffer.AsMemory(0, 1), expectedLength, token).ConfigureAwait(false);
+            ValidateReadCount(extra, 1);
             token.ThrowIfCancellationRequested();
             return extra == 0 ? Convert.ToHexStringLower(hash.GetHashAndReset()) : null;
         }
         finally
         {
             ArrayPool<byte>.Shared.Return(buffer, clearArray: true);
+        }
+    }
+
+    private static void ValidateReadCount(int actual, int requested)
+    {
+        if ((uint)actual > (uint)requested)
+        {
+            throw new InvalidOperationException("The reader returned an invalid byte count.");
         }
     }
 }

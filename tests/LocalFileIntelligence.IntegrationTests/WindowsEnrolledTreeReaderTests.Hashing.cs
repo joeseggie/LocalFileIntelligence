@@ -469,13 +469,85 @@ public sealed partial class WindowsEnrolledTreeReaderTests
     [InlineData(1117u, false, FileHashOutcome.ReadFailed)]
     [InlineData(0xC0000098u, true, FileHashOutcome.VolumeUnavailable)]
     [InlineData(0xC000026Eu, true, FileHashOutcome.VolumeUnavailable)]
+    [InlineData(0xC000014Fu, true, FileHashOutcome.VolumeUnavailable)]
+    [InlineData(1005u, false, FileHashOutcome.VolumeUnavailable)]
     [InlineData(1167u, false, FileHashOutcome.VolumeUnavailable)]
+    [InlineData(0xC000004Bu, true, null)]
+    [InlineData(0xC000009Au, true, null)]
+    [InlineData(0xC000009Eu, true, null)]
     [InlineData(31u, false, null)]
     public void HashErrorsHaveStableFileOrVolumeOutcomes(uint code, bool ntStatus, FileHashOutcome? outcome)
     {
         Exception error = ntStatus ? new DirectoryNativeException(unchecked((int)code), isNtStatus: true)
             : new IOException("Synthetic read failure.", unchecked((int)(0x80070000u | code)));
         Assert.Equal(outcome, WindowsDirectoryErrors.ForHash(error));
+    }
+
+    [WindowsTheory]
+    [InlineData(0xC0000906u, true, false, null)]
+    [InlineData(5u, false, false, null)]
+    [InlineData(0xC000026Eu, true, false, RootEnumerationFailure.VolumeUnavailable)]
+    [InlineData(0xC000026Eu, true, true, RootEnumerationFailure.VolumeUnavailable)]
+    [InlineData(31u, false, false, RootEnumerationFailure.ConsumerFailed)]
+    public async Task HashReadErrorsReportTheRightWalkOutcomeAndReleaseTheHandle(
+        uint code, bool ntStatus, bool expireFileBudget, RootEnumerationFailure? failure)
+    {
+        const string failed = "a-failed.bin", sibling = "z-sibling.bin";
+        WriteHashFixtures(failed, sibling);
+        using SqliteConnectionFactory database = await CreateDatabaseAsync();
+        var (root, run, roots, entries, _) = await StartHashScanAsync(database);
+        TestClock clock = new();
+        SafeFileHandle? failedHandle = null;
+        WindowsEnrolledTreeReader reader = new(WindowsDirectoryCursor.QueryPage, openHashFile: (parent, name) =>
+        {
+            SafeFileHandle handle = RootDirectoryHandles.OpenFileForHash(parent, name);
+            if (name == failed)
+            {
+                failedHandle = handle;
+            }
+
+            return handle;
+        }, readHashFile: (handle, buffer, offset, token) =>
+        {
+            if (handle != failedHandle)
+            {
+                return RandomAccess.ReadAsync(handle, buffer, offset, token);
+            }
+
+            if (expireFileBudget)
+            {
+                clock.Advance(HashBudget + TimeSpan.FromMilliseconds(1));
+            }
+
+            if (ntStatus)
+            {
+                throw new DirectoryNativeException(unchecked((int)code), isNtStatus: true);
+            }
+
+            throw code == 5
+                ? new UnauthorizedAccessException()
+                : new IOException("Synthetic read failure.", unchecked((int)(0x80070000u | code)));
+        });
+        RootMetadataCollector collector = new(new RootTreeEnumerator(roots, reader, clock, 4), entries, clock);
+
+        RootMetadataCollectionResult result = await collector.CollectAndHashAsync(run, root.PolicyRevision, Budget, HashBudget);
+
+        Assert.Equal(failure, result.Enumeration.Failure);
+        Assert.Equal(failure is null, result.Enumeration.Exhausted);
+        Assert.False(result.HashCoverageComplete);
+        Assert.Null((await ReadEntryAsync(entries, root.Id, failed)).Sha256);
+        Assert.True(Assert.IsType<SafeFileHandle>(failedHandle).IsClosed);
+        using FileStream reopened = File.Open(Path.Combine(Selected, failed), FileMode.Open, FileAccess.Write);
+        if (failure is null)
+        {
+            Assert.Equal(1, result.HashCounts[RootHashOutcome.ReadFailed]);
+            Assert.NotNull((await ReadEntryAsync(entries, root.Id, sibling)).Sha256);
+        }
+        else
+        {
+            Assert.Empty(result.HashCounts);
+            Assert.Null(await entries.GetByPathAsync(root.Id, sibling));
+        }
     }
 
     private void WriteHashFixtures(params string[] names)

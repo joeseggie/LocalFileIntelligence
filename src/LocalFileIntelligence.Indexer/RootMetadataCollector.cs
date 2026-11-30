@@ -160,18 +160,22 @@ public sealed class RootMetadataCollector
                 try
                 {
                     file = await hash.HashAsync(stop.Token).ConfigureAwait(false);
-                    stop.Token.ThrowIfCancellationRequested();
                 }
                 catch (OperationCanceledException) when (deadline.IsCancellationRequested && !token.IsCancellationRequested)
                 {
                     return Count(RootHashOutcome.Deferred);
                 }
-            }
 
-            token.ThrowIfCancellationRequested();
-            if (_clock.GetElapsedTime(startedAt) >= budget)
-            {
-                return Count(RootHashOutcome.Deferred);
+                token.ThrowIfCancellationRequested();
+                if (file.Outcome == FileHashOutcome.VolumeUnavailable)
+                {
+                    return RootMetadataOutcome.StopVolumeUnavailable;
+                }
+
+                if (deadline.IsCancellationRequested || _clock.GetElapsedTime(startedAt) >= budget)
+                {
+                    return Count(RootHashOutcome.Deferred);
+                }
             }
 
             if (file.Outcome != FileHashOutcome.Verified)
@@ -181,7 +185,6 @@ public sealed class RootMetadataCollector
                     FileHashOutcome.Busy => Count(RootHashOutcome.Busy),
                     FileHashOutcome.Changed => Count(RootHashOutcome.Changed),
                     FileHashOutcome.ReadFailed => Count(RootHashOutcome.ReadFailed),
-                    FileHashOutcome.VolumeUnavailable => RootMetadataOutcome.StopVolumeUnavailable,
                     _ => throw new InvalidOperationException("The reader returned an unknown hash outcome."),
                 };
             }

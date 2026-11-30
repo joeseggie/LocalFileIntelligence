@@ -77,6 +77,19 @@ public sealed class StreamingSha256Tests
         Assert.Null(digest);
     }
 
+    [Theory]
+    [InlineData(1, -1)]
+    [InlineData(1, 2)]
+    [InlineData(0, -1)]
+    [InlineData(0, 2)]
+    public async Task RejectsInvalidReadCountsForDataAndForTheEofProbe(int expectedLength, int reportedCount)
+    {
+        InvalidOperationException error = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            StreamingSha256.ComputeAsync(expectedLength, (_, _, _) => ValueTask.FromResult(reportedCount),
+                CancellationToken.None).AsTask());
+        Assert.Equal("The reader returned an invalid byte count.", error.Message);
+    }
+
     [Fact]
     public async Task CancellationBetweenReadsDiscardsTheDigest()
     {

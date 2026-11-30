@@ -460,7 +460,11 @@ public sealed class WindowsEnrolledTreeReader : IEnrolledTreeReader
                 }
                 catch (Exception error) when (WindowsDirectoryErrors.ForHash(error) is { } outcome)
                 {
-                    token.ThrowIfCancellationRequested();
+                    if (outcome != FileHashOutcome.VolumeUnavailable)
+                    {
+                        token.ThrowIfCancellationRequested();
+                    }
+
                     return new(outcome);
                 }
             }

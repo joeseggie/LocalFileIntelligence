@@ -123,8 +123,9 @@ internal static class WindowsDirectoryErrors
         {
             NtStatus.OplockBreakInProgress or NtStatus.FileLockConflict or NtStatus.LockNotGranted => ErrorKind.SharingViolation,
             NtStatus.CrcError or NtStatus.DeviceDataError or NtStatus.IoDeviceError => ErrorKind.FileReadFailed,
-            NtStatus.FileInvalid => ErrorKind.Device,
-            _ when kind == ErrorKind.Other => ClassifyHash((Win32Error)RootDirectoryHandles.ToWin32Error(error.Code)),
+            NtStatus.FileInvalid or NtStatus.UnrecognizedVolume => ErrorKind.Device,
+            _ when kind == ErrorKind.Other && IsHashFilterRejection((Win32Error)RootDirectoryHandles.ToWin32Error(error.Code)) =>
+                ErrorKind.FileReadFailed,
             _ => kind,
         };
     }
@@ -133,7 +134,13 @@ internal static class WindowsDirectoryErrors
     {
         Win32Error.LockViolation or Win32Error.OplockBreakInProgress => ErrorKind.SharingViolation,
         Win32Error.FileInvalid or Win32Error.UnrecognizedVolume => ErrorKind.Device,
-        Win32Error.Crc or Win32Error.IoDevice or Win32Error.VirusInfected or Win32Error.VirusDeleted
+        Win32Error.Crc or Win32Error.IoDevice => ErrorKind.FileReadFailed,
+        _ when IsHashFilterRejection(error) => ErrorKind.FileReadFailed,
+        _ => Classify(error),
+    };
+
+    private static bool IsHashFilterRejection(Win32Error error) =>
+        error is Win32Error.VirusInfected or Win32Error.VirusDeleted
             or Win32Error.CloudFileSyncRootMetadataCorrupt or Win32Error.CloudFileProviderNotRunning
             or Win32Error.CloudFileMetadataCorrupt or Win32Error.CloudFileMetadataTooLarge
             or Win32Error.CloudFilePropertyBlobTooLarge or Win32Error.CloudFilePropertyBlobChecksumMismatch
@@ -148,9 +155,7 @@ internal static class WindowsDirectoryErrors
             or Win32Error.CloudFileIncompatibleHardlinks or Win32Error.CloudFilePropertyLockConflict
             or Win32Error.CloudFileRequestCanceled or Win32Error.CloudFileProviderTerminated or Win32Error.CloudFileRequestTimeout
             or Win32Error.CloudFileDehydrationDisallowed or Win32Error.CloudFileUsMessageTimeout
-            or Win32Error.CloudFileHydrationNotAvailable => ErrorKind.FileReadFailed,
-        _ => Classify(error),
-    };
+            or Win32Error.CloudFileHydrationNotAvailable;
 
     private enum ErrorKind
     {
@@ -181,6 +186,7 @@ internal static class WindowsDirectoryErrors
         NotSupported = 0xC00000BB,
         FileCorrupt = 0xC0000102,
         NotADirectory = 0xC0000103,
+        UnrecognizedVolume = 0xC000014F,
         IoDeviceError = 0xC0000185,
         FileIsOffline = 0xC0000267,
         VolumeDismounted = 0xC000026E,
