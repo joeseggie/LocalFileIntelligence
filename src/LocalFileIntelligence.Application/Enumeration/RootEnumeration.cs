@@ -12,6 +12,7 @@ public enum RootEnumerationMode
 {
     Discovery,
     Metadata,
+    MetadataAndHash,
 }
 
 public enum RootEnumerationGap
@@ -70,24 +71,49 @@ public sealed record VerifiedRootMetadata(
     long SizeBytes,
     DateTimeOffset CreatedAtFs,
     DateTimeOffset ModifiedAtFs,
-    string VolumeFileIdentity);
+    string VolumeFileIdentity,
+    long? NtfsChangeTimeTicks = null);
 
 public enum RootMetadataOutcome
 {
     Continue,
     ConflictGap,
     StopStale,
+    StopContextReadFailed,
+    StopVolumeUnavailable,
 }
 
 public delegate ValueTask<RootMetadataOutcome> RootMetadataConsumer(
     VerifiedRootMetadata entry, Guid correlationId, CancellationToken cancellationToken);
+
+public delegate ValueTask<RootMetadataOutcome> RootMetadataHashConsumer(
+    VerifiedRootMetadata entry, IVerifiedFileHash? hash, Guid correlationId, CancellationToken cancellationToken);
+
+public enum FileHashOutcome
+{
+    Verified,
+    Busy,
+    Changed,
+    ReadFailed,
+    VolumeUnavailable,
+}
+
+public sealed record FileHashResult(FileHashOutcome Outcome, string? Digest = null);
+
+public interface IVerifiedFileHash
+{
+    // Must be awaited within the current file's consumer; the capability is single-use.
+    ValueTask<FileHashResult> HashAsync(CancellationToken cancellationToken);
+
+    void Invalidate();
+}
 
 public abstract record RootEnumerationRecord
 {
     private RootEnumerationRecord() { }
 
     public sealed record Entry(RootEnumerationEntry Discovery) : RootEnumerationRecord;
-    public sealed record VerifiedEntry(VerifiedRootMetadata Metadata) : RootEnumerationRecord;
+    public sealed record VerifiedEntry(VerifiedRootMetadata Metadata, IVerifiedFileHash? Hash = null) : RootEnumerationRecord;
     public sealed record Gap(RootEnumerationGap Reason) : RootEnumerationRecord;
     public sealed record Fatal(RootEnumerationFailure Reason) : RootEnumerationRecord;
 }

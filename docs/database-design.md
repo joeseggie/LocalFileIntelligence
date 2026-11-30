@@ -6,7 +6,8 @@ runner-created ledger. LFI-010 through LFI-013 implement the connection factory,
 checksummed SQL migration runner, root repository, and root-scoped file-entry
 repository. LFI-014 adds scan-run and index-job repositories, tested on the migrated
 database for recovery, transaction rollback, and FTS invalidation. LFI-015 adds
-external-content FTS5 consistency guards and migration-backed tests. The repositories
+external-content FTS5 consistency guards and migration-backed tests. LFI-023 adds
+guarded digest writes and invalidation on root disable or loss of access. The repositories
 are not wired into service startup; file-path validation is lexical and does not
 authorize or verify filesystem access.
 
@@ -87,9 +88,15 @@ queries omit them and use bounded keyset paging through an index on
 descendants are rejected until descendant paths can be updated atomically; tombstoned
 descendants do not block a rename and stay addressable at their original paths.
 
-content_length counts UTF-16 units, not bytes. SHA-256 is lowercase 64-character hex
-and is tied to the verified file revision. Invalidated metadata clears/recomputes its
-digest in the repository transaction before duplicate reporting.
+`content_length` counts UTF-16 units, not bytes. SHA-256 is lowercase 64-character
+hex over the unnamed `$DATA` stream; alternate data streams are excluded from both
+the digest and future duplicate comparisons. The digest is tied to the observed
+file revision and is cleared by metadata invalidation. `ntfs_change_time_ticks`
+stores the raw Windows `ChangeTime` FILETIME value from the verified file handle,
+without rounding to milliseconds. It is null for directories and observations
+without a native marker. A change to this value advances the revision even when
+size, identity, creation time, and last-write time are unchanged. Only a
+revision with a native marker can receive or reuse a digest.
 
 ## Connections, migrations, and backup
 
@@ -123,7 +130,7 @@ version gaps, checksum mismatch, unknown schema objects, corruption, and unsuppo
 newer versions fail without resetting the database. Backups are retained; cleanup and
 retention policy are not implemented.
 
-The design snapshot matches the cumulative schema from embedded migrations 0001-0004
+The design snapshot matches the cumulative schema from embedded migrations 0001-0006
 plus the runner-created ledger table. Integration tests compare normalized SQL for
 each object and exercise fresh/repeat/upgrade/rollback/reopen/concurrent-lock cases
 on actual temporary files. In-memory design tests do not prove WAL or production
@@ -148,6 +155,8 @@ walker itself writes no rows.
 
 The collector neither writes progress nor finalizes or tombstones. An `Exhausted`
 result for the same scan is necessary but not sufficient for `ScanStatus.Completed`.
+In hash mode `Exhausted` still describes metadata coverage only. `HashCoverageComplete`
+also requires no blocked root, busy reads, changed files, failures or deferrals.
 Do not pass `Completed` based on a collector result until LFI-025 durably verifies
 coverage and progress under the current scan generation and policy. LFI-024/LFI-025
 must decide which deterministic policy skips, if any, can still permit tombstoning.
@@ -155,10 +164,11 @@ must decide which deterministic policy skips, if any, can still permit tombstoni
 LFI-022 uses one short transaction per observation so a directory conflict is known
 before its subtree is read. Under `synchronous=FULL`, even an unchanged entry with
 updated last-seen fields can incur a WAL flush and a root index revision bump.
+A newly stored digest takes a second serialized transaction and root revision bump.
 LFI-025 owns bounded batching and should assess coalescing these revision bumps
-without weakening stale-page checks. An ordinal path spelling change still
-invalidates revision-bound hashes and extracted content, so a case-only directory
-rename can also invalidate those caches for unchanged descendants.
+without weakening stale-page checks. A case-only directory rename can invalidate
+hashes and extracted content for unchanged descendants, requiring their bytes to
+be reread in hash mode.
 
 The default test covers multiple pages with 300 files. To measure throughput on
 fixed NTFS, build the Release solution and opt in to the 1,000-file synthetic fixture.
@@ -193,7 +203,12 @@ leaves `scanning`.
 
 **Metadata/hash:** verify actual file identity/size/time and root policy. Increment the
 file revision on change, clear stale SHA-256, and invalidate content in the same
-transaction. A hash/extraction job rechecks expected revisions before committing.
+metadata transaction. The inline hasher verifies native identity, size and times
+through the end of the read and closes its handle before waiting for SQLite.
+Publication requires the expected file and root policy revisions, a live file row
+from the same running scan generation and no blocking exclusions. It changes only
+the digest and root index revision. The reserved `hash` job type is not executed;
+a future job must use its own lease guard in addition to the file/policy predicate.
 
 **Content:** set the current file to indexed/extracted and insert the matching
 `file_contents` revision in one transaction. Replace extractor/version, text, length,
@@ -207,10 +222,12 @@ indexed terms. With foreign keys enabled, `REPLACE` conflict resolution on
 `file_entries` cascades deletion of displaced content and its terms whether the
 conflict is on the file ID or `(root_id, path_key)`.
 
-**Root state:** disabling or losing access hides data immediately, cancels active jobs,
-and removes cached content. Pausing cancels the root's active jobs and rejects new work
-until it resumes, without revoking read consent, but live access checks still apply. Removing a root cascades entries/content/scans/jobs/exclusions/
-grants/pending requests. Logical purging is not physical secure erase.
+**Root state:** disabling a root or setting it to `offline` or `access_denied`
+cancels active jobs and transactionally clears cached digests and extracted content.
+An enabled pause cancels active jobs and rejects new work until it resumes but does
+not purge digests or revoke read consent. Future queries must enforce live access
+and grants. Removing a root cascades through entries, content, scans, jobs,
+exclusions, grants and pending requests. Logical purging is not physical secure erase.
 
 **Jobs:** active work is unique by root/type/dedupe key. File-specific jobs cannot name
 a file belonging to another root. Only running jobs hold a lease; claims and lease

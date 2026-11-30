@@ -240,16 +240,16 @@ public sealed class RootTreeEnumeratorTests
             subtreeSize: type == IndexEntryType.Directory ? 1 : 0);
         List<string> attempted = [];
         List<string> written = [];
-        TestScanRepository entries = new(CurrentContext, (_, observation, _) =>
+        TestScanRepository entries = new(CurrentContext, (context, observation, _) =>
         {
             attempted.Add(observation.RelativePath);
             if (observation.RelativePath == @"parent\first")
             {
-                return Task.FromResult(ScanObservationOutcome.Conflict);
+                return Task.FromResult(new ScanObservationResult(ScanObservationOutcome.Conflict));
             }
 
             written.Add(observation.RelativePath);
-            return Task.FromResult(ScanObservationOutcome.Applied);
+            return Task.FromResult(Applied(context, observation));
         });
 
         RootMetadataCollectionResult result = await Collector(reader, entries).CollectAsync(Run, EnabledRoot.PolicyRevision, Budget);
@@ -352,17 +352,17 @@ public sealed class RootTreeEnumeratorTests
         TestReader reader = new(index => Verified($"file-{index}.txt"));
         List<string> written = [];
         int reached = 0;
-        TestScanRepository entries = new(CurrentContext, (_, observation, _) =>
+        TestScanRepository entries = new(CurrentContext, (context, observation, _) =>
         {
             if (++reached == 1)
             {
                 written.Add(observation.RelativePath);
-                return Task.FromResult(ScanObservationOutcome.Applied);
+                return Task.FromResult(Applied(context, observation));
             }
 
             return storageError
-                ? Task.FromException<ScanObservationOutcome>(new IOException("Synthetic write failure."))
-                : Task.FromResult(ScanObservationOutcome.Stale);
+                ? Task.FromException<ScanObservationResult>(new IOException("Synthetic write failure."))
+                : Task.FromResult(new ScanObservationResult(ScanObservationOutcome.Stale));
         });
 
         RootEnumerationResult result = (await Collector(reader, entries).CollectAsync(Run, EnabledRoot.PolicyRevision, Budget))
@@ -421,6 +421,13 @@ public sealed class RootTreeEnumeratorTests
         new RootEnumerationRecord.VerifiedEntry(new(EnabledRoot.Id, EnabledRoot.PolicyRevision, path, type,
             type == IndexEntryType.Directory ? 0 : 1, DateTimeOffset.UnixEpoch, DateTimeOffset.UnixEpoch, "synthetic-id"));
 
+    private static ScanObservationResult Applied(ScanObservationContext context, FileEntryObservation observation) =>
+        new(ScanObservationOutcome.Applied, new(1, context.Run.RootId, observation.RelativePath, observation.RelativePath,
+            "", observation.RelativePath, "", observation.EntryType, observation.SizeBytes, observation.CreatedAtFs,
+            observation.ModifiedAtFs, observation.LastSeenAt, null, null, FileEntryExtractionStatus.Pending,
+            FileEntryIndexingStatus.Pending, false, null, observation.VolumeFileIdentity, 1, context.Run.Generation,
+            observation.NtfsChangeTimeTicks));
+
     private static RootEnumerationRecord Discovery(int index) => new RootEnumerationRecord.Entry(
         new RootEnumerationEntry(1, EnabledRoot.PolicyRevision, $"dir-{index}", IndexEntryType.Directory, "identity",
             FileAttributes.Directory));
@@ -460,15 +467,26 @@ public sealed class RootTreeEnumeratorTests
 
     internal sealed class TestScanRepository(
         Func<ScanObservationContext, CancellationToken, Task<bool>> check,
-        Func<ScanObservationContext, FileEntryObservation, CancellationToken, Task<ScanObservationOutcome>> upsert)
+        Func<ScanObservationContext, FileEntryObservation, CancellationToken, Task<ScanObservationResult>> upsert,
+        Func<long, CancellationToken, Task<bool>>? exclusions = null,
+        Func<ScanObservationContext, long, long, string, string, CancellationToken, Task<HashCommitOutcome>>? commit = null)
         : IScanFileEntryRepository
     {
         public Task<bool> IsScanContextCurrentAsync(ScanObservationContext context, CancellationToken cancellationToken) =>
             check(context, cancellationToken);
 
-        public Task<ScanObservationOutcome> UpsertFromScanAsync(
+        public Task<ScanObservationResult> UpsertFromScanAsync(
             ScanObservationContext context, FileEntryObservation observation, CancellationToken cancellationToken) =>
             upsert(context, observation, cancellationToken);
+
+        public Task<bool> HasHashBlockingExclusionsAsync(long rootId, CancellationToken cancellationToken) =>
+            exclusions?.Invoke(rootId, cancellationToken) ?? throw new InvalidOperationException("Unexpected exclusion lookup.");
+
+        public Task<HashCommitOutcome> TryCommitHashAsync(
+            ScanObservationContext context, long fileId, long expectedRevision, string expectedIdentity, string sha256,
+            CancellationToken cancellationToken) =>
+            commit?.Invoke(context, fileId, expectedRevision, expectedIdentity, sha256, cancellationToken)
+            ?? throw new InvalidOperationException("Unexpected hash commit.");
     }
 
     private sealed class TestReader(Func<int, RootEnumerationRecord?> next, int subtreeSize = 0)

@@ -11,5 +11,7 @@
     <EmbeddedResource Include="Migrations\0002_directory_paging.sql" LogicalName="LocalFileIntelligence.Storage.Migrations.0002_directory_paging.sql" />
     <EmbeddedResource Include="Migrations\0003_offline_content_invalidation.sql" LogicalName="LocalFileIntelligence.Storage.Migrations.0003_offline_content_invalidation.sql" />
     <EmbeddedResource Include="Migrations\0004_fts_content_consistency.sql" LogicalName="LocalFileIntelligence.Storage.Migrations.0004_fts_content_consistency.sql" />
+    <EmbeddedResource Include="Migrations\0005_root_digest_invalidation.sql" LogicalName="LocalFileIntelligence.Storage.Migrations.0005_root_digest_invalidation.sql" />
+    <EmbeddedResource Include="Migrations\0006_ntfs_change_time.sql" LogicalName="LocalFileIntelligence.Storage.Migrations.0006_ntfs_change_time.sql" />
   </ItemGroup>
 </Project>

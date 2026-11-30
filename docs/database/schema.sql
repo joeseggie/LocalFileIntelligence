@@ -50,6 +50,7 @@ CREATE TABLE file_entries (
     volume_file_identity TEXT,
     revision INTEGER NOT NULL DEFAULT 1 CHECK (revision > 0),
     last_seen_generation INTEGER NOT NULL DEFAULT 0 CHECK (last_seen_generation >= 0),
+    ntfs_change_time_ticks INTEGER CHECK (ntfs_change_time_ticks IS NULL OR (entry_type = 'file' AND ntfs_change_time_ticks >= 0)),
     UNIQUE (root_id, path_key),
     UNIQUE (root_id, id),
     UNIQUE (id, revision),
@@ -193,6 +194,7 @@ BEGIN
     DELETE FROM file_contents WHERE file_id IN (SELECT id FROM file_entries WHERE root_id = NEW.id);
     UPDATE file_entries SET extraction_status = 'pending'
     WHERE root_id = NEW.id AND extraction_status = 'extracted';
+    UPDATE file_entries SET sha256 = NULL WHERE root_id = NEW.id AND sha256 IS NOT NULL;
     UPDATE index_jobs SET status = 'cancelled', completed_at = NEW.updated_at, lease_owner = NULL, lease_until = NULL
     WHERE root_id = NEW.id AND status IN ('queued', 'running');
 END;

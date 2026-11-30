@@ -343,16 +343,18 @@ public sealed class SqliteFileEntryRepositoryTests
         FileEntryObservation first = Observation("Report.txt", generation: run.Generation);
 
         Assert.True(await entries.IsScanContextCurrentAsync(context));
-        Assert.Equal(ScanObservationOutcome.Applied, await entries.UpsertFromScanAsync(context, first));
-        FileEntry inserted = Assert.IsType<FileEntry>(await entries.GetByPathAsync(rootId, first.RelativePath));
+        ScanObservationResult firstResult = await entries.UpsertFromScanAsync(context, first);
+        Assert.Equal(ScanObservationOutcome.Applied, firstResult.Outcome);
+        FileEntry inserted = Assert.IsType<FileEntry>(firstResult.Entry);
+        Assert.Equal(inserted, await entries.GetByPathAsync(rootId, first.RelativePath));
         await SetCurrentContentAsync(factory, inserted);
         long revision = Assert.IsType<IndexRoot>(await roots.GetByIdAsync(rootId)).IndexRevision;
 
-        Assert.Equal(ScanObservationOutcome.Applied, await entries.UpsertFromScanAsync(context, first));
-        Assert.Equal(ScanObservationOutcome.Conflict,
+        Assert.Equal(ScanObservationOutcome.Applied, (await entries.UpsertFromScanAsync(context, first)).Outcome);
+        Assert.Equal(new ScanObservationResult(ScanObservationOutcome.Conflict),
             await entries.UpsertFromScanAsync(context, first with { RelativePath = "report.txt" }));
         FileEntryObservation replaced = first with { VolumeFileIdentity = "new-physical-id" };
-        Assert.Equal(ScanObservationOutcome.Conflict, await entries.UpsertFromScanAsync(context, replaced));
+        Assert.Equal(new ScanObservationResult(ScanObservationOutcome.Conflict), await entries.UpsertFromScanAsync(context, replaced));
 
         FileEntry unchanged = Assert.IsType<FileEntry>(await entries.GetByIdAsync(rootId, inserted.Id));
         Assert.Equal(first.RelativePath, unchanged.RelativePath);
@@ -364,8 +366,8 @@ public sealed class SqliteFileEntryRepositoryTests
 
         await scans.FinishAsync(run.Id, ScanStatus.Incomplete, Timestamp.AddMinutes(1));
         ScanRun next = await scans.StartAsync(rootId, ScanType.Reconciliation, Timestamp.AddMinutes(2));
-        Assert.Equal(ScanObservationOutcome.Applied, await entries.UpsertFromScanAsync(new(next, root.PolicyRevision),
-            replaced with { LastSeenGeneration = next.Generation }));
+        Assert.Equal(ScanObservationOutcome.Applied, (await entries.UpsertFromScanAsync(new(next, root.PolicyRevision),
+            replaced with { LastSeenGeneration = next.Generation })).Outcome);
 
         FileEntry updated = Assert.IsType<FileEntry>(await entries.GetByIdAsync(rootId, inserted.Id));
         Assert.Equal(replaced.VolumeFileIdentity, updated.VolumeFileIdentity);
@@ -441,10 +443,118 @@ public sealed class SqliteFileEntryRepositoryTests
         ScanObservationContext stale = new(run, revision);
         IndexRoot before = Assert.IsType<IndexRoot>(await roots.GetByIdAsync(rootId));
         Assert.False(await entries.IsScanContextCurrentAsync(stale));
-        Assert.Equal(ScanObservationOutcome.Stale,
+        Assert.Equal(new ScanObservationResult(ScanObservationOutcome.Stale),
             await entries.UpsertFromScanAsync(stale, Observation("existing.txt", size: 50, generation: run.Generation)));
         Assert.Equal(existing, Assert.Single(await entries.ListChildrenAsync(rootId, "", null, 10)));
         Assert.Equal(before.IndexRevision, (await roots.GetByIdAsync(rootId))?.IndexRevision);
+    }
+
+    [Fact]
+    public async Task HashCommitPreservesTheCurrentRevisionContentAndFts()
+    {
+        using TemporaryDirectory directory = new();
+        using SqliteConnectionFactory factory = await CreateMigratedFactoryAsync(directory.Path);
+        long rootId = await AddReadyRootAsync(factory);
+        SqliteIndexRootRepository roots = new(factory);
+        SqliteFileEntryRepository entries = new(factory);
+        ScanRun run = await new SqliteScanRunRepository(factory).StartAsync(rootId, ScanType.Initial, Timestamp);
+        IndexRoot root = Assert.IsType<IndexRoot>(await roots.GetByIdAsync(rootId));
+        ScanObservationContext context = new(run, root.PolicyRevision);
+        FileEntryObservation observation = Observation("current.txt", generation: run.Generation) with
+        {
+            NtfsChangeTimeTicks = Timestamp.UtcDateTime.ToFileTimeUtc(),
+        };
+        FileEntry file = Assert.IsType<FileEntry>((await entries.UpsertFromScanAsync(context, observation)).Entry);
+        await SetCurrentContentAsync(factory, file, seedHash: false);
+        FileEntry before = Assert.IsType<FileEntry>(await entries.GetByIdAsync(rootId, file.Id));
+        long revision = Assert.IsType<IndexRoot>(await roots.GetByIdAsync(rootId)).IndexRevision;
+        string digest = new('b', 64);
+        string identity = Assert.IsType<string>(before.VolumeFileIdentity);
+
+        Assert.Equal(HashCommitOutcome.Committed,
+            await entries.TryCommitHashAsync(context, before.Id, before.Revision, identity, digest));
+        Assert.Equal(HashCommitOutcome.Unchanged,
+            await entries.TryCommitHashAsync(context, before.Id, before.Revision, identity, digest));
+        Assert.Equal(HashCommitOutcome.FileStale,
+            await entries.TryCommitHashAsync(context, before.Id, before.Revision, identity, new string('c', 64)));
+        Assert.Equal(before with { Sha256 = digest }, await entries.GetByIdAsync(rootId, before.Id));
+        Assert.Equal(revision + 1, (await roots.GetByIdAsync(rootId))?.IndexRevision);
+        Assert.Equal(1, await ScalarAsync(factory,
+            "SELECT count(*) FROM file_contents WHERE file_revision = 1 AND extracted_text = 'stale indexed content' AND extractor = 'synthetic';"));
+        Assert.Equal(new[] { file.Id }, await FtsRowIdsAsync(factory, "stale"));
+        await AssertFtsIntegrityAsync(factory);
+    }
+
+    [Fact]
+    public async Task HashCommitRejectsStaleFilesScanAndPolicyWithoutMutatingRows()
+    {
+        using TemporaryDirectory directory = new();
+        using SqliteConnectionFactory factory = await CreateMigratedFactoryAsync(directory.Path);
+        long rootId = await AddReadyRootAsync(factory);
+        long foreignRootId = await AddReadyRootAsync(factory, @"C:\Synthetic2", "Synthetic root 2");
+        SqliteIndexRootRepository roots = new(factory);
+        SqliteFileEntryRepository entries = new(factory);
+        SqliteScanRunRepository scans = new(factory);
+        ScanRun run = await scans.StartAsync(rootId, ScanType.Initial, Timestamp);
+        IndexRoot root = Assert.IsType<IndexRoot>(await roots.GetByIdAsync(rootId));
+        ScanObservationContext context = new(run, root.PolicyRevision);
+        long changeTime = Timestamp.UtcDateTime.ToFileTimeUtc();
+        FileEntryObservation observation = Observation("changed.txt", generation: run.Generation) with { NtfsChangeTimeTicks = changeTime };
+        FileEntry original = Assert.IsType<FileEntry>((await entries.UpsertFromScanAsync(context, observation)).Entry);
+        string digest = new('a', 64);
+        string identity = Assert.IsType<string>(original.VolumeFileIdentity);
+        Assert.Equal(HashCommitOutcome.Committed,
+            await entries.TryCommitHashAsync(context, original.Id, original.Revision, identity, digest));
+        FileEntry changed = Assert.IsType<FileEntry>((await entries.UpsertFromScanAsync(context,
+            observation with { NtfsChangeTimeTicks = changeTime + 1 })).Entry);
+        Assert.Equal(changeTime + 1, changed.NtfsChangeTimeTicks);
+        Assert.Equal(original.Revision + 1, changed.Revision);
+        Assert.Null(changed.Sha256);
+
+        FileEntry folder = await entries.UpsertAsync(rootId, Observation("folder", IndexEntryType.Directory, size: 0));
+        FileEntry unseen = await entries.UpsertAsync(rootId, observation with { RelativePath = "unseen.txt", LastSeenGeneration = 0 });
+        FileEntry foreign = await entries.UpsertAsync(foreignRootId, observation with { RelativePath = "foreign.txt" });
+        FileEntry gone = await entries.UpsertAsync(rootId, observation with { RelativePath = "gone.txt" });
+        FileEntry unverified = await entries.UpsertAsync(rootId, Observation("unverified.txt", generation: run.Generation));
+        FileEntry tombstone = Assert.IsType<FileEntry>(await entries.TombstoneAsync(rootId, gone.RelativePath, Timestamp));
+        long revision = Assert.IsType<IndexRoot>(await roots.GetByIdAsync(rootId)).IndexRevision;
+
+        foreach (FileEntry stale in new[] { original, folder, unseen, foreign, tombstone, unverified })
+        {
+            Assert.Equal(HashCommitOutcome.FileStale,
+                await entries.TryCommitHashAsync(context, stale.Id, stale.Revision, identity, digest));
+        }
+
+        Assert.Equal(HashCommitOutcome.FileStale,
+            await entries.TryCommitHashAsync(context, changed.Id, changed.Revision, "different-identity", digest));
+        Assert.Equal(HashCommitOutcome.ScanStale, await entries.TryCommitHashAsync(
+            new(run, root.PolicyRevision + 1), changed.Id, changed.Revision, identity, digest));
+        await AddHashBlockingExclusionAsync(factory, rootId);
+        Assert.True(await entries.HasHashBlockingExclusionsAsync(rootId));
+        Assert.False(await entries.HasHashBlockingExclusionsAsync(foreignRootId));
+        Assert.Equal(HashCommitOutcome.PolicyBlocked,
+            await entries.TryCommitHashAsync(context, changed.Id, changed.Revision, identity, digest));
+        Assert.Equal(changed, await entries.GetByIdAsync(rootId, changed.Id));
+        Assert.Equal(revision, (await roots.GetByIdAsync(rootId))?.IndexRevision);
+        Assert.Equal(0, await ScalarAsync(factory, "SELECT count(*) FROM file_entries WHERE sha256 IS NOT NULL;"));
+
+        await scans.FinishAsync(run.Id, ScanStatus.Incomplete, Timestamp.AddSeconds(1));
+        Assert.Equal(HashCommitOutcome.ScanStale,
+            await entries.TryCommitHashAsync(context, changed.Id, changed.Revision, identity, digest));
+    }
+
+    internal static async Task AddHashBlockingExclusionAsync(SqliteConnectionFactory factory, long rootId)
+    {
+        await using SqliteConnectionLease lease = await factory.OpenWriterAsync();
+        await using SqliteCommand command = lease.Connection.CreateCommand();
+        command.CommandText =
+            """
+            INSERT INTO excluded_paths (root_id, relative_path, path_key, created_at)
+            VALUES ($root_id, 'hidden', 'HIDDEN', $timestamp);
+            """;
+        command.Parameters.AddWithValue("$root_id", rootId);
+        command.Parameters.AddWithValue("$timestamp", UtcTimestamp.Format(Timestamp));
+        await command.ExecuteNonQueryAsync();
     }
 
     [Fact]
@@ -510,7 +620,8 @@ public sealed class SqliteFileEntryRepositoryTests
     internal static async Task SetCurrentContentAsync(
         SqliteConnectionFactory factory,
         FileEntry entry,
-        string text = "stale indexed content")
+        string text = "stale indexed content",
+        bool seedHash = true)
     {
         await using SqliteConnectionLease lease = await factory.OpenWriterAsync();
         await using SqliteTransaction transaction = lease.Connection.BeginTransaction(deferred: false);
@@ -523,7 +634,7 @@ public sealed class SqliteFileEntryRepositoryTests
                 extraction_status = 'extracted', indexing_status = 'indexed'
             WHERE root_id = $root_id AND id = $id AND revision = $revision;
             """;
-        update.Parameters.AddWithValue("$sha256", new string('a', 64));
+        update.Parameters.AddWithValue("$sha256", seedHash ? new string('a', 64) : DBNull.Value);
         update.Parameters.AddWithValue("$indexed_at", UtcTimestamp.Format(Timestamp));
         update.Parameters.AddWithValue("$root_id", entry.RootId);
         update.Parameters.AddWithValue("$id", entry.Id);

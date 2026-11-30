@@ -520,7 +520,8 @@ public sealed class SqliteIndexRootRepositoryTests
     [InlineData(true, IndexRootStatus.Offline)]
     [InlineData(true, IndexRootStatus.AccessDenied)]
     [InlineData(false, null)]
-    public async Task RevokingOrRemovingRootPurgesOnlyItsFtsRows(bool enabled, IndexRootStatus? status)
+    [InlineData(true, IndexRootStatus.Paused)]
+    public async Task UnavailableRootsPurgeOnlyTheirFtsRowsAndDigests(bool enabled, IndexRootStatus? status)
     {
         using TemporaryDirectory directory = new();
         using SqliteConnectionFactory factory = await CreateMigratedFactoryAsync(directory.Path);
@@ -537,6 +538,7 @@ public sealed class SqliteIndexRootRepositoryTests
         {
             await SeedIndexedContentAsync(writer.Connection, target, fileId: 1, "target");
             await SeedIndexedContentAsync(writer.Connection, control, fileId: 2, "control");
+            await ExecuteAsync(writer.Connection, "UPDATE file_entries SET sha256 = $sha256;", ("$sha256", new string('a', 64)));
         }
 
         Assert.Equal(new[] { 1L }, await FtsRowIdsAsync(factory, "target"));
@@ -552,16 +554,22 @@ public sealed class SqliteIndexRootRepositoryTests
             Assert.True(await repository.RemoveAsync(target.Id));
         }
 
-        Assert.Empty(await FtsRowIdsAsync(factory, "target"));
+        bool retained = enabled && status == IndexRootStatus.Paused;
+        long[] targetRows = retained ? [1] : [];
+        Assert.Equal(targetRows, await FtsRowIdsAsync(factory, "target"));
         Assert.Equal(new[] { 2L }, await FtsRowIdsAsync(factory, "control"));
         await AssertFtsIntegrityAsync(factory);
+        const string HashCount = "SELECT count(*) FROM file_entries WHERE root_id = $id AND sha256 IS NOT NULL;";
+        Assert.Equal(retained ? 1 : 0, await ScalarAsync(factory, HashCount, ("$id", target.Id)));
+        Assert.Equal(1, await ScalarAsync(factory, HashCount, ("$id", control.Id)));
 
         if (status.HasValue)
         {
             Assert.NotNull(await repository.UpdateStateAsync(
                 target.Id, enabled: true, IndexRootStatus.Ready, target.CreatedAt.AddMinutes(2)));
-            Assert.Empty(await FtsRowIdsAsync(factory, "target"));
+            Assert.Equal(targetRows, await FtsRowIdsAsync(factory, "target"));
             Assert.Equal(new[] { 2L }, await FtsRowIdsAsync(factory, "control"));
+            Assert.Equal(retained ? 1 : 0, await ScalarAsync(factory, HashCount, ("$id", target.Id)));
             await AssertFtsIntegrityAsync(factory);
         }
     }

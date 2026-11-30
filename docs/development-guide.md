@@ -75,7 +75,7 @@ not application/CI dependencies.
 | Suite | Current coverage | Does not prove |
 | --- | --- | --- |
 | UnitTests | Configuration policy, project boundaries, actual MCP JSON Schemas/examples | Live path containment, MCP transport or agent locality |
-| IntegrationTests | In-memory schema/FTS checks; on-disk SQLite connections, WAL, leases, migrations and repositories; handle-verified enrollment, enumeration and guarded metadata writes on synthetic fixed NTFS trees (repeat scans, Unicode, long paths, hard links and file races) | Installed-service storage/account access, cross-user ACL enforcement, real user or cloud-provider folders, removable media, power-loss durability or a live index |
+| IntegrationTests | In-memory schema/FTS checks; on-disk SQLite connections, WAL, leases, migrations and repositories; handle-verified enrollment, enumeration, guarded metadata and streaming SHA-256 on synthetic fixed NTFS trees (repeat scans, Unicode, long paths, hard links and file races) | Installed-service storage/account access, cross-user ACL enforcement, real user or cloud-provider folders, removable media, power-loss durability or a live index |
 | AcceptanceTests | Safe command arguments, config encoding/size, exit codes/redaction | Installed Windows Service or an interactive WinUI product |
 
 Run a focused suite/filter while developing, then the required checks before a PR:
@@ -111,6 +111,14 @@ path or raw exception. At the scan-context bookends, expected storage read error
 return `ScanContextReadFailed`; unexpected faults such as SQLite connection setting
 mismatches or a disposed repository propagate from `CollectAsync` rather than
 being reported as retryable read failures.
+
+`CollectAndHashAsync` opts into hashing and takes a per-file read budget. Its
+`HashCounts` reports new/current digests, busy files, changes, read failures,
+deferrals and blocking exclusions. Hash-only failures do not erase metadata
+coverage. Do not infer hash completion from `Enumeration.Exhausted` or
+`ToNonSuccessStatus()`; use `HashCoverageComplete`. Neither result authorizes
+tombstoning. A volume failure or stale scan stops the walk; expected failures
+reading the hash exclusion gate stop it with `ScanContextReadFailed`.
 
 Copy the empty example to `config/indexing.local.json` for private config experiments;
 only lexical validation is implemented. Never commit the local file, DBs, logs, dumps,
