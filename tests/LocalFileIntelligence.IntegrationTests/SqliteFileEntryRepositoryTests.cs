@@ -460,8 +460,11 @@ public sealed class SqliteFileEntryRepositoryTests
         ScanRun run = await new SqliteScanRunRepository(factory).StartAsync(rootId, ScanType.Initial, Timestamp);
         IndexRoot root = Assert.IsType<IndexRoot>(await roots.GetByIdAsync(rootId));
         ScanObservationContext context = new(run, root.PolicyRevision);
-        FileEntry file = Assert.IsType<FileEntry>((await entries.UpsertFromScanAsync(context,
-            Observation("current.txt", generation: run.Generation))).Entry);
+        FileEntryObservation observation = Observation("current.txt", generation: run.Generation) with
+        {
+            NtfsChangeTimeTicks = Timestamp.UtcDateTime.ToFileTimeUtc(),
+        };
+        FileEntry file = Assert.IsType<FileEntry>((await entries.UpsertFromScanAsync(context, observation)).Entry);
         await SetCurrentContentAsync(factory, file, seedHash: false);
         FileEntry before = Assert.IsType<FileEntry>(await entries.GetByIdAsync(rootId, file.Id));
         long revision = Assert.IsType<IndexRoot>(await roots.GetByIdAsync(rootId)).IndexRevision;
@@ -495,19 +498,28 @@ public sealed class SqliteFileEntryRepositoryTests
         ScanRun run = await scans.StartAsync(rootId, ScanType.Initial, Timestamp);
         IndexRoot root = Assert.IsType<IndexRoot>(await roots.GetByIdAsync(rootId));
         ScanObservationContext context = new(run, root.PolicyRevision);
-        FileEntryObservation observation = Observation("changed.txt", generation: run.Generation);
+        long changeTime = Timestamp.UtcDateTime.ToFileTimeUtc();
+        FileEntryObservation observation = Observation("changed.txt", generation: run.Generation) with { NtfsChangeTimeTicks = changeTime };
         FileEntry original = Assert.IsType<FileEntry>((await entries.UpsertFromScanAsync(context, observation)).Entry);
-        FileEntry changed = Assert.IsType<FileEntry>((await entries.UpsertFromScanAsync(context, observation with { SizeBytes = 18 })).Entry);
+        string digest = new('a', 64);
+        string identity = Assert.IsType<string>(original.VolumeFileIdentity);
+        Assert.Equal(HashCommitOutcome.Committed,
+            await entries.TryCommitHashAsync(context, original.Id, original.Revision, identity, digest));
+        FileEntry changed = Assert.IsType<FileEntry>((await entries.UpsertFromScanAsync(context,
+            observation with { NtfsChangeTimeTicks = changeTime + 1 })).Entry);
+        Assert.Equal(changeTime + 1, changed.NtfsChangeTimeTicks);
+        Assert.Equal(original.Revision + 1, changed.Revision);
+        Assert.Null(changed.Sha256);
+
         FileEntry folder = await entries.UpsertAsync(rootId, Observation("folder", IndexEntryType.Directory, size: 0));
-        FileEntry unseen = await entries.UpsertAsync(rootId, Observation("unseen.txt", generation: 0));
-        FileEntry foreign = await entries.UpsertAsync(foreignRootId, Observation("foreign.txt"));
-        FileEntry gone = await entries.UpsertAsync(rootId, Observation("gone.txt"));
+        FileEntry unseen = await entries.UpsertAsync(rootId, observation with { RelativePath = "unseen.txt", LastSeenGeneration = 0 });
+        FileEntry foreign = await entries.UpsertAsync(foreignRootId, observation with { RelativePath = "foreign.txt" });
+        FileEntry gone = await entries.UpsertAsync(rootId, observation with { RelativePath = "gone.txt" });
+        FileEntry unverified = await entries.UpsertAsync(rootId, Observation("unverified.txt", generation: run.Generation));
         FileEntry tombstone = Assert.IsType<FileEntry>(await entries.TombstoneAsync(rootId, gone.RelativePath, Timestamp));
         long revision = Assert.IsType<IndexRoot>(await roots.GetByIdAsync(rootId)).IndexRevision;
-        string digest = new('a', 64);
-        string identity = Assert.IsType<string>(changed.VolumeFileIdentity);
 
-        foreach (FileEntry stale in new[] { original, folder, unseen, foreign, tombstone })
+        foreach (FileEntry stale in new[] { original, folder, unseen, foreign, tombstone, unverified })
         {
             Assert.Equal(HashCommitOutcome.FileStale,
                 await entries.TryCommitHashAsync(context, stale.Id, stale.Revision, identity, digest));

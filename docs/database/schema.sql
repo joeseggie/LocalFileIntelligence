@@ -50,6 +50,7 @@ CREATE TABLE file_entries (
     volume_file_identity TEXT,
     revision INTEGER NOT NULL DEFAULT 1 CHECK (revision > 0),
     last_seen_generation INTEGER NOT NULL DEFAULT 0 CHECK (last_seen_generation >= 0),
+    ntfs_change_time_ticks INTEGER CHECK (ntfs_change_time_ticks IS NULL OR (entry_type = 'file' AND ntfs_change_time_ticks >= 0)),
     UNIQUE (root_id, path_key),
     UNIQUE (root_id, id),
     UNIQUE (id, revision),

@@ -91,10 +91,12 @@ descendants do not block a rename and stay addressable at their original paths.
 `content_length` counts UTF-16 units, not bytes. SHA-256 is lowercase 64-character
 hex over the unnamed `$DATA` stream; alternate data streams are excluded from both
 the digest and future duplicate comparisons. The digest is tied to the observed
-file revision and is cleared by metadata invalidation. An in-place rewrite with
-the same file identity, size and recorded millisecond timestamps can escape this
-invalidation. Persisting raw NTFS change time (or a validated journal revision)
-for cross-scan detection is follow-up work.
+file revision and is cleared by metadata invalidation. `ntfs_change_time_ticks`
+stores the raw Windows `ChangeTime` FILETIME value from the verified file handle,
+without rounding to milliseconds. It is null for directories and observations
+without a native marker. A change to this value advances the revision even when
+size, identity, creation time, and last-write time are unchanged. Only a
+revision with a native marker can receive or reuse a digest.
 
 ## Connections, migrations, and backup
 
@@ -128,7 +130,7 @@ version gaps, checksum mismatch, unknown schema objects, corruption, and unsuppo
 newer versions fail without resetting the database. Backups are retained; cleanup and
 retention policy are not implemented.
 
-The design snapshot matches the cumulative schema from embedded migrations 0001-0005
+The design snapshot matches the cumulative schema from embedded migrations 0001-0006
 plus the runner-created ledger table. Integration tests compare normalized SQL for
 each object and exercise fresh/repeat/upgrade/rollback/reopen/concurrent-lock cases
 on actual temporary files. In-memory design tests do not prove WAL or production

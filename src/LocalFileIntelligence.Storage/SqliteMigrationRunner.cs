@@ -142,6 +142,7 @@ public static class SqliteMigrationRunner
             LoadMigration(3, "offline_content_invalidation"),
             LoadMigration(4, "fts_content_consistency"),
             LoadMigration(5, "root_digest_invalidation"),
+            LoadMigration(6, "ntfs_change_time"),
         ];
     }
 

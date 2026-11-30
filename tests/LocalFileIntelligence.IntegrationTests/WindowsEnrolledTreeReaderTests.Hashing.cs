@@ -89,6 +89,50 @@ public sealed partial class WindowsEnrolledTreeReaderTests
         }
     }
 
+    [WindowsFact]
+    public async Task RehashesSameSizeRewriteThatPreservesLastWriteTime()
+    {
+        const string name = "rewritten.bin";
+        WriteHashFixtures("unchanged.bin");
+        string path = Path.Combine(Selected, name);
+        File.WriteAllBytes(path, "old"u8.ToArray());
+        File.SetLastWriteTimeUtc(path, Start.UtcDateTime);
+        DateTime lastWriteTime = File.GetLastWriteTimeUtc(path);
+
+        using SqliteConnectionFactory database = await CreateDatabaseAsync();
+        var (root, run, roots, entries, scans) = await StartHashScanAsync(database);
+        RootMetadataCollector collector = new(new(roots, new WindowsEnrolledTreeReader()), entries);
+        RootMetadataCollectionResult initial = await collector.CollectAndHashAsync(run, root.PolicyRevision, Budget, HashBudget);
+        Assert.True(initial.HashCoverageComplete, initial.Enumeration.Failure?.ToString());
+        FileEntry original = await ReadEntryAsync(entries, root.Id, name);
+        Assert.Equal(Convert.ToHexStringLower(SHA256.HashData("old"u8)), original.Sha256);
+
+        // Keep the writes on separate filesystem clock ticks even on a low-resolution system clock.
+        await Task.Delay(TimeSpan.FromMilliseconds(50));
+        using (FileStream writer = File.Open(path, FileMode.Open, FileAccess.Write))
+        {
+            writer.Write("new"u8);
+        }
+
+        File.SetLastWriteTimeUtc(path, lastWriteTime);
+        Assert.Equal(lastWriteTime, File.GetLastWriteTimeUtc(path));
+
+        run = await RestartHashScanAsync(scans, run);
+        RootMetadataCollectionResult repeat = await collector.CollectAndHashAsync(run, root.PolicyRevision, Budget, HashBudget);
+        Assert.True(repeat.HashCoverageComplete, repeat.Enumeration.Failure?.ToString());
+        Assert.Equal(1, repeat.HashCounts[RootHashOutcome.Hashed]);
+        Assert.Equal(1, repeat.HashCounts[RootHashOutcome.SkippedCurrent]);
+        FileEntry rewritten = await ReadEntryAsync(entries, root.Id, name);
+        Assert.Equal(original.Id, rewritten.Id);
+        Assert.Equal(original.VolumeFileIdentity, rewritten.VolumeFileIdentity);
+        Assert.Equal(original.SizeBytes, rewritten.SizeBytes);
+        Assert.Equal(original.CreatedAtFs, rewritten.CreatedAtFs);
+        Assert.Equal(original.ModifiedAtFs, rewritten.ModifiedAtFs);
+        Assert.NotEqual(original.NtfsChangeTimeTicks, rewritten.NtfsChangeTimeTicks);
+        Assert.Equal(original.Revision + 1, rewritten.Revision);
+        Assert.Equal(Convert.ToHexStringLower(SHA256.HashData("new"u8)), rewritten.Sha256);
+    }
+
     [WindowsTheory]
     [InlineData(false)]
     [InlineData(true)]

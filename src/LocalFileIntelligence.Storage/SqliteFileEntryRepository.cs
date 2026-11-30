@@ -15,13 +15,14 @@ public sealed class SqliteFileEntryRepository : IFileEntryRepository, IScanFileE
         """
         id, root_id, relative_path, path_key, parent_path_key, name, extension, entry_type, size_bytes,
         created_at_fs, modified_at_fs, last_seen_at, last_indexed_at, sha256, extraction_status,
-        indexing_status, is_deleted, deleted_at, volume_file_identity, revision, last_seen_generation
+        indexing_status, is_deleted, deleted_at, volume_file_identity, revision, last_seen_generation, ntfs_change_time_ticks
         """;
 
     private const string CurrentHashFile =
         """
         root_id = $root_id AND id = $id AND revision = $revision
         AND volume_file_identity = $identity AND entry_type = 'file' AND is_deleted = 0
+        AND ntfs_change_time_ticks IS NOT NULL
         """;
 
     public SqliteFileEntryRepository(SqliteConnectionFactory connectionFactory)
@@ -422,6 +423,7 @@ public sealed class SqliteFileEntryRepository : IFileEntryRepository, IScanFileE
             || existing.SizeBytes != observation.SizeBytes
             || UtcTimestamp.Format(existing.CreatedAtFs) != observation.CreatedAtFs
             || UtcTimestamp.Format(existing.ModifiedAtFs) != observation.ModifiedAtFs
+            || existing.NtfsChangeTimeTicks != observation.NtfsChangeTimeTicks
             || !string.Equals(existing.VolumeFileIdentity, observation.VolumeFileIdentity, StringComparison.Ordinal);
         bool seenChanged = UtcTimestamp.Format(existing.LastSeenAt) != observation.LastSeenAt
             || existing.LastSeenGeneration < observation.LastSeenGeneration;
@@ -438,7 +440,8 @@ public sealed class SqliteFileEntryRepository : IFileEntryRepository, IScanFileE
               SET relative_path = $relative_path, path_key = $path_key, parent_path_key = $parent_path_key,
                   name = $name, extension = $extension, entry_type = $entry_type, size_bytes = $size_bytes,
                   created_at_fs = $created_at_fs, modified_at_fs = $modified_at_fs, last_seen_at = $last_seen_at,
-                  volume_file_identity = $volume_file_identity, last_seen_generation = MAX(last_seen_generation, $last_seen_generation),
+                  volume_file_identity = $volume_file_identity, ntfs_change_time_ticks = $ntfs_change_time_ticks,
+                  last_seen_generation = MAX(last_seen_generation, $last_seen_generation),
                   revision = revision + 1, sha256 = NULL, last_indexed_at = NULL,
                   extraction_status = 'pending', indexing_status = 'pending', is_deleted = 0,
                   deleted_at = NULL, last_error = NULL
@@ -477,11 +480,11 @@ public sealed class SqliteFileEntryRepository : IFileEntryRepository, IScanFileE
             INSERT INTO file_entries (
                 root_id, relative_path, path_key, parent_path_key, name, extension, entry_type, size_bytes,
                 created_at_fs, modified_at_fs, last_seen_at, volume_file_identity, extraction_status,
-                indexing_status, last_seen_generation)
+                indexing_status, last_seen_generation, ntfs_change_time_ticks)
             VALUES (
                 $root_id, $relative_path, $path_key, $parent_path_key, $name, $extension, $entry_type, $size_bytes,
                 $created_at_fs, $modified_at_fs, $last_seen_at, $volume_file_identity, 'pending', 'pending',
-                $last_seen_generation);
+                $last_seen_generation, $ntfs_change_time_ticks);
             SELECT last_insert_rowid();
             """;
         AddObservationParameters(insert, rootId, observation);
@@ -607,6 +610,11 @@ public sealed class SqliteFileEntryRepository : IFileEntryRepository, IScanFileE
             throw new ArgumentOutOfRangeException(nameof(observation), "A scan generation cannot be negative.");
         }
 
+        if (observation.NtfsChangeTimeTicks is { } changeTime && (changeTime < 0 || observation.EntryType != IndexEntryType.File))
+        {
+            throw new ArgumentException("Only a file can have a nonnegative NTFS change-time marker.", nameof(observation));
+        }
+
         if (observation.VolumeFileIdentity is { } identity)
         {
             ValidateText(identity, nameof(observation.VolumeFileIdentity), 1024);
@@ -634,7 +642,8 @@ public sealed class SqliteFileEntryRepository : IFileEntryRepository, IScanFileE
             UtcTimestamp.Format(observation.ModifiedAtFs),
             UtcTimestamp.Format(observation.LastSeenAt),
             observation.VolumeFileIdentity,
-            observation.LastSeenGeneration);
+            observation.LastSeenGeneration,
+            observation.NtfsChangeTimeTicks);
     }
 
     private static void AddObservationParameters(
@@ -657,6 +666,7 @@ public sealed class SqliteFileEntryRepository : IFileEntryRepository, IScanFileE
             "$volume_file_identity",
             (object?)observation.VolumeFileIdentity ?? DBNull.Value);
         command.Parameters.AddWithValue("$last_seen_generation", observation.LastSeenGeneration);
+        command.Parameters.AddWithValue("$ntfs_change_time_ticks", (object?)observation.NtfsChangeTimeTicks ?? DBNull.Value);
     }
 
     private static FileEntry ReadEntry(SqliteDataReader reader)
@@ -682,7 +692,8 @@ public sealed class SqliteFileEntryRepository : IFileEntryRepository, IScanFileE
             reader.IsDBNull(17) ? null : UtcTimestamp.Parse(reader.GetString(17)),
             reader.IsDBNull(18) ? null : reader.GetString(18),
             reader.GetInt64(19),
-            reader.GetInt64(20));
+            reader.GetInt64(20),
+            reader.IsDBNull(21) ? null : reader.GetInt64(21));
     }
 
     private static IndexEntryType ParseEntryType(string value)
@@ -735,5 +746,6 @@ public sealed class SqliteFileEntryRepository : IFileEntryRepository, IScanFileE
         string ModifiedAtFs,
         string LastSeenAt,
         string? VolumeFileIdentity,
-        long LastSeenGeneration);
+        long LastSeenGeneration,
+        long? NtfsChangeTimeTicks);
 }

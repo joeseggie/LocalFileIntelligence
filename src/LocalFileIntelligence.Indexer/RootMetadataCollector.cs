@@ -108,7 +108,8 @@ public sealed class RootMetadataCollector
             }
 
             FileEntryObservation observation = new(entry.RelativePath, entry.EntryType, entry.SizeBytes,
-                entry.CreatedAtFs, entry.ModifiedAtFs, _clock.GetUtcNow(), entry.VolumeFileIdentity, run.Generation);
+                entry.CreatedAtFs, entry.ModifiedAtFs, _clock.GetUtcNow(), entry.VolumeFileIdentity, run.Generation,
+                entry.NtfsChangeTimeTicks);
             ScanObservationResult applied = await _entries.UpsertFromScanAsync(context, observation, token)
                 .ConfigureAwait(false);
             return applied.Outcome switch
@@ -125,9 +126,10 @@ public sealed class RootMetadataCollector
         async ValueTask<RootMetadataOutcome> HashFileAsync(
             VerifiedRootMetadata entry, FileEntry? applied, IVerifiedFileHash? hash, TimeSpan budget, CancellationToken token)
         {
-            if (hash is null || applied is not { IsDeleted: false, EntryType: IndexEntryType.File })
+            if (hash is null || applied is not { IsDeleted: false, EntryType: IndexEntryType.File }
+                || entry.NtfsChangeTimeTicks is null || applied.NtfsChangeTimeTicks != entry.NtfsChangeTimeTicks)
             {
-                throw new InvalidOperationException("Hashing requires a capability and an applied file observation.");
+                throw new InvalidOperationException("Hashing requires a capability and an applied NTFS file revision.");
             }
 
             if (hashBlocked)

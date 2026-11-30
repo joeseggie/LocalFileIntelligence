@@ -71,7 +71,8 @@ public sealed record VerifiedRootMetadata(
     long SizeBytes,
     DateTimeOffset CreatedAtFs,
     DateTimeOffset ModifiedAtFs,
-    string VolumeFileIdentity);
+    string VolumeFileIdentity,
+    long? NtfsChangeTimeTicks = null);
 
 public enum RootMetadataOutcome
 {

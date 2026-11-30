@@ -425,7 +425,8 @@ public sealed class RootTreeEnumeratorTests
         new(ScanObservationOutcome.Applied, new(1, context.Run.RootId, observation.RelativePath, observation.RelativePath,
             "", observation.RelativePath, "", observation.EntryType, observation.SizeBytes, observation.CreatedAtFs,
             observation.ModifiedAtFs, observation.LastSeenAt, null, null, FileEntryExtractionStatus.Pending,
-            FileEntryIndexingStatus.Pending, false, null, observation.VolumeFileIdentity, 1, context.Run.Generation));
+            FileEntryIndexingStatus.Pending, false, null, observation.VolumeFileIdentity, 1, context.Run.Generation,
+            observation.NtfsChangeTimeTicks));
 
     private static RootEnumerationRecord Discovery(int index) => new RootEnumerationRecord.Entry(
         new RootEnumerationEntry(1, EnabledRoot.PolicyRevision, $"dir-{index}", IndexEntryType.Directory, "identity",

@@ -44,7 +44,8 @@ public sealed record FileEntry(
     DateTimeOffset? DeletedAt,
     string? VolumeFileIdentity,
     long Revision,
-    long LastSeenGeneration);
+    long LastSeenGeneration,
+    long? NtfsChangeTimeTicks = null);
 
 public sealed record FileEntryObservation(
     string RelativePath,
@@ -54,7 +55,8 @@ public sealed record FileEntryObservation(
     DateTimeOffset ModifiedAtFs,
     DateTimeOffset LastSeenAt,
     string? VolumeFileIdentity = null,
-    long LastSeenGeneration = 0);
+    long LastSeenGeneration = 0,
+    long? NtfsChangeTimeTicks = null);
 
 public sealed record ScanObservationContext
 {

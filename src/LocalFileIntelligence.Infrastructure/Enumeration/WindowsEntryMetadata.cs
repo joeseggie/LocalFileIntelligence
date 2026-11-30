@@ -15,14 +15,15 @@ internal static class WindowsEntryMetadata
         RootDirectoryHandles.BasicInfo basic, long endOfFile)
     {
         long size = type == IndexEntryType.Directory ? 0 : endOfFile;
+        long? changeTime = type == IndexEntryType.File ? basic.ChangeTime : null;
         if (size < 0 || basic.CreationTime < 0 || basic.CreationTime > MaximumFileTime
-            || basic.LastWriteTime < 0 || basic.LastWriteTime > MaximumFileTime)
+            || basic.LastWriteTime < 0 || basic.LastWriteTime > MaximumFileTime || changeTime is < 0)
         {
             return null;
         }
 
         return new(root.Id, root.PolicyRevision, relativePath, type, size,
             DateTime.FromFileTimeUtc(basic.CreationTime), DateTime.FromFileTimeUtc(basic.LastWriteTime),
-            $"{identity.VolumeSerial:x16}:{RootDirectoryHandles.FormatFileId(identity.Id)}");
+            $"{identity.VolumeSerial:x16}:{RootDirectoryHandles.FormatFileId(identity.Id)}", changeTime);
     }
 }

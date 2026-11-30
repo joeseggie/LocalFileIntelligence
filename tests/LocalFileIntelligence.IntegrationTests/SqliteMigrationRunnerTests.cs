@@ -31,7 +31,7 @@ public sealed class SqliteMigrationRunnerTests
         await ExecuteAsync(
             snapshot,
             File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "Fixtures", "schema.sql")));
-        Assert.Equal(5, await ScalarAsync<long>(lease.Connection, "SELECT count(*) FROM schema_migrations;"));
+        Assert.Equal(6, await ScalarAsync<long>(lease.Connection, "SELECT count(*) FROM schema_migrations;"));
         (string Type, string Name, string? Sql)[] migrated = await GetSchemaObjectsAsync(lease.Connection);
         Assert.Equal(35, migrated.Length);
         Assert.Equal(await GetSchemaObjectsAsync(snapshot), migrated);
@@ -64,7 +64,7 @@ public sealed class SqliteMigrationRunnerTests
         await SqliteMigrationRunner.ApplyAsync(factory);
 
         await using SqliteConnectionLease lease = await factory.OpenReaderAsync();
-        Assert.Equal(5, await ScalarAsync<long>(lease.Connection, "SELECT count(*) FROM schema_migrations;"));
+        Assert.Equal(6, await ScalarAsync<long>(lease.Connection, "SELECT count(*) FROM schema_migrations;"));
         Assert.Empty(await FtsRowIdsAsync(lease.Connection, "former"));
         Assert.Equal(new[] { 2L }, await FtsRowIdsAsync(lease.Connection, "current"));
         Assert.Equal("pending", await ScalarAsync<string>(lease.Connection, "SELECT extraction_status FROM file_entries WHERE id = 1;"));
@@ -85,7 +85,8 @@ public sealed class SqliteMigrationRunnerTests
     {
         using TemporaryDirectory directory = new();
         using SqliteConnectionFactory factory = await SqliteConnectionFactory.CreateAsync(directory.Path);
-        await SqliteMigrationRunner.ApplyAsync(factory, await LoadPhaseOneMigrationsAsync());
+        SqliteMigrationRunner.SqliteMigrationDefinition[] migrations = await LoadMigrationsThroughDigestPurgeAsync();
+        await SqliteMigrationRunner.ApplyAsync(factory, migrations[..^1]);
         await using (SqliteConnectionLease writer = await factory.OpenWriterAsync())
         {
             await SeedIndexedFileAsync(writer.Connection, 1, enabled: false);
@@ -97,7 +98,7 @@ public sealed class SqliteMigrationRunnerTests
                 ("$hash", new string('b', 64)));
         }
 
-        await SqliteMigrationRunner.ApplyAsync(factory);
+        await SqliteMigrationRunner.ApplyAsync(factory, migrations);
         await using SqliteConnectionLease reader = await factory.OpenReaderAsync();
         Assert.Equal(0, await ScalarAsync<long>(reader.Connection,
             "SELECT count(*) FROM file_entries WHERE id <= 3 AND sha256 IS NOT NULL;"));
@@ -107,6 +108,30 @@ public sealed class SqliteMigrationRunnerTests
             "SELECT count(*) FROM index_roots WHERE id IN (1, 2) AND index_revision = 1;"));
         Assert.Equal(3, await ScalarAsync<long>(reader.Connection,
             "SELECT count(*) FROM index_roots WHERE id >= 3 AND index_revision = 0;"));
+    }
+
+    [Fact]
+    public async Task UpgradeClearsUnverifiableDigestsWithoutDroppingCurrentContent()
+    {
+        using TemporaryDirectory directory = new();
+        using SqliteConnectionFactory factory = await SqliteConnectionFactory.CreateAsync(directory.Path);
+        await SqliteMigrationRunner.ApplyAsync(factory, await LoadMigrationsThroughDigestPurgeAsync());
+        await using (SqliteConnectionLease writer = await factory.OpenWriterAsync())
+        {
+            await SeedIndexedFileAsync(writer.Connection, 1);
+            await SeedIndexedFileAsync(writer.Connection, 2);
+            await InsertContentAsync(writer.Connection, 1, "preserved");
+            await ExecuteAsync(writer.Connection, "UPDATE file_entries SET sha256 = $hash WHERE id = 1;",
+                ("$hash", new string('b', 64)));
+        }
+
+        await SqliteMigrationRunner.ApplyAsync(factory);
+        await using SqliteConnectionLease reader = await factory.OpenReaderAsync();
+        Assert.Equal(2, await ScalarAsync<long>(reader.Connection,
+            "SELECT count(*) FROM file_entries WHERE sha256 IS NULL AND ntfs_change_time_ticks IS NULL;"));
+        Assert.Equal(1, await ScalarAsync<long>(reader.Connection, "SELECT index_revision FROM index_roots WHERE id = 1;"));
+        Assert.Equal(0, await ScalarAsync<long>(reader.Connection, "SELECT index_revision FROM index_roots WHERE id = 2;"));
+        Assert.Equal(new[] { 1L }, await FtsRowIdsAsync(reader.Connection, "preserved"));
     }
 
     [Fact]
@@ -1238,6 +1263,9 @@ public sealed class SqliteMigrationRunnerTests
             await LoadEmbeddedMigrationAsync(4, "fts_content_consistency"),
         ];
     }
+
+    private static async Task<SqliteMigrationRunner.SqliteMigrationDefinition[]> LoadMigrationsThroughDigestPurgeAsync() =>
+        [.. await LoadPhaseOneMigrationsAsync(), await LoadEmbeddedMigrationAsync(5, "root_digest_invalidation")];
 
     private static async Task<SqliteMigrationRunner.SqliteMigrationDefinition> LoadEmbeddedMigrationAsync(int version, string name)
     {

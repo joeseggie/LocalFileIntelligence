@@ -99,10 +99,12 @@ Until LFI-024 implements exclusion matching, persisted rules block hashing for
 the entire root. Exclusion lookups and policy checks fail closed; publication
 also checks the scan, root policy, file revision and exclusions transactionally.
 A stored digest is sensitive derived content, not live proof or authorization.
-A same-size rewrite with the same identity and recorded millisecond timestamps
-can leave an older digest on the recorded revision. A filesystem write after the
-final verification can also precede publication; future readers must independently
-verify live access and freshness before using a digest.
+Repeat scans compare the full native NTFS change time before reusing a digest,
+so preserving the last-write time alone cannot hide a change to that marker.
+This is not a content snapshot: a write after the final verification can precede
+publication, and a change that leaves the marker and all other metadata unchanged
+can escape detection. Future readers must independently verify live access and
+freshness before using a digest.
 
 The walker checks policy before root verification and before reporting exhaustion,
 with routine checks no more often than every 250 ms, including during cooperative
