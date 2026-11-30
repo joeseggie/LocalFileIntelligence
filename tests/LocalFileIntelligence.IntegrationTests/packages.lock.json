@@ -153,6 +153,12 @@
       "localfileintelligence.core": {
         "type": "Project"
       },
+      "localfileintelligence.indexer": {
+        "type": "Project",
+        "dependencies": {
+          "LocalFileIntelligence.Application": "[1.0.0, )"
+        }
+      },
       "localfileintelligence.infrastructure": {
         "type": "Project",
         "dependencies": {

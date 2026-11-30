@@ -1,6 +1,8 @@
+using System.ComponentModel;
 using System.Runtime.Versioning;
 using System.Security.Principal;
 using LocalFileIntelligence.Application.Enrollment;
+using LocalFileIntelligence.Application.Persistence;
 using LocalFileIntelligence.Core.Configuration;
 using Microsoft.Win32.SafeHandles;
 
@@ -10,6 +12,67 @@ namespace LocalFileIntelligence.Infrastructure.Enrollment;
 public sealed class WindowsRootDirectoryVerifier : IRootDirectoryVerifier
 {
     public IVerifiedRootDirectory Open(string selectedPath, CancellationToken cancellationToken)
+    {
+        try
+        {
+            return OpenVerified(selectedPath, forScan: false, cancellationToken);
+        }
+        catch (DirectoryNativeException error)
+        {
+            int code = error.IsNtStatus ? RootDirectoryHandles.ToWin32Error(error.Code) : error.Code;
+            Win32Exception cause = new(code);
+            throw code == 5
+                ? new UnauthorizedAccessException("Access to the selected directory was denied.", cause)
+                : new IOException("The selected directory could not be verified.", cause);
+        }
+        catch (DirectoryVerificationException error)
+        {
+            throw new IOException(error.Message);
+        }
+    }
+
+    internal static SafeFileHandle OpenForScan(IndexRoot root, out ulong volumeSerial, CancellationToken cancellationToken)
+    {
+        using VerifiedDirectory directory = OpenVerified(root.Path, forScan: true, cancellationToken);
+        RequireMatchingRegistration(root, directory.Path, directory.VolumeIdentity, directory.Identity);
+        volumeSerial = directory.Identity.VolumeSerial;
+        cancellationToken.ThrowIfCancellationRequested();
+        return directory.DetachRoot();
+    }
+
+    internal static void RecheckForScan(
+        IndexRoot root, SafeFileHandle handle, ulong volumeSerial, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        RootDirectoryHandles.CheckDirectory(handle);
+        cancellationToken.ThrowIfCancellationRequested();
+        string path = RootDirectoryHandles.GetDrivePath(handle);
+        cancellationToken.ThrowIfCancellationRequested();
+        string volume = RootDirectoryHandles.GetFixedVolume(path[..3]);
+        cancellationToken.ThrowIfCancellationRequested();
+        RootDirectoryHandles.FileIdentity identity = RootDirectoryHandles.GetIdentity(handle);
+        RequireMatchingRegistration(root, path, volume, identity);
+        if (identity.VolumeSerial != volumeSerial)
+        {
+            throw ReplacedRoot();
+        }
+    }
+
+    private static void RequireMatchingRegistration(
+        IndexRoot root, string path, string volume, RootDirectoryHandles.FileIdentity identity)
+    {
+        if (!root.Path.Equals(path, StringComparison.OrdinalIgnoreCase)
+            || !root.VolumeIdentity.Equals(volume, StringComparison.OrdinalIgnoreCase)
+            || !root.DirectoryIdentity.Equals(RootDirectoryHandles.FormatFileId(identity.Id), StringComparison.Ordinal))
+        {
+            throw ReplacedRoot();
+        }
+    }
+
+    private static DirectoryVerificationException ReplacedRoot() =>
+        new(DirectoryVerificationIssue.Replaced, "The opened directory does not match the registered root identity.");
+
+    private static VerifiedDirectory OpenVerified(string selectedPath, bool forScan, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
         string path = SelectedFolderPath.Normalize(selectedPath);
@@ -22,7 +85,8 @@ public sealed class WindowsRootDirectoryVerifier : IRootDirectoryVerifier
         string[] components = path[3..].Split('\\');
         if (components.Length > 256)
         {
-            throw new IOException("Root enrollment supports at most 256 directory components.");
+            throw new DirectoryVerificationException(DirectoryVerificationIssue.Unsafe,
+                "Root enrollment supports at most 256 directory components.");
         }
 
         string volume = RootDirectoryHandles.GetFixedVolume(path[..3]);
@@ -30,26 +94,31 @@ public sealed class WindowsRootDirectoryVerifier : IRootDirectoryVerifier
         try
         {
             // Use the local volume name, then single names relative to verified, pinned parents.
-            SafeFileHandle current = RootDirectoryHandles.OpenDirectory(@"\??\" + volume[4..], null, list: false);
+            cancellationToken.ThrowIfCancellationRequested();
+            SafeFileHandle current = RootDirectoryHandles.OpenDirectory(@"\??\" + volume[4..], null, list: false, forScan);
             handles.Add(current);
+            cancellationToken.ThrowIfCancellationRequested();
             RootDirectoryHandles.RequireNtfs(current);
             RootDirectoryHandles.CheckDirectory(current);
             for (int i = 0; i < components.Length; i++)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                current = RootDirectoryHandles.OpenDirectory(components[i], current, list: i == components.Length - 1);
+                current = RootDirectoryHandles.OpenDirectory(components[i], current, list: i == components.Length - 1, forScan);
                 handles.Add(current);
+                cancellationToken.ThrowIfCancellationRequested();
                 RootDirectoryHandles.CheckDirectory(current);
             }
 
+            cancellationToken.ThrowIfCancellationRequested();
             string canonicalPath = RootDirectoryHandles.GetDrivePath(current);
             if (!path.Equals(canonicalPath, StringComparison.OrdinalIgnoreCase))
             {
-                throw new IOException("The opened directory does not match the selected drive path.");
+                throw new DirectoryVerificationException(DirectoryVerificationIssue.Replaced,
+                    "The opened directory does not match the selected drive path.");
             }
 
-            string directoryId = RootDirectoryHandles.GetFileId(current);
-            return new VerifiedDirectory(canonicalPath, volume, directoryId, handles);
+            cancellationToken.ThrowIfCancellationRequested();
+            return new VerifiedDirectory(canonicalPath, volume, RootDirectoryHandles.GetIdentity(current), handles);
         }
         catch
         {
@@ -66,12 +135,22 @@ public sealed class WindowsRootDirectoryVerifier : IRootDirectoryVerifier
         }
     }
 
-    private sealed class VerifiedDirectory(string path, string volume, string directoryId, List<SafeFileHandle> handles)
+    private sealed class VerifiedDirectory(
+        string path, string volume, RootDirectoryHandles.FileIdentity identity, List<SafeFileHandle> handles)
         : IVerifiedRootDirectory
     {
         public string Path => path;
         public string VolumeIdentity => volume;
-        public string DirectoryIdentity => directoryId;
+        public string DirectoryIdentity => RootDirectoryHandles.FormatFileId(Identity.Id);
+        public RootDirectoryHandles.FileIdentity Identity { get; } = identity;
+
+        internal SafeFileHandle DetachRoot()
+        {
+            SafeFileHandle root = handles[^1];
+            handles.RemoveAt(handles.Count - 1);
+            return root;
+        }
+
         public void Dispose() => Close(handles);
     }
 }

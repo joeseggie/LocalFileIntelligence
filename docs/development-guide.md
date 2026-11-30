@@ -75,7 +75,7 @@ not application/CI dependencies.
 | Suite | Current coverage | Does not prove |
 | --- | --- | --- |
 | UnitTests | Configuration policy, project boundaries, actual MCP JSON Schemas/examples | Live path containment, MCP transport or agent locality |
-| IntegrationTests | In-memory design-snapshot schema/constraints/FTS mutation/purge; on-disk temporary SQLite connection settings, WAL, leases, migrations (fresh/repeat/upgrade/rollback/process-kill reopen/overlap/backup) and repositories | Installed-service storage, cross-user ACL enforcement, power-loss durability or a live index |
+| IntegrationTests | In-memory design-snapshot schema/constraints/FTS mutation/purge; on-disk temporary SQLite connection settings, WAL, leases, migrations (fresh/repeat/upgrade/rollback/process-kill reopen/overlap/backup) and repositories; handle-verified enrollment and synthetic-tree enumeration on fixed NTFS | Installed-service storage/account access, cross-user ACL enforcement, real user or cloud-provider folders, removable media, power-loss durability or a live index |
 | AcceptanceTests | Safe command arguments, config encoding/size, exit codes/redaction | Installed Windows Service or an interactive WinUI product |
 
 Run a focused suite/filter while developing, then the required checks before a PR:
@@ -101,6 +101,11 @@ even transitively. Contracts contain DTOs, not business logic or private DB mode
 Use parameterized SQL, UTC ISO 8601 timestamps, bounded transactions/queues, cancellation,
 and explicit errors. No broad success-shaped fallbacks. Keep contents/queries/paths/
 credentials out of logs, prompts, issues and CI artifacts.
+
+Enumeration consumers receive the same per-root correlation ID as the final result.
+Consumers own failure logging: use that ID and a stable, redacted error code, not
+the discovery path or raw exception. Let the failure reach the enumerator so the
+walk cannot report exhaustion after a consumer failure.
 
 Copy the empty example to `config/indexing.local.json` for private config experiments;
 only lexical validation is implemented. Never commit the local file, DBs, logs, dumps,

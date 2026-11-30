@@ -59,6 +59,11 @@ directories. SQLite's ASCII NOCASE is not sufficient for Unicode Windows paths.
 Entries are unique by `(root_id, path_key)`; hard links remain distinct path entries.
 Directory sizes are zero and SHA-256 is null.
 
+LFI-021 preserves the native name and observed file ID without deduplicating by
+path key. The volume's case-folding semantics can differ from .NET's. LFI-022 must
+flag conflicting native IDs or spellings for the same key within one generation as
+a coverage gap, not overwrite a same-generation observation.
+
 The file-entry repository canonicalizes relative path separators and derives the
 case-insensitive key, parent key, name, and extension. It scopes lookups and mutations
 by root ID. Upserts preserve IDs for an existing root/path pair; explicit rename
@@ -122,10 +127,14 @@ root that is enabled and `scanning` may mark unseen entries deleted. Tombstones
 increment the file revision and reset its hash, index timestamp, and processing
 states. Counters are caller-reported, not cross-checked against observed rows.
 `Completed` with default zero counters can tombstone every live entry if none were
-observed in the current generation. Before wiring a caller to report `Completed`,
-LFI-021/LFI-025 must define a positive signal that enumeration finished successfully.
-Access failure, depth/resource exhaustion, cancellation, and offline roots must
-not be reported as successful enumeration.
+observed in the current generation. LFI-021 reports `Exhausted` only after a gap-free
+walk reaches native end-of-enumeration, the consumer accepts all discoveries, and
+root identity and policy are rechecked. This does not map to `ScanStatus.Completed`.
+Coverage gaps map to `Incomplete`; caller cancellation maps to `Cancelled`. The
+enumerator does not write scan or file rows. Before reporting `Completed`, LFI-025
+must prove observations were persisted under the current generation and policy as
+well as positive coverage. LFI-024/LFI-025 must decide which deterministic
+policy skips, if any, can still permit tombstoning.
 
 Starting a scan advances the root's `index_revision`. Finishing or recovering it
 advances the revision and updates the root's last error only if the root is still

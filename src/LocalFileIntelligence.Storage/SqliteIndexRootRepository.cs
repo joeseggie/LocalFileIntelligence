@@ -88,9 +88,17 @@ public sealed class SqliteIndexRootRepository : IIndexRootRepository
             throw new ArgumentOutOfRangeException(nameof(id), "A root ID must be positive.");
         }
 
-        await using SqliteConnectionLease lease = await _connectionFactory.OpenReaderAsync(cancellationToken)
-            .ConfigureAwait(false);
-        return await GetByIdAsync(lease.Connection, transaction: null, id, cancellationToken).ConfigureAwait(false);
+        try
+        {
+            await using SqliteConnectionLease lease = await _connectionFactory.OpenReaderAsync(cancellationToken)
+                .ConfigureAwait(false);
+            return await GetByIdAsync(lease.Connection, transaction: null, id, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception error) when (error is SqliteException or IOException or UnauthorizedAccessException
+            or InvalidDataException or FormatException)
+        {
+            throw new IndexRootReadException(error);
+        }
     }
 
     public async Task<IReadOnlyList<IndexRoot>> ListAsync(CancellationToken cancellationToken = default)
