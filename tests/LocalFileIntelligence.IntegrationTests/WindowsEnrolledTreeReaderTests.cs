@@ -22,6 +22,8 @@ namespace LocalFileIntelligence.IntegrationTests;
 [SupportedOSPlatform("windows")]
 public sealed class WindowsEnrolledTreeReaderTests(ITestOutputHelper output) : IDisposable
 {
+    private const FileAttributes RecallOnOpen = (FileAttributes)0x00040000;
+    private const FileAttributes RecallOnDataAccess = (FileAttributes)0x00400000;
     private static readonly TimeSpan Budget = TimeSpan.FromSeconds(30);
     private static readonly DateTimeOffset Start = DateTimeOffset.UnixEpoch.AddDays(20000);
     private readonly string _fixture = Directory.CreateDirectory(Path.Combine(
@@ -267,6 +269,56 @@ public sealed class WindowsEnrolledTreeReaderTests(ITestOutputHelper output) : I
         Assert.Equal(ScanStatus.Incomplete, result.ToNonSuccessStatus());
         Assert.Null(result.Failure);
         Assert.Equal(expected, Assert.Single(result.GapCounts).Key);
+        Assert.Equal(safe, Assert.Single(await entries.ListChildrenAsync(root.Id, "", null, 10)).RelativePath);
+    }
+
+    [WindowsTheory]
+    [InlineData(FileAttributes.ReparsePoint, RootEnumerationGap.ReparseNotFollowed)]
+    [InlineData(FileAttributes.Offline, RootEnumerationGap.PlaceholderSkipped)]
+    [InlineData(RecallOnOpen, RootEnumerationGap.PlaceholderSkipped)]
+    [InlineData(RecallOnDataAccess, RootEnumerationGap.PlaceholderSkipped)]
+    public async Task UnsafeOpenedFileAttributesSkipOnlyThatFile(FileAttributes addedAttribute, RootEnumerationGap expected)
+    {
+        const string target = "0-file.txt";
+        const string safe = "z-safe.txt";
+        Directory.CreateDirectory(Selected);
+        File.WriteAllText(Path.Combine(Selected, target), "synthetic");
+        File.WriteAllText(Path.Combine(Selected, safe), "safe");
+        using SqliteConnectionFactory database = await CreateDatabaseAsync();
+        SqliteIndexRootRepository roots = new(database);
+        SqliteFileEntryRepository entries = new(database);
+        IndexRoot root = await EnrollEnabledAsync(roots);
+        ScanRun run = await new SqliteScanRunRepository(database).StartAsync(root.Id, ScanType.Initial, Start);
+        SafeFileHandle? targeted = null;
+        bool targetClosedBeforeSibling = false;
+        WindowsEnrolledTreeReader reader = new(WindowsDirectoryCursor.QueryPage, openFile: (parent, leaf) =>
+        {
+            if (leaf == target)
+            {
+                return targeted = RootDirectoryHandles.OpenFileForMetadata(parent, leaf);
+            }
+
+            targetClosedBeforeSibling = targeted?.IsClosed == true;
+            return RootDirectoryHandles.OpenFileForMetadata(parent, leaf);
+        }, readBasicInfo: handle =>
+        {
+            RootDirectoryHandles.BasicInfo info = RootDirectoryHandles.GetBasicInfo(handle);
+            if (ReferenceEquals(handle, targeted))
+            {
+                info.Attributes |= addedAttribute;
+            }
+
+            return info;
+        });
+        RootMetadataCollector collector = new(new(roots, reader), entries);
+
+        RootEnumerationResult result = (await collector.CollectAsync(run, root.PolicyRevision, Budget)).Enumeration;
+
+        Assert.Null(result.Failure);
+        Assert.Equal(ScanStatus.Incomplete, result.ToNonSuccessStatus());
+        Assert.Equal(new KeyValuePair<RootEnumerationGap, long>(expected, 1), Assert.Single(result.GapCounts));
+        Assert.True(targetClosedBeforeSibling);
+        Assert.Null(await entries.GetByPathAsync(root.Id, target));
         Assert.Equal(safe, Assert.Single(await entries.ListChildrenAsync(root.Id, "", null, 10)).RelativePath);
     }
 
