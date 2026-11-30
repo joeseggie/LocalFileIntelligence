@@ -57,6 +57,33 @@ selected drive path. Handles remain pinned through the SQLite transaction. New r
 start disabled at policy revision 1; a repeat cannot silently rebind a replaced root.
 Registration is a point-in-time check, not authorization for a later read or scan.
 
+LFI-021 reopens only explicitly selected, enabled registrations on fixed local NTFS.
+It compares the opened root's canonical path (ignoring case), volume and file ID
+with enrollment, then releases the volume and ancestor handles. It opens each
+descendant relative to its verified parent, without backup intent or follow/recall,
+and checks its type, ID, volume and case-sensitivity before listing. Windows
+rejects combining the directory-only open option with no-recall, so a replacement
+file may be opened briefly for verification but is never read or traversed. Scan
+handles share read and write, not delete: ordinary file saves can continue, but held
+directories cannot be renamed, moved or deleted. NTFS can also block an ancestor
+rename while any descendant handle is open.
+
+Regular-file discoveries are directory-record hints; they do not trigger file
+opens, and the walk reads no file bytes. Reparse and offline/recall entries are not
+traversed or emitted. They count as coverage gaps while safe siblings can still
+be discovered. Roots with junctions,
+symlinks or cloud placeholders cannot exhaust under this policy. Coverage does not
+permit deletion in this slice. Later stages must enforce exclusions, validate live
+file access and bind persistence to the current policy and scan generation.
+
+The walker checks policy before root verification and before reporting exhaustion,
+with routine checks no more often than every 250 ms, including during cooperative
+consumer waits. An observed revocation stops delivery. Scheduling, a repository
+read or a synchronous native call can delay observation and cancellation; polling
+is not an instantaneous revoke or a hard I/O timeout. Later commit and query checks
+must remain independent of polling. Pause/resume entirely between reads may not be
+observable until LFI-025 supplies scan lifecycle guards.
+
 Selecting a root does not grant an MCP client access to it. Every client/root pair
 gets a separate grant, metadata first; extracted content is an additional opt-in.
 

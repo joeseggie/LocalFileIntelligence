@@ -7,10 +7,13 @@ IDs in their titles. Numbering is not a dependency; follow each `dependsOn` list
 **Phase 0 is complete.** The persistence layer includes connections, migrations,
 root/file/scan/job repositories, and FTS5. LFI-020 adds handle-verified registration
 of an explicitly selected Windows directory. The operation persists new roots
-disabled; neither configuration parsing nor service startup invokes it. Recursive
-enumeration and indexing are not implemented. The first product milestone is a working
-local index through Phases 1-6; it is not the engineering scaffold and is not an AI
-demo.
+disabled; neither configuration parsing nor service startup invokes it. LFI-021
+adds bounded, in-process recursive enumeration of enabled, verified roots.
+An incomplete walk cannot authorize tombstones; policy skips remain coverage gaps
+until LFI-024/LFI-025 define exclusions and reconciliation. Metadata collection,
+durable scan finalization, and service wiring are not implemented. The first product
+milestone is a working local index through Phases 1-6; it is not the engineering
+scaffold and is not an AI demo.
 
 | Phase | Deliverable | LFI issues | Done when |
 | --- | --- | --- | --- |
@@ -59,5 +62,5 @@ belong only to Phase 10. Mutating operations require a future approval-workflow 
 the reserved table is not an executor. Locality declarations are visible but not proof
 that an external agent/model stays local.
 
-The next crawler slice is **LFI-021**. Persistence and recovery precede
+The next crawler slice is **LFI-022**. Persistence and recovery precede
 crawling; real authorization precedes exposing agent tools.

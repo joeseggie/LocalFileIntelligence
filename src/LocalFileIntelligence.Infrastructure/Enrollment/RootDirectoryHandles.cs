@@ -1,4 +1,3 @@
-using System.ComponentModel;
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
 using LocalFileIntelligence.Core.Configuration;
@@ -15,33 +14,46 @@ internal static class RootDirectoryHandles
     private const uint Synchronize = 0x100000, SynchronousIoNonAlert = 0x20;
     private const uint ObjectCaseInsensitive = 0x40;
     private const int FileAttributeTagInfo = 9, FileIdInfo = 18, FileCaseSensitiveInfo = 23;
-    private const uint Directory = 0x10, Reparse = 0x400, Offline = 0x1000, RecallOnOpen = 0x40000, RecallOnDataAccess = 0x400000;
+    private const FileAttributes OfflineOrRecall = FileAttributes.Offline | (FileAttributes)0x40000 | (FileAttributes)0x400000;
 
     internal static string GetFixedVolume(string driveRoot)
     {
         char[] buffer = new char[50];
-        if (GetDriveTypeW(driveRoot) != DriveFixed)
+        uint driveType = GetDriveTypeW(driveRoot);
+        if (driveType != DriveFixed)
         {
-            throw new IOException("Select a directory on a local fixed volume.");
+            throw new DirectoryVerificationException(
+                driveType <= 1 ? DirectoryVerificationIssue.Unavailable : DirectoryVerificationIssue.UnsupportedVolume,
+                "Select a directory on a local fixed volume.");
         }
 
         if (!GetVolumeNameForVolumeMountPointW(driveRoot, buffer, buffer.Length))
         {
-            throw OpenError(Marshal.GetLastPInvokeError());
+            throw new DirectoryNativeException(Marshal.GetLastPInvokeError());
         }
 
-        string volume = new(buffer, 0, Array.IndexOf(buffer, '\0'));
-        if (!volume.StartsWith(@"\\?\Volume{", StringComparison.OrdinalIgnoreCase)
-            || !volume.EndsWith(@"}\", StringComparison.Ordinal)
-            || GetDriveTypeW(volume) != DriveFixed)
+        const string prefix = @"\\?\Volume";
+        int length = Array.IndexOf(buffer, '\0');
+        if (length != prefix.Length + 38 + 1
+            || !buffer.AsSpan(0, prefix.Length).Equals(prefix, StringComparison.OrdinalIgnoreCase)
+            || !Guid.TryParseExact(buffer.AsSpan(prefix.Length, 38), "B", out _)
+            || buffer[length - 1] != '\\')
         {
-            throw new IOException("The drive does not identify a local fixed volume.");
+            throw new DirectoryVerificationException(DirectoryVerificationIssue.Malformed,
+                "The drive does not identify a local fixed volume.");
+        }
+
+        string volume = new(buffer, 0, length);
+        if (GetDriveTypeW(volume) != DriveFixed)
+        {
+            throw new DirectoryVerificationException(DirectoryVerificationIssue.Unavailable,
+                "The drive does not identify a local fixed volume.");
         }
 
         return volume;
     }
 
-    internal static unsafe SafeFileHandle OpenDirectory(string name, SafeFileHandle? parent, bool list)
+    internal static unsafe SafeFileHandle OpenDirectory(string name, SafeFileHandle? parent, bool list, bool forScan)
     {
         // NtOpenFile allows a directory open without requesting backup intent or following a link.
         fixed (char* buffer = name)
@@ -55,13 +67,23 @@ internal static class RootDirectoryHandles
                 ObjectName = &nativeName,
                 Attributes = ObjectCaseInsensitive,
             };
+            FileShare share = forScan ? FileShare.Read | FileShare.Write : FileShare.Read;
+            // FILE_DIRECTORY_FILE cannot be combined with FILE_OPEN_NO_RECALL. Verify the opened type before listing.
+            const uint options = SynchronousIoNonAlert | FileOpenReparsePoint | FileOpenNoRecall;
             int status = NtOpenFile(out SafeFileHandle handle, Synchronize | ReadAttributes | Traverse | (list ? ListDirectory : 0),
-                ref attributes, out _, FileShare.Read, SynchronousIoNonAlert | FileOpenReparsePoint | FileOpenNoRecall);
+                ref attributes, out _, share, options);
             GC.KeepAlive(parent);
-            if (status < 0)
+            if (status < 0 || (forScan && status != 0))
             {
                 handle.Dispose();
-                throw OpenError(RtlNtStatusToDosError(status));
+                throw new DirectoryNativeException(status, isNtStatus: true);
+            }
+
+            if (handle.IsInvalid)
+            {
+                handle.Dispose();
+                throw new DirectoryVerificationException(DirectoryVerificationIssue.Malformed,
+                    "The opened directory has no valid handle.");
             }
 
             return handle;
@@ -73,24 +95,43 @@ internal static class RootDirectoryHandles
         char[] name = new char[32];
         if (!GetVolumeInformationByHandleW(root, 0, 0, out _, out _, out _, name, name.Length))
         {
-            throw OpenError(Marshal.GetLastPInvokeError());
+            throw new DirectoryNativeException(Marshal.GetLastPInvokeError());
         }
 
-        if (!name.AsSpan(0, Array.IndexOf(name, '\0')).Equals("NTFS", StringComparison.OrdinalIgnoreCase))
+        int length = Array.IndexOf(name, '\0');
+        if (length < 0 || !name.AsSpan(0, length).Equals("NTFS", StringComparison.OrdinalIgnoreCase))
         {
-            throw new IOException("Root enrollment supports NTFS directories only.");
+            throw new DirectoryVerificationException(DirectoryVerificationIssue.UnsupportedVolume,
+                "Root enrollment supports NTFS directories only.");
         }
     }
 
     internal static void CheckDirectory(SafeFileHandle handle)
     {
-        AttributeTag tag = ReadInfo<AttributeTag>(handle, FileAttributeTagInfo);
-        if ((tag.Attributes & (Directory | Reparse | Offline | RecallOnOpen | RecallOnDataAccess)) != Directory
-            || ReadInfo<uint>(handle, FileCaseSensitiveInfo) != 0)
+        const string message = "Root enrollment requires online, case-insensitive directories without reparse points.";
+        FileAttributes attributes = GetAttributes(handle);
+        if (IsOffline(attributes))
         {
-            throw new IOException("Root enrollment requires online, case-insensitive directories without reparse points.");
+            throw new DirectoryVerificationException(DirectoryVerificationIssue.Unavailable, message);
+        }
+
+        if ((attributes & FileAttributes.Directory) == 0)
+        {
+            throw new DirectoryVerificationException(DirectoryVerificationIssue.Replaced, message);
+        }
+
+        if ((attributes & FileAttributes.ReparsePoint) != 0 || IsCaseSensitive(handle))
+        {
+            throw new DirectoryVerificationException(DirectoryVerificationIssue.Unsafe, message);
         }
     }
+
+    internal static bool IsOffline(FileAttributes attributes) => (attributes & OfflineOrRecall) != 0;
+
+    internal static FileAttributes GetAttributes(SafeFileHandle handle) =>
+        ReadInfo<AttributeTag>(handle, FileAttributeTagInfo).Attributes;
+
+    internal static bool IsCaseSensitive(SafeFileHandle handle) => ReadInfo<uint>(handle, FileCaseSensitiveInfo) != 0;
 
     internal static string GetDrivePath(SafeFileHandle handle)
     {
@@ -98,34 +139,34 @@ internal static class RootDirectoryHandles
         uint length = GetFinalPathNameByHandleW(handle, buffer, buffer.Length, 0);
         if (length == 0)
         {
-            throw OpenError(Marshal.GetLastPInvokeError());
+            throw new DirectoryNativeException(Marshal.GetLastPInvokeError());
         }
 
         if (length >= buffer.Length || !buffer.AsSpan(0, (int)length).StartsWith(@"\\?\"))
         {
-            throw new IOException("The opened directory has no supported canonical path.");
+            throw new DirectoryVerificationException(DirectoryVerificationIssue.Unsafe,
+                "The opened directory has no supported canonical path.");
         }
 
         return SelectedFolderPath.Normalize(new string(buffer, 4, (int)length - 4));
     }
 
-    internal static string GetFileId(SafeFileHandle handle) =>
-        ReadInfo<FileIdentity>(handle, FileIdInfo).Id.ToString("N");
+    internal static FileIdentity GetIdentity(SafeFileHandle handle) => ReadInfo<FileIdentity>(handle, FileIdInfo);
+
+    internal static string FormatFileId(Guid id) => id.ToString("N");
 
     private static unsafe T ReadInfo<T>(SafeFileHandle handle, int infoClass) where T : unmanaged
     {
         T info;
         if (!GetFileInformationByHandleEx(handle, infoClass, &info, sizeof(T)))
         {
-            throw OpenError(Marshal.GetLastPInvokeError());
+            throw new DirectoryNativeException(Marshal.GetLastPInvokeError());
         }
 
         return info;
     }
 
-    private static Exception OpenError(int error) => error == 5
-        ? new UnauthorizedAccessException("Access to the selected directory was denied.", new Win32Exception(error))
-        : new IOException("The selected directory could not be verified.", new Win32Exception(error));
+    internal static int ToWin32Error(int status) => RtlNtStatusToDosError(status);
 
     [StructLayout(LayoutKind.Sequential)]
     private unsafe struct UnicodeString
@@ -145,13 +186,13 @@ internal static class RootDirectoryHandles
     }
 
     [StructLayout(LayoutKind.Sequential)]
-    private struct IoStatusBlock { public nint Status, Information; }
+    internal struct IoStatusBlock { public nint Status; public nuint Information; }
 
     [StructLayout(LayoutKind.Sequential)]
-    private struct AttributeTag { public uint Attributes, ReparseTag; }
+    private struct AttributeTag { public FileAttributes Attributes; public uint ReparseTag; }
 
     [StructLayout(LayoutKind.Sequential)]
-    private struct FileIdentity { public ulong VolumeSerial; public Guid Id; }
+    internal struct FileIdentity { public ulong VolumeSerial; public Guid Id; }
 
     [DllImport("ntdll.dll")]
     private static extern int NtOpenFile(out SafeFileHandle handle, uint access, ref ObjectAttributes attributes,
@@ -175,4 +216,25 @@ internal static class RootDirectoryHandles
 
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern unsafe bool GetFileInformationByHandleEx(SafeFileHandle handle, int infoClass, void* data, int length);
+}
+
+internal sealed class DirectoryNativeException(int code, bool isNtStatus = false)
+    : IOException("A native directory operation failed.")
+{
+    internal int Code { get; } = code;
+    internal bool IsNtStatus { get; } = isNtStatus;
+}
+
+internal enum DirectoryVerificationIssue
+{
+    Unavailable,
+    UnsupportedVolume,
+    Unsafe,
+    Replaced,
+    Malformed,
+}
+
+internal sealed class DirectoryVerificationException(DirectoryVerificationIssue issue, string message) : IOException(message)
+{
+    internal DirectoryVerificationIssue Issue { get; } = issue;
 }
