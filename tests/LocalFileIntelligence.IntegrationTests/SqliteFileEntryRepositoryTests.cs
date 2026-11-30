@@ -329,6 +329,125 @@ public sealed class SqliteFileEntryRepositoryTests
     }
 
     [Fact]
+    public async Task GuardedObservationsKeepTheFirstIdentityAndSpellingInAGeneration()
+    {
+        using TemporaryDirectory directory = new();
+        using SqliteConnectionFactory factory = await CreateMigratedFactoryAsync(directory.Path);
+        long rootId = await AddReadyRootAsync(factory);
+        SqliteIndexRootRepository roots = new(factory);
+        SqliteFileEntryRepository entries = new(factory);
+        SqliteScanRunRepository scans = new(factory);
+        ScanRun run = await scans.StartAsync(rootId, ScanType.Initial, Timestamp);
+        IndexRoot root = Assert.IsType<IndexRoot>(await roots.GetByIdAsync(rootId));
+        ScanObservationContext context = new(run, root.PolicyRevision);
+        FileEntryObservation first = Observation("Report.txt", generation: run.Generation);
+
+        Assert.True(await entries.IsScanContextCurrentAsync(context));
+        Assert.Equal(ScanObservationOutcome.Applied, await entries.UpsertFromScanAsync(context, first));
+        FileEntry inserted = Assert.IsType<FileEntry>(await entries.GetByPathAsync(rootId, first.RelativePath));
+        await SetCurrentContentAsync(factory, inserted);
+        long revision = Assert.IsType<IndexRoot>(await roots.GetByIdAsync(rootId)).IndexRevision;
+
+        Assert.Equal(ScanObservationOutcome.Applied, await entries.UpsertFromScanAsync(context, first));
+        Assert.Equal(ScanObservationOutcome.Conflict,
+            await entries.UpsertFromScanAsync(context, first with { RelativePath = "report.txt" }));
+        FileEntryObservation replaced = first with { VolumeFileIdentity = "new-physical-id" };
+        Assert.Equal(ScanObservationOutcome.Conflict, await entries.UpsertFromScanAsync(context, replaced));
+
+        FileEntry unchanged = Assert.IsType<FileEntry>(await entries.GetByIdAsync(rootId, inserted.Id));
+        Assert.Equal(first.RelativePath, unchanged.RelativePath);
+        Assert.Equal(first.VolumeFileIdentity, unchanged.VolumeFileIdentity);
+        Assert.Equal(inserted.Revision, unchanged.Revision);
+        Assert.Equal(new string('a', 64), unchanged.Sha256);
+        Assert.Equal(revision, (await roots.GetByIdAsync(rootId))?.IndexRevision);
+        Assert.Equal(new[] { inserted.Id }, await FtsRowIdsAsync(factory, "stale"));
+
+        await scans.FinishAsync(run.Id, ScanStatus.Incomplete, Timestamp.AddMinutes(1));
+        ScanRun next = await scans.StartAsync(rootId, ScanType.Reconciliation, Timestamp.AddMinutes(2));
+        Assert.Equal(ScanObservationOutcome.Applied, await entries.UpsertFromScanAsync(new(next, root.PolicyRevision),
+            replaced with { LastSeenGeneration = next.Generation }));
+
+        FileEntry updated = Assert.IsType<FileEntry>(await entries.GetByIdAsync(rootId, inserted.Id));
+        Assert.Equal(replaced.VolumeFileIdentity, updated.VolumeFileIdentity);
+        Assert.Equal(inserted.Revision + 1, updated.Revision);
+        Assert.Equal(next.Generation, updated.LastSeenGeneration);
+        Assert.Null(updated.Sha256);
+        Assert.Empty(await FtsRowIdsAsync(factory, "stale"));
+    }
+
+    [Theory]
+    [InlineData("disabled")]
+    [InlineData("paused")]
+    [InlineData("policy")]
+    [InlineData("finished")]
+    [InlineData("cancelled")]
+    [InlineData("another-root")]
+    [InlineData("run-generation")]
+    [InlineData("root-generation")]
+    public async Task StaleScanContextDoesNotMutateMetadataOrRootRevision(string scenario)
+    {
+        using TemporaryDirectory directory = new();
+        using SqliteConnectionFactory factory = await CreateMigratedFactoryAsync(directory.Path);
+        long rootId = await AddReadyRootAsync(factory);
+        SqliteIndexRootRepository roots = new(factory);
+        SqliteFileEntryRepository entries = new(factory);
+        SqliteScanRunRepository scans = new(factory);
+        ScanRun run = await scans.StartAsync(rootId, ScanType.Initial, Timestamp);
+        long revision = Assert.IsType<IndexRoot>(await roots.GetByIdAsync(rootId)).PolicyRevision;
+        FileEntry existing = await entries.UpsertAsync(rootId, Observation("existing.txt", generation: 0));
+        switch (scenario)
+        {
+            case "disabled":
+                revision = Assert.IsType<IndexRoot>(
+                    await roots.UpdateStateAsync(rootId, false, IndexRootStatus.Scanning, Timestamp)).PolicyRevision;
+                break;
+            case "paused":
+                await roots.UpdateStateAsync(rootId, true, IndexRootStatus.Paused, Timestamp);
+                break;
+            case "policy":
+                await roots.UpdateStateAsync(rootId, false, IndexRootStatus.Scanning, Timestamp);
+                await roots.UpdateStateAsync(rootId, true, IndexRootStatus.Scanning, Timestamp);
+                break;
+            case "finished":
+            case "cancelled":
+                await scans.FinishAsync(run.Id, scenario == "finished" ? ScanStatus.Incomplete : ScanStatus.Cancelled, Timestamp);
+                await roots.UpdateStateAsync(rootId, true, IndexRootStatus.Scanning, Timestamp);
+                break;
+            case "another-root":
+                long otherRoot = await AddReadyRootAsync(factory, @"C:\Synthetic2", "Synthetic root 2");
+                ScanRun other = await scans.StartAsync(otherRoot, ScanType.Initial, Timestamp);
+                run = run with { Id = other.Id };
+                break;
+            case "run-generation":
+            case "root-generation":
+                await using (SqliteConnectionLease lease = await factory.OpenWriterAsync())
+                await using (SqliteCommand command = lease.Connection.CreateCommand())
+                {
+                    command.CommandText = "UPDATE index_roots SET scan_generation = scan_generation + 1 WHERE id = $id;";
+                    command.Parameters.AddWithValue("$id", rootId);
+                    await command.ExecuteNonQueryAsync();
+                }
+
+                if (scenario == "run-generation")
+                {
+                    run = run with { Generation = run.Generation + 1 };
+                }
+
+                break;
+            default:
+                throw new ArgumentOutOfRangeException(nameof(scenario));
+        }
+
+        ScanObservationContext stale = new(run, revision);
+        IndexRoot before = Assert.IsType<IndexRoot>(await roots.GetByIdAsync(rootId));
+        Assert.False(await entries.IsScanContextCurrentAsync(stale));
+        Assert.Equal(ScanObservationOutcome.Stale,
+            await entries.UpsertFromScanAsync(stale, Observation("existing.txt", size: 50, generation: run.Generation)));
+        Assert.Equal(existing, Assert.Single(await entries.ListChildrenAsync(rootId, "", null, 10)));
+        Assert.Equal(before.IndexRevision, (await roots.GetByIdAsync(rootId))?.IndexRevision);
+    }
+
+    [Fact]
     public async Task InvalidPathsAndCanceledWritesDoNotPersistEntries()
     {
         using TemporaryDirectory directory = new();
@@ -388,7 +507,7 @@ public sealed class SqliteFileEntryRepositoryTests
         return root.Id;
     }
 
-    private static async Task SetCurrentContentAsync(
+    internal static async Task SetCurrentContentAsync(
         SqliteConnectionFactory factory,
         FileEntry entry,
         string text = "stale indexed content")

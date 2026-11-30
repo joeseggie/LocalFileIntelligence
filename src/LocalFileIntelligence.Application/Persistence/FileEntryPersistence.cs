@@ -56,6 +56,44 @@ public sealed record FileEntryObservation(
     string? VolumeFileIdentity = null,
     long LastSeenGeneration = 0);
 
+public sealed record ScanObservationContext
+{
+    public ScanObservationContext(ScanRun run, long expectedPolicyRevision)
+    {
+        ArgumentNullException.ThrowIfNull(run);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(run.Id, nameof(run));
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(run.RootId, nameof(run));
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(run.Generation, nameof(run));
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(expectedPolicyRevision);
+        Run = run;
+        ExpectedPolicyRevision = expectedPolicyRevision;
+    }
+
+    public ScanRun Run { get; }
+    public long ExpectedPolicyRevision { get; }
+}
+
+public sealed class ScanContextReadException(Exception cause)
+    : Exception("The scan observation context could not be read.", cause);
+
+public enum ScanObservationOutcome
+{
+    Applied,
+    Conflict,
+    Stale,
+}
+
+public interface IScanFileEntryRepository
+{
+    /// <exception cref="ScanContextReadException">Storage access prevented the check.</exception>
+    Task<bool> IsScanContextCurrentAsync(ScanObservationContext context, CancellationToken cancellationToken = default);
+
+    Task<ScanObservationOutcome> UpsertFromScanAsync(
+        ScanObservationContext context,
+        FileEntryObservation observation,
+        CancellationToken cancellationToken = default);
+}
+
 public interface IFileEntryRepository
 {
     Task<FileEntry?> GetByIdAsync(long rootId, long id, CancellationToken cancellationToken = default);

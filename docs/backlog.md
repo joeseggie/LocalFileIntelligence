@@ -9,9 +9,12 @@ root/file/scan/job repositories, and FTS5. LFI-020 adds handle-verified registra
 of an explicitly selected Windows directory. The operation persists new roots
 disabled; neither configuration parsing nor service startup invokes it. LFI-021
 adds bounded, in-process recursive enumeration of enabled, verified roots.
-An incomplete walk cannot authorize tombstones; policy skips remain coverage gaps
-until LFI-024/LFI-025 define exclusions and reconciliation. Metadata collection,
-durable scan finalization, and service wiring are not implemented. The first product
+LFI-022 adds guarded, in-process metadata collection for a caller-owned active scan
+over one selected root; only synthetic tests invoke it. The collector does not
+finalize scans or tombstone entries. LFI-025 must durably establish same-run
+exhaustion and progress under the current policy and generation before allowing
+completion and reconciliation. Policy skips remain coverage gaps until LFI-024/LFI-025
+define exclusions and reconciliation. Service wiring is not implemented. The first product
 milestone is a working local index through Phases 1-6; it is not the engineering
 scaffold and is not an AI demo.
 
@@ -62,5 +65,5 @@ belong only to Phase 10. Mutating operations require a future approval-workflow 
 the reserved table is not an executor. Locality declarations are visible but not proof
 that an external agent/model stays local.
 
-The next crawler slice is **LFI-022**. Persistence and recovery precede
+The next crawler slice is **LFI-023**. Persistence and recovery precede
 crawling; real authorization precedes exposing agent tools.

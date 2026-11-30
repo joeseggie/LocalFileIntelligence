@@ -4,7 +4,7 @@ Local-first Windows file indexing and AI-agent intelligence, targeting **Windows
 .NET 10, WinUI 3, SQLite + FTS5, a Windows Service, and multiple MCP-compatible agents**.
 Only explicitly selected folders are indexed; application processing stays local.
 
-## Current state: persistence, root registration, and enumeration
+## Current state: persistence, root registration, and metadata collection
 
 The engineering foundation contains the nine source projects, three test projects,
 central package management, CI, agent instructions, 15 ADRs, an executable initial
@@ -28,13 +28,16 @@ local NTFS. It verifies the opened directory and its ancestors, then persists it
 canonical path and physical identity. New registrations are disabled; configuration
 parsing never registers a folder. LFI-021 adds an opt-in, in-process enumerator for
 explicitly selected, enabled roots. It streams handle-verified directory discoveries
-and file hints one at a time; it does not persist metadata or finalize a scan. A walk
+and file hints one at a time; discovery alone does not write to the index. A walk
 with reparse entries (including junctions, symlinks, and cloud placeholders) can
-discover safe siblings but cannot report exhaustion. Exclusion and reconciliation
-policy remain later work.
+discover safe siblings but cannot report exhaustion. LFI-022 adds an opt-in
+metadata collector, exercised only by synthetic tests. It records handle-verified
+descendant metadata with a guarded scan-generation upsert, without reading file
+contents, finalizing scans, or tombstoning entries. Exclusions, hashing, and
+reconciliation remain later work.
 
-The service does not invoke enrollment or enumeration. No service is installed, no
-personal folders are scanned, and no desktop UI or MCP endpoint is active.
+The service does not invoke enrollment, enumeration, or metadata collection. No service
+is installed, no personal folders are scanned, and no desktop UI or MCP endpoint is active.
 `WindowsService` currently offers a safe, configuration-only
 command; `McpServer` fails explicitly until Phase 8 is implemented. The Desktop project
 is a boundary-only Windows library; WinUI/MVVM/tray work is Phase 6.
@@ -76,7 +79,7 @@ The initial bootstrap establishes `main`. Subsequent work follows **issue -> sma
 plan -> feature branch -> implementation -> tests -> review -> PR -> merge**.
 Do not generate the entire application in one pass.
 
-The next crawler slice is **LFI-022: metadata collection**. The first product
+The next crawler slice is **LFI-023: SHA-256 hashing**. The first product
 milestone is a working local index through the service and desktop, not an AI demo; its
 criteria remain open.
 
@@ -87,8 +90,8 @@ copilot
 
 Suggested prompt:
 
-> Implement LFI-022 only. Read AGENTS.md, the issue, docs/security.md, and
-> ADR-009. Inspect the existing projects, propose a small plan, and work on a feature
+> Implement LFI-023 only. Read AGENTS.md, the issue, docs/security.md, ADR-009, and
+> ADR-012. Inspect the existing projects, propose a small plan, and work on a feature
 > branch. Add focused tests and report changed files, validation, and unresolved risks.
 > Do not install the service, index my folders, or implement later issues.
 

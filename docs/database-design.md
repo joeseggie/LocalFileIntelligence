@@ -60,16 +60,26 @@ Entries are unique by `(root_id, path_key)`; hard links remain distinct path ent
 Directory sizes are zero and SHA-256 is null.
 
 LFI-021 preserves the native name and observed file ID without deduplicating by
-path key. The volume's case-folding semantics can differ from .NET's. LFI-022 must
-flag conflicting native IDs or spellings for the same key within one generation as
-a coverage gap, not overwrite a same-generation observation.
+path key. The volume's case-folding semantics can differ from .NET's. In LFI-022,
+conflicting native IDs or ordinal spellings for the same key in one generation
+leave the first observation untouched and count as a coverage gap. A conflicting
+directory's subtree is skipped; safe siblings can still be collected.
+
+LFI-022 takes logical file length and creation/last-write times from the verified
+handle, not the directory record, which may be stale for another hard-link name.
+FILETIME zero is `1601-01-01T00:00:00.000Z`; out-of-range times and negative file
+lengths are gaps. `volume_file_identity` is the handle's 64-bit volume serial
+(16 lowercase hexadecimal digits), a colon, and the 128-bit file ID in the same
+lowercase `N` format as the enrolled directory ID. Treat it as opaque machine-local
+metadata, not an authorization token or an identity guaranteed across reformat or restore.
 
 The file-entry repository canonicalizes relative path separators and derives the
 case-insensitive key, parent key, name, and extension. It scopes lookups and mutations
 by root ID. Upserts preserve IDs for an existing root/path pair; explicit rename
 preserves the source ID within one root. Meaningful metadata changes advance the file
 and root index revisions, clear cached hashes, reset processing state, and invalidate
-revision-bound content transactionally. Repeated unchanged observations update
+revision-bound content transactionally. A directory's revision can advance when a child
+rename changes the directory's own last-write time. Repeated unchanged observations update
 last-seen metadata and the root index revision without invalidating content. Tombstones
 remain addressable by root/path for idempotent resurrection, while directory-child
 queries omit them and use bounded keyset paging through an index on
@@ -129,12 +139,27 @@ states. Counters are caller-reported, not cross-checked against observed rows.
 `Completed` with default zero counters can tombstone every live entry if none were
 observed in the current generation. LFI-021 reports `Exhausted` only after a gap-free
 walk reaches native end-of-enumeration, the consumer accepts all discoveries, and
-root identity and policy are rechecked. This does not map to `ScanStatus.Completed`.
-Coverage gaps map to `Incomplete`; caller cancellation maps to `Cancelled`. The
-enumerator does not write scan or file rows. Before reporting `Completed`, LFI-025
-must prove observations were persisted under the current generation and policy as
-well as positive coverage. LFI-024/LFI-025 must decide which deterministic
-policy skips, if any, can still permit tombstoning.
+root identity and policy are rechecked. The LFI-022 collector also checks the active
+scan generation and expected root policy before and after a gap-free walk, and in
+every metadata write transaction. Coverage gaps map to `Incomplete`; caller
+cancellation maps to `Cancelled`. The walker itself writes no rows.
+
+The collector neither writes progress nor finalizes or tombstones. An `Exhausted`
+result for the same scan is necessary but not sufficient for `ScanStatus.Completed`.
+Do not pass `Completed` based on a collector result until LFI-025 durably verifies
+coverage and progress under the current scan generation and policy. LFI-024/LFI-025
+must decide which deterministic policy skips, if any, can still permit tombstoning.
+
+LFI-022 uses one short transaction per observation so a directory conflict is known
+before its subtree is read. Under `synchronous=FULL`, each changed or newly seen
+entry can incur a WAL flush and a root index revision bump. LFI-025 owns bounded
+batching. To measure this tradeoff on fixed NTFS, build the Release solution, then run
+the 1,000-file synthetic fixture; the detailed logger reports collect-only times and
+throughput for initial and unchanged repeat passes without a timing assertion:
+
+```powershell
+dotnet test tests\LocalFileIntelligence.IntegrationTests --configuration Release --no-build --filter FullyQualifiedName~MetadataIsIdempotentAcrossDirectoryPages --logger 'console;verbosity=detailed'
+```
 
 Starting a scan advances the root's `index_revision`. Finishing or recovering it
 advances the revision and updates the root's last error only if the root is still

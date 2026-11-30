@@ -6,7 +6,7 @@ using Microsoft.Data.Sqlite;
 
 namespace LocalFileIntelligence.Storage;
 
-public sealed class SqliteFileEntryRepository : IFileEntryRepository
+public sealed class SqliteFileEntryRepository : IFileEntryRepository, IScanFileEntryRepository
 {
     private const int MaximumChildren = 500;
     private readonly SqliteConnectionFactory _connectionFactory;
@@ -123,28 +123,65 @@ public sealed class SqliteFileEntryRepository : IFileEntryRepository
                 normalized.PathKey,
                 cancellationToken)
             .ConfigureAwait(false);
-        if (existing is null)
-        {
-            long id = await InsertAsync(connection, transaction, rootId, normalized, cancellationToken)
-                .ConfigureAwait(false);
-            await BumpRootRevisionAsync(connection, transaction, rootId, cancellationToken).ConfigureAwait(false);
-            FileEntry added = await GetByIdAsync(connection, transaction, rootId, id, cancellationToken)
-                .ConfigureAwait(false)
-                ?? throw new InvalidOperationException("The inserted file entry could not be read back.");
-            await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
-            return added;
-        }
-
-        FileEntry updated = await ApplyObservationAsync(
-                connection,
-                transaction,
-                rootId,
-                existing,
-                normalized,
-                cancellationToken)
+        FileEntry updated = await WriteObservationAsync(connection, transaction, rootId, existing, normalized, cancellationToken)
             .ConfigureAwait(false);
         await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
         return updated;
+    }
+
+    public async Task<bool> IsScanContextCurrentAsync(
+        ScanObservationContext context, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(context);
+        try
+        {
+            await using SqliteConnectionLease lease = await _connectionFactory.OpenReaderAsync(cancellationToken)
+                .ConfigureAwait(false);
+            return await IsScanContextCurrentAsync(lease.Connection, transaction: null, context, cancellationToken)
+                .ConfigureAwait(false);
+        }
+        catch (Exception error) when (error is SqliteException or IOException or UnauthorizedAccessException)
+        {
+            throw new ScanContextReadException(error);
+        }
+    }
+
+    public async Task<ScanObservationOutcome> UpsertFromScanAsync(
+        ScanObservationContext context, FileEntryObservation observation, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(context);
+        cancellationToken.ThrowIfCancellationRequested();
+        NormalizedObservation normalized = NormalizeObservation(observation);
+        long rootId = context.Run.RootId;
+        if (normalized.LastSeenGeneration != context.Run.Generation || normalized.VolumeFileIdentity is null)
+        {
+            throw new ArgumentException("A scan observation requires the current generation and a physical identity.",
+            nameof(observation));
+        }
+
+        await using SqliteConnectionLease lease = await _connectionFactory.OpenWriterAsync(cancellationToken)
+            .ConfigureAwait(false);
+        SqliteConnection connection = lease.Connection;
+        await using SqliteTransaction transaction = connection.BeginTransaction(deferred: false);
+        if (!await IsScanContextCurrentAsync(connection, transaction, context, cancellationToken).ConfigureAwait(false))
+        {
+            return ScanObservationOutcome.Stale;
+        }
+
+        FileEntry? existing = await GetByPathKeyAsync(connection, transaction, rootId, normalized.PathKey, cancellationToken)
+            .ConfigureAwait(false);
+        if (existing is not null && existing.LastSeenGeneration == context.Run.Generation
+            && (!string.Equals(existing.RelativePath, normalized.RelativePath, StringComparison.Ordinal)
+            || !string.Equals(existing.VolumeFileIdentity, normalized.VolumeFileIdentity, StringComparison.Ordinal)))
+        {
+            return ScanObservationOutcome.Conflict;
+        }
+
+        await WriteObservationAsync(connection, transaction, rootId, existing, normalized, cancellationToken)
+            .ConfigureAwait(false);
+        cancellationToken.ThrowIfCancellationRequested();
+        await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+        return ScanObservationOutcome.Applied;
     }
 
     public async Task<FileEntry?> RenameAsync(
@@ -270,6 +307,27 @@ public sealed class SqliteFileEntryRepository : IFileEntryRepository
         return Convert.ToInt32(
             await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false),
             CultureInfo.InvariantCulture) != 0;
+    }
+
+    private static async Task<FileEntry> WriteObservationAsync(
+        SqliteConnection connection,
+        SqliteTransaction transaction,
+        long rootId,
+        FileEntry? existing,
+        NormalizedObservation observation,
+        CancellationToken cancellationToken)
+    {
+        if (existing is not null)
+        {
+            return await ApplyObservationAsync(connection, transaction, rootId, existing, observation, cancellationToken)
+                .ConfigureAwait(false);
+        }
+
+        long id = await InsertAsync(connection, transaction, rootId, observation, cancellationToken)
+            .ConfigureAwait(false);
+        await BumpRootRevisionAsync(connection, transaction, rootId, cancellationToken).ConfigureAwait(false);
+        return await GetByIdAsync(connection, transaction, rootId, id, cancellationToken).ConfigureAwait(false)
+            ?? throw new InvalidOperationException("The inserted file entry could not be read back.");
     }
 
     private static async Task<FileEntry> ApplyObservationAsync(
@@ -400,6 +458,30 @@ public sealed class SqliteFileEntryRepository : IFileEntryRepository
         {
             throw new KeyNotFoundException("The index root does not exist.");
         }
+    }
+
+    private static async Task<bool> IsScanContextCurrentAsync(
+        SqliteConnection connection,
+        SqliteTransaction? transaction,
+        ScanObservationContext context,
+        CancellationToken cancellationToken)
+    {
+        await using SqliteCommand command = connection.CreateCommand();
+        command.Transaction = transaction;
+        command.CommandText =
+            """
+            SELECT 1
+            FROM index_roots AS root
+            JOIN scan_runs AS scan ON scan.root_id = root.id AND scan.generation = root.scan_generation
+            WHERE root.id = $root_id AND root.enabled = 1 AND root.status = 'scanning'
+              AND root.policy_revision = $policy_revision AND root.scan_generation = $generation
+              AND scan.id = $run_id AND scan.status = 'running';
+            """;
+        command.Parameters.AddWithValue("$root_id", context.Run.RootId);
+        command.Parameters.AddWithValue("$policy_revision", context.ExpectedPolicyRevision);
+        command.Parameters.AddWithValue("$generation", context.Run.Generation);
+        command.Parameters.AddWithValue("$run_id", context.Run.Id);
+        return await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is not null;
     }
 
     private static async Task BumpRootRevisionAsync(

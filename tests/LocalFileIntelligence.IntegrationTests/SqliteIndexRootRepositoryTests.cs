@@ -1255,7 +1255,7 @@ public sealed class SqliteIndexRootRepositoryTests
 
     private sealed class UnexpectedTreeReader : IEnrolledTreeReader
     {
-        public IEnrolledTreeCursor Open(IndexRoot root, int maximumDepth) =>
+        public IEnrolledTreeCursor Open(IndexRoot root, int maximumDepth, RootEnumerationMode mode) =>
             throw new InvalidOperationException("An unreadable root must not be opened.");
     }
 

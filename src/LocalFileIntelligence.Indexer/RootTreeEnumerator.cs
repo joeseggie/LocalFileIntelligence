@@ -37,8 +37,7 @@ public sealed class RootTreeEnumerator
         ArgumentNullException.ThrowIfNull(selectedRootIds);
         ArgumentNullException.ThrowIfNull(consume);
         ArgumentOutOfRangeException.ThrowIfGreaterThan(selectedRootIds.Count, IndexingConfiguration.MaximumSelectedFolders);
-        ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(perRootBudget, TimeSpan.Zero);
-        ArgumentOutOfRangeException.ThrowIfGreaterThan(perRootBudget, TimeSpan.FromMilliseconds(uint.MaxValue - 1));
+        ValidateBudget(perRootBudget);
 
         long[] ids = selectedRootIds.ToArray();
         if (ids.Any(static id => id <= 0) || ids.Distinct().Count() != ids.Length)
@@ -49,7 +48,7 @@ public sealed class RootTreeEnumerator
         List<RootEnumerationResult> results = new(ids.Length);
         foreach (long id in ids)
         {
-            RootEnumerationResult result = await EnumerateRootAsync(id, consume, perRootBudget, cancellationToken)
+            RootEnumerationResult result = await EnumerateRootAsync(id, perRootBudget, cancellationToken, discovery: consume)
                 .ConfigureAwait(false);
             results.Add(result);
             if (result.Failure == RootEnumerationFailure.Cancelled)
@@ -61,9 +60,26 @@ public sealed class RootTreeEnumerator
         return results.AsReadOnly();
     }
 
+    internal Task<RootEnumerationResult> EnumerateMetadataAsync(
+        long rootId,
+        RootMetadataConsumer consume,
+        Func<IndexRoot, CancellationToken, Task<bool>> isContextCurrent,
+        TimeSpan perRootBudget,
+        CancellationToken cancellationToken)
+    {
+        ValidateBudget(perRootBudget);
+        return EnumerateRootAsync(rootId, perRootBudget, cancellationToken, metadata: new(consume, isContextCurrent));
+    }
+
+    private static void ValidateBudget(TimeSpan perRootBudget)
+    {
+        ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(perRootBudget, TimeSpan.Zero);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(perRootBudget, TimeSpan.FromMilliseconds(uint.MaxValue - 1));
+    }
+
     private async Task<RootEnumerationResult> EnumerateRootAsync(
-        long id, RootEnumerationConsumer consume,
-        TimeSpan budget, CancellationToken callerToken)
+        long id, TimeSpan budget, CancellationToken callerToken,
+        RootEnumerationConsumer? discovery = null, MetadataWalk? metadata = null)
     {
         Guid correlationId = Guid.NewGuid();
         Dictionary<RootEnumerationGap, long> gaps = [];
@@ -92,14 +108,31 @@ public sealed class RootTreeEnumerator
             long lookupAt = _clock.GetTimestamp();
             var (root, readFailure) = await ReadRootAsync(_roots, id, token).ConfigureAwait(false);
             CheckStop();
-            if (readFailure is not null || root is null || !IsEligible(root))
+            if (readFailure is not null)
             {
-                return Result(readFailure ?? (root is null
-                    ? RootEnumerationFailure.RootNotFound : RootEnumerationFailure.RootIneligible));
+                return Result(readFailure);
+            }
+
+            if (root is null || !IsEligible(root))
+            {
+                return Result(metadata is not null ? RootEnumerationFailure.ScanContextStale
+                    : root is null ? RootEnumerationFailure.RootNotFound : RootEnumerationFailure.RootIneligible);
+            }
+
+            if (metadata is not null)
+            {
+                RootEnumerationFailure? contextFailure = await CheckScanContextAsync(metadata, root, token)
+                    .ConfigureAwait(false);
+                CheckStop();
+                if (contextFailure is not null)
+                {
+                    return Result(contextFailure);
+                }
             }
 
             RootPolicy policy = new(_roots, root, _clock, lookupAt);
-            using IEnrolledTreeCursor cursor = _reader.Open(root, _maximumDepth);
+            using IEnrolledTreeCursor cursor = _reader.Open(root, _maximumDepth,
+                metadata is null ? RootEnumerationMode.Discovery : RootEnumerationMode.Metadata);
             while (true)
             {
                 // Every delivered record (including directory opens and coverage gaps) is a checkpoint.
@@ -121,32 +154,55 @@ public sealed class RootTreeEnumerator
                 {
                     case RootEnumerationRecord.Gap gap:
                         gaps[gap.Reason] = gaps.GetValueOrDefault(gap.Reason) + 1;
-                        break;
+                        continue;
                     case RootEnumerationRecord.Fatal fatal:
                         return Result(fatal.Reason);
-                    case RootEnumerationRecord.Entry entry:
-                        failure = await policy.RefreshAsync(force: false, token).ConfigureAwait(false);
-                        CheckStop();
-                        if (failure is not null)
-                        {
-                            return Result(failure);
-                        }
+                }
 
-                        failure = await ConsumeAsync(entry.Discovery, correlationId, consume, policy, stop).ConfigureAwait(false);
-                        callerToken.ThrowIfCancellationRequested();
-                        if (DeadlineElapsed())
-                        {
-                            return Result(RootEnumerationFailure.Deadline);
-                        }
+                Func<ValueTask<RootMetadataOutcome>> invoke = record switch
+                {
+                    RootEnumerationRecord.Entry entry when discovery is not null =>
+                        () => ConsumeDiscoveryAsync(discovery, entry.Discovery, correlationId, token),
+                    RootEnumerationRecord.VerifiedEntry entry when metadata is not null =>
+                        () => metadata.Consume(entry.Metadata, correlationId, token),
+                    _ => throw new InvalidOperationException("The tree cursor returned an unexpected enumeration record."),
+                };
+                failure = await policy.RefreshAsync(force: false, token).ConfigureAwait(false);
+                CheckStop();
+                if (failure is not null)
+                {
+                    return Result(failure);
+                }
 
-                        if (failure is not null)
-                        {
-                            return Result(failure);
-                        }
+                var (outcome, consumerFailure) = await ConsumeAsync(invoke, policy, stop).ConfigureAwait(false);
+                callerToken.ThrowIfCancellationRequested();
+                if (DeadlineElapsed())
+                {
+                    return Result(RootEnumerationFailure.Deadline);
+                }
 
-                        break;
-                    default:
-                        throw new InvalidOperationException("The tree cursor returned no enumeration record.");
+                if (consumerFailure is not null)
+                {
+                    return Result(consumerFailure);
+                }
+
+                if (outcome == RootMetadataOutcome.StopStale)
+                {
+                    return Result(RootEnumerationFailure.ScanContextStale);
+                }
+
+                if (outcome == RootMetadataOutcome.ConflictGap)
+                {
+                    const RootEnumerationGap conflict = RootEnumerationGap.NormalizedPathConflict;
+                    gaps[conflict] = gaps.GetValueOrDefault(conflict) + 1;
+                    if (record is RootEnumerationRecord.VerifiedEntry { Metadata.EntryType: IndexEntryType.Directory })
+                    {
+                        cursor.SkipLastDirectory();
+                    }
+                }
+                else if (outcome != RootMetadataOutcome.Continue)
+                {
+                    throw new InvalidOperationException("The consumer returned an unknown metadata outcome.");
                 }
             }
 
@@ -161,6 +217,12 @@ public sealed class RootTreeEnumerator
                 rootFailure = await policy.RefreshAsync(force: true, token).ConfigureAwait(false);
             }
 
+            if (rootFailure is null && metadata is not null)
+            {
+                CheckStop();
+                rootFailure = await CheckScanContextAsync(metadata, root, token).ConfigureAwait(false);
+            }
+
             CheckStop();
             return Result(rootFailure, verifiedEnd: rootFailure is null);
         }
@@ -171,18 +233,17 @@ public sealed class RootTreeEnumerator
         }
     }
 
-    private async Task<RootEnumerationFailure?> ConsumeAsync(
-        RootEnumerationEntry entry, Guid correlationId, RootEnumerationConsumer consumer,
-        RootPolicy policy, CancellationTokenSource stop)
+    private async Task<ConsumerResult> ConsumeAsync(
+        Func<ValueTask<RootMetadataOutcome>> consumer, RootPolicy policy, CancellationTokenSource stop)
     {
         CancellationToken token = stop.Token;
-        ValueTask<RootEnumerationFailure?> operation = InvokeConsumerAsync(entry, correlationId, consumer, token);
+        ValueTask<ConsumerResult> operation = InvokeConsumerAsync(consumer, token);
         if (operation.IsCompletedSuccessfully)
         {
             return operation.Result;
         }
 
-        Task<RootEnumerationFailure?> pending = operation.AsTask();
+        Task<ConsumerResult> pending = operation.AsTask();
         try
         {
             while (true)
@@ -203,7 +264,7 @@ public sealed class RootTreeEnumerator
                     if (await policy.RefreshAsync(force: false, token).ConfigureAwait(false) is { } failure)
                     {
                         await stop.CancelAsync().ConfigureAwait(false);
-                        return failure;
+                        return new(default, failure);
                     }
                 }
             }
@@ -219,24 +280,49 @@ public sealed class RootTreeEnumerator
         }
     }
 
-    private static async ValueTask<RootEnumerationFailure?> InvokeConsumerAsync(
-        RootEnumerationEntry entry, Guid correlationId, RootEnumerationConsumer consumer,
-        CancellationToken token)
+    private static async ValueTask<ConsumerResult> InvokeConsumerAsync(
+        Func<ValueTask<RootMetadataOutcome>> consumer, CancellationToken token)
     {
         try
         {
-            await consumer(entry, correlationId, token).ConfigureAwait(false);
-            return null;
+            RootMetadataOutcome outcome = await consumer().ConfigureAwait(false);
+            return new(outcome, null);
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested)
         {
-            return RootEnumerationFailure.Cancelled;
+            return new(default, RootEnumerationFailure.Cancelled);
         }
         catch (Exception error) when (error is not OutOfMemoryException)
         {
-            return RootEnumerationFailure.ConsumerFailed;
+            return new(default, RootEnumerationFailure.ConsumerFailed);
         }
     }
+
+    private static async ValueTask<RootMetadataOutcome> ConsumeDiscoveryAsync(
+        RootEnumerationConsumer consume, RootEnumerationEntry entry, Guid correlationId, CancellationToken token)
+    {
+        await consume(entry, correlationId, token).ConfigureAwait(false);
+        return RootMetadataOutcome.Continue;
+    }
+
+    private static async Task<RootEnumerationFailure?> CheckScanContextAsync(
+        MetadataWalk metadata, IndexRoot root, CancellationToken token)
+    {
+        try
+        {
+            return await metadata.IsContextCurrent(root, token).ConfigureAwait(false)
+                ? null : RootEnumerationFailure.ScanContextStale;
+        }
+        catch (ScanContextReadException)
+        {
+            return RootEnumerationFailure.ScanContextReadFailed;
+        }
+    }
+
+    private sealed record MetadataWalk(
+        RootMetadataConsumer Consume, Func<IndexRoot, CancellationToken, Task<bool>> IsContextCurrent);
+
+    private readonly record struct ConsumerResult(RootMetadataOutcome Outcome, RootEnumerationFailure? Failure);
 
     private static bool IsEligible(IndexRoot root) =>
         root.Enabled && root.Status is IndexRootStatus.Pending or IndexRootStatus.Ready

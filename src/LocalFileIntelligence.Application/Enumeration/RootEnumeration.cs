@@ -8,6 +8,12 @@ public static class RootEnumerationLimits
     public const int MaximumDepth = 128;
 }
 
+public enum RootEnumerationMode
+{
+    Discovery,
+    Metadata,
+}
+
 public enum RootEnumerationGap
 {
     DepthLimit,
@@ -20,6 +26,9 @@ public enum RootEnumerationGap
     ChildBusy,
     ChildReplaced,
     DirectoryVanished,
+    FileVanished,
+    InvalidMetadata,
+    NormalizedPathConflict,
 }
 
 public enum RootEnumerationFailure
@@ -38,6 +47,8 @@ public enum RootEnumerationFailure
     ConsumerFailed,
     NativeProtocolError,
     NativeIoFailed,
+    ScanContextStale,
+    ScanContextReadFailed,
 }
 
 public sealed record RootEnumerationEntry(
@@ -51,11 +62,32 @@ public sealed record RootEnumerationEntry(
 public delegate ValueTask RootEnumerationConsumer(
     RootEnumerationEntry entry, Guid correlationId, CancellationToken cancellationToken);
 
+public sealed record VerifiedRootMetadata(
+    long RootId,
+    long PolicyRevision,
+    string RelativePath,
+    IndexEntryType EntryType,
+    long SizeBytes,
+    DateTimeOffset CreatedAtFs,
+    DateTimeOffset ModifiedAtFs,
+    string VolumeFileIdentity);
+
+public enum RootMetadataOutcome
+{
+    Continue,
+    ConflictGap,
+    StopStale,
+}
+
+public delegate ValueTask<RootMetadataOutcome> RootMetadataConsumer(
+    VerifiedRootMetadata entry, Guid correlationId, CancellationToken cancellationToken);
+
 public abstract record RootEnumerationRecord
 {
     private RootEnumerationRecord() { }
 
     public sealed record Entry(RootEnumerationEntry Discovery) : RootEnumerationRecord;
+    public sealed record VerifiedEntry(VerifiedRootMetadata Metadata) : RootEnumerationRecord;
     public sealed record Gap(RootEnumerationGap Reason) : RootEnumerationRecord;
     public sealed record Fatal(RootEnumerationFailure Reason) : RootEnumerationRecord;
 }
@@ -76,13 +108,16 @@ public sealed record RootEnumerationResult(
 
 public interface IEnrolledTreeReader
 {
-    IEnrolledTreeCursor Open(IndexRoot root, int maximumDepth);
+    IEnrolledTreeCursor Open(IndexRoot root, int maximumDepth, RootEnumerationMode mode = RootEnumerationMode.Discovery);
 }
 
 public interface IEnrolledTreeCursor : IDisposable
 {
     // False means explicit exhaustion, not failure. A fatal record ends the walk.
     bool TryReadNext([NotNullWhen(true)] out RootEnumerationRecord? record, CancellationToken cancellationToken);
+
+    // Discard the subtree of the most recently delivered verified directory, before reading again.
+    void SkipLastDirectory();
 
     RootEnumerationFailure? RecheckRoot(CancellationToken cancellationToken);
 }

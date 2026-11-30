@@ -321,10 +321,7 @@ public sealed class SqliteConnectionFactoryTests
         string databasePath = Path.Combine(dataDirectory, "index.db");
         Directory.CreateDirectory(dataDirectory);
         await File.WriteAllTextAsync(externalFile, "synthetic");
-        if (!CreateHardLink(databasePath, externalFile, IntPtr.Zero))
-        {
-            throw new Win32Exception(Marshal.GetLastWin32Error());
-        }
+        CreateFixtureHardLink(databasePath, externalFile);
 
         await Assert.ThrowsAsync<IOException>(() => SqliteConnectionFactory.CreateAsync(dataDirectory));
     }
@@ -454,6 +451,14 @@ public sealed class SqliteConnectionFactoryTests
         }
 
         return false;
+    }
+
+    internal static void CreateFixtureHardLink(string link, string target)
+    {
+        if (!CreateHardLink(link, target, IntPtr.Zero))
+        {
+            throw new Win32Exception(Marshal.GetLastPInvokeError());
+        }
     }
 
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true, EntryPoint = "CreateHardLinkW")]
