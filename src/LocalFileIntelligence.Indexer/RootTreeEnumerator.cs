@@ -66,9 +66,25 @@ public sealed class RootTreeEnumerator
         Func<IndexRoot, CancellationToken, Task<bool>> isContextCurrent,
         TimeSpan perRootBudget,
         CancellationToken cancellationToken)
+        => EnumerateMetadataCoreAsync(rootId, new(RootEnumerationMode.Metadata,
+            (entry, correlationId, token) => consume(entry.Metadata, correlationId, token), isContextCurrent),
+            perRootBudget, cancellationToken);
+
+    internal Task<RootEnumerationResult> EnumerateMetadataAndHashAsync(
+        long rootId,
+        RootMetadataHashConsumer consume,
+        Func<IndexRoot, CancellationToken, Task<bool>> isContextCurrent,
+        TimeSpan perRootBudget,
+        CancellationToken cancellationToken)
+        => EnumerateMetadataCoreAsync(rootId, new(RootEnumerationMode.MetadataAndHash,
+            (entry, correlationId, token) => ConsumeHashAsync(consume, entry, correlationId, token), isContextCurrent),
+            perRootBudget, cancellationToken);
+
+    private Task<RootEnumerationResult> EnumerateMetadataCoreAsync(
+        long rootId, MetadataWalk walk, TimeSpan perRootBudget, CancellationToken cancellationToken)
     {
         ValidateBudget(perRootBudget);
-        return EnumerateRootAsync(rootId, perRootBudget, cancellationToken, metadata: new(consume, isContextCurrent));
+        return EnumerateRootAsync(rootId, perRootBudget, cancellationToken, metadata: walk);
     }
 
     private static void ValidateBudget(TimeSpan perRootBudget)
@@ -131,7 +147,7 @@ public sealed class RootTreeEnumerator
 
             RootPolicy policy = new(_roots, root, _clock, lookupAt);
             using IEnrolledTreeCursor cursor = _reader.Open(root, _maximumDepth,
-                metadata is null ? RootEnumerationMode.Discovery : RootEnumerationMode.Metadata);
+                metadata?.Mode ?? RootEnumerationMode.Discovery);
             while (true)
             {
                 // Every delivered record (including directory opens and coverage gaps) is a checkpoint.
@@ -163,7 +179,7 @@ public sealed class RootTreeEnumerator
                     RootEnumerationRecord.Entry entry when discovery is not null =>
                         () => ConsumeDiscoveryAsync(discovery, entry.Discovery, correlationId, token),
                     RootEnumerationRecord.VerifiedEntry entry when metadata is not null =>
-                        () => metadata.Consume(entry.Metadata, correlationId, token),
+                        () => metadata.Consume(entry, correlationId, token),
                     _ => throw new InvalidOperationException("The tree cursor returned an unexpected enumeration record."),
                 };
                 failure = await policy.RefreshAsync(force: false, token).ConfigureAwait(false);
@@ -185,23 +201,27 @@ public sealed class RootTreeEnumerator
                     return Result(consumerFailure);
                 }
 
-                if (outcome == RootMetadataOutcome.StopStale)
+                switch (outcome)
                 {
-                    return Result(RootEnumerationFailure.ScanContextStale);
-                }
+                    case RootMetadataOutcome.Continue:
+                        break;
+                    case RootMetadataOutcome.StopStale:
+                        return Result(RootEnumerationFailure.ScanContextStale);
+                    case RootMetadataOutcome.StopContextReadFailed:
+                        return Result(RootEnumerationFailure.ScanContextReadFailed);
+                    case RootMetadataOutcome.StopVolumeUnavailable:
+                        return Result(RootEnumerationFailure.VolumeUnavailable);
+                    case RootMetadataOutcome.ConflictGap:
+                        const RootEnumerationGap conflict = RootEnumerationGap.NormalizedPathConflict;
+                        gaps[conflict] = gaps.GetValueOrDefault(conflict) + 1;
+                        if (record is RootEnumerationRecord.VerifiedEntry { Metadata.EntryType: IndexEntryType.Directory })
+                        {
+                            cursor.SkipLastDirectory();
+                        }
 
-                if (outcome == RootMetadataOutcome.ConflictGap)
-                {
-                    const RootEnumerationGap conflict = RootEnumerationGap.NormalizedPathConflict;
-                    gaps[conflict] = gaps.GetValueOrDefault(conflict) + 1;
-                    if (record is RootEnumerationRecord.VerifiedEntry { Metadata.EntryType: IndexEntryType.Directory })
-                    {
-                        cursor.SkipLastDirectory();
-                    }
-                }
-                else if (outcome != RootMetadataOutcome.Continue)
-                {
-                    throw new InvalidOperationException("The consumer returned an unknown metadata outcome.");
+                        break;
+                    default:
+                        throw new InvalidOperationException("The consumer returned an unknown metadata outcome.");
                 }
             }
 
@@ -304,6 +324,19 @@ public sealed class RootTreeEnumerator
         return RootMetadataOutcome.Continue;
     }
 
+    private static async ValueTask<RootMetadataOutcome> ConsumeHashAsync(
+        RootMetadataHashConsumer consume, RootEnumerationRecord.VerifiedEntry entry, Guid correlationId, CancellationToken token)
+    {
+        try
+        {
+            return await consume(entry.Metadata, entry.Hash, correlationId, token).ConfigureAwait(false);
+        }
+        finally
+        {
+            entry.Hash?.Invalidate();
+        }
+    }
+
     private static async Task<RootEnumerationFailure?> CheckScanContextAsync(
         MetadataWalk metadata, IndexRoot root, CancellationToken token)
     {
@@ -319,7 +352,9 @@ public sealed class RootTreeEnumerator
     }
 
     private sealed record MetadataWalk(
-        RootMetadataConsumer Consume, Func<IndexRoot, CancellationToken, Task<bool>> IsContextCurrent);
+        RootEnumerationMode Mode,
+        Func<RootEnumerationRecord.VerifiedEntry, Guid, CancellationToken, ValueTask<RootMetadataOutcome>> Consume,
+        Func<IndexRoot, CancellationToken, Task<bool>> IsContextCurrent);
 
     private readonly record struct ConsumerResult(RootMetadataOutcome Outcome, RootEnumerationFailure? Failure);
 

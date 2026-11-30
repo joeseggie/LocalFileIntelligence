@@ -10,11 +10,13 @@ of an explicitly selected Windows directory. The operation persists new roots
 disabled; neither configuration parsing nor service startup invokes it. LFI-021
 adds bounded, in-process recursive enumeration of enabled, verified roots.
 LFI-022 adds guarded, in-process metadata collection for a caller-owned active scan
-over one selected root; only synthetic tests invoke it. The collector does not
-finalize scans or tombstone entries. LFI-025 must durably establish same-run
-exhaustion and progress under the current policy and generation before allowing
-completion and reconciliation. Policy skips remain coverage gaps until LFI-024/LFI-025
-define exclusions and reconciliation. Service wiring is not implemented. The first product
+over one selected root; only synthetic tests invoke it. LFI-023 adds opt-in,
+revision-guarded streaming SHA-256. Hash outcomes are separate from metadata gaps;
+pending exclusion matching, persisted exclusions block content reads for the entire
+root. The collector does not finalize scans or tombstone entries. LFI-025 must durably
+establish same-run exhaustion and progress under the current policy and generation
+before allowing completion and reconciliation. LFI-024/LFI-025 own exclusion matching
+and its effect on scan completeness. Service wiring is not implemented. The first product
 milestone is a working local index through Phases 1-6; it is not the engineering
 scaffold and is not an AI demo.
 
@@ -65,5 +67,5 @@ belong only to Phase 10. Mutating operations require a future approval-workflow 
 the reserved table is not an executor. Locality declarations are visible but not proof
 that an external agent/model stays local.
 
-The next crawler slice is **LFI-023**. Persistence and recovery precede
+The next crawler slice is **LFI-024**. Persistence and recovery precede
 crawling; real authorization precedes exposing agent tools.

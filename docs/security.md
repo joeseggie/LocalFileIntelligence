@@ -63,10 +63,10 @@ with enrollment, then releases the volume and ancestor handles. It opens each
 descendant relative to its verified parent, without backup intent or follow/recall,
 and checks its type, ID, volume and case-sensitivity before listing. Windows
 rejects combining the directory-only open option with no-recall, so a replacement
-file may be opened briefly for verification but is never read or traversed. Scan
-handles share read and write, not delete: ordinary file saves can continue, but held
-directories cannot be renamed, moved or deleted. NTFS can also block an ancestor
-rename while any descendant handle is open.
+file may be opened briefly for verification but is never read or traversed. Directory
+scan handles share read and write, not delete: held directories cannot be renamed,
+moved or deleted. NTFS can also block an ancestor rename while any descendant handle
+is open.
 
 Discovery-only walks treat regular-file listings as hints and do not open those
 files. LFI-022 metadata collection opens only the listed name relative to its
@@ -80,10 +80,27 @@ or opened.
 Reparse and offline/recall entries are not traversed or emitted. These and
 normalized-path conflicts count as coverage gaps; safe siblings still proceed.
 On a directory conflict the crawler skips its descendants. A coverage gap prevents
-exhaustion. The collector only writes metadata for the active scan and current
-root policy in the write transaction. It neither finalizes the scan nor permits
-deletion. Later stages must enforce exclusions and revalidate live access before
-reading contents or releasing results.
+exhaustion. The collector writes metadata only for the active scan and current
+root policy. It neither finalizes the scan nor permits deletion.
+
+LFI-023's opt-in hash mode reads only an eligible file's unnamed data stream, using
+a read-only handle opened relative to its verified parent. It verifies the actual
+file before and after the read. The handle can deny writers and replace-on-save
+until the read and final check end; it is closed before waiting for SQLite. The
+non-waiting oplock option can still initiate a break, and synchronous native calls
+can delay cancellation. Existing writable mappings and attribute-only handles
+are not excluded by share mode. Known file-level I/O failures defer or discard
+work for that file; unclassified errors stop the walk. No retry follows a link
+or hydrates a placeholder.
+
+Until LFI-024 implements exclusion matching, persisted rules block hashing for
+the entire root. Exclusion lookups and policy checks fail closed; publication
+also checks the scan, root policy, file revision and exclusions transactionally.
+A stored digest is sensitive derived content, not live proof or authorization.
+A same-size rewrite with the same identity and recorded millisecond timestamps
+can leave an older digest on the recorded revision. A filesystem write after the
+final verification can also precede publication; future readers must independently
+verify live access and freshness before using a digest.
 
 The walker checks policy before root verification and before reporting exhaustion,
 with routine checks no more often than every 250 ms, including during cooperative
@@ -97,9 +114,11 @@ Selecting a root does not grant an MCP client access to it. Every client/root pa
 gets a separate grant, metadata first; extracted content is an additional opt-in.
 
 Reject unsupported/offline/reparse paths rather than hydrating or following them.
-Revalidate live access at query time; never expose cached content simply because
-indexing used to be allowed. Root removal gates queries first, then cancels work and
-purges dependent records. Revocation is not delayed until the next scan.
+Revalidate live access and content consent at query time; never expose cached
+content or digests simply because indexing used to be allowed. Disabling a root
+or marking it offline or access denied clears cached digests and extracted content.
+Root removal gates queries first, then cancels work and purges dependent records.
+Revocation is not delayed until the next scan.
 
 Logical deletion does not guarantee physical erasure from SQLite free pages, WAL,
 backups, storage snapshots, or an SSD. Provide an explicit purge/checkpoint procedure,

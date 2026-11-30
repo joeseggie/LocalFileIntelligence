@@ -10,7 +10,8 @@ internal static class RootDirectoryHandles
 {
     private const uint DriveFixed = 3;
     private const uint FileNonDirectoryFile = 0x40, FileOpenReparsePoint = 0x200000, FileOpenNoRecall = 0x400000;
-    private const uint ReadAttributes = 0x80, Traverse = 0x20, ListDirectory = 0x1;
+    private const uint CompleteIfOplocked = 0x100;
+    private const uint ReadAttributes = 0x80, Traverse = 0x20, ListDirectory = 0x1, ReadData = 0x1;
     private const uint Synchronize = 0x100000, SynchronousIoNonAlert = 0x20;
     private const uint ObjectCaseInsensitive = 0x40;
     private const int FileBasicInfo = 0, FileStandardInfo = 1, FileAttributeTagInfo = 9, FileIdInfo = 18, FileCaseSensitiveInfo = 23;
@@ -65,6 +66,24 @@ internal static class RootDirectoryHandles
     internal static SafeFileHandle OpenFileForMetadata(SafeFileHandle parent, string leaf) =>
         OpenHandle(leaf, parent, Synchronize | ReadAttributes, FileShare.Read | FileShare.Write | FileShare.Delete,
             FileNonDirectoryFile | SynchronousIoNonAlert | FileOpenReparsePoint | FileOpenNoRecall, requireSuccess: true);
+
+    internal static SafeFileHandle OpenFileForHash(SafeFileHandle parent, string leaf)
+    {
+        bool pinned = false;
+        try
+        {
+            parent.DangerousAddRef(ref pinned);
+            return OpenHandle(leaf, parent, Synchronize | ReadAttributes | ReadData, FileShare.Read,
+                FileNonDirectoryFile | FileOpenReparsePoint | FileOpenNoRecall | CompleteIfOplocked, requireSuccess: true);
+        }
+        finally
+        {
+            if (pinned)
+            {
+                parent.DangerousRelease();
+            }
+        }
+    }
 
     private static unsafe SafeFileHandle OpenHandle(
         string name, SafeFileHandle? parent, uint access, FileShare share, uint options, bool requireSuccess)

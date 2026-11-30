@@ -9,6 +9,9 @@ using Microsoft.Win32.SafeHandles;
 
 namespace LocalFileIntelligence.Infrastructure.Enumeration;
 
+internal delegate ValueTask<int> HashFileRead(
+    SafeFileHandle file, Memory<byte> buffer, long offset, CancellationToken token);
+
 [SupportedOSPlatform("windows")]
 public sealed class WindowsEnrolledTreeReader : IEnrolledTreeReader
 {
@@ -17,6 +20,8 @@ public sealed class WindowsEnrolledTreeReader : IEnrolledTreeReader
     private readonly Func<SafeFileHandle, string, SafeFileHandle> _openFile;
     private readonly Func<SafeFileHandle, RootDirectoryHandles.BasicInfo> _readBasicInfo;
     private readonly Func<SafeFileHandle, RootDirectoryHandles.StandardInfo> _readStandardInfo;
+    private readonly Func<SafeFileHandle, string, SafeFileHandle> _openHashFile;
+    private readonly HashFileRead _readHashFile;
 
     public WindowsEnrolledTreeReader() : this(WindowsDirectoryCursor.QueryPage) { }
 
@@ -25,13 +30,17 @@ public sealed class WindowsEnrolledTreeReader : IEnrolledTreeReader
         Func<SafeFileHandle, string, SafeFileHandle>? openChild = null,
         Func<SafeFileHandle, string, SafeFileHandle>? openFile = null,
         Func<SafeFileHandle, RootDirectoryHandles.BasicInfo>? readBasicInfo = null,
-        Func<SafeFileHandle, RootDirectoryHandles.StandardInfo>? readStandardInfo = null)
+        Func<SafeFileHandle, RootDirectoryHandles.StandardInfo>? readStandardInfo = null,
+        Func<SafeFileHandle, string, SafeFileHandle>? openHashFile = null,
+        HashFileRead? readHashFile = null)
     {
         _query = query;
         _openChild = openChild ?? OpenChild;
         _openFile = openFile ?? RootDirectoryHandles.OpenFileForMetadata;
         _readBasicInfo = readBasicInfo ?? RootDirectoryHandles.GetBasicInfo;
         _readStandardInfo = readStandardInfo ?? RootDirectoryHandles.GetStandardInfo;
+        _openHashFile = openHashFile ?? RootDirectoryHandles.OpenFileForHash;
+        _readHashFile = readHashFile ?? RandomAccess.ReadAsync;
     }
 
     public IEnrolledTreeCursor Open(IndexRoot root, int maximumDepth, RootEnumerationMode mode = RootEnumerationMode.Discovery)
@@ -39,7 +48,7 @@ public sealed class WindowsEnrolledTreeReader : IEnrolledTreeReader
         ArgumentNullException.ThrowIfNull(root);
         ArgumentOutOfRangeException.ThrowIfLessThan(maximumDepth, 1);
         ArgumentOutOfRangeException.ThrowIfGreaterThan(maximumDepth, RootEnumerationLimits.MaximumDepth);
-        if (mode is not (RootEnumerationMode.Discovery or RootEnumerationMode.Metadata))
+        if (mode is not (RootEnumerationMode.Discovery or RootEnumerationMode.Metadata or RootEnumerationMode.MetadataAndHash))
         {
             throw new ArgumentOutOfRangeException(nameof(mode));
         }
@@ -55,6 +64,7 @@ public sealed class WindowsEnrolledTreeReader : IEnrolledTreeReader
     {
         private readonly List<WindowsDirectoryCursor> _stack = [];
         private readonly StringBuilder _path = new();
+        private FileHashCapability? _lastFileHash;
         private ulong _volumeSerial;
         private bool _exhausted;
         private bool _faulted;
@@ -64,6 +74,7 @@ public sealed class WindowsEnrolledTreeReader : IEnrolledTreeReader
         public bool TryReadNext([NotNullWhen(true)] out RootEnumerationRecord? record, CancellationToken cancellationToken)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
+            InvalidateFileHash();
             _canSkipDirectory = false;
             if (_faulted)
             {
@@ -196,9 +207,9 @@ public sealed class WindowsEnrolledTreeReader : IEnrolledTreeReader
                 return InspectDirectory(parent, child, token);
             }
 
-            return mode == RootEnumerationMode.Metadata
-                ? InspectFile(parent, child, token)
-                : Discovery(child.Id, IndexEntryType.File, child.Attributes);
+            return mode == RootEnumerationMode.Discovery
+                ? Discovery(child.Id, IndexEntryType.File, child.Attributes)
+                : InspectFile(parent, child, token);
         }
 
         private RootEnumerationRecord InspectDirectory(
@@ -210,7 +221,7 @@ public sealed class WindowsEnrolledTreeReader : IEnrolledTreeReader
                 token.ThrowIfCancellationRequested();
                 handle = reader._openChild(parent.Handle, child.Name);
                 token.ThrowIfCancellationRequested();
-                bool collect = mode == RootEnumerationMode.Metadata;
+                bool collect = mode != RootEnumerationMode.Discovery;
                 RootDirectoryHandles.BasicInfo basic = collect ? reader._readBasicInfo(handle) : default;
                 FileAttributes attributes = collect ? basic.Attributes : RootDirectoryHandles.GetAttributes(handle);
                 if (OpenedAttributeGap(attributes, isDirectory: true) is { } openedGap)
@@ -286,9 +297,19 @@ public sealed class WindowsEnrolledTreeReader : IEnrolledTreeReader
                     return new RootEnumerationRecord.Gap(RootEnumerationGap.FileVanished);
                 }
 
-                return standard.Directory != 0
-                    ? new RootEnumerationRecord.Gap(RootEnumerationGap.ChildReplaced)
-                    : Verified(IndexEntryType.File, identity, basic, standard.EndOfFile);
+                if (standard.Directory != 0)
+                {
+                    return new RootEnumerationRecord.Gap(RootEnumerationGap.ChildReplaced);
+                }
+
+                RootEnumerationRecord entry = Verified(IndexEntryType.File, identity, basic, standard.EndOfFile);
+                if (mode == RootEnumerationMode.MetadataAndHash && entry is RootEnumerationRecord.VerifiedEntry file)
+                {
+                    _lastFileHash = new FileHashCapability(reader, parent.Handle, child.Name, new(identity, basic, standard));
+                    return file with { Hash = _lastFileHash };
+                }
+
+                return entry;
             }
             catch (DirectoryNativeException error)
             {
@@ -340,12 +361,19 @@ public sealed class WindowsEnrolledTreeReader : IEnrolledTreeReader
 
         public void Dispose()
         {
+            InvalidateFileHash();
             while (_stack.Count != 0)
             {
                 Pop();
             }
 
             _disposed = true;
+        }
+
+        private void InvalidateFileHash()
+        {
+            _lastFileHash?.Invalidate();
+            _lastFileHash = null;
         }
 
         private static RootEnumerationGap? AttributeGap(FileAttributes attributes, uint reparseTag)
@@ -378,6 +406,75 @@ public sealed class WindowsEnrolledTreeReader : IEnrolledTreeReader
             catch (FormatException)
             {
                 return false;
+            }
+        }
+
+        private readonly record struct FileSnapshot(
+            RootDirectoryHandles.FileIdentity Identity, FileAttributes Attributes, long Length,
+            long Created, long LastWrite, long Changed, bool DeletePending, bool IsDirectory)
+        {
+            internal FileSnapshot(RootDirectoryHandles.FileIdentity identity, RootDirectoryHandles.BasicInfo basic,
+                RootDirectoryHandles.StandardInfo standard)
+                : this(identity, basic.Attributes, standard.EndOfFile, basic.CreationTime, basic.LastWriteTime,
+                    basic.ChangeTime, standard.DeletePending != 0, standard.Directory != 0)
+            { }
+        }
+
+        private sealed class FileHashCapability(
+            WindowsEnrolledTreeReader reader, SafeFileHandle parent, string leaf, FileSnapshot expected) : IVerifiedFileHash
+        {
+            private int _unavailable;
+
+            public ValueTask<FileHashResult> HashAsync(CancellationToken cancellationToken)
+            {
+                if (Interlocked.Exchange(ref _unavailable, 1) != 0)
+                {
+                    throw new InvalidOperationException("The hash capability is no longer available.");
+                }
+
+                return ReadAsync(cancellationToken);
+            }
+
+            public void Invalidate() => Interlocked.Exchange(ref _unavailable, 1);
+
+            private async ValueTask<FileHashResult> ReadAsync(CancellationToken token)
+            {
+                token.ThrowIfCancellationRequested();
+                try
+                {
+                    using SafeFileHandle file = reader._openHashFile(parent, leaf);
+                    if (!Matches(file, token))
+                    {
+                        return new(FileHashOutcome.Changed);
+                    }
+
+                    string? digest = await StreamingSha256.ComputeAsync(expected.Length,
+                        (buffer, offset, cancellationToken) => reader._readHashFile(file, buffer, offset, cancellationToken),
+                        token).ConfigureAwait(false);
+                    if (digest is null || !Matches(file, token))
+                    {
+                        return new(FileHashOutcome.Changed);
+                    }
+
+                    return new(FileHashOutcome.Verified, digest);
+                }
+                catch (Exception error) when (WindowsDirectoryErrors.ForHash(error) is { } outcome)
+                {
+                    token.ThrowIfCancellationRequested();
+                    return new(outcome);
+                }
+            }
+
+            private bool Matches(SafeFileHandle file, CancellationToken token)
+            {
+                token.ThrowIfCancellationRequested();
+                RootDirectoryHandles.BasicInfo basic = reader._readBasicInfo(file);
+                token.ThrowIfCancellationRequested();
+                RootDirectoryHandles.FileIdentity identity = RootDirectoryHandles.GetIdentity(file);
+                token.ThrowIfCancellationRequested();
+                RootDirectoryHandles.StandardInfo standard = reader._readStandardInfo(file);
+                token.ThrowIfCancellationRequested();
+                return new FileSnapshot(identity, basic, standard) == expected;
             }
         }
     }

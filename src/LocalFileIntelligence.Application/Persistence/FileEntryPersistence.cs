@@ -83,14 +83,36 @@ public enum ScanObservationOutcome
     Stale,
 }
 
+public sealed record ScanObservationResult(ScanObservationOutcome Outcome, FileEntry? Entry = null);
+
+public enum HashCommitOutcome
+{
+    Committed,
+    Unchanged,
+    FileStale,
+    ScanStale,
+    PolicyBlocked,
+}
+
 public interface IScanFileEntryRepository
 {
     /// <exception cref="ScanContextReadException">Storage access prevented the check.</exception>
     Task<bool> IsScanContextCurrentAsync(ScanObservationContext context, CancellationToken cancellationToken = default);
 
-    Task<ScanObservationOutcome> UpsertFromScanAsync(
+    Task<ScanObservationResult> UpsertFromScanAsync(
         ScanObservationContext context,
         FileEntryObservation observation,
+        CancellationToken cancellationToken = default);
+
+    /// <exception cref="ScanContextReadException">Storage access prevented the check.</exception>
+    Task<bool> HasHashBlockingExclusionsAsync(long rootId, CancellationToken cancellationToken = default);
+
+    Task<HashCommitOutcome> TryCommitHashAsync(
+        ScanObservationContext context,
+        long fileId,
+        long expectedRevision,
+        string expectedIdentity,
+        string sha256,
         CancellationToken cancellationToken = default);
 }
 

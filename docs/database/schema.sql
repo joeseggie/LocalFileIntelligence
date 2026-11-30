@@ -193,6 +193,7 @@ BEGIN
     DELETE FROM file_contents WHERE file_id IN (SELECT id FROM file_entries WHERE root_id = NEW.id);
     UPDATE file_entries SET extraction_status = 'pending'
     WHERE root_id = NEW.id AND extraction_status = 'extracted';
+    UPDATE file_entries SET sha256 = NULL WHERE root_id = NEW.id AND sha256 IS NOT NULL;
     UPDATE index_jobs SET status = 'cancelled', completed_at = NEW.updated_at, lease_owner = NULL, lease_until = NULL
     WHERE root_id = NEW.id AND status IN ('queued', 'running');
 END;

@@ -18,6 +18,12 @@ public sealed class SqliteFileEntryRepository : IFileEntryRepository, IScanFileE
         indexing_status, is_deleted, deleted_at, volume_file_identity, revision, last_seen_generation
         """;
 
+    private const string CurrentHashFile =
+        """
+        root_id = $root_id AND id = $id AND revision = $revision
+        AND volume_file_identity = $identity AND entry_type = 'file' AND is_deleted = 0
+        """;
+
     public SqliteFileEntryRepository(SqliteConnectionFactory connectionFactory)
     {
         _connectionFactory = connectionFactory ?? throw new ArgumentNullException(nameof(connectionFactory));
@@ -147,7 +153,7 @@ public sealed class SqliteFileEntryRepository : IFileEntryRepository, IScanFileE
         }
     }
 
-    public async Task<ScanObservationOutcome> UpsertFromScanAsync(
+    public async Task<ScanObservationResult> UpsertFromScanAsync(
         ScanObservationContext context, FileEntryObservation observation, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(context);
@@ -166,7 +172,7 @@ public sealed class SqliteFileEntryRepository : IFileEntryRepository, IScanFileE
         await using SqliteTransaction transaction = connection.BeginTransaction(deferred: false);
         if (!await IsScanContextCurrentAsync(connection, transaction, context, cancellationToken).ConfigureAwait(false))
         {
-            return ScanObservationOutcome.Stale;
+            return new(ScanObservationOutcome.Stale);
         }
 
         FileEntry? existing = await GetByPathKeyAsync(connection, transaction, rootId, normalized.PathKey, cancellationToken)
@@ -175,14 +181,85 @@ public sealed class SqliteFileEntryRepository : IFileEntryRepository, IScanFileE
             && (!string.Equals(existing.RelativePath, normalized.RelativePath, StringComparison.Ordinal)
             || !string.Equals(existing.VolumeFileIdentity, normalized.VolumeFileIdentity, StringComparison.Ordinal)))
         {
-            return ScanObservationOutcome.Conflict;
+            return new(ScanObservationOutcome.Conflict);
         }
 
-        await WriteObservationAsync(connection, transaction, rootId, existing, normalized, cancellationToken)
+        FileEntry applied = await WriteObservationAsync(connection, transaction, rootId, existing, normalized, cancellationToken)
             .ConfigureAwait(false);
         cancellationToken.ThrowIfCancellationRequested();
         await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
-        return ScanObservationOutcome.Applied;
+        return new(ScanObservationOutcome.Applied, applied);
+    }
+
+    public async Task<bool> HasHashBlockingExclusionsAsync(long rootId, CancellationToken cancellationToken = default)
+    {
+        ValidateId(rootId, nameof(rootId));
+        try
+        {
+            await using SqliteConnectionLease lease = await _connectionFactory.OpenReaderAsync(cancellationToken)
+                .ConfigureAwait(false);
+            return !await AreHashExclusionsClearAsync(lease.Connection, transaction: null, rootId, cancellationToken)
+                .ConfigureAwait(false);
+        }
+        catch (Exception error) when (error is SqliteException or IOException or UnauthorizedAccessException
+            or InvalidDataException or FormatException)
+        {
+            throw new ScanContextReadException(error);
+        }
+    }
+
+    public async Task<HashCommitOutcome> TryCommitHashAsync(
+        ScanObservationContext context, long fileId, long expectedRevision, string expectedIdentity, string sha256,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(context);
+        ValidateId(fileId, nameof(fileId));
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(expectedRevision);
+        ValidateText(expectedIdentity, nameof(expectedIdentity), 1024);
+        ArgumentNullException.ThrowIfNull(sha256);
+        if (sha256.Length != 64 || sha256.AsSpan().ContainsAnyExcept("0123456789abcdef"))
+        {
+            throw new ArgumentException("The hash must be 64 lowercase hexadecimal characters.", nameof(sha256));
+        }
+
+        cancellationToken.ThrowIfCancellationRequested();
+        long rootId = context.Run.RootId;
+        await using SqliteConnectionLease lease = await _connectionFactory.OpenWriterAsync(cancellationToken)
+            .ConfigureAwait(false);
+        SqliteConnection connection = lease.Connection;
+        await using SqliteTransaction transaction = connection.BeginTransaction(deferred: false);
+        if (!await IsScanContextCurrentAsync(connection, transaction, context, cancellationToken).ConfigureAwait(false))
+        {
+            return HashCommitOutcome.ScanStale;
+        }
+
+        if (!await AreHashExclusionsClearAsync(connection, transaction, rootId, cancellationToken).ConfigureAwait(false))
+        {
+            return HashCommitOutcome.PolicyBlocked;
+        }
+
+        await using SqliteCommand command = connection.CreateCommand();
+        command.Transaction = transaction;
+        const string scanFile = CurrentHashFile + " AND last_seen_generation = $generation";
+        command.CommandText = $"UPDATE file_entries SET sha256 = $sha256 WHERE {scanFile} AND sha256 IS NULL;";
+        command.Parameters.AddWithValue("$root_id", rootId);
+        command.Parameters.AddWithValue("$id", fileId);
+        command.Parameters.AddWithValue("$revision", expectedRevision);
+        command.Parameters.AddWithValue("$identity", expectedIdentity);
+        command.Parameters.AddWithValue("$generation", context.Run.Generation);
+        command.Parameters.AddWithValue("$sha256", sha256);
+        if (await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false) == 0)
+        {
+            command.CommandText = $"SELECT sha256 FROM file_entries WHERE {scanFile};";
+            object? previous = await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
+            return previous is string digest && string.Equals(digest, sha256, StringComparison.Ordinal)
+                ? HashCommitOutcome.Unchanged : HashCommitOutcome.FileStale;
+        }
+
+        await BumpRootRevisionAsync(connection, transaction, rootId, cancellationToken).ConfigureAwait(false);
+        cancellationToken.ThrowIfCancellationRequested();
+        await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+        return HashCommitOutcome.Committed;
     }
 
     public async Task<FileEntry?> RenameAsync(
@@ -483,6 +560,17 @@ public sealed class SqliteFileEntryRepository : IFileEntryRepository, IScanFileE
         command.Parameters.AddWithValue("$generation", context.Run.Generation);
         command.Parameters.AddWithValue("$run_id", context.Run.Id);
         return await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is not null;
+    }
+
+    private static async Task<bool> AreHashExclusionsClearAsync(
+        SqliteConnection connection, SqliteTransaction? transaction, long rootId, CancellationToken cancellationToken)
+    {
+        await using SqliteCommand command = connection.CreateCommand();
+        command.Transaction = transaction;
+        command.CommandText = "SELECT NOT EXISTS (SELECT 1 FROM excluded_paths WHERE root_id = $root_id);";
+        command.Parameters.AddWithValue("$root_id", rootId);
+        return Convert.ToInt32(
+            await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false), CultureInfo.InvariantCulture) != 0;
     }
 
     private static async Task BumpRootRevisionAsync(

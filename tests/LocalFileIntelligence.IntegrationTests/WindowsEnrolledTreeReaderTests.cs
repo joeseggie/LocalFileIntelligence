@@ -20,7 +20,7 @@ using static LocalFileIntelligence.IntegrationTests.SqliteConnectionFactoryTests
 namespace LocalFileIntelligence.IntegrationTests;
 
 [SupportedOSPlatform("windows")]
-public sealed class WindowsEnrolledTreeReaderTests(ITestOutputHelper output) : IDisposable
+public sealed partial class WindowsEnrolledTreeReaderTests(ITestOutputHelper output) : IDisposable
 {
     private const FileAttributes RecallOnOpen = (FileAttributes)0x00040000;
     private const FileAttributes RecallOnDataAccess = (FileAttributes)0x00400000;
@@ -1085,7 +1085,7 @@ public sealed class WindowsEnrolledTreeReaderTests(ITestOutputHelper output) : I
         TaskCompletionSource writing = new(TaskCreationOptions.RunContinuationsAsynchronously);
         TestScanRepository notifying = new(entries.IsScanContextCurrentAsync, (context, observation, token) =>
         {
-            Task<ScanObservationOutcome> pending = entries.UpsertFromScanAsync(context, observation, token);
+            Task<ScanObservationResult> pending = entries.UpsertFromScanAsync(context, observation, token);
             writing.TrySetResult();
             return pending;
         });
