@@ -9,11 +9,11 @@ namespace LocalFileIntelligence.Infrastructure.Enrollment;
 internal static class RootDirectoryHandles
 {
     private const uint DriveFixed = 3;
-    private const uint FileOpenReparsePoint = 0x200000, FileOpenNoRecall = 0x400000;
+    private const uint FileNonDirectoryFile = 0x40, FileOpenReparsePoint = 0x200000, FileOpenNoRecall = 0x400000;
     private const uint ReadAttributes = 0x80, Traverse = 0x20, ListDirectory = 0x1;
     private const uint Synchronize = 0x100000, SynchronousIoNonAlert = 0x20;
     private const uint ObjectCaseInsensitive = 0x40;
-    private const int FileAttributeTagInfo = 9, FileIdInfo = 18, FileCaseSensitiveInfo = 23;
+    private const int FileBasicInfo = 0, FileStandardInfo = 1, FileAttributeTagInfo = 9, FileIdInfo = 18, FileCaseSensitiveInfo = 23;
     private const FileAttributes OfflineOrRecall = FileAttributes.Offline | (FileAttributes)0x40000 | (FileAttributes)0x400000;
 
     internal static string GetFixedVolume(string driveRoot)
@@ -53,9 +53,22 @@ internal static class RootDirectoryHandles
         return volume;
     }
 
-    internal static unsafe SafeFileHandle OpenDirectory(string name, SafeFileHandle? parent, bool list, bool forScan)
+    internal static SafeFileHandle OpenDirectory(string name, SafeFileHandle? parent, bool list, bool forScan)
     {
-        // NtOpenFile allows a directory open without requesting backup intent or following a link.
+        FileShare share = forScan ? FileShare.Read | FileShare.Write : FileShare.Read;
+        // FILE_DIRECTORY_FILE cannot be combined with FILE_OPEN_NO_RECALL. Verify the opened type before listing.
+        const uint options = SynchronousIoNonAlert | FileOpenReparsePoint | FileOpenNoRecall;
+        return OpenHandle(name, parent, Synchronize | ReadAttributes | Traverse | (list ? ListDirectory : 0),
+            share, options, requireSuccess: forScan);
+    }
+
+    internal static SafeFileHandle OpenFileForMetadata(SafeFileHandle parent, string leaf) =>
+        OpenHandle(leaf, parent, Synchronize | ReadAttributes, FileShare.Read | FileShare.Write | FileShare.Delete,
+            FileNonDirectoryFile | SynchronousIoNonAlert | FileOpenReparsePoint | FileOpenNoRecall, requireSuccess: true);
+
+    private static unsafe SafeFileHandle OpenHandle(
+        string name, SafeFileHandle? parent, uint access, FileShare share, uint options, bool requireSuccess)
+    {
         fixed (char* buffer = name)
         {
             ushort bytes = checked((ushort)(name.Length * sizeof(char)));
@@ -67,13 +80,9 @@ internal static class RootDirectoryHandles
                 ObjectName = &nativeName,
                 Attributes = ObjectCaseInsensitive,
             };
-            FileShare share = forScan ? FileShare.Read | FileShare.Write : FileShare.Read;
-            // FILE_DIRECTORY_FILE cannot be combined with FILE_OPEN_NO_RECALL. Verify the opened type before listing.
-            const uint options = SynchronousIoNonAlert | FileOpenReparsePoint | FileOpenNoRecall;
-            int status = NtOpenFile(out SafeFileHandle handle, Synchronize | ReadAttributes | Traverse | (list ? ListDirectory : 0),
-                ref attributes, out _, share, options);
+            int status = NtOpenFile(out SafeFileHandle handle, access, ref attributes, out _, share, options);
             GC.KeepAlive(parent);
-            if (status < 0 || (forScan && status != 0))
+            if (status < 0 || (requireSuccess && status != 0))
             {
                 handle.Dispose();
                 throw new DirectoryNativeException(status, isNtStatus: true);
@@ -83,7 +92,7 @@ internal static class RootDirectoryHandles
             {
                 handle.Dispose();
                 throw new DirectoryVerificationException(DirectoryVerificationIssue.Malformed,
-                    "The opened directory has no valid handle.");
+                    "The opened filesystem object has no valid handle.");
             }
 
             return handle;
@@ -130,6 +139,10 @@ internal static class RootDirectoryHandles
 
     internal static FileAttributes GetAttributes(SafeFileHandle handle) =>
         ReadInfo<AttributeTag>(handle, FileAttributeTagInfo).Attributes;
+
+    internal static BasicInfo GetBasicInfo(SafeFileHandle handle) => ReadInfo<BasicInfo>(handle, FileBasicInfo);
+
+    internal static StandardInfo GetStandardInfo(SafeFileHandle handle) => ReadInfo<StandardInfo>(handle, FileStandardInfo);
 
     internal static bool IsCaseSensitive(SafeFileHandle handle) => ReadInfo<uint>(handle, FileCaseSensitiveInfo) != 0;
 
@@ -190,6 +203,21 @@ internal static class RootDirectoryHandles
 
     [StructLayout(LayoutKind.Sequential)]
     private struct AttributeTag { public FileAttributes Attributes; public uint ReparseTag; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct BasicInfo
+    {
+        public long CreationTime, LastAccessTime, LastWriteTime, ChangeTime;
+        public FileAttributes Attributes;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct StandardInfo
+    {
+        public long AllocationSize, EndOfFile;
+        public uint NumberOfLinks;
+        public byte DeletePending, Directory;
+    }
 
     [StructLayout(LayoutKind.Sequential)]
     internal struct FileIdentity { public ulong VolumeSerial; public Guid Id; }

@@ -68,13 +68,22 @@ handles share read and write, not delete: ordinary file saves can continue, but 
 directories cannot be renamed, moved or deleted. NTFS can also block an ancestor
 rename while any descendant handle is open.
 
-Regular-file discoveries are directory-record hints; they do not trigger file
-opens, and the walk reads no file bytes. Reparse and offline/recall entries are not
-traversed or emitted. They count as coverage gaps while safe siblings can still
-be discovered. Roots with junctions,
-symlinks or cloud placeholders cannot exhaust under this policy. Coverage does not
-permit deletion in this slice. Later stages must enforce exclusions, validate live
-file access and bind persistence to the current policy and scan generation.
+Discovery-only walks treat regular-file listings as hints and do not open those
+files. LFI-022 metadata collection opens only the listed name relative to its
+verified parent with attribute access and synchronization, no link following,
+recall, or backup intent. It checks the opened object's type, safety attributes,
+volume and ID and reads no file bytes. File handles are closed before persistence;
+they provide no rename protection. Directory handles keep the LFI-021 lifetime.
+Hard links are observed only by their in-root names; other links are not located
+or opened.
+
+Reparse and offline/recall entries are not traversed or emitted. These and
+normalized-path conflicts count as coverage gaps; safe siblings still proceed.
+On a directory conflict the crawler skips its descendants. A coverage gap prevents
+exhaustion. The collector only writes metadata for the active scan and current
+root policy in the write transaction. It neither finalizes the scan nor permits
+deletion. Later stages must enforce exclusions and revalidate live access before
+reading contents or releasing results.
 
 The walker checks policy before root verification and before reporting exhaustion,
 with routine checks no more often than every 250 ms, including during cooperative

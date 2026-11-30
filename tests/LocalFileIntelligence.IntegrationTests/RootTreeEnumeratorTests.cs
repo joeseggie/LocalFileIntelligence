@@ -11,6 +11,7 @@ public sealed class RootTreeEnumeratorTests
     internal static readonly TimeSpan TestTimeout = TimeSpan.FromSeconds(10);
     private static readonly IndexRoot EnabledRoot = new(1, @"C:\Synthetic", @"C:\SYNTHETIC", "Synthetic", true,
         IndexRootStatus.Ready, "volume", "directory", 2, 0, DateTimeOffset.UnixEpoch, DateTimeOffset.UnixEpoch, null, null);
+    private static readonly ScanRun Run = new(4, EnabledRoot.Id, 1);
 
     [Fact]
     public async Task EmptyOrPreCancelledSelectionDoesNotLookUpOrOpenARoot()
@@ -43,6 +44,24 @@ public sealed class RootTreeEnumeratorTests
 
         Assert.Equal(reason, result.Failure);
         Assert.Equal(ScanStatus.Incomplete, result.ToNonSuccessStatus());
+        Assert.Equal(0, reader.Opens);
+    }
+
+    [Theory]
+    [InlineData(true, RootEnumerationFailure.RootIneligible)]
+    [InlineData(false, RootEnumerationFailure.RootNotFound)]
+    public async Task MetadataPreservesPreOpenRootFailures(bool exists, RootEnumerationFailure reason)
+    {
+        TestRootRepository roots = new(exists ? EnabledRoot with { Enabled = false, Status = IndexRootStatus.Scanning } : null);
+        TestReader reader = new(_ => throw new InvalidOperationException("The root must not be read."));
+        TestScanRepository entries = new(
+            (_, _) => throw new InvalidOperationException("The scan context must not be read."),
+            (_, _, _) => throw new InvalidOperationException("The scan must not write."));
+        RootMetadataCollector collector = new(new(roots, reader), entries);
+
+        RootEnumerationResult result = (await collector.CollectAsync(Run, EnabledRoot.PolicyRevision, Budget)).Enumeration;
+
+        Assert.Equal(reason, result.Failure);
         Assert.Equal(0, reader.Opens);
     }
 
@@ -199,6 +218,209 @@ public sealed class RootTreeEnumeratorTests
         }
     }
 
+    [Theory]
+    [InlineData(IndexEntryType.File)]
+    [InlineData(IndexEntryType.Directory)]
+    public async Task MetadataConflictSkipsOnlyTheRejectedEntryOrSubtree(IndexEntryType type)
+    {
+        List<RootEnumerationRecord> records =
+        [
+            Verified("parent", IndexEntryType.Directory),
+            Verified(@"parent\First", type),
+            Verified(@"parent\first", type),
+        ];
+        if (type == IndexEntryType.Directory)
+        {
+            records.Add(Verified(@"parent\first\descendant.txt"));
+        }
+
+        records.Add(Verified(@"parent\later.txt"));
+        records.Add(Verified("last.txt"));
+        TestReader reader = new(index => index < records.Count ? records[index] : null,
+            subtreeSize: type == IndexEntryType.Directory ? 1 : 0);
+        List<string> attempted = [];
+        List<string> written = [];
+        TestScanRepository entries = new(CurrentContext, (_, observation, _) =>
+        {
+            attempted.Add(observation.RelativePath);
+            if (observation.RelativePath == @"parent\first")
+            {
+                return Task.FromResult(ScanObservationOutcome.Conflict);
+            }
+
+            written.Add(observation.RelativePath);
+            return Task.FromResult(ScanObservationOutcome.Applied);
+        });
+
+        RootMetadataCollectionResult result = await Collector(reader, entries).CollectAsync(Run, EnabledRoot.PolicyRevision, Budget);
+
+        Assert.Equal(Run, result.Context.Run);
+        Assert.Null(result.Enumeration.Failure);
+        Assert.Equal(ScanStatus.Incomplete, result.Enumeration.ToNonSuccessStatus());
+        Assert.Equal(1, result.Enumeration.GapCounts[RootEnumerationGap.NormalizedPathConflict]);
+        Assert.Equal(new[] { "parent", @"parent\First", @"parent\first", @"parent\later.txt", "last.txt" }, attempted);
+        Assert.Equal(new[] { "parent", @"parent\First", @"parent\later.txt", "last.txt" }, written);
+        Assert.Equal(type == IndexEntryType.Directory ? 1 : 0, reader.Skips);
+    }
+
+    [Theory]
+    [InlineData("revision", 0, 0, RootEnumerationFailure.ScanContextStale)]
+    [InlineData("before-open", 1, 0, RootEnumerationFailure.ScanContextStale)]
+    [InlineData("at-end", 2, 1, RootEnumerationFailure.ScanContextStale)]
+    [InlineData("read-error", 1, 0, RootEnumerationFailure.ScanContextReadFailed)]
+    public async Task EmptyMetadataWalkRequiresCurrentContextAtBothBookends(
+        string scenario, int expectedChecks, int expectedOpens, RootEnumerationFailure failure)
+    {
+        TestReader reader = new(_ => null);
+        int checks = 0;
+        TestScanRepository entries = new((_, _) =>
+        {
+            checks++;
+            return scenario == "read-error"
+                ? Task.FromException<bool>(new ScanContextReadException(new IOException("Synthetic read failure.")))
+                : Task.FromResult(scenario == "at-end" && checks == 1);
+        }, (_, _, _) => throw new InvalidOperationException("The empty walk must not write."));
+        long expectedRevision = EnabledRoot.PolicyRevision + (scenario == "revision" ? 1 : 0);
+
+        RootEnumerationResult result = (await Collector(reader, entries).CollectAsync(Run, expectedRevision, Budget))
+            .Enumeration;
+
+        Assert.Equal(failure, result.Failure);
+        Assert.False(result.VerifiedEnd);
+        Assert.Equal(expectedChecks, checks);
+        Assert.Equal(expectedOpens, reader.Opens);
+        Assert.Equal(expectedOpens, reader.Rechecks);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task UnwrappedContextReadFaultsPropagate(bool disposed)
+    {
+        InvalidOperationException error = disposed
+            ? new ObjectDisposedException("Synthetic repository")
+            : new InvalidOperationException("Synthetic connection settings mismatch.");
+        TestReader reader = new(_ => null);
+        TestScanRepository entries = new((_, _) => throw error,
+            (_, _, _) => throw new InvalidOperationException("The walk must not write."));
+
+        Exception actual = await Assert.ThrowsAsync(error.GetType(),
+            () => Collector(reader, entries).CollectAsync(Run, EnabledRoot.PolicyRevision, Budget));
+
+        Assert.Same(error, actual);
+        Assert.Equal(0, reader.Opens);
+    }
+
+    [Theory]
+    [InlineData(true, null)]
+    [InlineData(false, RootEnumerationFailure.ScanContextStale)]
+    public async Task GappedMetadataWalkKeepsGapsAndChecksContextAtEnd(bool remainsCurrent, RootEnumerationFailure? failure)
+    {
+        bool current = true;
+        TestReader reader = new(index =>
+        {
+            if (index == 0)
+            {
+                return new RootEnumerationRecord.Gap(RootEnumerationGap.ChildDenied);
+            }
+
+            current = remainsCurrent;
+            return null;
+        });
+        int checks = 0;
+        TestScanRepository entries = new((_, _) =>
+        {
+            checks++;
+            return Task.FromResult(current);
+        }, (_, _, _) => throw new InvalidOperationException("The gapped walk must not write."));
+
+        RootEnumerationResult result = (await Collector(reader, entries).CollectAsync(Run, EnabledRoot.PolicyRevision, Budget))
+            .Enumeration;
+
+        Assert.Equal(failure, result.Failure);
+        Assert.Equal(ScanStatus.Incomplete, result.ToNonSuccessStatus());
+        Assert.False(result.VerifiedEnd);
+        Assert.Equal(1, result.GapCounts[RootEnumerationGap.ChildDenied]);
+        Assert.Equal(2, checks);
+    }
+
+    [Theory]
+    [InlineData(false, RootEnumerationFailure.ScanContextStale)]
+    [InlineData(true, RootEnumerationFailure.ConsumerFailed)]
+    public async Task StaleOrFailedWriteStopsBeforeReadingAnotherRecord(bool storageError, RootEnumerationFailure failure)
+    {
+        TestReader reader = new(index => Verified($"file-{index}.txt"));
+        List<string> written = [];
+        int reached = 0;
+        TestScanRepository entries = new(CurrentContext, (_, observation, _) =>
+        {
+            if (++reached == 1)
+            {
+                written.Add(observation.RelativePath);
+                return Task.FromResult(ScanObservationOutcome.Applied);
+            }
+
+            return storageError
+                ? Task.FromException<ScanObservationOutcome>(new IOException("Synthetic write failure."))
+                : Task.FromResult(ScanObservationOutcome.Stale);
+        });
+
+        RootEnumerationResult result = (await Collector(reader, entries).CollectAsync(Run, EnabledRoot.PolicyRevision, Budget))
+            .Enumeration;
+
+        Assert.Equal(failure, result.Failure);
+        Assert.Equal(ScanStatus.Incomplete, result.ToNonSuccessStatus());
+        Assert.Equal("file-0.txt", Assert.Single(written));
+        Assert.Equal(2, reader.Reads);
+        Assert.True(reader.Disposed);
+    }
+
+    [Fact]
+    public async Task DiscoveryRecordInMetadataModeIsAReaderContractError()
+    {
+        TestReader reader = new(Discovery);
+        TestScanRepository entries = new(CurrentContext,
+            (_, _, _) => throw new InvalidOperationException("A discovery record cannot be persisted."));
+
+        await Assert.ThrowsAsync<InvalidOperationException>(
+            () => Collector(reader, entries).CollectAsync(Run, EnabledRoot.PolicyRevision, Budget));
+
+        Assert.Equal(1, reader.Reads);
+        Assert.True(reader.Disposed);
+    }
+
+    [Fact]
+    public async Task VerifiedRecordInDiscoveryModeIsAReaderContractError()
+    {
+        TestReader reader = new(_ => Verified("file.txt"));
+        RootTreeEnumerator enumerator = new(new TestRootRepository(EnabledRoot), reader);
+        bool delivered = false;
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => enumerator.EnumerateSelectedAsync([1], (_, _, _) =>
+        {
+            delivered = true;
+            return ValueTask.CompletedTask;
+        }, Budget));
+
+        Assert.False(delivered);
+        Assert.Equal(1, reader.Reads);
+        Assert.True(reader.Disposed);
+    }
+
+    private static RootMetadataCollector Collector(TestReader reader, IScanFileEntryRepository entries) =>
+        new(new RootTreeEnumerator(new TestRootRepository(EnabledRoot with { Status = IndexRootStatus.Scanning }),
+            reader, new TestClock(), maximumDepth: 2), entries);
+
+    private static Task<bool> CurrentContext(ScanObservationContext _, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        return Task.FromResult(true);
+    }
+
+    private static RootEnumerationRecord Verified(string path, IndexEntryType type = IndexEntryType.File) =>
+        new RootEnumerationRecord.VerifiedEntry(new(EnabledRoot.Id, EnabledRoot.PolicyRevision, path, type,
+            type == IndexEntryType.Directory ? 0 : 1, DateTimeOffset.UnixEpoch, DateTimeOffset.UnixEpoch, "synthetic-id"));
+
     private static RootEnumerationRecord Discovery(int index) => new RootEnumerationRecord.Entry(
         new RootEnumerationEntry(1, EnabledRoot.PolicyRevision, $"dir-{index}", IndexEntryType.Directory, "identity",
             FileAttributes.Directory));
@@ -236,14 +458,30 @@ public sealed class RootTreeEnumeratorTests
             => throw new NotSupportedException();
     }
 
-    private sealed class TestReader(Func<int, RootEnumerationRecord?> next) : IEnrolledTreeReader, IEnrolledTreeCursor
+    internal sealed class TestScanRepository(
+        Func<ScanObservationContext, CancellationToken, Task<bool>> check,
+        Func<ScanObservationContext, FileEntryObservation, CancellationToken, Task<ScanObservationOutcome>> upsert)
+        : IScanFileEntryRepository
     {
+        public Task<bool> IsScanContextCurrentAsync(ScanObservationContext context, CancellationToken cancellationToken) =>
+            check(context, cancellationToken);
+
+        public Task<ScanObservationOutcome> UpsertFromScanAsync(
+            ScanObservationContext context, FileEntryObservation observation, CancellationToken cancellationToken) =>
+            upsert(context, observation, cancellationToken);
+    }
+
+    private sealed class TestReader(Func<int, RootEnumerationRecord?> next, int subtreeSize = 0)
+        : IEnrolledTreeReader, IEnrolledTreeCursor
+    {
+        private int _position;
         internal int Opens { get; private set; }
         internal int Reads { get; private set; }
         internal int Rechecks { get; private set; }
+        internal int Skips { get; private set; }
         internal bool Disposed { get; private set; }
 
-        public IEnrolledTreeCursor Open(IndexRoot root, int maximumDepth)
+        public IEnrolledTreeCursor Open(IndexRoot root, int maximumDepth, RootEnumerationMode mode)
         {
             Opens++;
             return this;
@@ -252,8 +490,15 @@ public sealed class RootTreeEnumeratorTests
         public bool TryReadNext([NotNullWhen(true)] out RootEnumerationRecord? record, CancellationToken cancellationToken)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            record = next(Reads++);
+            Reads++;
+            record = next(_position++);
             return record is not null;
+        }
+
+        public void SkipLastDirectory()
+        {
+            Skips++;
+            _position += subtreeSize;
         }
 
         public RootEnumerationFailure? RecheckRoot(CancellationToken cancellationToken)

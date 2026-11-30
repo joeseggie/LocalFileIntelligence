@@ -14,29 +14,43 @@ public sealed class WindowsEnrolledTreeReader : IEnrolledTreeReader
 {
     private readonly DirectoryPageQuery _query;
     private readonly Func<SafeFileHandle, string, SafeFileHandle> _openChild;
+    private readonly Func<SafeFileHandle, string, SafeFileHandle> _openFile;
+    private readonly Func<SafeFileHandle, RootDirectoryHandles.BasicInfo> _readBasicInfo;
+    private readonly Func<SafeFileHandle, RootDirectoryHandles.StandardInfo> _readStandardInfo;
 
     public WindowsEnrolledTreeReader() : this(WindowsDirectoryCursor.QueryPage) { }
 
     internal WindowsEnrolledTreeReader(
-        DirectoryPageQuery query, Func<SafeFileHandle, string, SafeFileHandle>? openChild = null)
+        DirectoryPageQuery query,
+        Func<SafeFileHandle, string, SafeFileHandle>? openChild = null,
+        Func<SafeFileHandle, string, SafeFileHandle>? openFile = null,
+        Func<SafeFileHandle, RootDirectoryHandles.BasicInfo>? readBasicInfo = null,
+        Func<SafeFileHandle, RootDirectoryHandles.StandardInfo>? readStandardInfo = null)
     {
         _query = query;
         _openChild = openChild ?? OpenChild;
+        _openFile = openFile ?? RootDirectoryHandles.OpenFileForMetadata;
+        _readBasicInfo = readBasicInfo ?? RootDirectoryHandles.GetBasicInfo;
+        _readStandardInfo = readStandardInfo ?? RootDirectoryHandles.GetStandardInfo;
     }
 
-    public IEnrolledTreeCursor Open(IndexRoot root, int maximumDepth)
+    public IEnrolledTreeCursor Open(IndexRoot root, int maximumDepth, RootEnumerationMode mode = RootEnumerationMode.Discovery)
     {
         ArgumentNullException.ThrowIfNull(root);
         ArgumentOutOfRangeException.ThrowIfLessThan(maximumDepth, 1);
         ArgumentOutOfRangeException.ThrowIfGreaterThan(maximumDepth, RootEnumerationLimits.MaximumDepth);
-        return new TreeCursor(root, maximumDepth, _query, _openChild);
+        if (mode is not (RootEnumerationMode.Discovery or RootEnumerationMode.Metadata))
+        {
+            throw new ArgumentOutOfRangeException(nameof(mode));
+        }
+
+        return new TreeCursor(root, maximumDepth, mode, this);
     }
 
     private static SafeFileHandle OpenChild(SafeFileHandle parent, string name) =>
         RootDirectoryHandles.OpenDirectory(name, parent, list: true, forScan: true);
 
-    private sealed class TreeCursor(
-        IndexRoot root, int maximumDepth, DirectoryPageQuery query, Func<SafeFileHandle, string, SafeFileHandle> openChild)
+    private sealed class TreeCursor(IndexRoot root, int maximumDepth, RootEnumerationMode mode, WindowsEnrolledTreeReader reader)
         : IEnrolledTreeCursor
     {
         private readonly List<WindowsDirectoryCursor> _stack = [];
@@ -45,10 +59,12 @@ public sealed class WindowsEnrolledTreeReader : IEnrolledTreeReader
         private bool _exhausted;
         private bool _faulted;
         private bool _disposed;
+        private bool _canSkipDirectory;
 
         public bool TryReadNext([NotNullWhen(true)] out RootEnumerationRecord? record, CancellationToken cancellationToken)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
+            _canSkipDirectory = false;
             if (_faulted)
             {
                 throw new InvalidOperationException("The tree cursor ended with a fatal error.");
@@ -59,7 +75,7 @@ public sealed class WindowsEnrolledTreeReader : IEnrolledTreeReader
                 try
                 {
                     SafeFileHandle handle = WindowsRootDirectoryVerifier.OpenForScan(root, out _volumeSerial, cancellationToken);
-                    _stack.Add(new WindowsDirectoryCursor(handle, 0, query));
+                    _stack.Add(new WindowsDirectoryCursor(handle, 0, reader._query));
                 }
                 catch (Exception error) when (WindowsDirectoryErrors.IsVerificationFailure(error))
                 {
@@ -118,6 +134,18 @@ public sealed class WindowsEnrolledTreeReader : IEnrolledTreeReader
             return false;
         }
 
+        public void SkipLastDirectory()
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            if (!_canSkipDirectory)
+            {
+                throw new InvalidOperationException("Only a just-delivered verified directory can be skipped.");
+            }
+
+            _canSkipDirectory = false;
+            Pop();
+        }
+
         public RootEnumerationFailure? RecheckRoot(CancellationToken cancellationToken)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
@@ -163,61 +191,134 @@ public sealed class WindowsEnrolledTreeReader : IEnrolledTreeReader
             }
 
             _path.Append(child.Name);
-            bool isDirectory = (child.Attributes & FileAttributes.Directory) != 0;
-            FileAttributes attributes = child.Attributes;
-            if (isDirectory)
+            if ((child.Attributes & FileAttributes.Directory) != 0)
             {
-                SafeFileHandle? handle = null;
-                try
-                {
-                    token.ThrowIfCancellationRequested();
-                    handle = openChild(parent.Handle, child.Name);
-                    token.ThrowIfCancellationRequested();
-                    attributes = RootDirectoryHandles.GetAttributes(handle);
-                    if ((attributes & FileAttributes.Directory) == 0)
-                    {
-                        return new RootEnumerationRecord.Gap(RootEnumerationGap.ChildReplaced);
-                    }
-
-                    if (AttributeGap(attributes, reparseTag: 0) is { } openedGap)
-                    {
-                        return new RootEnumerationRecord.Gap(openedGap);
-                    }
-
-                    token.ThrowIfCancellationRequested();
-                    RootDirectoryHandles.FileIdentity identity = RootDirectoryHandles.GetIdentity(handle);
-                    if (identity.VolumeSerial != _volumeSerial || identity.Id != child.Id)
-                    {
-                        return new RootEnumerationRecord.Gap(RootEnumerationGap.ChildReplaced);
-                    }
-
-                    token.ThrowIfCancellationRequested();
-                    if (RootDirectoryHandles.IsCaseSensitive(handle))
-                    {
-                        return new RootEnumerationRecord.Gap(RootEnumerationGap.UnsupportedCaseSensitivity);
-                    }
-
-                    _stack.Add(new WindowsDirectoryCursor(handle, _path.Length, query));
-                    handle = null;
-                }
-                catch (DirectoryNativeException error)
-                {
-                    return NativeFailure(error, isRoot: false);
-                }
-                catch (DirectoryVerificationException error)
-                {
-                    return Fatal(WindowsDirectoryErrors.ForRoot(error));
-                }
-                finally
-                {
-                    handle?.Dispose();
-                }
+                return InspectDirectory(parent, child, token);
             }
 
-            return new RootEnumerationRecord.Entry(new RootEnumerationEntry(root.Id, root.PolicyRevision,
-                _path.ToString(), isDirectory ? IndexEntryType.Directory : IndexEntryType.File,
-                RootDirectoryHandles.FormatFileId(child.Id), attributes));
+            return mode == RootEnumerationMode.Metadata
+                ? InspectFile(parent, child, token)
+                : Discovery(child.Id, IndexEntryType.File, child.Attributes);
         }
+
+        private RootEnumerationRecord InspectDirectory(
+            WindowsDirectoryCursor parent, WindowsDirectoryRecord child, CancellationToken token)
+        {
+            SafeFileHandle? handle = null;
+            try
+            {
+                token.ThrowIfCancellationRequested();
+                handle = reader._openChild(parent.Handle, child.Name);
+                token.ThrowIfCancellationRequested();
+                bool collect = mode == RootEnumerationMode.Metadata;
+                RootDirectoryHandles.BasicInfo basic = collect ? reader._readBasicInfo(handle) : default;
+                FileAttributes attributes = collect ? basic.Attributes : RootDirectoryHandles.GetAttributes(handle);
+                if (OpenedAttributeGap(attributes, isDirectory: true) is { } openedGap)
+                {
+                    return new RootEnumerationRecord.Gap(openedGap);
+                }
+
+                token.ThrowIfCancellationRequested();
+                RootDirectoryHandles.FileIdentity identity = RootDirectoryHandles.GetIdentity(handle);
+                if (!MatchesIdentity(identity, child.Id))
+                {
+                    return new RootEnumerationRecord.Gap(RootEnumerationGap.ChildReplaced);
+                }
+
+                token.ThrowIfCancellationRequested();
+                if (RootDirectoryHandles.IsCaseSensitive(handle))
+                {
+                    return new RootEnumerationRecord.Gap(RootEnumerationGap.UnsupportedCaseSensitivity);
+                }
+
+                RootEnumerationRecord entry = collect
+                    ? Verified(IndexEntryType.Directory, identity, basic, size: 0)
+                    : Discovery(child.Id, IndexEntryType.Directory, attributes);
+                if (entry is RootEnumerationRecord.Gap)
+                {
+                    return entry;
+                }
+
+                _stack.Add(new WindowsDirectoryCursor(handle, _path.Length, reader._query));
+                _canSkipDirectory = collect;
+                handle = null;
+                return entry;
+            }
+            catch (DirectoryNativeException error)
+            {
+                return NativeFailure(error, isRoot: false);
+            }
+            catch (DirectoryVerificationException error)
+            {
+                return Fatal(WindowsDirectoryErrors.ForRoot(error));
+            }
+            finally
+            {
+                handle?.Dispose();
+            }
+        }
+
+        private RootEnumerationRecord InspectFile(
+            WindowsDirectoryCursor parent, WindowsDirectoryRecord child, CancellationToken token)
+        {
+            try
+            {
+                token.ThrowIfCancellationRequested();
+                using SafeFileHandle handle = reader._openFile(parent.Handle, child.Name);
+                token.ThrowIfCancellationRequested();
+                RootDirectoryHandles.BasicInfo basic = reader._readBasicInfo(handle);
+                if (OpenedAttributeGap(basic.Attributes, isDirectory: false) is { } openedGap)
+                {
+                    return new RootEnumerationRecord.Gap(openedGap);
+                }
+
+                token.ThrowIfCancellationRequested();
+                RootDirectoryHandles.FileIdentity identity = RootDirectoryHandles.GetIdentity(handle);
+                if (!MatchesIdentity(identity, child.Id))
+                {
+                    return new RootEnumerationRecord.Gap(RootEnumerationGap.ChildReplaced);
+                }
+
+                token.ThrowIfCancellationRequested();
+                RootDirectoryHandles.StandardInfo standard = reader._readStandardInfo(handle);
+                if (standard.DeletePending != 0)
+                {
+                    return new RootEnumerationRecord.Gap(RootEnumerationGap.FileVanished);
+                }
+
+                return standard.Directory != 0
+                    ? new RootEnumerationRecord.Gap(RootEnumerationGap.ChildReplaced)
+                    : Verified(IndexEntryType.File, identity, basic, standard.EndOfFile);
+            }
+            catch (DirectoryNativeException error)
+            {
+                return WindowsDirectoryErrors.ForFile(error) is { } gap
+                    ? new RootEnumerationRecord.Gap(gap)
+                    : Fatal(WindowsDirectoryErrors.ForRoot(error));
+            }
+            catch (DirectoryVerificationException error)
+            {
+                return Fatal(WindowsDirectoryErrors.ForRoot(error));
+            }
+        }
+
+        private RootEnumerationRecord Discovery(Guid id, IndexEntryType type, FileAttributes attributes) =>
+            new RootEnumerationRecord.Entry(new(root.Id, root.PolicyRevision, _path.ToString(), type,
+                RootDirectoryHandles.FormatFileId(id), attributes));
+
+        private RootEnumerationRecord Verified(
+            IndexEntryType type, RootDirectoryHandles.FileIdentity identity, RootDirectoryHandles.BasicInfo basic, long size) =>
+            WindowsEntryMetadata.Create(root, _path.ToString(), type, identity, basic, size) is { } metadata
+                ? new RootEnumerationRecord.VerifiedEntry(metadata)
+                : new RootEnumerationRecord.Gap(RootEnumerationGap.InvalidMetadata);
+
+        private bool MatchesIdentity(RootDirectoryHandles.FileIdentity identity, Guid listedId) =>
+            identity.VolumeSerial == _volumeSerial && identity.Id == listedId;
+
+        private static RootEnumerationGap? OpenedAttributeGap(FileAttributes attributes, bool isDirectory) =>
+            ((attributes & FileAttributes.Directory) != 0) != isDirectory
+                ? RootEnumerationGap.ChildReplaced
+                : AttributeGap(attributes, reparseTag: 0);
 
         private RootEnumerationRecord NativeFailure(DirectoryNativeException error, bool isRoot) =>
             !isRoot && WindowsDirectoryErrors.ForChild(error) is { } gap
