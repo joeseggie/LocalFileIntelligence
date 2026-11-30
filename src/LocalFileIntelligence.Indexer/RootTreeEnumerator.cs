@@ -1,5 +1,4 @@
 using System.Collections.Frozen;
-using System.Data.Common;
 using LocalFileIntelligence.Application.Enumeration;
 using LocalFileIntelligence.Application.Persistence;
 using LocalFileIntelligence.Core.Configuration;
@@ -31,7 +30,7 @@ public sealed class RootTreeEnumerator
 
     public async Task<IReadOnlyList<RootEnumerationResult>> EnumerateSelectedAsync(
         IReadOnlyList<long> selectedRootIds,
-        Func<RootEnumerationEntry, CancellationToken, ValueTask> consume,
+        RootEnumerationConsumer consume,
         TimeSpan perRootBudget,
         CancellationToken cancellationToken = default)
     {
@@ -63,7 +62,7 @@ public sealed class RootTreeEnumerator
     }
 
     private async Task<RootEnumerationResult> EnumerateRootAsync(
-        long id, Func<RootEnumerationEntry, CancellationToken, ValueTask> consume,
+        long id, RootEnumerationConsumer consume,
         TimeSpan budget, CancellationToken callerToken)
     {
         Guid correlationId = Guid.NewGuid();
@@ -133,7 +132,7 @@ public sealed class RootTreeEnumerator
                             return Result(failure);
                         }
 
-                        failure = await ConsumeAsync(entry.Discovery, consume, policy, stop).ConfigureAwait(false);
+                        failure = await ConsumeAsync(entry.Discovery, correlationId, consume, policy, stop).ConfigureAwait(false);
                         callerToken.ThrowIfCancellationRequested();
                         if (DeadlineElapsed())
                         {
@@ -173,11 +172,11 @@ public sealed class RootTreeEnumerator
     }
 
     private async Task<RootEnumerationFailure?> ConsumeAsync(
-        RootEnumerationEntry entry, Func<RootEnumerationEntry, CancellationToken, ValueTask> consumer,
+        RootEnumerationEntry entry, Guid correlationId, RootEnumerationConsumer consumer,
         RootPolicy policy, CancellationTokenSource stop)
     {
         CancellationToken token = stop.Token;
-        ValueTask<RootEnumerationFailure?> operation = InvokeConsumerAsync(entry, consumer, token);
+        ValueTask<RootEnumerationFailure?> operation = InvokeConsumerAsync(entry, correlationId, consumer, token);
         if (operation.IsCompletedSuccessfully)
         {
             return operation.Result;
@@ -221,12 +220,12 @@ public sealed class RootTreeEnumerator
     }
 
     private static async ValueTask<RootEnumerationFailure?> InvokeConsumerAsync(
-        RootEnumerationEntry entry, Func<RootEnumerationEntry, CancellationToken, ValueTask> consumer,
+        RootEnumerationEntry entry, Guid correlationId, RootEnumerationConsumer consumer,
         CancellationToken token)
     {
         try
         {
-            await consumer(entry, token).ConfigureAwait(false);
+            await consumer(entry, correlationId, token).ConfigureAwait(false);
             return null;
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested)
@@ -251,8 +250,7 @@ public sealed class RootTreeEnumerator
             IndexRoot? root = await roots.GetByIdAsync(id, token).ConfigureAwait(false);
             return root is null || root.Id == id ? (root, null) : (null, RootEnumerationFailure.PolicyReadFailed);
         }
-        catch (Exception error) when (error is DbException or IOException or UnauthorizedAccessException
-            or InvalidOperationException or FormatException)
+        catch (IndexRootReadException)
         {
             return (null, RootEnumerationFailure.PolicyReadFailed);
         }

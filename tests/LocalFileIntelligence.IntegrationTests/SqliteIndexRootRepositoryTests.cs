@@ -1,5 +1,7 @@
 using System.Globalization;
+using LocalFileIntelligence.Application.Enumeration;
 using LocalFileIntelligence.Application.Persistence;
+using LocalFileIntelligence.Indexer;
 using LocalFileIntelligence.Storage;
 using Microsoft.Data.Sqlite;
 using static LocalFileIntelligence.IntegrationTests.FtsAssertions;
@@ -61,6 +63,25 @@ public sealed class SqliteIndexRootRepositoryTests
                 createdAt.AddDays(2)))));
         Assert.All(concurrentAdds, root => Assert.Equal(first.Id, root.Id));
         Assert.Single(await repository.ListAsync());
+    }
+
+    [Fact]
+    public async Task UnreadableRootPolicyDoesNotStartEnumeration()
+    {
+        using TemporaryDirectory directory = new();
+        using SqliteConnectionFactory factory = await CreateMigratedFactoryAsync(directory.Path);
+        SqliteIndexRootRepository repository = new(factory);
+        IndexRoot root = await repository.AddAsync(CreateRegistration());
+        await repository.UpdateStateAsync(root.Id, enabled: true, IndexRootStatus.Ready, root.CreatedAt);
+        await ExecuteWriterAsync(factory, "UPDATE index_roots SET created_at = $timestamp WHERE id = $id;",
+            ("$timestamp", "2026-02-31T00:00:00.000Z"), ("$id", root.Id));
+
+        RootTreeEnumerator enumerator = new(repository, new UnexpectedTreeReader());
+        RootEnumerationResult result = Assert.Single(await enumerator.EnumerateSelectedAsync(
+            [root.Id], static (_, _, _) => ValueTask.CompletedTask, TimeSpan.FromSeconds(10)));
+
+        Assert.Equal(RootEnumerationFailure.PolicyReadFailed, result.Failure);
+        Assert.Equal(ScanStatus.Incomplete, result.ToNonSuccessStatus());
     }
 
     [Fact]
@@ -975,7 +996,9 @@ public sealed class SqliteIndexRootRepositoryTests
         await ExecuteWriterAsync(factory, corrupt, ("$id", root.Id), ("$value", invalidTimestamp));
 
         DateTimeOffset later = root.UpdatedAt.AddMinutes(1);
-        await Assert.ThrowsAsync<FormatException>(() => repository.GetByIdAsync(root.Id));
+        IndexRootReadException readError = await Assert.ThrowsAsync<IndexRootReadException>(
+            () => repository.GetByIdAsync(root.Id));
+        Assert.IsType<FormatException>(readError.InnerException);
         await Assert.ThrowsAsync<FormatException>(() => repository.ListAsync());
         await Assert.ThrowsAsync<FormatException>(() => repository.AddAsync(registration));
         await Assert.ThrowsAsync<FormatException>(() => repository.UpdateDetailsAsync(root.Id, "Renamed", later));
@@ -1228,6 +1251,12 @@ public sealed class SqliteIndexRootRepositoryTests
         await using SqliteCommand command = lease.Connection.CreateCommand();
         ConfigureCommand(command, sql, parameters);
         return Assert.IsType<T>(await command.ExecuteScalarAsync());
+    }
+
+    private sealed class UnexpectedTreeReader : IEnrolledTreeReader
+    {
+        public IEnrolledTreeCursor Open(IndexRoot root, int maximumDepth) =>
+            throw new InvalidOperationException("An unreadable root must not be opened.");
     }
 
     private sealed class TemporaryDirectory : IDisposable

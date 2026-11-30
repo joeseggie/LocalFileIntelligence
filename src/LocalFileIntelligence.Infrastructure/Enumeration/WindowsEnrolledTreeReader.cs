@@ -204,6 +204,10 @@ public sealed class WindowsEnrolledTreeReader : IEnrolledTreeReader
                 {
                     return NativeFailure(error, isRoot: false);
                 }
+                catch (DirectoryVerificationException error)
+                {
+                    return Fatal(WindowsDirectoryErrors.ForRoot(error));
+                }
                 finally
                 {
                     handle?.Dispose();

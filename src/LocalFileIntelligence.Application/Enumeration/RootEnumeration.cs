@@ -48,6 +48,9 @@ public sealed record RootEnumerationEntry(
     string ObservedFileIdentity,
     FileAttributes ObservedAttributes);
 
+public delegate ValueTask RootEnumerationConsumer(
+    RootEnumerationEntry entry, Guid correlationId, CancellationToken cancellationToken);
+
 public abstract record RootEnumerationRecord
 {
     private RootEnumerationRecord() { }

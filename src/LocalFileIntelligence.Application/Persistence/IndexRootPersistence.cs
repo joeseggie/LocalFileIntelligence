@@ -36,10 +36,14 @@ public sealed record IndexRootRegistration(
     string DirectoryIdentity,
     DateTimeOffset CreatedAt);
 
+public sealed class IndexRootReadException(Exception cause)
+    : Exception("The registered root could not be read.", cause);
+
 public interface IIndexRootRepository
 {
     Task<IndexRoot> AddAsync(IndexRootRegistration registration, CancellationToken cancellationToken = default);
 
+    /// <exception cref="IndexRootReadException">Storage access or persisted root data prevented the read.</exception>
     Task<IndexRoot?> GetByIdAsync(long id, CancellationToken cancellationToken = default);
 
     Task<IReadOnlyList<IndexRoot>> ListAsync(CancellationToken cancellationToken = default);

@@ -47,13 +47,28 @@ public sealed class RootTreeEnumeratorTests
     }
 
     [Fact]
+    public async Task DisposedRootRepositoryIsNotReportedAsAnOrdinaryScanFailure()
+    {
+        TestRootRepository roots = new(EnabledRoot)
+        {
+            OnRead = () => throw new ObjectDisposedException("Synthetic repository"),
+        };
+        TestReader reader = new(Discovery);
+        RootTreeEnumerator enumerator = new(roots, reader);
+
+        await Assert.ThrowsAsync<ObjectDisposedException>(() => enumerator.EnumerateSelectedAsync([1], Ignore, Budget));
+
+        Assert.Equal(0, reader.Opens);
+    }
+
+    [Fact]
     public async Task FrozenClockUsesOnlyBookendReadsForAWideDirectoryWalk()
     {
         TestRootRepository roots = new(EnabledRoot);
         TestReader reader = new(index => index < 1000 ? Discovery(index) : null);
         RootTreeEnumerator enumerator = new(roots, reader, new TestClock(), maximumDepth: 2);
         int consumed = 0;
-        RootEnumerationResult result = Assert.Single(await enumerator.EnumerateSelectedAsync([1], (_, _) =>
+        RootEnumerationResult result = Assert.Single(await enumerator.EnumerateSelectedAsync([1], (_, _, _) =>
         {
             consumed++;
             return ValueTask.CompletedTask;
@@ -87,7 +102,7 @@ public sealed class RootTreeEnumeratorTests
             return null;
         });
         RootTreeEnumerator enumerator = new(roots, reader, clock, maximumDepth: 2);
-        RootEnumerationResult result = Assert.Single(await enumerator.EnumerateSelectedAsync([1], (_, _) =>
+        RootEnumerationResult result = Assert.Single(await enumerator.EnumerateSelectedAsync([1], (_, _, _) =>
         {
             clock.Advance(TimeSpan.FromMilliseconds(10));
             return ValueTask.CompletedTask;
@@ -96,6 +111,46 @@ public sealed class RootTreeEnumeratorTests
         Assert.Equal(new long[] { 0, 250, 500, 500 }, lookupMilliseconds);
         Assert.Equal(RootEnumerationFailure.PolicyChanged, result.Failure);
         Assert.False(result.Exhausted);
+    }
+
+    [Theory]
+    [InlineData(false, 50)]
+    [InlineData(true, 49)]
+    public async Task ActiveWalkStopsDispatchWhenPolicyRefreshObservesAPauseOrRevisionChange(
+        bool revise, int expectedDeliveries)
+    {
+        TestClock clock = new();
+        TimeSpan tick = TimeSpan.FromMilliseconds(10);
+        TestRootRepository roots = new(EnabledRoot);
+        TestReader reader = new(index =>
+        {
+            if (revise && index == 49)
+            {
+                clock.Advance(tick);
+            }
+
+            return index < 60 ? Discovery(index) : null;
+        });
+        RootTreeEnumerator enumerator = new(roots, reader, clock, maximumDepth: 2);
+        int delivered = 0;
+        RootEnumerationResult result = Assert.Single(await enumerator.EnumerateSelectedAsync([1], (_, _, _) =>
+        {
+            if (++delivered == 30)
+            {
+                roots.Current = revise ? EnabledRoot with { PolicyRevision = 3 }
+                    : EnabledRoot with { Status = IndexRootStatus.Paused };
+            }
+
+            clock.Advance(tick);
+            return ValueTask.CompletedTask;
+        }, Budget));
+
+        Assert.Equal(RootEnumerationFailure.PolicyChanged, result.Failure);
+        Assert.Equal(expectedDeliveries, delivered);
+        Assert.Equal(50, reader.Reads);
+        Assert.Equal(3, roots.Reads);
+        Assert.Equal(0, reader.Rechecks);
+        Assert.True(reader.Disposed);
     }
 
     [Theory]
@@ -110,7 +165,7 @@ public sealed class RootTreeEnumeratorTests
         RootTreeEnumerator enumerator = new(roots, reader, clock, maximumDepth: 2);
         TaskCompletionSource entered = new(TaskCreationOptions.RunContinuationsAsynchronously);
         using CancellationTokenSource cleanup = new();
-        Task<IReadOnlyList<RootEnumerationResult>> scan = enumerator.EnumerateSelectedAsync([1], async (_, token) =>
+        Task<IReadOnlyList<RootEnumerationResult>> scan = enumerator.EnumerateSelectedAsync([1], async (_, _, token) =>
         {
             entered.SetResult();
             await Task.Delay(Timeout.InfiniteTimeSpan, token);
@@ -148,7 +203,8 @@ public sealed class RootTreeEnumeratorTests
         new RootEnumerationEntry(1, EnabledRoot.PolicyRevision, $"dir-{index}", IndexEntryType.Directory, "identity",
             FileAttributes.Directory));
 
-    private static ValueTask Ignore(RootEnumerationEntry entry, CancellationToken token) => ValueTask.CompletedTask;
+    private static ValueTask Ignore(RootEnumerationEntry entry, Guid correlationId, CancellationToken token) =>
+        ValueTask.CompletedTask;
 
     internal sealed class TestRootRepository(IndexRoot? root) : IIndexRootRepository
     {

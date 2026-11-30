@@ -102,6 +102,11 @@ Use parameterized SQL, UTC ISO 8601 timestamps, bounded transactions/queues, can
 and explicit errors. No broad success-shaped fallbacks. Keep contents/queries/paths/
 credentials out of logs, prompts, issues and CI artifacts.
 
+Enumeration consumers receive the same per-root correlation ID as the final result.
+Consumers own failure logging: use that ID and a stable, redacted error code, not
+the discovery path or raw exception. Let the failure reach the enumerator so the
+walk cannot report exhaustion after a consumer failure.
+
 Copy the empty example to `config/indexing.local.json` for private config experiments;
 only lexical validation is implemented. Never commit the local file, DBs, logs, dumps,
 weights or personal documents.

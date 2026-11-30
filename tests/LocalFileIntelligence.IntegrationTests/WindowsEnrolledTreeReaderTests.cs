@@ -125,7 +125,7 @@ public sealed class WindowsEnrolledTreeReaderTests : IDisposable
         try
         {
             RootTreeEnumerator enumerator = new(new TestRootRepository(root), new WindowsEnrolledTreeReader());
-            RootEnumerationResult result = Assert.Single(await enumerator.EnumerateSelectedAsync([root.Id], (entry, _) =>
+            RootEnumerationResult result = Assert.Single(await enumerator.EnumerateSelectedAsync([root.Id], (entry, _, _) =>
             {
                 Assert.Equal("visible.txt", entry.RelativePath);
                 restore = MarkOffline(Selected);
@@ -253,6 +253,65 @@ public sealed class WindowsEnrolledTreeReaderTests : IDisposable
         Assert.False(result.Exhausted);
     }
 
+    [WindowsFact]
+    public async Task MalformedChildOpenStopsTheWalkAndReleasesTheTree()
+    {
+        IndexRoot root = OpenSyntheticRoot();
+        Directory.CreateDirectory(Path.Combine(Selected, "0-child"));
+        File.WriteAllText(Path.Combine(Selected, "z-safe.txt"), "synthetic");
+        WindowsEnrolledTreeReader reader = new(WindowsDirectoryCursor.QueryPage,
+            (_, _) => throw new DirectoryVerificationException(DirectoryVerificationIssue.Malformed, "Synthetic invalid handle."));
+
+        var (result, entries) = await WalkAsync(new TestRootRepository(root), root.Id, reader);
+
+        Assert.Empty(entries);
+        Assert.Equal(RootEnumerationFailure.NativeProtocolError, result.Failure);
+        Assert.False(result.Exhausted);
+        Directory.Move(Parent, Parent + "-released");
+    }
+
+    [WindowsTheory]
+    [InlineData(0xC0000022u, null)]
+    [InlineData(0xC00000A3u, RootEnumerationFailure.VolumeUnavailable)]
+    public async Task ChildQueryFailureSkipsOnlyWhenTheFailureIsLocal(uint status, RootEnumerationFailure? fatal)
+    {
+        IndexRoot root = OpenSyntheticRoot();
+        Directory.CreateDirectory(Path.Combine(Selected, "0-child"));
+        File.WriteAllText(Path.Combine(Selected, "0-child", "inner.txt"), "synthetic");
+        File.WriteAllText(Path.Combine(Selected, "z-safe.txt"), "synthetic");
+        SafeFileHandle? openedChild = null;
+        int childQueries = 0;
+        WindowsEnrolledTreeReader reader = new((SafeFileHandle handle, Span<byte> buffer, out nuint bytes) =>
+        {
+            if (ReferenceEquals(handle, openedChild) && ++childQueries == 1)
+            {
+                bytes = 0;
+                return unchecked((int)status);
+            }
+
+            return WindowsDirectoryCursor.QueryPage(handle, buffer, out bytes);
+        }, (parent, name) => openedChild = RootDirectoryHandles.OpenDirectory(name, parent, list: true, forScan: true));
+
+        var (result, entries) = await WalkAsync(new TestRootRepository(root), root.Id, reader);
+
+        if (fatal is null)
+        {
+            Assert.Equal(new[] { "0-child", "z-safe.txt" }, entries.Select(entry => entry.RelativePath));
+            Assert.Equal(new KeyValuePair<RootEnumerationGap, long>(RootEnumerationGap.ChildDenied, 1),
+                Assert.Single(result.GapCounts));
+        }
+        else
+        {
+            Assert.Equal("0-child", Assert.Single(entries).RelativePath);
+            Assert.Empty(result.GapCounts);
+        }
+
+        Assert.Equal(fatal, result.Failure);
+        Assert.False(result.Exhausted);
+        Assert.Equal(1, childQueries);
+        Assert.True(openedChild?.IsClosed);
+    }
+
     [WindowsTheory]
     [InlineData(false)]
     [InlineData(true)]
@@ -305,6 +364,43 @@ public sealed class WindowsEnrolledTreeReaderTests : IDisposable
         Assert.False(result.Exhausted);
     }
 
+    [WindowsTheory]
+    [InlineData(PageCorruption.OddNameLength)]
+    [InlineData(PageCorruption.EmptyNameLength)]
+    [InlineData(PageCorruption.NamePastPage)]
+    [InlineData(PageCorruption.MisalignedNextOffset)]
+    [InlineData(PageCorruption.NextInsideRecord)]
+    [InlineData(PageCorruption.NextPastPage)]
+    [InlineData(PageCorruption.TrailingBytes)]
+    [InlineData(PageCorruption.OversizedPage)]
+    [InlineData(PageCorruption.BufferOverflow)]
+    public async Task MalformedPageAfterAValidPageIsFatalAndEmitsNoCorruptEntry(PageCorruption corruption)
+    {
+        IndexRoot root = OpenSyntheticRoot();
+        int queries = 0;
+        WindowsEnrolledTreeReader reader = new((SafeFileHandle _, Span<byte> buffer, out nuint bytes) =>
+        {
+            switch (queries++)
+            {
+                case 0:
+                    bytes = (nuint)WriteRecord(buffer, "valid.txt", Guid.NewGuid(), last: true);
+                    return 0;
+                case 1:
+                    return WriteMalformedPage(buffer, corruption, out bytes);
+                default:
+                    bytes = 0;
+                    return unchecked((int)0x80000006);
+            }
+        });
+
+        var (result, entries) = await WalkAsync(new TestRootRepository(root), root.Id, reader);
+
+        Assert.Equal("valid.txt", Assert.Single(entries).RelativePath);
+        Assert.Equal(RootEnumerationFailure.NativeProtocolError, result.Failure);
+        Assert.False(result.Exhausted);
+        Assert.Equal(2, queries);
+    }
+
     [WindowsFact]
     public async Task DistinctNativeNamesWithTheSameIndexKeyAreNotCoalesced()
     {
@@ -332,16 +428,21 @@ public sealed class WindowsEnrolledTreeReaderTests : IDisposable
         Assert.Single(entries.Select(entry => IndexEntryPath.NormalizeKey(entry.RelativePath)).Distinct());
     }
 
-    [WindowsFact]
-    public async Task StalledWalkAllowsFileSavesButPinsDirectoriesUntilCancellation()
+    [WindowsTheory]
+    [InlineData(false, RootEnumerationFailure.Cancelled, ScanStatus.Cancelled)]
+    [InlineData(true, RootEnumerationFailure.Deadline, ScanStatus.Incomplete)]
+    public async Task StalledWalkAllowsFileSavesAndReleasesDirectoriesOnCancellationOrDeadline(
+        bool deadlineExpires, RootEnumerationFailure expectedFailure, ScanStatus expectedStatus)
     {
         IndexRoot root = OpenSyntheticRoot();
         string nested = Directory.CreateDirectory(Path.Combine(Selected, "nested")).FullName;
         File.WriteAllText(Path.Combine(nested, "initial.txt"), "synthetic");
         TaskCompletionSource entered = new(TaskCreationOptions.RunContinuationsAsynchronously);
         using CancellationTokenSource cancellation = new();
-        RootTreeEnumerator enumerator = new(new TestRootRepository(root), new WindowsEnrolledTreeReader());
-        Task<IReadOnlyList<RootEnumerationResult>> scan = enumerator.EnumerateSelectedAsync([root.Id], async (entry, token) =>
+        TestClock clock = new();
+        RootTreeEnumerator enumerator = new(new TestRootRepository(root), new WindowsEnrolledTreeReader(),
+            clock, RootEnumerationLimits.MaximumDepth);
+        Task<IReadOnlyList<RootEnumerationResult>> scan = enumerator.EnumerateSelectedAsync([root.Id], async (entry, _, token) =>
         {
             if (entry.EntryType == IndexEntryType.File)
             {
@@ -350,6 +451,7 @@ public sealed class WindowsEnrolledTreeReaderTests : IDisposable
             }
         }, Budget, cancellation.Token);
 
+        RootEnumerationResult result;
         try
         {
             await entered.Task.WaitAsync(TestTimeout);
@@ -368,6 +470,16 @@ public sealed class WindowsEnrolledTreeReaderTests : IDisposable
             }
 
             Assert.ThrowsAny<IOException>(() => Directory.Move(Selected, Selected + "-move"));
+            if (deadlineExpires)
+            {
+                clock.Advance(Budget);
+            }
+            else
+            {
+                await cancellation.CancelAsync();
+            }
+
+            result = Assert.Single(await scan.WaitAsync(TestTimeout));
         }
         finally
         {
@@ -375,7 +487,8 @@ public sealed class WindowsEnrolledTreeReaderTests : IDisposable
             await scan.WaitAsync(TestTimeout);
         }
 
-        Assert.Equal(ScanStatus.Cancelled, Assert.Single(await scan).ToNonSuccessStatus());
+        Assert.Equal(expectedFailure, result.Failure);
+        Assert.Equal(expectedStatus, result.ToNonSuccessStatus());
         Directory.Move(Parent, Parent + "-released");
     }
 
@@ -385,7 +498,8 @@ public sealed class WindowsEnrolledTreeReaderTests : IDisposable
     public async Task FailureAfterPartialDeliveryReleasesTheTree(bool nativeFailure, RootEnumerationFailure reason)
     {
         IndexRoot root = OpenSyntheticRoot();
-        File.WriteAllText(Path.Combine(Selected, "file.txt"), "synthetic");
+        File.WriteAllText(Path.Combine(Selected, "first.txt"), "synthetic");
+        File.WriteAllText(Path.Combine(Selected, "second.txt"), "synthetic");
         int pages = 0;
         WindowsEnrolledTreeReader reader = new((SafeFileHandle handle, Span<byte> buffer, out nuint bytes) =>
         {
@@ -398,13 +512,15 @@ public sealed class WindowsEnrolledTreeReaderTests : IDisposable
             return WindowsDirectoryCursor.QueryPage(handle, buffer, out bytes);
         });
         RootTreeEnumerator enumerator = new(new TestRootRepository(root), reader);
-        int consumed = 0;
-        RootEnumerationResult result = Assert.Single(await enumerator.EnumerateSelectedAsync([root.Id], (_, _) =>
+        List<Guid> correlations = [];
+        RootEnumerationResult result = Assert.Single(await enumerator.EnumerateSelectedAsync([root.Id], (_, correlationId, _) =>
         {
-            consumed++;
-            return nativeFailure ? ValueTask.CompletedTask : ValueTask.FromException(new IOException("Synthetic failure."));
+            correlations.Add(correlationId);
+            return nativeFailure || correlations.Count == 1
+                ? ValueTask.CompletedTask : ValueTask.FromException(new IOException("Synthetic failure."));
         }, Budget).WaitAsync(TestTimeout));
-        Assert.Equal(1, consumed);
+        Assert.NotEqual(Guid.Empty, result.CorrelationId);
+        Assert.Equal(new[] { result.CorrelationId, result.CorrelationId }, correlations);
         Assert.Equal(reason, result.Failure);
         Directory.Move(Parent, Parent + "-released");
     }
@@ -432,7 +548,7 @@ public sealed class WindowsEnrolledTreeReaderTests : IDisposable
         try
         {
             RootEnumerationResult result = Assert.Single(await new RootTreeEnumerator(roots, new WindowsEnrolledTreeReader())
-                .EnumerateSelectedAsync([root.Id], (_, _) =>
+                .EnumerateSelectedAsync([root.Id], (_, _, _) =>
                 {
                     if (cancel)
                     {
@@ -493,12 +609,69 @@ public sealed class WindowsEnrolledTreeReaderTests : IDisposable
     {
         RootTreeEnumerator enumerator = new(roots, reader ?? new WindowsEnrolledTreeReader(), TimeProvider.System, maximumDepth);
         List<RootEnumerationEntry> entries = [];
-        RootEnumerationResult result = Assert.Single(await enumerator.EnumerateSelectedAsync([id], (entry, _) =>
+        RootEnumerationResult result = Assert.Single(await enumerator.EnumerateSelectedAsync([id], (entry, _, _) =>
         {
             entries.Add(entry);
             return ValueTask.CompletedTask;
         }, Budget).WaitAsync(TestTimeout));
         return (result, entries);
+    }
+
+    private static int WriteMalformedPage(Span<byte> buffer, PageCorruption corruption, out nuint bytes)
+    {
+        const int headerSize = 88;
+        int firstLength = WriteRecord(buffer, "bad0.txt", Guid.NewGuid(), last: true);
+        int pageLength = firstLength + WriteRecord(buffer[firstLength..], "bad1.txt", Guid.NewGuid(), last: true);
+        bytes = (nuint)firstLength;
+        switch (corruption)
+        {
+            case PageCorruption.OddNameLength:
+                BinaryPrimitives.WriteInt32LittleEndian(buffer[60..], 15);
+                break;
+            case PageCorruption.EmptyNameLength:
+                BinaryPrimitives.WriteInt32LittleEndian(buffer[60..], 0);
+                break;
+            case PageCorruption.NamePastPage:
+                BinaryPrimitives.WriteInt32LittleEndian(buffer[60..], firstLength - headerSize + 2);
+                break;
+            case PageCorruption.MisalignedNextOffset:
+                bytes = (nuint)pageLength;
+                BinaryPrimitives.WriteInt32LittleEndian(buffer, firstLength + 1);
+                break;
+            case PageCorruption.NextInsideRecord:
+                bytes = (nuint)pageLength;
+                BinaryPrimitives.WriteInt32LittleEndian(buffer, firstLength - 8);
+                break;
+            case PageCorruption.NextPastPage:
+                bytes = (nuint)pageLength;
+                BinaryPrimitives.WriteInt32LittleEndian(buffer, pageLength - headerSize + 8);
+                break;
+            case PageCorruption.TrailingBytes:
+                bytes += 8;
+                break;
+            case PageCorruption.OversizedPage:
+                bytes = (nuint)buffer.Length + 1;
+                break;
+            case PageCorruption.BufferOverflow:
+                return unchecked((int)0x80000005);
+            default:
+                throw new ArgumentOutOfRangeException(nameof(corruption));
+        }
+
+        return 0;
+    }
+
+    public enum PageCorruption
+    {
+        OddNameLength,
+        EmptyNameLength,
+        NamePastPage,
+        MisalignedNextOffset,
+        NextInsideRecord,
+        NextPastPage,
+        TrailingBytes,
+        OversizedPage,
+        BufferOverflow,
     }
 
     private static int WriteRecord(Span<byte> buffer, string name, Guid id, bool last)
@@ -538,7 +711,8 @@ public sealed class WindowsEnrolledTreeReaderTests : IDisposable
         };
     }
 
-    private static ValueTask Ignore(RootEnumerationEntry entry, CancellationToken token) => ValueTask.CompletedTask;
+    private static ValueTask Ignore(RootEnumerationEntry entry, Guid correlationId, CancellationToken token) =>
+        ValueTask.CompletedTask;
 
     public void Dispose() => Directory.Delete(_fixture, recursive: true);
 
