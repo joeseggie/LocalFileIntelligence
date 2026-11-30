@@ -41,7 +41,7 @@ internal static class WindowsDirectoryErrors
         {
             ErrorKind.Missing => RootEnumerationGap.FileVanished,
             ErrorKind.IsDirectory => RootEnumerationGap.ChildReplaced,
-            ErrorKind.InvalidEntry => RootEnumerationGap.InvalidMetadata,
+            ErrorKind.FileCorrupt => RootEnumerationGap.InvalidMetadata,
             _ => ForChild(kind),
         };
     }
@@ -64,7 +64,7 @@ internal static class WindowsDirectoryErrors
                 => ErrorKind.Missing,
             NtStatus.NotADirectory => ErrorKind.NotDirectory,
             NtStatus.FileIsADirectory => ErrorKind.IsDirectory,
-            NtStatus.FileCorrupt or NtStatus.ObjectNameInvalid => ErrorKind.InvalidEntry,
+            NtStatus.FileCorrupt => ErrorKind.FileCorrupt,
             NtStatus.SharingViolation => ErrorKind.SharingViolation,
             NtStatus.FileIsOffline => ErrorKind.Offline,
             NtStatus.NoSuchDevice or NtStatus.NoMediaInDevice or NtStatus.DeviceNotConnected or NtStatus.DeviceNotReady
@@ -77,7 +77,7 @@ internal static class WindowsDirectoryErrors
             Win32Error.AccessDenied => ErrorKind.AccessDenied,
             Win32Error.FileNotFound or Win32Error.PathNotFound or Win32Error.DeletePending => ErrorKind.Missing,
             Win32Error.Directory => ErrorKind.NotDirectory,
-            Win32Error.FileCorrupt or Win32Error.InvalidName => ErrorKind.InvalidEntry,
+            Win32Error.FileCorrupt => ErrorKind.FileCorrupt,
             Win32Error.SharingViolation => ErrorKind.SharingViolation,
             Win32Error.FileOffline => ErrorKind.Offline,
             Win32Error.InvalidDrive or Win32Error.NotReady or Win32Error.NoMediaInDrive or Win32Error.IoDevice
@@ -88,7 +88,7 @@ internal static class WindowsDirectoryErrors
 
     private enum ErrorKind
     {
-        Other, AccessDenied, Missing, NotDirectory, IsDirectory, InvalidEntry, SharingViolation, Offline, Device, Unsupported,
+        Other, AccessDenied, Missing, NotDirectory, IsDirectory, FileCorrupt, SharingViolation, Offline, Device, Unsupported,
     }
 
     private enum NtStatus : uint
@@ -98,7 +98,6 @@ internal static class WindowsDirectoryErrors
         NoSuchFile = 0xC000000F,
         NoMediaInDevice = 0xC0000013,
         AccessDenied = 0xC0000022,
-        ObjectNameInvalid = 0xC0000033,
         ObjectNameNotFound = 0xC0000034,
         ObjectPathNotFound = 0xC000003A,
         SharingViolation = 0xC0000043,
@@ -123,7 +122,6 @@ internal static class WindowsDirectoryErrors
         NotReady = 21,
         SharingViolation = 32,
         NotSupported = 50,
-        InvalidName = 123,
         Directory = 267,
         DeletePending = 303,
         NoMediaInDrive = 1112,

@@ -139,10 +139,12 @@ states. Counters are caller-reported, not cross-checked against observed rows.
 `Completed` with default zero counters can tombstone every live entry if none were
 observed in the current generation. LFI-021 reports `Exhausted` only after a gap-free
 walk reaches native end-of-enumeration, the consumer accepts all discoveries, and
-root identity and policy are rechecked. The LFI-022 collector also checks the active
-scan generation and expected root policy before and after a gap-free walk, and in
-every metadata write transaction. Coverage gaps map to `Incomplete`; caller
-cancellation maps to `Cancelled`. The walker itself writes no rows.
+root identity and policy are rechecked. The LFI-022 collector checks the active
+scan generation and expected root policy before opening the tree, at native
+end-of-enumeration even if there were gaps, and in every metadata write transaction.
+A superseded scan reports `ScanContextStale` without discarding accumulated gaps.
+Coverage gaps map to `Incomplete`; caller cancellation maps to `Cancelled`. The
+walker itself writes no rows.
 
 The collector neither writes progress nor finalizes or tombstones. An `Exhausted`
 result for the same scan is necessary but not sufficient for `ScanStatus.Completed`.
@@ -151,14 +153,21 @@ coverage and progress under the current scan generation and policy. LFI-024/LFI-
 must decide which deterministic policy skips, if any, can still permit tombstoning.
 
 LFI-022 uses one short transaction per observation so a directory conflict is known
-before its subtree is read. Under `synchronous=FULL`, each changed or newly seen
-entry can incur a WAL flush and a root index revision bump. LFI-025 owns bounded
-batching. To measure this tradeoff on fixed NTFS, build the Release solution, then run
-the 1,000-file synthetic fixture; the detailed logger reports collect-only times and
-throughput for initial and unchanged repeat passes without a timing assertion:
+before its subtree is read. Under `synchronous=FULL`, even an unchanged entry with
+updated last-seen fields can incur a WAL flush and a root index revision bump.
+LFI-025 owns bounded batching and should assess coalescing these revision bumps
+without weakening stale-page checks. An ordinal path spelling change still
+invalidates revision-bound hashes and extracted content, so a case-only directory
+rename can also invalidate those caches for unchanged descendants.
+
+The default test covers multiple pages with 300 files. To measure throughput on
+fixed NTFS, build the Release solution and opt in to the 1,000-file synthetic fixture.
+The detailed logger reports collect-only times for initial and unchanged repeat passes:
 
 ```powershell
-dotnet test tests\LocalFileIntelligence.IntegrationTests --configuration Release --no-build --filter FullyQualifiedName~MetadataIsIdempotentAcrossDirectoryPages --logger 'console;verbosity=detailed'
+$env:LFI_RUN_PERFORMANCE = '1'
+dotnet test tests\LocalFileIntelligence.IntegrationTests --configuration Release --no-build --filter FullyQualifiedName~MeasureMetadataCollectionAcrossDirectoryPages --logger 'console;verbosity=detailed'
+Remove-Item Env:\LFI_RUN_PERFORMANCE
 ```
 
 Starting a scan advances the root's `index_revision`. Finishing or recovering it

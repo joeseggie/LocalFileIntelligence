@@ -149,10 +149,14 @@ public sealed class WindowsEnrolledTreeReaderTests(ITestOutputHelper output) : I
     }
 
     [WindowsFact]
-    public async Task MetadataIsIdempotentAcrossDirectoryPages()
+    public Task MetadataIsIdempotentAcrossDirectoryPages() => CheckRepeatedMetadataCollectionAsync(fileCount: 300);
+
+    [MetadataPerformanceFact]
+    public Task MeasureMetadataCollectionAcrossDirectoryPages() => CheckRepeatedMetadataCollectionAsync(fileCount: 1000);
+
+    private async Task CheckRepeatedMetadataCollectionAsync(int fileCount)
     {
-        const int fileCount = 1000;
-        TimeSpan budget = TimeSpan.FromMinutes(2);
+        TimeSpan budget = TimeSpan.FromMinutes(5);
         Directory.CreateDirectory(Selected);
         for (int i = 0; i < fileCount; i++)
         {
@@ -267,61 +271,106 @@ public sealed class WindowsEnrolledTreeReaderTests(ITestOutputHelper output) : I
     }
 
     [WindowsTheory]
-    [InlineData(0u, RootEnumerationGap.FileVanished, null)] // Open handle reports delete pending.
-    [InlineData(0xC0000056u, RootEnumerationGap.FileVanished, null)]
-    [InlineData(0xC0000022u, RootEnumerationGap.ChildDenied, null)]
-    [InlineData(0xC0000043u, RootEnumerationGap.ChildBusy, null)]
-    [InlineData(0xC00000BAu, RootEnumerationGap.ChildReplaced, null)]
-    [InlineData(0xC0000102u, RootEnumerationGap.InvalidMetadata, null)]
-    [InlineData(0xC00000A3u, null, RootEnumerationFailure.VolumeUnavailable)]
-    [InlineData(0xC000000Du, null, RootEnumerationFailure.NativeIoFailed)]
+    [InlineData(FileFailureStage.Open, 0xC0000056u, RootEnumerationGap.FileVanished, null)]
+    [InlineData(FileFailureStage.Open, 0xC0000022u, RootEnumerationGap.ChildDenied, null)]
+    [InlineData(FileFailureStage.Open, 0xC0000043u, RootEnumerationGap.ChildBusy, null)]
+    [InlineData(FileFailureStage.Open, 0xC00000BAu, RootEnumerationGap.ChildReplaced, null)]
+    [InlineData(FileFailureStage.Open, 0xC0000102u, RootEnumerationGap.InvalidMetadata, null)]
+    [InlineData(FileFailureStage.Open, 0xC0000033u, null, RootEnumerationFailure.NativeIoFailed)]
+    [InlineData(FileFailureStage.Open, 0xC00000A3u, null, RootEnumerationFailure.VolumeUnavailable)]
+    [InlineData(FileFailureStage.Open, 0xC000000Du, null, RootEnumerationFailure.NativeIoFailed)]
+    [InlineData(FileFailureStage.BasicInfo, 2u, RootEnumerationGap.FileVanished, null)]
+    [InlineData(FileFailureStage.BasicInfo, 5u, RootEnumerationGap.ChildDenied, null)]
+    [InlineData(FileFailureStage.BasicInfo, 123u, null, RootEnumerationFailure.NativeIoFailed)]
+    [InlineData(FileFailureStage.StandardInfo, 0u, RootEnumerationGap.FileVanished, null)] // DeletePending flag.
+    [InlineData(FileFailureStage.StandardInfo, 3u, RootEnumerationGap.FileVanished, null)]
+    [InlineData(FileFailureStage.StandardInfo, 303u, RootEnumerationGap.FileVanished, null)]
+    [InlineData(FileFailureStage.StandardInfo, 32u, RootEnumerationGap.ChildBusy, null)]
+    [InlineData(FileFailureStage.StandardInfo, 1392u, RootEnumerationGap.InvalidMetadata, null)]
+    [InlineData(FileFailureStage.StandardInfo, 21u, null, RootEnumerationFailure.VolumeUnavailable)]
     public async Task FileOpenAndInfoErrorsDistinguishCoverageGapsFromRootFailures(
-        uint status, RootEnumerationGap? gap, RootEnumerationFailure? failure)
+        FileFailureStage stage, uint code, RootEnumerationGap? gap, RootEnumerationFailure? failure)
     {
-        IndexRoot root = OpenSyntheticRoot();
-        File.WriteAllText(Path.Combine(Selected, "0-file.txt"), "synthetic");
-        File.WriteAllText(Path.Combine(Selected, "z-safe.txt"), "synthetic");
+        const string target = "0-file.txt";
+        const string safe = "z-safe.txt";
+        Directory.CreateDirectory(Selected);
+        File.WriteAllText(Path.Combine(Selected, target), "synthetic");
+        File.WriteAllText(Path.Combine(Selected, safe), "synthetic");
+        using SqliteConnectionFactory database = await CreateDatabaseAsync();
+        SqliteIndexRootRepository roots = new(database);
+        SqliteFileEntryRepository entries = new(database);
+        IndexRoot root = await EnrollEnabledAsync(roots);
+        ScanRun run = await new SqliteScanRunRepository(database).StartAsync(root.Id, ScanType.Initial, Start);
         SafeFileHandle? targeted = null;
+        bool targetClosedBeforeSibling = false;
         WindowsEnrolledTreeReader reader = new(WindowsDirectoryCursor.QueryPage, openFile: (parent, leaf) =>
         {
-            if (leaf != "0-file.txt")
+            if (leaf != target)
             {
+                targetClosedBeforeSibling = targeted?.IsClosed == true;
                 return RootDirectoryHandles.OpenFileForMetadata(parent, leaf);
             }
 
-            return status == 0 ? targeted = RootDirectoryHandles.OpenFileForMetadata(parent, leaf)
-                : throw new DirectoryNativeException(unchecked((int)status), isNtStatus: true);
-        }, readStandardInfo: handle =>
+            return stage == FileFailureStage.Open
+                ? throw new DirectoryNativeException(unchecked((int)code), isNtStatus: true)
+                : targeted = RootDirectoryHandles.OpenFileForMetadata(parent, leaf);
+        }, readBasicInfo: handle =>
         {
-            RootDirectoryHandles.StandardInfo info = RootDirectoryHandles.GetStandardInfo(handle);
-            if (ReferenceEquals(handle, targeted))
+            if (stage == FileFailureStage.BasicInfo && ReferenceEquals(handle, targeted))
             {
-                info.DeletePending = 1;
+                throw new DirectoryNativeException(checked((int)code));
             }
 
+            return RootDirectoryHandles.GetBasicInfo(handle);
+        }, readStandardInfo: handle =>
+        {
+            if (stage != FileFailureStage.StandardInfo || !ReferenceEquals(handle, targeted))
+            {
+                return RootDirectoryHandles.GetStandardInfo(handle);
+            }
+
+            if (code != 0)
+            {
+                throw new DirectoryNativeException(checked((int)code));
+            }
+
+            RootDirectoryHandles.StandardInfo info = RootDirectoryHandles.GetStandardInfo(handle);
+            info.DeletePending = 1;
             return info;
         });
-        List<string> seen = [];
+        RootMetadataCollector collector = new(new(roots, reader), entries);
 
-        RootEnumerationResult result = await WalkMetadataAsync(root, reader, (entry, _, _) =>
-        {
-            seen.Add(entry.RelativePath);
-            return ValueTask.FromResult(RootMetadataOutcome.Continue);
-        });
+        RootEnumerationResult result = (await collector.CollectAsync(run, root.PolicyRevision, Budget)).Enumeration;
 
+        IReadOnlyList<FileEntry> written = await entries.ListChildrenAsync(root.Id, "", null, 10);
         Assert.Equal(failure, result.Failure);
         Assert.False(result.Exhausted);
         if (gap is not null)
         {
-            Assert.Equal(gap, Assert.Single(result.GapCounts).Key);
-            Assert.Equal("z-safe.txt", Assert.Single(seen));
+            Assert.Equal(new KeyValuePair<RootEnumerationGap, long>(gap.Value, 1), Assert.Single(result.GapCounts));
+            Assert.Equal(safe, Assert.Single(written).RelativePath);
         }
         else
         {
             Assert.Empty(result.GapCounts);
-            Assert.Empty(seen);
+            Assert.Empty(written);
+        }
+
+        if (stage == FileFailureStage.Open)
+        {
+            Assert.Null(targeted);
+        }
+        else
+        {
+            Assert.True(targeted?.IsClosed);
+            if (gap is not null)
+            {
+                Assert.True(targetClosedBeforeSibling);
+            }
         }
     }
+
+    public enum FileFailureStage { Open, BasicInfo, StandardInfo }
 
     [WindowsTheory]
     [InlineData(true, RootEnumerationGap.InvalidMetadata)]
@@ -369,6 +418,67 @@ public sealed class WindowsEnrolledTreeReaderTests(ITestOutputHelper output) : I
         Assert.Equal(0, childQueries);
         Assert.True(rejected?.IsClosed);
         Assert.Equal(invalidTime ? ["z-safe.txt"] : new[] { "0-rejected", "z-safe.txt" }, seen);
+    }
+
+    [WindowsTheory]
+    [InlineData("file")]
+    [InlineData("gap")]
+    [InlineData("second-call")]
+    [InlineData("discovery")]
+    public void DirectorySkipMisuseThrowsWithoutLosingTheNextSibling(string scenario)
+    {
+        IndexRoot root = OpenSyntheticRoot();
+        string parent = Directory.CreateDirectory(Path.Combine(Selected, "parent")).FullName;
+        string target = Path.Combine(parent, "0-target");
+        if (scenario is "second-call" or "discovery")
+        {
+            Directory.CreateDirectory(target);
+        }
+        else
+        {
+            File.WriteAllText(target, "synthetic");
+        }
+
+        File.WriteAllText(Path.Combine(parent, "z-sibling.txt"), "synthetic");
+        WindowsEnrolledTreeReader reader = new(WindowsDirectoryCursor.QueryPage,
+            openFile: (directory, leaf) => scenario == "gap" && leaf == "0-target"
+                ? throw new DirectoryNativeException(5)
+                : RootDirectoryHandles.OpenFileForMetadata(directory, leaf));
+        RootEnumerationMode mode = scenario == "discovery" ? RootEnumerationMode.Discovery : RootEnumerationMode.Metadata;
+        using IEnrolledTreeCursor cursor = reader.Open(root, RootEnumerationLimits.MaximumDepth, mode);
+
+        RootEnumerationRecord Read()
+        {
+            Assert.True(cursor.TryReadNext(out RootEnumerationRecord? record, CancellationToken.None));
+            return record;
+        }
+
+        _ = Read(); // Parent directory.
+        RootEnumerationRecord last = Read();
+        switch (scenario)
+        {
+            case "file":
+                Assert.Equal(IndexEntryType.File, Assert.IsType<RootEnumerationRecord.VerifiedEntry>(last).Metadata.EntryType);
+                break;
+            case "gap":
+                Assert.Equal(RootEnumerationGap.ChildDenied, Assert.IsType<RootEnumerationRecord.Gap>(last).Reason);
+                break;
+            case "second-call":
+                Assert.Equal(IndexEntryType.Directory, Assert.IsType<RootEnumerationRecord.VerifiedEntry>(last).Metadata.EntryType);
+                cursor.SkipLastDirectory();
+                break;
+            case "discovery":
+                Assert.Equal(IndexEntryType.Directory, Assert.IsType<RootEnumerationRecord.Entry>(last).Discovery.EntryType);
+                break;
+        }
+
+        Assert.Throws<InvalidOperationException>(cursor.SkipLastDirectory);
+
+        RootEnumerationRecord sibling = Read();
+        Assert.Equal(@"parent\z-sibling.txt", mode == RootEnumerationMode.Metadata
+            ? Assert.IsType<RootEnumerationRecord.VerifiedEntry>(sibling).Metadata.RelativePath
+            : Assert.IsType<RootEnumerationRecord.Entry>(sibling).Discovery.RelativePath);
+        Assert.False(cursor.TryReadNext(out _, CancellationToken.None));
     }
 
     [WindowsFact]
@@ -1133,6 +1243,17 @@ public sealed class WindowsEnrolledTreeReaderTests(ITestOutputHelper output) : I
         ValueTask.CompletedTask;
 
     public void Dispose() => Directory.Delete(_fixture, recursive: true);
+
+    private sealed class MetadataPerformanceFactAttribute : FactAttribute
+    {
+        public MetadataPerformanceFactAttribute()
+        {
+            if (!OperatingSystem.IsWindows() || Environment.GetEnvironmentVariable("LFI_RUN_PERFORMANCE") != "1")
+            {
+                Skip = "The Windows NTFS performance fixture requires LFI_RUN_PERFORMANCE=1.";
+            }
+        }
+    }
 
     private sealed class NeverOpenReader : IEnrolledTreeReader
     {

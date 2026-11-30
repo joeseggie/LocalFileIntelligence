@@ -115,8 +115,7 @@ public sealed class RootTreeEnumerator
 
             if (root is null || !IsEligible(root))
             {
-                return Result(metadata is not null ? RootEnumerationFailure.ScanContextStale
-                    : root is null ? RootEnumerationFailure.RootNotFound : RootEnumerationFailure.RootIneligible);
+                return Result(root is null ? RootEnumerationFailure.RootNotFound : RootEnumerationFailure.RootIneligible);
             }
 
             if (metadata is not null)
@@ -206,15 +205,15 @@ public sealed class RootTreeEnumerator
                 }
             }
 
-            if (gaps.Count != 0)
+            bool gapFree = gaps.Count == 0;
+            RootEnumerationFailure? rootFailure = null;
+            if (gapFree)
             {
-                return Result(null);
-            }
-
-            RootEnumerationFailure? rootFailure = cursor.RecheckRoot(token);
-            if (rootFailure is null)
-            {
-                rootFailure = await policy.RefreshAsync(force: true, token).ConfigureAwait(false);
+                rootFailure = cursor.RecheckRoot(token);
+                if (rootFailure is null)
+                {
+                    rootFailure = await policy.RefreshAsync(force: true, token).ConfigureAwait(false);
+                }
             }
 
             if (rootFailure is null && metadata is not null)
@@ -224,7 +223,7 @@ public sealed class RootTreeEnumerator
             }
 
             CheckStop();
-            return Result(rootFailure, verifiedEnd: rootFailure is null);
+            return Result(rootFailure, verifiedEnd: gapFree && rootFailure is null);
         }
         catch (OperationCanceledException) when (callerToken.IsCancellationRequested || DeadlineElapsed())
         {

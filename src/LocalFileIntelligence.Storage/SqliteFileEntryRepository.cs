@@ -140,7 +140,8 @@ public sealed class SqliteFileEntryRepository : IFileEntryRepository, IScanFileE
             return await IsScanContextCurrentAsync(lease.Connection, transaction: null, context, cancellationToken)
                 .ConfigureAwait(false);
         }
-        catch (Exception error) when (error is SqliteException or IOException or UnauthorizedAccessException)
+        catch (Exception error) when (error is SqliteException or IOException or UnauthorizedAccessException
+            or InvalidDataException or FormatException)
         {
             throw new ScanContextReadException(error);
         }

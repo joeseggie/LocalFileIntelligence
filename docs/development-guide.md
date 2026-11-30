@@ -107,7 +107,10 @@ Metadata consumers return typed outcomes: continue, count a normalized-path conf
 and skip a rejected directory's subtree, or stop on stale scan context. Let unexpected
 consumer errors reach the enumerator (`ConsumerFailed`) rather than allowing exhaustion.
 Use the correlation ID and stable, redacted reasons in diagnostics, not the discovery
-path or raw exception.
+path or raw exception. At the scan-context bookends, expected storage read errors
+return `ScanContextReadFailed`; unexpected faults such as SQLite connection setting
+mismatches or a disposed repository propagate from `CollectAsync` rather than
+being reported as retryable read failures.
 
 Copy the empty example to `config/indexing.local.json` for private config experiments;
 only lexical validation is implemented. Never commit the local file, DBs, logs, dumps,
