@@ -1,9 +1,9 @@
 # Development guide
 
-## Toolchain and Phase 0
+## Toolchain
 
 Use Windows 11 and a stable .NET 10 SDK. global.json permits .NET 10 stable feature/
-patch versions, not previews or .NET 11. Phase 0 requires no admin rights, service
+patch versions, not previews or .NET 11. Foreground development requires no admin rights, service
 installation, WinUI workload, model, database server, or MCP client.
 
 ```powershell
@@ -14,10 +14,30 @@ dotnet format LocalFileIntelligence.sln --verify-no-changes --no-restore
 dotnet run --project src\LocalFileIntelligence.WindowsService -- --help
 ```
 
-WindowsService is currently a configuration-only CLI, not a worker installed in SCM.
 Desktop is a boundary-only library until LFI-060; McpServer exits with a clear error
-until Phase 8. The other projects establish the supplied architecture without fake
-successful implementations. Follow `docs/backlog.json`, not generated placeholders.
+until Phase 8. Follow `docs/backlog.json` for scope and dependencies.
+
+## Foreground worker
+
+Use the [README smoke command](../README.md#build-and-run) with a new, empty, owner-restricted
+directory under LocalAppData. Supply an absolute local path and launch from a directory
+that does not contain it (for example, the repository root, not the user profile).
+Storage must not be synchronized. No validation command enrolls folders; the real
+NTFS integration tests seed synthetic registrations via the enrollment and root-state
+repositories before starting the worker. There is no enrollment CLI.
+
+The worker migrates, recovers, scans at most one eligible root at a time, and then
+idles. Roots containing or contained by the data directory are skipped. The pass
+reports overlaps and future-dated interrupted runs; the latter wait for a later start
+after clock correction. Roots already marked offline/access denied are not retried.
+Unexpired job leases wait for expiry and another start, or the future job dispatcher.
+
+Ctrl+C is a cooperative stop (`0`); window close and OS shutdown can cut off managed
+cleanup. The worker process-kill test exercises recovery from abrupt exit, not Windows
+shutdown or SCM preshutdown behavior. Timeout is `9`; see all
+[foreground failure codes](technical-specification.md#worker-host-commands).
+SCM exit status, stop ordering, diagnostics, and recovery are not verified; installation
+and account behavior require an approved disposable Windows VM in LFI-031/LFI-034.
 
 ## Dependencies and network
 
@@ -75,7 +95,7 @@ not application/CI dependencies.
 | Suite | Current coverage | Does not prove |
 | --- | --- | --- |
 | UnitTests | Configuration policy, project boundaries, actual MCP JSON Schemas/examples | Live path containment, MCP transport or agent locality |
-| IntegrationTests | In-memory schema/FTS checks; on-disk SQLite connections, WAL, leases, migrations and repositories; handle-verified enrollment, enumeration, guarded metadata and streaming SHA-256 on synthetic fixed NTFS trees (repeat scans, Unicode, long paths, hard links and file races) | Installed-service storage/account access, cross-user ACL enforcement, real user or cloud-provider folders, removable media, power-loss durability or a live index |
+| IntegrationTests | In-memory schema/FTS checks; on-disk SQLite connections/migrations; handle-verified enrollment, metadata and SHA-256 on synthetic NTFS trees; foreground indexing, serialization, bounded shutdown and crash/lease recovery | Installed-service storage/account access, cross-user ACL enforcement, real user or cloud-provider folders, removable media, or power-loss durability |
 | AcceptanceTests | Safe command arguments, config encoding/size, exit codes/redaction | Installed Windows Service or an interactive WinUI product |
 
 Run a focused suite/filter while developing, then the required checks before a PR:
@@ -124,12 +144,12 @@ completion evidence, and SQLite checks the bound run and progress at commit.
 `GetLatestAsync` returns redacted status and counts. If `RunAsync` throws after
 start without a terminal commit, the run stays `running` and an unchanged root
 stays `scanning`. Once the scan owner has stopped, use `RecoverInterruptedAsync`
-to close the run before starting a new one. LFI-030 owns wiring recovery at
-startup. A volume failure, stale scan or exclusion policy mismatch stops the
+to close the run before starting a new one. The worker calls the typed recovery
+variant under exclusive database ownership. A volume failure, stale scan or exclusion policy mismatch stops the
 walk. Expected snapshot read failures return `PolicyReadFailed`; expected
 scan and per-file eligibility read failures return `ScanContextReadFailed`.
 Only the opt-in repository API sets exclusion rules; configuration, CLI, and
-service startup do not call it. The runner and recovery are not wired into service startup.
+service startup do not call it.
 
 Copy the empty example to `config/indexing.local.json` for private config experiments;
 only lexical validation is implemented. Never commit the local file, DBs, logs, dumps,

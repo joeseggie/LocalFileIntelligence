@@ -17,16 +17,25 @@ public static class ConfigurationCommand
         {
             await output.WriteLineAsync(
                 """
-                Local File Intelligence - Phase 0 configuration validator
-                Usage: --validate-config <UTF-8 JSON file>
-                No folders are opened or indexed. No service is installed.
+                Local File Intelligence
+                  --validate-config <UTF-8 JSON file>   Validate syntax without indexing.
+                  --foreground --data-directory <absolute-path>   Run the worker outside SCM.
+                  --service --data-directory <absolute-path>      Run only under Windows SCM.
+                The worker scans only previously enrolled, enabled roots. No mode installs a service.
                 """);
             return 0;
         }
 
+        if (arguments.Count == 3 && arguments[0] is "--foreground" or "--service"
+            && arguments[1] == "--data-directory" && !string.IsNullOrWhiteSpace(arguments[2]))
+        {
+            return await WorkerCommand.RunAsync(arguments[0] == "--service", arguments[2], output, error,
+                cancellationToken);
+        }
+
         if (arguments.Count != 2 || arguments[0] != "--validate-config")
         {
-            await error.WriteLineAsync("USAGE_ERROR: Use --validate-config <file> or --help.");
+            await error.WriteLineAsync("USAGE_ERROR: Use --help for valid commands.");
             return 2;
         }
 

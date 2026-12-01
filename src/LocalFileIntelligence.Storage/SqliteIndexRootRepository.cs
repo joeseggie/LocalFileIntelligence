@@ -203,11 +203,17 @@ public sealed class SqliteIndexRootRepository : IIndexRootRepository
         await using SqliteConnectionLease lease = await _connectionFactory.OpenReaderAsync(cancellationToken)
             .ConfigureAwait(false);
         await using SqliteCommand command = lease.Connection.CreateCommand();
-        command.CommandText = $"SELECT {SelectColumns} FROM index_roots ORDER BY id;";
+        command.CommandText = $"SELECT {SelectColumns} FROM index_roots ORDER BY id LIMIT $limit;";
+        command.Parameters.AddWithValue("$limit", IndexingConfiguration.MaximumSelectedFolders + 1);
         await using SqliteDataReader reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
         List<IndexRoot> roots = [];
         while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
         {
+            if (roots.Count == IndexingConfiguration.MaximumSelectedFolders)
+            {
+                throw new InvalidDataException("The persisted root count exceeds the supported limit.");
+            }
+
             roots.Add(ReadRoot(reader));
         }
 

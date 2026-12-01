@@ -64,6 +64,13 @@ public enum ScanCheckpointOutcome
     Stale,
 }
 
+public enum ScanRecoveryOutcome
+{
+    NoRunningScan,
+    Recovered,
+    DeferredClockSkew,
+}
+
 // A null status means no terminal transition was committed by this operation.
 public sealed record ScanFinishResult(ScanStatus? Status, ScanTerminalReason? Reason);
 
@@ -104,6 +111,12 @@ public interface IScanRunRepository
 
     /// <summary>Closes an interrupted run only after its previous owner has stopped.</summary>
     Task<bool> RecoverInterruptedAsync(
+        long rootId,
+        DateTimeOffset recoveredAt,
+        CancellationToken cancellationToken = default);
+
+    /// <summary>Recovers an interrupted run once the previous owner has stopped, or defers a future start time.</summary>
+    Task<ScanRecoveryOutcome> TryRecoverInterruptedAsync(
         long rootId,
         DateTimeOffset recoveredAt,
         CancellationToken cancellationToken = default);

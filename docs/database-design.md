@@ -8,8 +8,8 @@ repository. LFI-014 adds scan-run and index-job repositories, tested on the migr
 database for recovery, transaction rollback, and FTS invalidation. LFI-015 adds
 external-content FTS5 consistency guards and migration-backed tests. LFI-023 adds
 guarded digest writes and invalidation on root disable or loss of access. LFI-024
-adds revision-bound exclusion snapshots and edit-time invalidation. The repositories
-are not wired into service startup; file-path validation is lexical and does not
+adds revision-bound exclusion snapshots and edit-time invalidation. LFI-030 wires
+these repositories into the worker. Lexical configuration validation does not
 authorize or verify filesystem access.
 
 ## Data dictionary
@@ -152,7 +152,13 @@ The design snapshot matches the cumulative schema from embedded migrations 0001-
 plus the runner-created ledger table. Integration tests compare normalized SQL for
 each object and exercise fresh/repeat/upgrade/rollback/reopen/concurrent-lock cases
 on actual temporary files. In-memory design tests do not prove WAL or production
-migrations. The runner is not wired into service startup.
+migrations. The worker applies them before reading roots or recovering jobs and scans.
+
+The worker holds an exclusive `index.db.worker.lock` handle in the guarded data
+directory before SQLite opens. The file stays in place after exit; its open handle,
+not its presence, indicates ownership. The worker discards neither database nor
+sidecars on failure. `CreateAsync` for offline fixture setup does not honor the
+worker lock and must not be used to write concurrently with a live worker.
 
 ## Transaction invariants
 
@@ -265,8 +271,10 @@ rows and counts without certifying exhaustion; legacy running rows cannot receiv
 new observations or completion evidence. Only call `RecoverInterruptedAsync`
 when the previous owner has stopped. It preserves rows, progress and the last
 successful scan time and is safe to retry. Finish and recovery reject times before
-start; a clock rollback leaves the run active. Startup recovery and per-root
-handling of clock rollback remain LFI-030 work.
+start. On startup, `TryRecoverInterruptedAsync` defers a future-dated running scan
+without changing it. The worker counts the deferral, skips that root until a later
+restart with a valid clock, and still processes other roots. Multiple running rows
+for one root are a data error, not a clock deferral.
 
 **Metadata/hash:** verify actual file identity/size/time and root policy. Increment the
 file revision on change, clear stale SHA-256, and invalidate content in the same
@@ -343,6 +351,9 @@ available and is not cleared by successful completion; `status` gives the curren
 outcome. Re-enqueueing work after terminal failure creates a new row; the scheduler
 (LFI-043) must avoid hot loops. Explicit cancellation does not require a lease or an
 ordered timestamp, so clock skew does not prevent revocation.
+
+Startup recovers leases expired at the captured recovery time. Unexpired leases
+remain in place until another start or a future dispatcher's claim-time recovery.
 
 **Scoped revisions:** increment each affected index_roots.index_revision in the same
 transaction as query-visible changes. API indexRevision is the sum for the requested,
