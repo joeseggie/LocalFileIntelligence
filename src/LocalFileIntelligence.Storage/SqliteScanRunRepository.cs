@@ -192,6 +192,12 @@ public sealed class SqliteScanRunRepository : IScanRunRepository
             .ConfigureAwait(false);
         SqliteConnection connection = lease.Connection;
         await using SqliteTransaction transaction = connection.BeginTransaction(deferred: true);
+        return await ReadLatestAsync(connection, transaction, rootId, cancellationToken).ConfigureAwait(false);
+    }
+
+    internal static async Task<ScanRunSnapshot?> ReadLatestAsync(
+        SqliteConnection connection, SqliteTransaction transaction, long rootId, CancellationToken cancellationToken)
+    {
         await using SqliteCommand command = connection.CreateCommand();
         command.Transaction = transaction;
         command.CommandText =
@@ -211,14 +217,26 @@ public sealed class SqliteScanRunRepository : IScanRunRepository
             ? reader.GetBoolean(13) ? ScanTerminalReason.Legacy : null
             : ScanDiagnostics.ParseTerminalCode(reader.GetString(12))
                 ?? throw new InvalidDataException("The scan contains an unknown terminal code.");
+        ScanType type = reader.GetString(2) switch
+        {
+            "initial" => ScanType.Initial,
+            "manual" => ScanType.Manual,
+            "reconciliation" => ScanType.Reconciliation,
+            _ => throw new InvalidDataException("The scan contains an unknown type."),
+        };
+        bool verifiedEnd = reader.GetInt64(11) switch
+        {
+            0 => false,
+            1 => true,
+            _ => throw new InvalidDataException("The scan contains an invalid verified-end marker."),
+        };
         ScanRunSnapshot snapshot = new(reader.GetInt64(0), rootId, reader.GetInt64(1),
-            Enum.Parse<ScanType>(reader.GetString(2), ignoreCase: true),
-            Enum.Parse<ScanStatus>(reader.GetString(3), ignoreCase: true), UtcTimestamp.Parse(reader.GetString(4)),
+            type, ParseScanStatus(reader.GetString(3)), UtcTimestamp.Parse(reader.GetString(4)),
             reader.IsDBNull(5) ? null : UtcTimestamp.Parse(reader.GetString(5)),
             new ScanProgress(reader.GetInt64(6), reader.GetInt64(7), reader.GetInt64(8)),
             reader.IsDBNull(9) ? null : reader.GetInt64(9),
             reader.IsDBNull(10) ? null : ParseCorrelationId(reader.GetString(10)),
-            reader.GetBoolean(11), reason, GapCounts: null);
+            verifiedEnd, reason, GapCounts: null);
         await reader.DisposeAsync().ConfigureAwait(false);
 
         return snapshot.ExpectedPolicyRevision is null || snapshot.CorrelationId is null ? snapshot : snapshot with
@@ -226,6 +244,16 @@ public sealed class SqliteScanRunRepository : IScanRunRepository
             GapCounts = await ReadGapsAsync(connection, transaction, snapshot.Id, cancellationToken).ConfigureAwait(false),
         };
     }
+
+    internal static ScanStatus ParseScanStatus(string status) => status switch
+    {
+        "running" => ScanStatus.Running,
+        "completed" => ScanStatus.Completed,
+        "incomplete" => ScanStatus.Incomplete,
+        "cancelled" => ScanStatus.Cancelled,
+        "failed" => ScanStatus.Failed,
+        _ => throw new InvalidDataException("The scan contains an unknown status."),
+    };
 
     public async Task<bool> RecoverInterruptedAsync(
         long rootId, DateTimeOffset recoveredAt, CancellationToken cancellationToken = default)
@@ -404,7 +432,13 @@ public sealed class SqliteScanRunRepository : IScanRunRepository
         {
             RootEnumerationGap gap = ScanDiagnostics.ParseGapCode(reader.GetString(0))
                 ?? throw new InvalidDataException("The scan contains an unknown gap code.");
-            gaps.Add(gap, reader.GetInt64(1));
+            long count = reader.GetInt64(1);
+            if (count <= 0)
+            {
+                throw new InvalidDataException("The scan contains an invalid gap count.");
+            }
+
+            gaps.Add(gap, count);
         }
 
         return gaps.ToFrozenDictionary();

@@ -3,6 +3,7 @@ using System.Runtime.Versioning;
 using System.Security;
 using System.Security.Principal;
 using LocalFileIntelligence.Application.Enumeration;
+using LocalFileIntelligence.Application.Health;
 using LocalFileIntelligence.Storage;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
@@ -30,7 +31,11 @@ internal sealed record WorkerRunHooks(
     TimeSpan? ShutdownTimeout = null,
     TimeSpan? DrainTimeout = null,
     Func<string?>? GetUserSid = null,
-    Func<string, CancellationToken, Task<WorkerStorageOwner>>? OpenStorage = null);
+    Func<string, CancellationToken, Task<WorkerStorageOwner>>? OpenStorage = null,
+    Action<IServiceHealthQueries>? CaptureHealthQueries = null,
+    Func<CancellationToken, ValueTask>? HealthReadCheckpoint = null,
+    TimeProvider? HealthClock = null,
+    TimeSpan? HealthReadBudget = null);
 
 internal static class WorkerCommand
 {
@@ -50,19 +55,24 @@ internal static class WorkerCommand
             return 2;
         }
 
+        WorkerHealthQueries health = new(hooks?.HealthClock ?? TimeProvider.System, hooks?.HealthReadBudget ?? TimeSpan.FromSeconds(3));
+        hooks?.CaptureHealthQueries?.Invoke(health);
         string? userSid = (hooks?.GetUserSid ?? GetCurrentUserSid)();
         if (!IsOwnerSid(userSid))
         {
+            health.BeginStopping(WorkerFailure.IdentityUnsupported);
+            health.MarkStopped();
             return await ReportFailureAsync(WorkerFailure.IdentityUnsupported, error);
         }
 
-        WorkerFailure? failure = await RunHostAsync(serviceMode, dataDirectory, output, stopToken, hooks);
+        WorkerFailure? failure = await RunHostAsync(serviceMode, dataDirectory, output, stopToken, health, hooks);
         return failure is { } known ? await ReportFailureAsync(known, error) : 0;
     }
 
     [SupportedOSPlatform("windows")]
     private static async Task<WorkerFailure?> RunHostAsync(
-        bool serviceMode, string dataDirectory, TextWriter output, CancellationToken stopToken, WorkerRunHooks? hooks)
+        bool serviceMode, string dataDirectory, TextWriter output, CancellationToken stopToken, WorkerHealthQueries health,
+        WorkerRunHooks? hooks)
     {
         IHost host;
         IHostApplicationLifetime lifetime;
@@ -83,16 +93,21 @@ internal static class WorkerCommand
             builder.Services.Configure<ConsoleLifetimeOptions>(options => options.SuppressStatusMessages = true);
             builder.Services.Configure<HostOptions>(
                 options => options.ShutdownTimeout = hooks?.ShutdownTimeout ?? TimeSpan.FromSeconds(30));
+            builder.Services.AddSingleton<IServiceHealthQueries>(health);
             builder.Services.AddHostedService<IndexingWorker>(services =>
-                worker = new(dataDirectory, output, services.GetRequiredService<IHostApplicationLifetime>(), hooks));
+                worker = new(dataDirectory, output, services.GetRequiredService<IHostApplicationLifetime>(), health, hooks));
             host = builder.Build();
             lifetime = host.Services.GetRequiredService<IHostApplicationLifetime>();
         }
         catch (Exception error) when (error is not OutOfMemoryException)
         {
+            health.BeginStopping(WorkerFailure.WorkerFailed);
+            health.MarkStopped();
             return WorkerFailure.WorkerFailed;
         }
 
+        health.AttachHost(lifetime.ApplicationStopping);
+        using CancellationTokenRegistration healthRegistration = lifetime.ApplicationStopping.Register(() => health.BeginStopping());
         using CancellationTokenRegistration stopRegistration = stopToken.Register(lifetime.StopApplication);
         WorkerFailure? failure = null;
         try
@@ -106,6 +121,7 @@ internal static class WorkerCommand
         catch (Exception error) when (error is not OutOfMemoryException)
         {
             failure = WorkerFailure.WorkerFailed;
+            health.BeginStopping(failure);
         }
 
         try
@@ -124,6 +140,7 @@ internal static class WorkerCommand
             if (completionFailure is WorkerFailure.StopTimeout)
             {
                 // The worker still owns storage. Do not dispose or detach it from its lifetime.
+                health.BeginStopping(completionFailure);
                 return completionFailure;
             }
 
@@ -137,6 +154,12 @@ internal static class WorkerCommand
         catch (Exception error) when (error is not OutOfMemoryException)
         {
             failure ??= WorkerFailure.WorkerFailed;
+        }
+
+        health.BeginStopping(failure);
+        if (worker?.StorageReleased != false)
+        {
+            health.MarkStopped();
         }
 
         return failure;
@@ -198,19 +221,21 @@ internal static class WorkerCommand
 
     private static async Task<int> ReportFailureAsync(WorkerFailure failure, TextWriter error)
     {
-        (int exitCode, string message) = failure switch
-        {
-            WorkerFailure.IdentityUnsupported => (4, "HOST_IDENTITY_UNSUPPORTED: Run under the Windows owner account."),
-            WorkerFailure.InvalidDirectory => (3, "DATA_DIRECTORY_INVALID: Supply an absolute local data directory below LocalAppData."),
-            WorkerFailure.WorkingDirectory => (3, "DATA_DIRECTORY_WORKING_DIRECTORY: Launch from a directory that does not contain the data directory."),
-            WorkerFailure.DirectoryUnavailable => (3, "DATA_DIRECTORY_UNAVAILABLE: Could not open guarded database storage."),
-            WorkerFailure.LeaseBusy => (5, "HOST_LEASE_BUSY: The database ownership file is in use."),
-            WorkerFailure.LeaseUnavailable => (6, "HOST_LEASE_UNAVAILABLE: Could not secure the database ownership file."),
-            WorkerFailure.MigrationFailed => (7, "MIGRATION_FAILED: Could not verify or migrate the database."),
-            WorkerFailure.StopTimeout => (9, "HOST_STOP_TIMEOUT: The worker did not stop in time."),
-            _ => (8, "HOST_WORKER_FAILED: The worker could not start, finish, or release its resources."),
-        };
-        await error.WriteLineAsync(message);
+        (int exitCode, string code, string message) = DescribeFailure(failure);
+        await error.WriteLineAsync($"{code}: {message}");
         return exitCode;
     }
+
+    internal static (int ExitCode, string Code, string Message) DescribeFailure(WorkerFailure failure) => failure switch
+    {
+        WorkerFailure.IdentityUnsupported => (4, "HOST_IDENTITY_UNSUPPORTED", "Run under the Windows owner account."),
+        WorkerFailure.InvalidDirectory => (3, "DATA_DIRECTORY_INVALID", "Supply an absolute local data directory below LocalAppData."),
+        WorkerFailure.WorkingDirectory => (3, "DATA_DIRECTORY_WORKING_DIRECTORY", "Launch from a directory that does not contain the data directory."),
+        WorkerFailure.DirectoryUnavailable => (3, "DATA_DIRECTORY_UNAVAILABLE", "Could not open guarded database storage."),
+        WorkerFailure.LeaseBusy => (5, "HOST_LEASE_BUSY", "The database ownership file is in use."),
+        WorkerFailure.LeaseUnavailable => (6, "HOST_LEASE_UNAVAILABLE", "Could not secure the database ownership file."),
+        WorkerFailure.MigrationFailed => (7, "MIGRATION_FAILED", "Could not verify or migrate the database."),
+        WorkerFailure.StopTimeout => (9, "HOST_STOP_TIMEOUT", "The worker did not stop in time."),
+        _ => (8, "HOST_WORKER_FAILED", "The worker could not start, finish, or release its resources."),
+    };
 }

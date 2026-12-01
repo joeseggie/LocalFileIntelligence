@@ -10,16 +10,21 @@ namespace LocalFileIntelligence.WindowsService;
 
 [SupportedOSPlatform("windows")]
 internal sealed class IndexingWorker(
-    string dataDirectory, TextWriter output, IHostApplicationLifetime lifetime, WorkerRunHooks? hooks) : BackgroundService
+    string dataDirectory, TextWriter output, IHostApplicationLifetime lifetime, WorkerHealthQueries health,
+    WorkerRunHooks? hooks) : BackgroundService
 {
     internal WorkerFailure? Failure { get; private set; }
+    internal bool StorageReleased { get; private set; } = true;
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         WorkerStorageOwner? storage = null;
+        using CancellationTokenSource readStop = CancellationTokenSource.CreateLinkedTokenSource(lifetime.ApplicationStopping);
         try
         {
             storage = await (hooks?.OpenStorage ?? SqliteConnectionFactory.CreateForWorkerAsync)(dataDirectory, stoppingToken);
+            StorageReleased = false;
+            health.BeginMigration();
             if (hooks?.BeforeMigration is { } beforeMigration)
             {
                 await beforeMigration(storage.Factory, stoppingToken);
@@ -36,6 +41,7 @@ internal sealed class IndexingWorker(
                 return;
             }
 
+            health.BeginRecovery(new(storage.Factory, hooks?.HealthReadCheckpoint), readStop.Token);
             await RunStartupPassAsync(storage, stoppingToken);
             await Task.Delay(Timeout.InfiniteTimeSpan, stoppingToken);
         }
@@ -60,18 +66,35 @@ internal sealed class IndexingWorker(
         }
         finally
         {
+            health.BeginStopping(Failure);
             try
             {
-                storage?.Dispose();
+                try
+                {
+                    await readStop.CancelAsync();
+                }
+                finally
+                {
+                    await health.DrainAsync().ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+                }
             }
-            catch (Exception error) when (error is IOException or InvalidOperationException)
+            finally
             {
-                Failure = WorkerFailure.WorkerFailed;
-            }
+                try
+                {
+                    storage?.Dispose();
+                    StorageReleased = true;
+                }
+                catch (Exception error) when (error is IOException or InvalidOperationException)
+                {
+                    Failure = WorkerFailure.WorkerFailed;
+                }
 
-            if (Failure is not null)
-            {
-                lifetime.StopApplication();
+                if (Failure is not null)
+                {
+                    health.BeginStopping(Failure);
+                    lifetime.StopApplication();
+                }
             }
         }
     }
@@ -91,7 +114,8 @@ internal sealed class IndexingWorker(
         RootScanRunner runner = new(scans, new(new(roots, reader), entries));
         StartupIndexingPass pass = new(roots, scans, jobs, runner, TimeProvider.System, storage.Overlaps);
         Guid correlationId = Guid.NewGuid();
-        StartupIndexingSummary summary = await pass.RunAsync(Report, stoppingToken);
+        StartupIndexingSummary summary = await pass.RunAsync(Report, health, stoppingToken);
+        health.PassCompleted();
         await output.WriteLineAsync(FormattableString.Invariant(
             $"{StartupIndexingDiagnostics.PassSummary} correlation_id={correlationId:D} recovered_scans={summary.RecoveredScans} recovered_leases={summary.RecoveredLeases} scanned_roots={summary.ScannedRoots} deferred_roots={summary.DeferredRoots} overlapping_roots={summary.OverlappingRoots}"));
 

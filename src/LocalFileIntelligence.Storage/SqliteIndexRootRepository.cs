@@ -351,7 +351,7 @@ public sealed class SqliteIndexRootRepository : IIndexRootRepository
         return await delete.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false) == 1;
     }
 
-    private static async Task<RootExclusionRules> ReadExclusionsAsync(
+    internal static async Task<RootExclusionRules> ReadExclusionsAsync(
         SqliteConnection connection, SqliteTransaction transaction, long id, CancellationToken cancellationToken)
     {
         await using SqliteCommand command = connection.CreateCommand();
@@ -561,7 +561,7 @@ public sealed class SqliteIndexRootRepository : IIndexRootRepository
     private static string ReadLastError(string code) =>
         ScanDiagnostics.ParseTerminalCode(code) is not null ? code : ScanDiagnostics.LegacyCode;
 
-    private static IndexRootStatus ParseDatabaseStatus(string status)
+    internal static IndexRootStatus ParseDatabaseStatus(string status)
     {
         return status switch
         {

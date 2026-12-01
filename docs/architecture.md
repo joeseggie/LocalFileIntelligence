@@ -41,6 +41,14 @@ runs one startup pass before idling. Shutdown stops admission and releases stora
 only after active work unwinds. There is no enrollment, durable dispatch or IPC
 listener in this slice. Installed service lifecycle and recovery remain unverified.
 
+LFI-032 adds the in-process Application port `IServiceHealthQueries`. The host
+tracks lifecycle and startup observations; Storage projects committed counts,
+scans, and jobs from one read-only SQLite snapshot. The port provides an owner
+view, not an authorization check. Future IPC/MCP queries must scope status,
+counts, and revisions to currently authorized roots rather than forwarding the
+owner view. Shutdown closes admission, cancels and drains the shared status read,
+then releases the database and ownership handle.
+
 The service is bound to one explicitly enrolled Windows owner account. It does not run
 as LocalSystem or interact with the desktop from Session 0. Installation validates
 service-logon support, the configured data directory, and access to selected roots.

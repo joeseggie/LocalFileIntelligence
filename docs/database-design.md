@@ -361,6 +361,85 @@ authorized root set, bound to its grant fingerprint. Do not expose a global acti
 counter for other clients' roots. Offset pagination is best effort unless the client
 provides expectedIndexRevision; mismatches require restarting.
 
+## Index status snapshots
+
+The worker's in-process status read uses one guarded, unpooled, read-only lease
+and one deferred transaction. It captures the worker phase, startup observations,
+and UTC evaluation time before reading. Results use the captured lifecycle even
+when the pass reaches idle during the read; shutdown prevents success publication.
+The projection contains IDs, state, revisions, counts, UTC times, correlations,
+and allow-listed codes, not names, paths, physical identities, document data,
+dedupe keys, lease owners, or stored error text.
+
+At most 32 registered roots are reported. Inventory counts 64-bit persisted file
+and descendant-directory rows by `pending`, `indexed`, `failed`, and `inaccessible`;
+it omits tombstones, marked exclusions, and matches under the current exclusion
+rules. Enabled `pending`, `scanning`, `ready`, and `paused` roots are counted.
+Disabled roots (even if paused) and enabled `offline`, `access_denied`, or `error`
+roots report `NotCounted` with the reason and no numbers. This does not imply a
+purge: error roots retain rows and FTS content and remain eligible for a later
+startup scan. The owner inventory subtotal includes only counted roots. A real
+empty store reports zero, not missing data.
+
+Each root reports its latest committed scan generation and bounded gap counts.
+A future start or remembered startup clock-skew deferral takes precedence over
+`Stranded`, even after the clock catches up. A latest running scan is `Active`
+only if its correlation matches the active startup observation. Without that
+evidence during indexing it is `Observed`; in idle or after a matching
+uncommitted finish it is `Stranded`. A committed terminal status takes precedence
+over an old finish observation. Recovered `interrupted` scans are terminal, not
+stranded, but still degrade health while latest. Metadata is verified only with
+`verified_end`; active scans are in progress and known non-successful coverage is
+incomplete. Legacy or unverified completions are not proof of coverage. Hash
+coverage is separate and reported only for the matching in-process attempt. If
+clock skew defers recovery after an uncommitted finish, the matching running row
+still reports that attempt's reason and hash coverage.
+
+| Scan reason classification | Codes |
+| --- | --- |
+| Degrades enabled-root health | `root_missing`, `root_access_denied`, `root_replaced`, `root_unsafe`, `volume_unavailable`, `unsupported_file_system`, `policy_read_failed`, `deadline`, `consumer_failed`, `native_protocol_error`, `native_io_failed`, `scan_context_read_failed`, `exclusion_policy_mismatch`, `write_failed`, `progress_mismatch`, `interrupted` |
+| Incomplete coverage only | `root_ineligible`, `root_not_found`, `policy_changed`, `scan_context_stale`, `coverage_gaps` |
+| Cooperative cancellation | `cancelled` |
+| Unknown coverage | `legacy` (redacted historical text) |
+
+| Gap classification | Codes |
+| --- | --- |
+| Expected policy/limit gap | `depth_limit`, `unsupported_name`, `unsupported_case_sensitivity`, `unsupported_entry_type`, `reparse_not_followed`, `placeholder_skipped` |
+| Degrades enabled-root health | `child_denied`, `child_busy`, `child_replaced`, `directory_vanished`, `file_vanished`, `invalid_metadata`, `normalized_path_conflict` |
+
+A failed scan status independently degrades an enabled root. Enabled roots also
+degrade for offline, access-denied or error state, storage overlap, and stranded
+or clock-skewed runs. Degradation takes precedence over unknown health, such as a
+root not yet evaluated by startup or a legacy terminal result. Pause, disabled
+state, expected coverage gaps, incomplete hashing alone, and cancellation do not
+by themselves degrade health.
+
+Job buckets are per-root `queued`, `running`, `completed`, `failed`, and
+`cancelled`, summed across roots for owner totals. A running row represents a
+persisted lease, not active execution. Its lease is expired at or before the captured
+UTC time at stored millisecond precision. Expired running leases degrade health;
+historical terminal jobs do not. Failed rows distinguish `lease_expired` from
+other failures without returning error text. Reporting does not change any row.
+The worker does not produce or dispatch jobs, so these buckets are normally empty.
+Root `index_revision` is for later scoped metadata aggregation, not job or
+lease-time freshness.
+
+Indexed batches admit at most 1,024 entries, jobs, or scan history rows per step.
+Invalid data encountered by the projection (including a non-latest running scan,
+unknown stored codes, or invalid rules used for inventory) fails the whole read,
+not just one root. The startup pass uses the same root cap; if the health observer
+ever sees more distinct roots, it rejects status reads for that host without
+stopping indexing. The read has a 3-second cooperative budget, including time
+waiting for a reader slot, and a health-only 1-second SQLite busy and command timeout.
+A native step may overrun; an expired read cannot publish success.
+
+On Windows x64, fixed NTFS, and .NET SDK 10.0.404, the opt-in
+`MeasureIndexStatusOnSyntheticStore` fixture returned exact counts in warm reads:
+568 ms for 100,000 synthetic files alone and 946 ms with 100,000 completed jobs
+and 100,000 completed scans added to the same root. Each read traverses both
+histories, so growth can exhaust the deadline despite bounded batches. These are
+single-run timings, not latency or polling CPU guarantees.
+
 ## FTS5
 
 `file_contents_fts` is an external-content FTS5 index over `file_contents.extracted_text`,

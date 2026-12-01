@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Globalization;
 using LocalFileIntelligence.Application.Enumeration;
+using LocalFileIntelligence.Application.Health;
 using LocalFileIntelligence.Application.Persistence;
 using LocalFileIntelligence.Indexer;
 using LocalFileIntelligence.Infrastructure.Enumeration;
@@ -150,6 +151,46 @@ public sealed partial class WorkerHostTests
     }
 
     [WindowsFact]
+    public async Task ClockSkewDuringRecoveryKeepsUncommittedAttemptDetails()
+    {
+        using SqliteConnectionFactory factory = await CreateMigratedAsync(Data);
+        SqliteIndexRootRepository roots = new(factory);
+        await EnrollAsync(roots, CreateDirectory("clock-skew"));
+        SqliteScanRunRepository scans = new(factory);
+        TestClock clock = new(UtcTimestamp.Parse(UtcTimestamp.Format(DateTimeOffset.UtcNow)));
+        ScanAndJobRepositoryTests.ScanRepositoryProbe probe = new(scans)
+        {
+            Complete = (_, _, _) =>
+            {
+                clock.Advance(TimeSpan.FromMinutes(-1));
+                return Task.FromResult(new ScanFinishResult(null, ScanTerminalReason.ScanContextStale));
+            },
+        };
+        SqliteFileEntryRepository entries = new(factory);
+        RootScanRunner runner = new(probe, new(new(roots, new WindowsEnrolledTreeReader()), entries), clock);
+        StartupIndexingPass pass = new(roots, probe, new SqliteIndexJobRepository(factory), runner, clock, _ => false);
+        using CancellationTokenSource stop = new(TestTimeout);
+        WorkerHealthQueries health = new(clock, TimeSpan.FromSeconds(3));
+        health.BeginMigration();
+        health.BeginRecovery(new(factory), stop.Token);
+
+        StartupIndexingSummary summary = await pass.RunAsync(_ => { }, health, stop.Token);
+        Assert.Equal(1, summary.DeferredRoots);
+        health.PassCompleted();
+        clock.Advance(TimeSpan.FromMinutes(2));
+
+        IndexStatusResult.Success status = await ReadHealthAsync(health);
+        Assert.Equal(IndexHealth.Degraded, status.Health);
+        RootIndexHealth root = Assert.Single(status.Roots);
+        Assert.True(root.Index.LatestScan?.StartedAt < status.EvaluatedAt);
+        Assert.Equal(RootStartupState.ClockSkewDeferred, root.StartupState);
+        Assert.Equal(RunningScanState.ClockSkew, root.RunningScan);
+        Assert.Equal(ScanCoverage.Incomplete, root.MetadataCoverage);
+        Assert.Equal(ScanTerminalReason.ScanContextStale, root.UncommittedReason);
+        Assert.True(root.HashCoverageComplete);
+    }
+
+    [WindowsFact]
     public async Task CancellingAnActiveHashLeavesUnseenRowsAndDoesNotAdmitTheNextRoot()
     {
         string firstDirectory = CreateDirectory("first");
@@ -208,7 +249,8 @@ public sealed partial class WorkerHostTests
     {
         IndexRoot active;
         IndexRoot future;
-        DateTimeOffset before = DateTimeOffset.UtcNow.AddMinutes(-5);
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        DateTimeOffset before = now.AddMinutes(-5);
         ScanRun interrupted;
         long final;
         long retryable;
@@ -237,7 +279,7 @@ public sealed partial class WorkerHostTests
             unexpired = await ClaimAsync(active, "unexpired", TimeSpan.FromMinutes(30));
             await roots.ReplaceExclusionsAsync(future.Id, future.PolicyRevision, [new("never.txt", false)], before);
             SqliteScanRunRepository scans = new(seed);
-            await scans.StartAsync(future.Id, ScanType.Initial, DateTimeOffset.UtcNow.AddDays(1));
+            await scans.StartAsync(future.Id, ScanType.Initial, now.AddDays(1));
             interrupted = await scans.StartAsync(active.Id, ScanType.Initial, before);
             SqliteFileEntryRepository entries = new(seed);
             await entries.UpsertAsync(active.Id, Observation("unseen.txt", before));
@@ -260,6 +302,9 @@ public sealed partial class WorkerHostTests
 
         TaskCompletionSource<SqliteConnectionFactory> opened = new(TaskCreationOptions.RunContinuationsAsynchronously);
         TaskCompletionSource<long> scanning = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource passFinished = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TestClock clock = new(now);
+        IServiceHealthQueries? query = null;
         using ManualResetEventSlim release = new(false);
         WorkerRunHooks hooks = new(
             BeforeMigration: (factory, _) =>
@@ -274,9 +319,14 @@ public sealed partial class WorkerHostTests
                 {
                     throw new TimeoutException("The recovered scan was not released.");
                 }
-            }));
+            }),
+            CaptureHealthQueries: value => query = value,
+            HealthClock: clock);
 
-        Task<(int Exit, string Output, string Error)> host = RunSinglePassAsync(Data, hooks);
+        using CancellationTokenSource stop = new(TestTimeout);
+        using StartupOutput output = new(() => passFinished.TrySetResult());
+        using StringWriter error = new(CultureInfo.InvariantCulture);
+        Task<int> host = WorkerCommand.RunAsync(false, Data, output, error, stop.Token, hooks);
         try
         {
             SqliteConnectionFactory factory = await opened.Task.WaitAsync(TestTimeout);
@@ -291,18 +341,31 @@ public sealed partial class WorkerHostTests
             Assert.Equal("cancelled", await JobStatusAsync(factory, stale));
             Assert.Equal("running", await JobStatusAsync(factory, unexpired));
             Assert.Equal("previous-worker", await ScalarAsync<string>(factory, "SELECT lease_owner FROM index_jobs WHERE id=$id;", unexpired));
+
+            release.Set();
+            await passFinished.Task.WaitAsync(TestTimeout);
+            IServiceHealthQueries health = Assert.IsAssignableFrom<IServiceHealthQueries>(query);
+            IndexStatusResult.Success first = await ReadHealthAsync(health);
+            Assert.Equal(ServicePhase.Idle, first.Lifecycle.Phase);
+            Assert.Equal(IndexHealth.Degraded, first.Health);
+            Assert.Equal(RootStartupState.ClockSkewDeferred, first.Roots[1].StartupState);
+            Assert.Equal(RunningScanState.ClockSkew, first.Roots[1].RunningScan);
+            clock.Advance(TimeSpan.FromDays(2));
+            IndexStatusResult.Success later = await ReadHealthAsync(health);
+            Assert.True(later.Roots[1].Index.LatestScan?.StartedAt < later.EvaluatedAt);
+            Assert.Equal(RunningScanState.ClockSkew, later.Roots[1].RunningScan);
         }
         finally
         {
             release.Set();
+            stop.Cancel();
             await host.WaitAsync(TestTimeout);
         }
 
-        (int exit, string output, string error) = await host;
-        Assert.Equal(0, exit);
-        Assert.Empty(error);
-        Assert.Contains("recovered_leases=3 scanned_roots=1 deferred_roots=1", output);
-        Assert.Contains("SCAN_RECOVERY_CLOCK_SKEW", output);
+        Assert.Equal(0, await host);
+        Assert.Empty(error.ToString());
+        Assert.Contains("recovered_leases=3 scanned_roots=1 deferred_roots=1", output.ToString());
+        Assert.Contains("SCAN_RECOVERY_CLOCK_SKEW", output.ToString());
         using SqliteConnectionFactory reopened = await SqliteConnectionFactory.CreateAsync(Data);
         SqliteScanRunRepository afterRestart = new(reopened);
         ScanRunSnapshot latest = Assert.IsType<ScanRunSnapshot>(await afterRestart.GetLatestAsync(active.Id));
@@ -348,11 +411,13 @@ public sealed partial class WorkerHostTests
 
             int pid = int.Parse(await File.ReadAllTextAsync(marker, timeout.Token), CultureInfo.InvariantCulture);
             helper = Process.GetProcessById(pid);
-            (int exit, string output, string error) = await RunSinglePassAsync(Data);
+            IServiceHealthQueries? health = null;
+            (int exit, string output, string error) = await RunSinglePassAsync(Data, new(CaptureHealthQueries: value => health = value));
             Assert.Equal(5, exit);
             Assert.Empty(output);
             Assert.Contains("HOST_LEASE_BUSY", error);
             AssertRedacted(error);
+            await AssertHostFailureAsync(health, ServicePhase.Starting, "HOST_LEASE_BUSY");
             Assert.Equal(0, (await RunSinglePassAsync(Path.Combine(Fixture, "other-database"))).Exit);
         }
         finally
@@ -393,6 +458,7 @@ public sealed partial class WorkerHostTests
         TaskCompletionSource entered = new(TaskCreationOptions.RunContinuationsAsynchronously);
         using ManualResetEventSlim release = new(false);
         int disposed = 0;
+        IServiceHealthQueries? query = null;
         WorkerRunHooks hooks = new(BeforeMigration: (factory, _) =>
         {
             storage.SetResult(factory);
@@ -405,7 +471,8 @@ public sealed partial class WorkerHostTests
                 throw new TimeoutException("The parent did not stop the fixture.");
             }
         }, () => Interlocked.Increment(ref disposed)),
-            ShutdownTimeout: TimeSpan.FromMilliseconds(150), DrainTimeout: TimeSpan.FromMilliseconds(150));
+            ShutdownTimeout: TimeSpan.FromMilliseconds(150), DrainTimeout: TimeSpan.FromMilliseconds(150),
+            CaptureHealthQueries: value => query = value);
         using CancellationTokenSource stop = new(TestTimeout);
         using StringWriter output = new(CultureInfo.InvariantCulture);
         using StringWriter error = new(CultureInfo.InvariantCulture);
@@ -417,6 +484,10 @@ public sealed partial class WorkerHostTests
             await using SqliteConnectionLease held = await factory.OpenReaderAsync();
             stop.Cancel();
             Assert.Equal(9, await run.WaitAsync(TestTimeout));
+            IServiceHealthQueries health = Assert.IsAssignableFrom<IServiceHealthQueries>(query);
+            await AssertUnavailableAsync(health, ServicePhase.Stopping);
+            Assert.Equal(new ServiceLifecycle(ServicePhase.Stopping, "HOST_STOP_TIMEOUT", ServicePhase.Stopping),
+                health.GetLifecycle());
             Assert.Equal(0, Volatile.Read(ref disposed));
             Assert.DoesNotContain(fixture, error.ToString(), StringComparison.OrdinalIgnoreCase);
             Assert.Contains("HOST_STOP_TIMEOUT", error.ToString());

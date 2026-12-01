@@ -7,9 +7,9 @@ namespace LocalFileIntelligence.Storage;
 public sealed class SqliteIndexJobRepository : IIndexJobRepository
 {
     public const int MaximumAttempts = 3;
-    private const string LeaseExpiredError = "lease_expired";
+    internal const string LeaseExpiredError = "lease_expired";
     private const string ClaimableRootStatuses = "'pending', 'scanning', 'ready'";
-    private const string RetainedRootStatuses = "'pending', 'scanning', 'ready', 'paused'";
+    internal const string RetainedRootStatuses = "'pending', 'scanning', 'ready', 'paused'";
     private static readonly TimeSpan MinimumLeaseDuration = TimeSpan.FromMilliseconds(1);
     private static readonly TimeSpan MaximumLeaseDuration = TimeSpan.FromHours(1);
     private static readonly string ClaimableJobPredicate = CurrentWorkPredicate("j", ClaimableRootStatuses);
