@@ -1,6 +1,7 @@
 using System.Diagnostics.CodeAnalysis;
 using LocalFileIntelligence.Application.Enumeration;
 using LocalFileIntelligence.Application.Persistence;
+using LocalFileIntelligence.Core.Configuration;
 using LocalFileIntelligence.Indexer;
 
 namespace LocalFileIntelligence.IntegrationTests;
@@ -44,6 +45,33 @@ public sealed class RootTreeEnumeratorTests
 
         Assert.Equal(reason, result.Failure);
         Assert.Equal(ScanStatus.Incomplete, result.ToNonSuccessStatus());
+        Assert.Equal(0, reader.Opens);
+    }
+
+    [Theory]
+    [InlineData("unreadable", RootEnumerationFailure.PolicyReadFailed)]
+    [InlineData("stale", RootEnumerationFailure.PolicyChanged)]
+    [InlineData("wrong-root", RootEnumerationFailure.PolicyReadFailed)]
+    [InlineData("wrong-revision", RootEnumerationFailure.PolicyReadFailed)]
+    public async Task UnusableExclusionSnapshotDoesNotOpenTheTree(string scenario, RootEnumerationFailure failure)
+    {
+        TestRootRepository roots = new(EnabledRoot)
+        {
+            ReadExclusions = (id, revision, _) => Task.FromResult<RootExclusionSnapshot?>(scenario switch
+            {
+                "unreadable" => throw new IndexRootReadException(new IOException("Synthetic read failure.")),
+                "stale" => null,
+                "wrong-root" => new(id + 1, revision, new([])),
+                _ => new(id, revision + 1, new([])),
+            }),
+        };
+        TestReader reader = new(Discovery);
+
+        RootEnumerationResult result = Assert.Single(await new RootTreeEnumerator(roots, reader)
+            .EnumerateSelectedAsync([EnabledRoot.Id], Ignore, Budget));
+
+        Assert.Equal(failure, result.Failure);
+        Assert.False(result.Exhausted);
         Assert.Equal(0, reader.Opens);
     }
 
@@ -437,10 +465,12 @@ public sealed class RootTreeEnumeratorTests
 
     internal sealed class TestRootRepository(IndexRoot? root) : IIndexRootRepository
     {
+        private static readonly RootExclusionRules EmptyRules = new([]);
         private int _reads;
         internal int Reads => Volatile.Read(ref _reads);
         internal IndexRoot? Current { get; set; } = root;
         internal Action? OnRead { get; init; }
+        internal Func<long, long, CancellationToken, Task<RootExclusionSnapshot?>>? ReadExclusions { get; init; }
 
         public Task<IndexRoot?> GetByIdAsync(long id, CancellationToken cancellationToken = default)
         {
@@ -453,6 +483,17 @@ public sealed class RootTreeEnumeratorTests
 
         public Task<IndexRoot> AddAsync(IndexRootRegistration registration, CancellationToken cancellationToken = default)
             => throw new NotSupportedException();
+        public Task<RootExclusionSnapshot?> GetExclusionsAsync(
+            long id, long expectedPolicyRevision, CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            return ReadExclusions is { } read
+                ? read(id, expectedPolicyRevision, cancellationToken)
+                : Task.FromResult<RootExclusionSnapshot?>(new(id, expectedPolicyRevision, EmptyRules));
+        }
+        public Task<IndexRoot> ReplaceExclusionsAsync(
+            long id, long expectedPolicyRevision, IReadOnlyList<IndexPathExclusion> exclusions, DateTimeOffset updatedAt,
+            CancellationToken cancellationToken = default) => throw new NotSupportedException();
         public Task<IReadOnlyList<IndexRoot>> ListAsync(CancellationToken cancellationToken = default)
             => throw new NotSupportedException();
         public Task<IndexRoot?> UpdateDetailsAsync(
@@ -468,7 +509,7 @@ public sealed class RootTreeEnumeratorTests
     internal sealed class TestScanRepository(
         Func<ScanObservationContext, CancellationToken, Task<bool>> check,
         Func<ScanObservationContext, FileEntryObservation, CancellationToken, Task<ScanObservationResult>> upsert,
-        Func<long, CancellationToken, Task<bool>>? exclusions = null,
+        Func<ScanObservationContext, long, long, string, CancellationToken, Task<HashEligibility>>? eligibility = null,
         Func<ScanObservationContext, long, long, string, string, CancellationToken, Task<HashCommitOutcome>>? commit = null)
         : IScanFileEntryRepository
     {
@@ -479,8 +520,11 @@ public sealed class RootTreeEnumeratorTests
             ScanObservationContext context, FileEntryObservation observation, CancellationToken cancellationToken) =>
             upsert(context, observation, cancellationToken);
 
-        public Task<bool> HasHashBlockingExclusionsAsync(long rootId, CancellationToken cancellationToken) =>
-            exclusions?.Invoke(rootId, cancellationToken) ?? throw new InvalidOperationException("Unexpected exclusion lookup.");
+        public Task<HashEligibility> CheckHashEligibilityAsync(
+            ScanObservationContext context, long fileId, long expectedRevision, string expectedIdentity,
+            CancellationToken cancellationToken) =>
+            eligibility?.Invoke(context, fileId, expectedRevision, expectedIdentity, cancellationToken)
+            ?? throw new InvalidOperationException("Unexpected hash eligibility check.");
 
         public Task<HashCommitOutcome> TryCommitHashAsync(
             ScanObservationContext context, long fileId, long expectedRevision, string expectedIdentity, string sha256,
@@ -499,7 +543,7 @@ public sealed class RootTreeEnumeratorTests
         internal int Skips { get; private set; }
         internal bool Disposed { get; private set; }
 
-        public IEnrolledTreeCursor Open(IndexRoot root, int maximumDepth, RootEnumerationMode mode)
+        public IEnrolledTreeCursor Open(IndexRoot root, RootExclusionSnapshot exclusions, int maximumDepth, RootEnumerationMode mode)
         {
             Opens++;
             return this;

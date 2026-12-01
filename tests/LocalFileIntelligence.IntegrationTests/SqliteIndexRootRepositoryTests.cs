@@ -1,6 +1,7 @@
 using System.Globalization;
 using LocalFileIntelligence.Application.Enumeration;
 using LocalFileIntelligence.Application.Persistence;
+using LocalFileIntelligence.Core.Configuration;
 using LocalFileIntelligence.Indexer;
 using LocalFileIntelligence.Storage;
 using Microsoft.Data.Sqlite;
@@ -82,6 +83,193 @@ public sealed class SqliteIndexRootRepositoryTests
 
         Assert.Equal(RootEnumerationFailure.PolicyReadFailed, result.Failure);
         Assert.Equal(ScanStatus.Incomplete, result.ToNonSuccessStatus());
+    }
+
+    [Fact]
+    public async Task ReplacesExclusionsAtomicallyAndPersistsTheNormalizedPolicy()
+    {
+        using TemporaryDirectory directory = new();
+        IndexRoot updated;
+        IndexRoot other;
+        using (SqliteConnectionFactory factory = await CreateMigratedFactoryAsync(directory.Path))
+        {
+            SqliteIndexRootRepository roots = new(factory);
+            SqliteFileEntryRepository entries = new(factory);
+            IndexRoot root = await roots.AddAsync(CreateRegistration());
+            root = Assert.IsType<IndexRoot>(await roots.UpdateStateAsync(root.Id, true, IndexRootStatus.Ready, root.CreatedAt));
+            other = await roots.AddAsync(CreateRegistration(@"C:\OtherSynthetic", directoryIdentity: "other"));
+            other = Assert.IsType<IndexRoot>(await roots.UpdateStateAsync(other.Id, true, IndexRootStatus.Ready, root.CreatedAt));
+            FileEntry match = await SeedAsync(root.Id, @"Cache\Logs\old.txt", "removedterm");
+            FileEntry sibling = await SeedAsync(root.Id, @"Cache\Logs-old\keep.txt", "siblingterm");
+            FileEntry foreign = await SeedAsync(other.Id, match.RelativePath, "foreignterm");
+            other = Assert.IsType<IndexRoot>(await roots.GetByIdAsync(other.Id));
+            root = Assert.IsType<IndexRoot>(await roots.GetByIdAsync(root.Id));
+            IndexPathExclusion[] rules = [new("Cache/Logs", true), new("notes.txt", false)];
+
+            updated = await roots.ReplaceExclusionsAsync(root.Id, root.PolicyRevision, rules, root.CreatedAt.AddSeconds(1));
+
+            Assert.Equal(root.PolicyRevision + 1, updated.PolicyRevision);
+            Assert.Equal(root.IndexRevision + 1, updated.IndexRevision);
+            Assert.Equal(other, await roots.GetByIdAsync(other.Id));
+            Assert.Empty(Assert.IsType<RootExclusionSnapshot>(
+                await roots.GetExclusionsAsync(other.Id, other.PolicyRevision)).Rules.Rules);
+            Assert.Null(await roots.GetExclusionsAsync(root.Id, root.PolicyRevision));
+            Assert.Equal(updated, await roots.ReplaceExclusionsAsync(root.Id, updated.PolicyRevision,
+                [new("NOTES.TXT", false), new("cache/logs", true)], root.CreatedAt.AddSeconds(2)));
+            RootExclusionSnapshot afterSpellingEdit = Assert.IsType<RootExclusionSnapshot>(
+                await roots.GetExclusionsAsync(root.Id, updated.PolicyRevision));
+            Assert.Equal(new[] { @"Cache\Logs", "notes.txt" }, afterSpellingEdit.Rules.Rules.Select(rule => rule.RelativePath));
+            await Assert.ThrowsAsync<InvalidOperationException>(
+                () => roots.ReplaceExclusionsAsync(root.Id, root.PolicyRevision, rules, root.CreatedAt));
+            FileEntry tagged = Assert.IsType<FileEntry>(await entries.GetByIdAsync(root.Id, match.Id));
+            Assert.Equal(FileEntryIndexingStatus.Excluded, tagged.IndexingStatus);
+            Assert.Equal(FileEntryExtractionStatus.Pending, tagged.ExtractionStatus);
+            Assert.Null(tagged.Sha256);
+            Assert.Null(tagged.LastIndexedAt);
+            Assert.False(tagged.IsDeleted);
+            Assert.Empty(await FtsRowIdsAsync(factory, "removedterm"));
+            Assert.Equal([sibling.Id], await FtsRowIdsAsync(factory, "siblingterm"));
+            Assert.Equal([foreign.Id], await FtsRowIdsAsync(factory, "foreignterm"));
+            await AssertFtsIntegrityAsync(factory);
+
+            async Task<FileEntry> SeedAsync(long id, string path, string term)
+            {
+                var observation = new FileEntryObservation(path, IndexEntryType.File, 1, root.CreatedAt, root.CreatedAt,
+                    root.CreatedAt);
+                FileEntry entry = await entries.UpsertAsync(id, observation);
+                await SqliteFileEntryRepositoryTests.SetCurrentContentAsync(factory, entry, term);
+                return entry;
+            }
+        }
+
+        using SqliteConnectionFactory reopened = await CreateMigratedFactoryAsync(directory.Path);
+        SqliteIndexRootRepository repository = new(reopened);
+        RootExclusionSnapshot snapshot = Assert.IsType<RootExclusionSnapshot>(
+            await repository.GetExclusionsAsync(updated.Id, updated.PolicyRevision));
+        Assert.Equal(updated.Id, snapshot.RootId);
+        Assert.Equal(updated.PolicyRevision, snapshot.PolicyRevision);
+        Assert.Equal([new(@"Cache\Logs", @"CACHE\LOGS", true), new("notes.txt", "NOTES.TXT", false)],
+            snapshot.Rules.Rules);
+        await repository.ReplaceExclusionsAsync(updated.Id, updated.PolicyRevision, [new(@"Cache\Logs", false)], updated.UpdatedAt);
+        FileEntry eligible = Assert.IsType<FileEntry>(
+            await new SqliteFileEntryRepository(reopened).GetByPathAsync(updated.Id, @"Cache\Logs\old.txt"));
+        Assert.Equal(FileEntryIndexingStatus.Pending, eligible.IndexingStatus);
+        Assert.Null(eligible.Sha256);
+        Assert.Empty(await FtsRowIdsAsync(reopened, "removedterm"));
+    }
+
+    [Fact]
+    public async Task FailedOrCancelledPolicyReplacementLeavesRulesAndDerivedDataUnchanged()
+    {
+        using TemporaryDirectory directory = new();
+        using SqliteConnectionFactory factory = await CreateMigratedFactoryAsync(directory.Path);
+        SqliteIndexRootRepository roots = new(factory);
+        SqliteFileEntryRepository entries = new(factory);
+        IndexRoot root = await roots.AddAsync(CreateRegistration());
+        await roots.UpdateStateAsync(root.Id, true, IndexRootStatus.Ready, root.CreatedAt);
+        FileEntry entry = await entries.UpsertAsync(root.Id,
+            new("document.txt", IndexEntryType.File, 1, root.CreatedAt, root.CreatedAt, root.CreatedAt));
+        await SqliteFileEntryRepositoryTests.SetCurrentContentAsync(factory, entry);
+        root = Assert.IsType<IndexRoot>(await roots.GetByIdAsync(root.Id));
+        root = await roots.ReplaceExclusionsAsync(root.Id, root.PolicyRevision, [new("previous.txt", false)], root.CreatedAt);
+        FileEntry before = Assert.IsType<FileEntry>(await entries.GetByIdAsync(root.Id, entry.Id));
+
+        using CancellationTokenSource cancellation = new();
+        await using (SqliteConnectionLease held = await factory.OpenWriterAsync())
+        {
+            Task<IndexRoot> blocked = roots.ReplaceExclusionsAsync(root.Id, root.PolicyRevision,
+                [new("document.txt", false)], root.CreatedAt, cancellation.Token);
+            Assert.False(blocked.IsCompleted);
+            await cancellation.CancelAsync();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => blocked.WaitAsync(TimeSpan.FromSeconds(5)));
+        }
+
+        await Assert.ThrowsAsync<FormatException>(() => roots.ReplaceExclusionsAsync(root.Id, root.PolicyRevision,
+            [new("document.txt", false), new(@"..\elsewhere", true)], root.CreatedAt));
+        await ExecuteWriterAsync(factory,
+            """
+            CREATE TRIGGER lfi_test_abort_exclusions BEFORE UPDATE OF policy_revision ON index_roots
+            BEGIN SELECT RAISE(ABORT, 'synthetic exclusion update failure'); END;
+            """);
+        await Assert.ThrowsAsync<SqliteException>(() => roots.ReplaceExclusionsAsync(root.Id, root.PolicyRevision,
+            [new("document.txt", false)], root.CreatedAt));
+
+        Assert.Equal(root, await roots.GetByIdAsync(root.Id));
+        Assert.Equal(before, await entries.GetByIdAsync(root.Id, entry.Id));
+        Assert.Equal([entry.Id], await FtsRowIdsAsync(factory, "stale"));
+        await AssertFtsIntegrityAsync(factory);
+        RootExclusionSnapshot snapshot = Assert.IsType<RootExclusionSnapshot>(
+            await roots.GetExclusionsAsync(root.Id, root.PolicyRevision));
+        Assert.Equal("previous.txt", Assert.Single(snapshot.Rules.Rules).RelativePath);
+    }
+
+    [Theory]
+    [InlineData("mismatch")]
+    [InlineData("noncanonical")]
+    [InlineData("unsupported-component")]
+    [InlineData("invalid-encoding")]
+    [InlineData("oversized")]
+    public async Task InvalidPersistedExclusionPolicyFailsClosedUntilExplicitReplacement(string scenario)
+    {
+        using TemporaryDirectory directory = new();
+        using SqliteConnectionFactory factory = await CreateMigratedFactoryAsync(directory.Path);
+        SqliteIndexRootRepository roots = new(factory);
+        SqliteFileEntryRepository entries = new(factory);
+        IndexRoot root = await roots.AddAsync(CreateRegistration());
+        root = Assert.IsType<IndexRoot>(await roots.UpdateStateAsync(root.Id, true, IndexRootStatus.Ready, root.CreatedAt));
+        FileEntry previouslyExcluded = await entries.UpsertAsync(root.Id, Observation("old.txt"));
+        FileEntry newlyExcluded = await entries.UpsertAsync(root.Id, Observation("new.txt"));
+        await SqliteFileEntryRepositoryTests.SetCurrentContentAsync(factory, previouslyExcluded, "oldterm");
+        await SqliteFileEntryRepositoryTests.SetCurrentContentAsync(factory, newlyExcluded, "newterm");
+        root = await roots.ReplaceExclusionsAsync(root.Id, root.PolicyRevision, [new("old.txt", false)], root.CreatedAt);
+
+        string values = scenario switch
+        {
+            "mismatch" => "'data', 'WRONG'",
+            "noncanonical" => @"'folder/file', 'FOLDER\FILE'",
+            "unsupported-component" => @"'..\file', '..\FILE'",
+            "invalid-encoding" => "CAST(X'FF' AS TEXT), CAST(X'FF' AS TEXT)",
+            "oversized" => "hex(zeroblob(60000)), hex(zeroblob(60000))",
+            _ => throw new ArgumentOutOfRangeException(nameof(scenario)),
+        };
+        await ExecuteWriterAsync(factory,
+            $"""
+            DELETE FROM excluded_paths WHERE root_id = $id;
+            INSERT INTO excluded_paths (root_id, relative_path, path_key, created_at) VALUES ($id, {values}, $at);
+            """,
+            ("$id", root.Id), ("$at", UtcTimestamp.Format(root.CreatedAt)));
+
+        RootEnumerationResult result = Assert.Single(await new RootTreeEnumerator(roots, new UnexpectedTreeReader())
+            .EnumerateSelectedAsync([root.Id], static (_, _, _) => ValueTask.CompletedTask, TimeSpan.FromSeconds(10)));
+
+        Assert.Equal(RootEnumerationFailure.PolicyReadFailed, result.Failure);
+        Assert.False(result.Exhausted);
+        Assert.Equal(FileEntryIndexingStatus.Excluded,
+            (await entries.GetByIdAsync(root.Id, previouslyExcluded.Id))?.IndexingStatus);
+        Assert.Equal([newlyExcluded.Id], await FtsRowIdsAsync(factory, "newterm"));
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            roots.ReplaceExclusionsAsync(root.Id, root.PolicyRevision - 1, [new("new.txt", false)], root.CreatedAt));
+        await Assert.ThrowsAsync<IndexRootReadException>(() => roots.GetExclusionsAsync(root.Id, root.PolicyRevision));
+
+        IndexRoot repaired = await roots.ReplaceExclusionsAsync(root.Id, root.PolicyRevision, [new("new.txt", false)],
+            root.UpdatedAt.AddSeconds(1));
+
+        Assert.Equal(root.PolicyRevision + 1, repaired.PolicyRevision);
+        Assert.Equal(root.IndexRevision + 1, repaired.IndexRevision);
+        RootExclusionSnapshot snapshot = Assert.IsType<RootExclusionSnapshot>(
+            await roots.GetExclusionsAsync(root.Id, repaired.PolicyRevision));
+        Assert.Equal(new RootExclusionRules.Rule("new.txt", "NEW.TXT", false), Assert.Single(snapshot.Rules.Rules));
+        FileEntry restored = Assert.IsType<FileEntry>(await entries.GetByIdAsync(root.Id, previouslyExcluded.Id));
+        Assert.Equal(FileEntryIndexingStatus.Pending, restored.IndexingStatus);
+        Assert.Null(restored.Sha256);
+        FileEntry marked = Assert.IsType<FileEntry>(await entries.GetByIdAsync(root.Id, newlyExcluded.Id));
+        Assert.Equal(FileEntryIndexingStatus.Excluded, marked.IndexingStatus);
+        Assert.Null(marked.Sha256);
+        Assert.Empty(await FtsRowIdsAsync(factory, "oldterm OR newterm"));
+        await AssertFtsIntegrityAsync(factory);
+
+        FileEntryObservation Observation(string path) =>
+            new(path, IndexEntryType.File, 1, root.CreatedAt, root.CreatedAt, root.CreatedAt);
     }
 
     [Fact]
@@ -1263,7 +1451,7 @@ public sealed class SqliteIndexRootRepositoryTests
 
     private sealed class UnexpectedTreeReader : IEnrolledTreeReader
     {
-        public IEnrolledTreeCursor Open(IndexRoot root, int maximumDepth, RootEnumerationMode mode) =>
+        public IEnrolledTreeCursor Open(IndexRoot root, RootExclusionSnapshot exclusions, int maximumDepth, RootEnumerationMode mode) =>
             throw new InvalidOperationException("An unreadable root must not be opened.");
     }
 

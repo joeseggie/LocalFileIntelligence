@@ -1,5 +1,6 @@
 using System.Globalization;
 using LocalFileIntelligence.Application.Persistence;
+using LocalFileIntelligence.Core.Configuration;
 using LocalFileIntelligence.Storage;
 using Microsoft.Data.Sqlite;
 using static LocalFileIntelligence.IntegrationTests.FtsAssertions;
@@ -529,10 +530,9 @@ public sealed class SqliteFileEntryRepositoryTests
             await entries.TryCommitHashAsync(context, changed.Id, changed.Revision, "different-identity", digest));
         Assert.Equal(HashCommitOutcome.ScanStale, await entries.TryCommitHashAsync(
             new(run, root.PolicyRevision + 1), changed.Id, changed.Revision, identity, digest));
-        await AddHashBlockingExclusionAsync(factory, rootId);
-        Assert.True(await entries.HasHashBlockingExclusionsAsync(rootId));
-        Assert.False(await entries.HasHashBlockingExclusionsAsync(foreignRootId));
-        Assert.Equal(HashCommitOutcome.PolicyBlocked,
+        await InsertRawExclusionAsync(factory, rootId, changed.RelativePath, recursive: false);
+        Assert.Equal(HashEligibility.Excluded, await entries.CheckHashEligibilityAsync(context, changed.Id, changed.Revision, identity));
+        Assert.Equal(HashCommitOutcome.Excluded,
             await entries.TryCommitHashAsync(context, changed.Id, changed.Revision, identity, digest));
         Assert.Equal(changed, await entries.GetByIdAsync(rootId, changed.Id));
         Assert.Equal(revision, (await roots.GetByIdAsync(rootId))?.IndexRevision);
@@ -543,17 +543,169 @@ public sealed class SqliteFileEntryRepositoryTests
             await entries.TryCommitHashAsync(context, changed.Id, changed.Revision, identity, digest));
     }
 
-    internal static async Task AddHashBlockingExclusionAsync(SqliteConnectionFactory factory, long rootId)
+    [Theory]
+    [InlineData("cache", true, "cache", IndexEntryType.Directory, true)]
+    [InlineData("cache", true, "cache-old", IndexEntryType.File, false)]
+    [InlineData("cache", true, "cache]", IndexEntryType.File, false)]
+    [InlineData("cache", true, "cache]x", IndexEntryType.File, false)]
+    [InlineData("cache", true, "cache[x", IndexEntryType.File, false)]
+    [InlineData("cache", true, "cache_x", IndexEntryType.File, false)]
+    [InlineData("cache", true, @"CACHE\x", IndexEntryType.File, true)]
+    [InlineData("cache", true, @"cache\]\y", IndexEntryType.File, true)]
+    [InlineData("ca%_che", true, @"ca%_che\file", IndexEntryType.File, true)]
+    [InlineData("ca%_che", true, @"caXXche\file", IndexEntryType.File, false)]
+    [InlineData("\u00C4", true, "\u00E4\\x", IndexEntryType.File, true)]
+    [InlineData("\U0001F680", true, "\U0001F680\\x", IndexEntryType.File, true)]
+    [InlineData("caf\u00E9", true, "cafe\u0301\\x", IndexEntryType.File, false)]
+    [InlineData("cache", false, "CACHE", IndexEntryType.Directory, true)]
+    [InlineData("cache", false, @"cache\x", IndexEntryType.File, false)]
+    [InlineData("file", false, "FILE", IndexEntryType.File, true)]
+    public async Task ExclusionMatchingAgreesAcrossRuleEditsAndScanGuards(
+        string rulePath, bool recursive, string path, IndexEntryType type, bool matches)
+    {
+        RootExclusionRules rules = new([new(rulePath, recursive)]);
+        Assert.Equal(matches, rules.MatchKey(IndexEntryPath.NormalizeKey(path)) != ExclusionMatch.None);
+
+        using TemporaryDirectory directory = new();
+        using SqliteConnectionFactory factory = await CreateMigratedFactoryAsync(directory.Path);
+        long rootId = await AddReadyRootAsync(factory);
+        SqliteIndexRootRepository roots = new(factory);
+        SqliteFileEntryRepository entries = new(factory);
+        ScanRun run = await new SqliteScanRunRepository(factory).StartAsync(rootId, ScanType.Initial, Timestamp);
+        IndexRoot root = Assert.IsType<IndexRoot>(await roots.GetByIdAsync(rootId));
+        ScanObservationContext context = new(run, root.PolicyRevision);
+        bool file = type == IndexEntryType.File;
+        FileEntryObservation observation = Observation(path, type, size: file ? 1 : 0, generation: run.Generation) with
+        {
+            NtfsChangeTimeTicks = file ? Timestamp.UtcDateTime.ToFileTimeUtc() : null,
+        };
+        FileEntry entry = Assert.IsType<FileEntry>((await entries.UpsertFromScanAsync(context, observation)).Entry);
+        string identity = Assert.IsType<string>(entry.VolumeFileIdentity);
+        await InsertRawExclusionAsync(factory, rootId, rulePath, recursive);
+
+        Assert.Equal(matches ? ScanObservationOutcome.Excluded : ScanObservationOutcome.Applied,
+            (await entries.UpsertFromScanAsync(context, observation)).Outcome);
+        if (file)
+        {
+            Assert.Equal(matches ? HashEligibility.Excluded : HashEligibility.Eligible,
+                await entries.CheckHashEligibilityAsync(context, entry.Id, entry.Revision, identity));
+            Assert.Equal(matches ? HashCommitOutcome.Excluded : HashCommitOutcome.Committed,
+                await entries.TryCommitHashAsync(context, entry.Id, entry.Revision, identity, new string('b', 64)));
+        }
+
+        string parent = path.Contains('\\') ? path[..path.LastIndexOf('\\')] : "";
+        Assert.Equal(matches ? 0 : 1, (await entries.ListChildrenAsync(rootId, parent, null, 10)).Count);
+        await DeleteRawExclusionsAsync(factory, rootId);
+        await roots.ReplaceExclusionsAsync(rootId, root.PolicyRevision, [new(rulePath, recursive)], Timestamp);
+        FileEntry tagged = Assert.IsType<FileEntry>(await entries.GetByIdAsync(rootId, entry.Id));
+        Assert.Equal(matches ? FileEntryIndexingStatus.Excluded : FileEntryIndexingStatus.Pending, tagged.IndexingStatus);
+        Assert.Equal(matches || !file ? null : new string('b', 64), tagged.Sha256);
+    }
+
+    [Fact]
+    public async Task PagesBelowAnExactExcludedDirectoryAndRejectsRenamingItsPopulatedAncestor()
+    {
+        using TemporaryDirectory directory = new();
+        using SqliteConnectionFactory factory = await CreateMigratedFactoryAsync(directory.Path);
+        long rootId = await AddReadyRootAsync(factory);
+        SqliteIndexRootRepository roots = new(factory);
+        SqliteFileEntryRepository entries = new(factory);
+        const string parent = @"a\exact";
+        FileEntry ancestor = await entries.UpsertAsync(rootId, Observation("a", IndexEntryType.Directory, size: 0));
+        IndexRoot root = Assert.IsType<IndexRoot>(await roots.GetByIdAsync(rootId));
+        await roots.ReplaceExclusionsAsync(rootId, root.PolicyRevision, [new(parent, false)], Timestamp);
+        FileEntry[] children = [
+            await entries.UpsertAsync(rootId, Observation(@"a\exact\f1")),
+            await entries.UpsertAsync(rootId, Observation(@"a\exact\f2")),
+            await entries.UpsertAsync(rootId, Observation(@"a\exact\f3")),
+        ];
+        Assert.Null(await entries.GetByPathAsync(rootId, parent));
+
+        string? afterPath = null;
+        foreach (FileEntry child in children)
+        {
+            Assert.Equal(child, Assert.Single(await entries.ListChildrenAsync(rootId, parent, afterPath, limit: 1)));
+            afterPath = child.RelativePath;
+        }
+
+        Assert.Empty(await entries.ListChildrenAsync(rootId, parent, afterPath, limit: 1));
+        InvalidOperationException error = await Assert.ThrowsAsync<InvalidOperationException>(
+            () => entries.RenameAsync(rootId, ancestor.RelativePath, Observation("b", IndexEntryType.Directory, size: 0)));
+        Assert.Equal("Renaming a populated directory is not supported.", error.Message);
+        Assert.Equal(ancestor, await entries.GetByPathAsync(rootId, ancestor.RelativePath));
+        Assert.Null(await entries.GetByPathAsync(rootId, "b"));
+        Assert.Equal(children, await entries.ListChildrenAsync(rootId, parent, null, limit: 10));
+    }
+
+    [Fact]
+    public async Task NonScanMetadataWritesCannotMakeExcludedRowsEligible()
+    {
+        using TemporaryDirectory directory = new();
+        using SqliteConnectionFactory factory = await CreateMigratedFactoryAsync(directory.Path);
+        long rootId = await AddReadyRootAsync(factory);
+        SqliteIndexRootRepository roots = new(factory);
+        SqliteFileEntryRepository entries = new(factory);
+        FileEntry original = await entries.UpsertAsync(rootId, Observation("input.txt"));
+        await SetCurrentContentAsync(factory, original);
+        FileEntry deleted = await entries.UpsertAsync(rootId, Observation(@"cache\deleted.txt"));
+        await entries.TombstoneAsync(rootId, deleted.RelativePath, Timestamp);
+        IndexRoot root = Assert.IsType<IndexRoot>(await roots.GetByIdAsync(rootId));
+        await roots.ReplaceExclusionsAsync(rootId, root.PolicyRevision, [new("blocked.txt", false), new("cache", true)], Timestamp);
+
+        await Assert.ThrowsAsync<IndexEntryExcludedException>(() => entries.UpsertAsync(rootId, Observation("blocked.txt")));
+        await Assert.ThrowsAsync<IndexEntryExcludedException>(() => entries.UpsertAsync(rootId, Observation(@"cache\new.txt")));
+        await HiddenAsync(await entries.RenameAsync(rootId, original.RelativePath, Observation("blocked.txt")), original.Id);
+        await HiddenAsync(await entries.UpsertAsync(rootId, Observation("BLOCKED.txt", size: 19)), original.Id);
+        await HiddenAsync(await entries.RenameAsync(rootId, "blocked.txt", Observation(@"cache\moved.txt")), original.Id);
+        await HiddenAsync(await entries.UpsertAsync(rootId, Observation(deleted.RelativePath)), deleted.Id);
+
+        FileEntry visible = Assert.IsType<FileEntry>(
+            await entries.RenameAsync(rootId, @"cache\moved.txt", Observation("eligible.txt")));
+        Assert.Equal(original.Id, visible.Id);
+        Assert.Equal(FileEntryIndexingStatus.Pending, visible.IndexingStatus);
+        Assert.Null(visible.Sha256);
+        Assert.Equal(visible, Assert.Single(await entries.ListChildrenAsync(rootId, "", null, 10)));
+        Assert.Empty(await FtsRowIdsAsync(factory, "stale"));
+        await AssertFtsIntegrityAsync(factory);
+
+        async Task HiddenAsync(FileEntry? entry, long id)
+        {
+            FileEntry hidden = Assert.IsType<FileEntry>(entry);
+            Assert.Equal(id, hidden.Id);
+            Assert.False(hidden.IsDeleted);
+            Assert.Equal(FileEntryIndexingStatus.Excluded, hidden.IndexingStatus);
+            Assert.Null(hidden.Sha256);
+            Assert.Null(hidden.LastIndexedAt);
+            Assert.Empty(await entries.ListChildrenAsync(rootId, "", null, 10));
+            Assert.Empty(await entries.ListChildrenAsync(rootId, "cache", null, 10));
+            Assert.Equal(0, await ScalarAsync(factory, "SELECT count(*) FROM file_contents;"));
+        }
+    }
+
+    internal static async Task InsertRawExclusionAsync(
+        SqliteConnectionFactory factory, long rootId, string path, bool recursive)
     {
         await using SqliteConnectionLease lease = await factory.OpenWriterAsync();
         await using SqliteCommand command = lease.Connection.CreateCommand();
         command.CommandText =
             """
-            INSERT INTO excluded_paths (root_id, relative_path, path_key, created_at)
-            VALUES ($root_id, 'hidden', 'HIDDEN', $timestamp);
+            INSERT INTO excluded_paths (root_id, relative_path, path_key, recursive, created_at)
+            VALUES ($root_id, $path, $key, $recursive, $timestamp);
             """;
         command.Parameters.AddWithValue("$root_id", rootId);
+        command.Parameters.AddWithValue("$path", IndexEntryPath.Normalize(path));
+        command.Parameters.AddWithValue("$key", IndexEntryPath.NormalizeKey(path));
+        command.Parameters.AddWithValue("$recursive", recursive ? 1 : 0);
         command.Parameters.AddWithValue("$timestamp", UtcTimestamp.Format(Timestamp));
+        await command.ExecuteNonQueryAsync();
+    }
+
+    private static async Task DeleteRawExclusionsAsync(SqliteConnectionFactory factory, long rootId)
+    {
+        await using SqliteConnectionLease lease = await factory.OpenWriterAsync();
+        await using SqliteCommand command = lease.Connection.CreateCommand();
+        command.CommandText = "DELETE FROM excluded_paths WHERE root_id = $id;";
+        command.Parameters.AddWithValue("$id", rootId);
         await command.ExecuteNonQueryAsync();
     }
 

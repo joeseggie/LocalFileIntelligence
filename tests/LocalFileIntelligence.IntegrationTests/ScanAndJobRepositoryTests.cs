@@ -81,6 +81,47 @@ public sealed class ScanAndJobRepositoryTests
     }
 
     [Fact]
+    public async Task ExcludedRowsAreNotEligibleForFileJobsOrAnUnseenSweep()
+    {
+        await using DatabaseFixture fixture = await DatabaseFixture.CreateAsync();
+        SqliteIndexRootRepository roots = new(fixture.Factory);
+        SqliteScanRunRepository scans = new(fixture.Factory);
+        SqliteIndexJobRepository jobs = new(fixture.Factory);
+        await fixture.SeedContentAsync(1, "excludedterm");
+        IndexRoot root = await roots.ReplaceExclusionsAsync(1, 1, [new("one.txt", false)], StartTime);
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => jobs.EnqueueAsync(
+            FileJobRequest(fileRevision: 1) with { ExpectedPolicyRevision = root.PolicyRevision }));
+        ScanRun scan = await scans.StartAsync(1, ScanType.Reconciliation, StartTime);
+        await scans.FinishAsync(scan.Id, ScanStatus.Completed, StartTime.AddMinutes(1));
+
+        Assert.Equal(1, await fixture.ScalarAsync(
+            "SELECT count(*) FROM file_entries WHERE id = 1 AND is_deleted = 0 AND indexing_status = 'excluded';"));
+        Assert.Equal(0, await fixture.FtsMatchesAsync("excludedterm"));
+    }
+
+    [Fact]
+    public async Task JobGuardsRejectRuleMatchesEvenWithoutAnUpdatedMarker()
+    {
+        await using DatabaseFixture fixture = await DatabaseFixture.CreateAsync();
+        SqliteIndexJobRepository jobs = new(fixture.Factory);
+        IndexJobRequest request = FileJobRequest(fileRevision: 1);
+        long runningId = await jobs.EnqueueAsync(request);
+        IndexJob running = Assert.IsType<IndexJob>(await jobs.ClaimNextAsync(Worker, StartTime, JobLease));
+        long queuedId = await jobs.EnqueueAsync(request with { DedupeKey = "second-extract" });
+        await SqliteFileEntryRepositoryTests.InsertRawExclusionAsync(fixture.Factory, 1, "one.txt", recursive: false);
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => jobs.EnqueueAsync(request with { DedupeKey = "new-extract" }));
+        Assert.Null(await jobs.ClaimNextAsync(Worker, StartTime.AddSeconds(1), JobLease));
+        InvalidOperationException completion = await Assert.ThrowsAsync<InvalidOperationException>(
+            () => jobs.CompleteAsync(runningId, Worker, running.Attempts, StartTime.AddSeconds(2)));
+        Assert.Contains("stale job was cancelled", completion.Message, StringComparison.Ordinal);
+
+        Assert.Equal("cancelled", await fixture.ScalarTextAsync("SELECT status FROM index_jobs WHERE id = $id;", queuedId));
+        Assert.Equal("cancelled", await fixture.ScalarTextAsync("SELECT status FROM index_jobs WHERE id = $id;", runningId));
+    }
+
+    [Fact]
     public async Task FailedFinalRootUpdateRollsBackScanFinishAndContentInvalidation()
     {
         await using DatabaseFixture fixture = await DatabaseFixture.CreateAsync();

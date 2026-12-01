@@ -8,6 +8,7 @@ namespace LocalFileIntelligence.Storage;
 
 public sealed class SqliteIndexRootRepository : IIndexRootRepository
 {
+    private static readonly UTF8Encoding StrictUtf8 = new(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
     private readonly SqliteConnectionFactory _connectionFactory;
 
     private const string SelectColumns =
@@ -99,6 +100,102 @@ public sealed class SqliteIndexRootRepository : IIndexRootRepository
         {
             throw new IndexRootReadException(error);
         }
+    }
+
+    public async Task<RootExclusionSnapshot?> GetExclusionsAsync(
+        long id, long expectedPolicyRevision, CancellationToken cancellationToken = default)
+    {
+        ValidateId(id);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(expectedPolicyRevision);
+        try
+        {
+            await using SqliteConnectionLease lease = await _connectionFactory.OpenReaderAsync(cancellationToken)
+                .ConfigureAwait(false);
+            SqliteConnection connection = lease.Connection;
+            await using SqliteTransaction transaction = connection.BeginTransaction(deferred: true);
+            await using SqliteCommand command = connection.CreateCommand();
+            command.Transaction = transaction;
+            command.CommandText = "SELECT 1 FROM index_roots WHERE id = $id AND policy_revision = $revision;";
+            command.Parameters.AddWithValue("$id", id);
+            command.Parameters.AddWithValue("$revision", expectedPolicyRevision);
+            if (await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is null)
+            {
+                return null;
+            }
+
+            RootExclusionRules rules = await ReadExclusionsAsync(connection, transaction, id, cancellationToken)
+                .ConfigureAwait(false);
+            cancellationToken.ThrowIfCancellationRequested();
+            return new(id, expectedPolicyRevision, rules);
+        }
+        catch (Exception error) when (error is SqliteException or IOException or UnauthorizedAccessException
+            or InvalidDataException or FormatException)
+        {
+            throw new IndexRootReadException(error);
+        }
+    }
+
+    public async Task<IndexRoot> ReplaceExclusionsAsync(
+        long id, long expectedPolicyRevision, IReadOnlyList<IndexPathExclusion> exclusions,
+        DateTimeOffset updatedAt, CancellationToken cancellationToken = default)
+    {
+        ValidateId(id);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(expectedPolicyRevision);
+        cancellationToken.ThrowIfCancellationRequested();
+        RootExclusionRules replacement = new(exclusions);
+        string timestamp = UtcTimestamp.Format(updatedAt);
+
+        await using SqliteConnectionLease lease = await _connectionFactory.OpenWriterAsync(cancellationToken)
+            .ConfigureAwait(false);
+        SqliteConnection connection = lease.Connection;
+        await using SqliteTransaction transaction = connection.BeginTransaction(deferred: false);
+        IndexRoot current = await GetByIdAsync(connection, transaction, id, cancellationToken).ConfigureAwait(false)
+            ?? throw new KeyNotFoundException("The index root does not exist.");
+        if (current.PolicyRevision != expectedPolicyRevision)
+        {
+            throw new InvalidOperationException("The expected exclusion policy revision is no longer current.");
+        }
+
+        RootExclusionRules? previous;
+        try
+        {
+            previous = await ReadExclusionsAsync(connection, transaction, id, cancellationToken).ConfigureAwait(false);
+        }
+        catch (InvalidDataException)
+        {
+            // An explicit replacement can repair malformed policy data, but cannot trust its old key ranges.
+            previous = null;
+        }
+
+        cancellationToken.ThrowIfCancellationRequested();
+        if (previous is not null && previous.Rules.Count == replacement.Rules.Count && previous.Rules.All(rule =>
+            replacement.MatchOwnKey(rule.PathKey) == (rule.Recursive ? ExclusionMatch.Recursive : ExclusionMatch.Exact)))
+        {
+            return current;
+        }
+
+        await using SqliteCommand command = connection.CreateCommand();
+        command.Transaction = transaction;
+        command.Parameters.AddWithValue("$root_id", id);
+        command.CommandText = "DELETE FROM excluded_paths WHERE root_id = $root_id;";
+        await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+        await InsertExclusionsAsync(connection, transaction, id, timestamp, replacement, cancellationToken)
+            .ConfigureAwait(false);
+        await ApplyExclusionsAsync(connection, transaction, id, replacement, previous, cancellationToken)
+            .ConfigureAwait(false);
+        command.CommandText =
+            """
+            UPDATE index_roots
+            SET policy_revision = policy_revision + 1, index_revision = index_revision + 1, updated_at = $updated_at
+            WHERE id = $root_id;
+            """;
+        command.Parameters.AddWithValue("$updated_at", timestamp);
+        await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+        IndexRoot updated = await GetByIdAsync(connection, transaction, id, cancellationToken).ConfigureAwait(false)
+            ?? throw new InvalidOperationException("The updated root could not be read back.");
+        cancellationToken.ThrowIfCancellationRequested();
+        await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+        return updated;
     }
 
     public async Task<IReadOnlyList<IndexRoot>> ListAsync(CancellationToken cancellationToken = default)
@@ -241,6 +338,140 @@ public sealed class SqliteIndexRootRepository : IIndexRootRepository
         delete.CommandText = "DELETE FROM index_roots WHERE id = $id;";
         delete.Parameters.AddWithValue("$id", id);
         return await delete.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false) == 1;
+    }
+
+    private static async Task<RootExclusionRules> ReadExclusionsAsync(
+        SqliteConnection connection, SqliteTransaction transaction, long id, CancellationToken cancellationToken)
+    {
+        await using SqliteCommand command = connection.CreateCommand();
+        command.Transaction = transaction;
+        command.CommandText =
+            """
+            SELECT CASE WHEN length(CAST(relative_path AS BLOB)) <= $max_bytes THEN CAST(relative_path AS BLOB) END,
+                   CASE WHEN length(CAST(path_key AS BLOB)) <= $max_bytes THEN CAST(path_key AS BLOB) END, recursive
+            FROM excluded_paths WHERE root_id = $root_id ORDER BY path_key LIMIT $limit;
+            """;
+        command.Parameters.AddWithValue("$root_id", id);
+        command.Parameters.AddWithValue("$limit", RootExclusionRules.MaximumCount + 1);
+        command.Parameters.AddWithValue("$max_bytes", RootExclusionRules.MaximumPathCharacters * 3);
+
+        await using SqliteDataReader reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        List<IndexPathExclusion> exclusions = [];
+        int characters = 0;
+        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        {
+            if (exclusions.Count == RootExclusionRules.MaximumCount || reader.IsDBNull(0) || reader.IsDBNull(1))
+            {
+                throw new InvalidDataException("The stored exclusion policy exceeds its size limit.");
+            }
+
+            string relativePath = ReadExclusionText(reader, 0);
+            characters += relativePath.Length;
+            if (characters > RootExclusionRules.MaximumPathCharacters)
+            {
+                throw new InvalidDataException("The stored exclusion policy exceeds its size limit.");
+            }
+
+            long recursive = reader.GetInt64(2);
+            if (recursive is not (0 or 1) || !IsCanonicalPath(relativePath, ReadExclusionText(reader, 1)))
+            {
+                throw new InvalidDataException("The stored exclusion rule is invalid.");
+            }
+
+            exclusions.Add(new(relativePath, recursive == 1));
+        }
+
+        return new(exclusions);
+    }
+
+    private static bool IsCanonicalPath(string path, string key)
+    {
+        try
+        {
+            return IndexEntryPath.Normalize(path) == path && path.ToUpperInvariant() == key;
+        }
+        catch (FormatException error)
+        {
+            throw new InvalidDataException("A stored exclusion path is invalid.", error);
+        }
+    }
+
+    private static string ReadExclusionText(SqliteDataReader reader, int ordinal)
+    {
+        try
+        {
+            return StrictUtf8.GetString(reader.GetFieldValue<byte[]>(ordinal));
+        }
+        catch (DecoderFallbackException error)
+        {
+            throw new InvalidDataException("A stored exclusion path is not valid UTF-8.", error);
+        }
+    }
+
+    private static async Task InsertExclusionsAsync(
+        SqliteConnection connection, SqliteTransaction transaction, long rootId, string timestamp,
+        RootExclusionRules rules, CancellationToken cancellationToken)
+    {
+        await using SqliteCommand command = connection.CreateCommand();
+        command.Transaction = transaction;
+        command.CommandText =
+            """
+            INSERT INTO excluded_paths (root_id, relative_path, path_key, recursive, created_at)
+            VALUES ($root_id, $path, $key, $recursive, $created_at);
+            """;
+        command.Parameters.AddWithValue("$root_id", rootId);
+        command.Parameters.AddWithValue("$created_at", timestamp);
+        SqliteParameter path = command.Parameters.Add("$path", SqliteType.Text);
+        SqliteParameter key = command.Parameters.Add("$key", SqliteType.Text);
+        SqliteParameter recursive = command.Parameters.Add("$recursive", SqliteType.Integer);
+        foreach (RootExclusionRules.Rule rule in rules.Rules)
+        {
+            path.Value = rule.RelativePath;
+            key.Value = rule.PathKey;
+            recursive.Value = rule.Recursive ? 1 : 0;
+            await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    private static async Task ApplyExclusionsAsync(
+        SqliteConnection connection, SqliteTransaction transaction, long rootId,
+        RootExclusionRules replacement, RootExclusionRules? previous, CancellationToken cancellationToken)
+    {
+        await using SqliteCommand command = connection.CreateCommand();
+        command.Transaction = transaction;
+        command.Parameters.AddWithValue("$root_id", rootId);
+        await UpdateExclusionRowsAsync(command, replacement, SqliteExclusionPolicy.MarkExact,
+            SqliteExclusionPolicy.MarkDescendants, cancellationToken).ConfigureAwait(false);
+
+        if (previous is null)
+        {
+            command.CommandText = SqliteExclusionPolicy.ResetUnmatched;
+            await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+        }
+        else
+        {
+            await UpdateExclusionRowsAsync(command, previous, SqliteExclusionPolicy.ResetExact,
+                SqliteExclusionPolicy.ResetDescendants, cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    private static async Task UpdateExclusionRowsAsync(
+        SqliteCommand command, RootExclusionRules rules, string point, string range, CancellationToken cancellationToken)
+    {
+        SqliteParameter key = command.Parameters.Add("$key", SqliteType.Text);
+        foreach (RootExclusionRules.Rule rule in rules.Rules)
+        {
+            key.Value = rule.PathKey;
+            command.CommandText = point;
+            await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            if (rule.Recursive)
+            {
+                command.CommandText = range;
+                await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            }
+        }
+
+        command.Parameters.Remove(key);
     }
 
     private static async Task<IndexRoot?> GetByIdAsync(

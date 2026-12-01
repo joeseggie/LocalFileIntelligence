@@ -54,7 +54,7 @@ public sealed class SqliteIndexJobRepository : IIndexJobRepository
         await using SqliteCommand command = connection.CreateCommand();
         command.Transaction = transaction;
         command.CommandText =
-            """
+            $"""
             INSERT INTO index_jobs (
                 root_id, file_id, job_type, dedupe_key, status, priority, created_at, next_attempt_at,
                 expected_file_revision, expected_policy_revision
@@ -72,6 +72,8 @@ public sealed class SqliteIndexJobRepository : IIndexJobRepository
                       SELECT 1 FROM file_entries AS f
                       WHERE f.id = $file_id AND f.root_id = r.id
                         AND f.revision = $file_revision AND f.is_deleted = 0 AND f.entry_type = 'file'
+                        AND f.indexing_status <> 'excluded'
+                        AND NOT {SqliteExclusionPolicy.Matches("f.root_id", "f.path_key")}
                   )
               )
             ON CONFLICT(root_id, job_type, dedupe_key) WHERE status IN ('queued', 'running')
@@ -336,6 +338,8 @@ public sealed class SqliteIndexJobRepository : IIndexJobRepository
                           WHERE f.id = {job}.file_id AND f.root_id = {job}.root_id
                             AND f.revision = {job}.expected_file_revision
                             AND f.is_deleted = 0 AND f.entry_type = 'file'
+                            AND f.indexing_status <> 'excluded'
+                            AND NOT {SqliteExclusionPolicy.Matches("f.root_id", "f.path_key")}
                       )
                   )
             )

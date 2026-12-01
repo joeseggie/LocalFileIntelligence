@@ -12,7 +12,8 @@ internal delegate int DirectoryPageQuery(SafeFileHandle directory, Span<byte> bu
 internal readonly record struct WindowsDirectoryRecord(string Name, FileAttributes Attributes, uint ReparseTag, Guid Id);
 
 [SupportedOSPlatform("windows")]
-internal sealed class WindowsDirectoryCursor(SafeFileHandle handle, int pathLength, DirectoryPageQuery query) : IDisposable
+internal sealed class WindowsDirectoryCursor(
+    SafeFileHandle handle, int pathLength, int keyLength, DirectoryPageQuery query) : IDisposable
 {
     private const int PageSize = 16 * 1024;
     private const int FileIdExtdDirectoryInformation = 60;
@@ -25,6 +26,7 @@ internal sealed class WindowsDirectoryCursor(SafeFileHandle handle, int pathLeng
 
     internal SafeFileHandle Handle { get; } = handle;
     internal int PathLength { get; } = pathLength;
+    internal int KeyLength { get; } = keyLength;
 
     internal bool TryReadNext(out WindowsDirectoryRecord record, CancellationToken token)
     {

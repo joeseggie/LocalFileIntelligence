@@ -11,14 +11,16 @@ disabled; neither configuration parsing nor service startup invokes it. LFI-021
 adds bounded, in-process recursive enumeration of enabled, verified roots.
 LFI-022 adds guarded, in-process metadata collection for a caller-owned active scan
 over one selected root; only synthetic tests invoke it. LFI-023 adds opt-in,
-revision-guarded streaming SHA-256. Hash outcomes are separate from metadata gaps;
-pending exclusion matching, persisted exclusions block content reads for the entire
-root. The collector does not finalize scans or tombstone entries. LFI-025 must durably
+revision-guarded streaming SHA-256. Hash outcomes are separate from metadata gaps.
+LFI-024 applies normalized exact and recursive exclusions in all three walk modes.
+Rules can be set only by the opt-in repository API; it has no production caller.
+The collector does not finalize scans or tombstone entries. LFI-025 must durably
 establish same-run exhaustion and progress under the current policy and generation
-before allowing completion and reconciliation. LFI-024/LFI-025 own exclusion matching
-and its effect on scan completeness. Service wiring is not implemented. The first product
-milestone is a working local index through Phases 1-6; it is not the engineering
-scaffold and is not an AI demo.
+before allowing completion and reconciliation. If the policy revision changed since
+the walk, finish as incomplete without sweeping unseen entries. Exhaustion covers
+eligible paths only, and completion must not tombstone or resurrect excluded entries.
+Service wiring is not implemented. The first product milestone is a working local
+index through Phases 1-6, not the engineering scaffold or an AI demo.
 
 | Phase | Deliverable | LFI issues | Done when |
 | --- | --- | --- | --- |
@@ -67,5 +69,5 @@ belong only to Phase 10. Mutating operations require a future approval-workflow 
 the reserved table is not an executor. Locality declarations are visible but not proof
 that an external agent/model stays local.
 
-The next crawler slice is **LFI-024**. Persistence and recovery precede
+The next crawler slice is **LFI-025**. Persistence and recovery precede
 crawling; real authorization precedes exposing agent tools.
