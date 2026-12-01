@@ -24,6 +24,11 @@ internal enum WorkerFailure
     MigrationFailed,
     WorkerFailed,
     StopTimeout,
+    OwnerMismatch,
+    LogonUnsupported,
+    AccountUnsupported,
+    PrivilegeUnsupported,
+    IdentityUnavailable,
 }
 
 internal sealed record WorkerRunHooks(
@@ -237,6 +242,11 @@ internal static class WorkerCommand
     internal static (int ExitCode, string Code, string Message) DescribeFailure(WorkerFailure failure) => failure switch
     {
         WorkerFailure.IdentityUnsupported => (4, "HOST_IDENTITY_UNSUPPORTED", "Run under the Windows owner account."),
+        WorkerFailure.OwnerMismatch => (4, "HOST_OWNER_MISMATCH", "The service is not running as the enrolled owner."),
+        WorkerFailure.LogonUnsupported => (4, "HOST_LOGON_UNSUPPORTED", "The Windows service logon could not be verified."),
+        WorkerFailure.AccountUnsupported => (4, "HOST_ACCOUNT_UNSUPPORTED", "The installed service requires a supported standard local account."),
+        WorkerFailure.PrivilegeUnsupported => (4, "HOST_PRIVILEGE_UNSUPPORTED", "The service account holds unsupported privileges."),
+        WorkerFailure.IdentityUnavailable => (4, "HOST_IDENTITY_UNAVAILABLE", "Windows account information is temporarily unavailable."),
         WorkerFailure.InvalidDirectory => (3, "DATA_DIRECTORY_INVALID", "Supply an absolute local data directory below LocalAppData."),
         WorkerFailure.WorkingDirectory => (3, "DATA_DIRECTORY_WORKING_DIRECTORY", "Launch from a directory that does not contain the data directory."),
         WorkerFailure.DirectoryUnavailable => (3, "DATA_DIRECTORY_UNAVAILABLE", "Could not open guarded database storage."),
