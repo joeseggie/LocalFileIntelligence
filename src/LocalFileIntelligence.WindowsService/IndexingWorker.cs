@@ -175,29 +175,26 @@ internal sealed class IndexingWorker(
         RootScanRunner runner = new(scans, new(new(roots, reader), entries));
         StartupIndexingPass pass = new(roots, scans, jobs, runner, TimeProvider.System, storage.Overlaps);
         Guid correlationId = Guid.NewGuid();
-        StartupIndexingSummary summary = await pass.RunAsync(Report, new StartupObserver(health, diagnostics, correlationId), stoppingToken);
+        StartupIndexingSummary summary = await pass.RunAsync(
+            observation => ReportStartupObservation(observation, correlationId, diagnostics, output),
+            new StartupObserver(health, diagnostics, correlationId), stoppingToken);
         health.PassCompleted();
         diagnostics.Write(new(DiagnosticCode.StartupPass, PassId: correlationId, Summary: summary));
         await output.WriteLineAsync(FormattableString.Invariant(
             $"{StartupIndexingDiagnostics.PassSummary} correlation_id={correlationId:D} recovered_scans={summary.RecoveredScans} recovered_leases={summary.RecoveredLeases} scanned_roots={summary.ScannedRoots} deferred_roots={summary.DeferredRoots} overlapping_roots={summary.OverlappingRoots}"));
+    }
 
-        void Report(StartupIndexingEvent observation)
+    internal static void ReportStartupObservation(
+        StartupIndexingEvent observation, Guid passId, WorkerDiagnostics diagnostics, TextWriter output)
+    {
+        diagnostics.Write(WorkerDiagnosticEvent.FromStartup(observation, passId));
+        string hashCoverage = observation.HashCoverageComplete switch
         {
-            WorkerDiagnosticEvent diagnostic = WorkerDiagnosticEvent.FromStartup(observation, correlationId);
-            diagnostics.Write(diagnostic);
-            if (diagnostic.Describe().Code is not { } code)
-            {
-                return;
-            }
-
-            string hashCoverage = observation.HashCoverageComplete switch
-            {
-                true => " hash_coverage=complete",
-                false => " hash_coverage=incomplete",
-                null => string.Empty,
-            };
-            output.WriteLine($"{code} correlation_id={observation.CorrelationId ?? correlationId:D}{hashCoverage}");
-        }
+            true => " hash_coverage=complete",
+            false => " hash_coverage=incomplete",
+            null => string.Empty,
+        };
+        output.WriteLine($"{observation.Code} correlation_id={observation.CorrelationId ?? passId:D}{hashCoverage}");
     }
 
     private sealed class StartupObserver(WorkerHealthQueries health, WorkerDiagnostics diagnostics, Guid passId) : IStartupPassObserver

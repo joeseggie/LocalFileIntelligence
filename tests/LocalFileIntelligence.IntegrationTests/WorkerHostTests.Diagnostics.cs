@@ -4,6 +4,7 @@ using LocalFileIntelligence.Storage;
 using LocalFileIntelligence.WindowsService;
 using LocalFileIntelligence.WindowsService.Diagnostics;
 using Microsoft.Data.Sqlite;
+using static LocalFileIntelligence.IntegrationTests.RootTreeEnumeratorTests;
 using static LocalFileIntelligence.IntegrationTests.SqliteConnectionFactoryTests;
 using static LocalFileIntelligence.IntegrationTests.WorkerDiagnosticsTests;
 
@@ -49,6 +50,22 @@ public sealed partial class WorkerHostTests
         }
 
         Assert.Equal(3, ReadDiagnostics(Data).Count(record => Code(record) == "WORKER_STOPPING"));
+    }
+
+    [WindowsFact]
+    public async Task MalformedDiagnosticHeaderDoesNotPreventAWorkerStart()
+    {
+        Directory.CreateDirectory(Data);
+        File.WriteAllBytes(DiagnosticSlotPath(Data, 0), [.. """{"\uDC00":1}"""u8, (byte)'\n']);
+
+        (int exit, string stdout, string stderr) = await RunSinglePassAsync(Data);
+
+        Assert.Equal(0, exit);
+        Assert.Contains("scanned_roots=0", stdout, StringComparison.Ordinal);
+        Assert.Empty(stderr);
+        JsonElement[] records = ReadDiagnostics(Data);
+        Assert.Single(records, record => Code(record) == "DIAGNOSTICS_ROTATED");
+        Assert.Single(records, record => Code(record) == "WORKER_STOPPING");
     }
 
     [WindowsFact]
@@ -150,6 +167,67 @@ public sealed partial class WorkerHostTests
             line => Assert.Contains("reason=slot_busy lost_records=4", line, StringComparison.Ordinal));
     }
 
+    [WindowsFact]
+    public async Task RepeatedSlotOpenBudgetExpiryBacksOffUntilTheFinalAttempt()
+    {
+        Directory.CreateDirectory(Data);
+        File.WriteAllBytes(DiagnosticSlotPath(Data, 0), []);
+        TestClock clock = new();
+        TimeSpan budget = TimeSpan.FromMilliseconds(20);
+        int opened = 0;
+        WorkerRunHooks hooks = new(Diagnostics: new(Clock: clock, Budget: budget, DecorateSlot: slot =>
+        {
+            if (++opened <= 2)
+            {
+                clock.Advance(budget);
+            }
+
+            return slot;
+        }));
+
+        (int exit, string stdout, string stderr) = await RunSinglePassAsync(Data, hooks);
+
+        Assert.Equal(0, exit);
+        Assert.Contains("scanned_roots=0", stdout, StringComparison.Ordinal);
+        Assert.Equal(new[] { "DIAGNOSTICS_SEGMENT", "WORKER_STOPPING" }, ReadDiagnostics(Data).Select(Code));
+        JsonElement final = Assert.Single(ReadDiagnostics(Data), record => Code(record) == "WORKER_STOPPING");
+        Assert.Equal(4, final.GetProperty("lost_records").GetInt64());
+        Assert.Collection(Lines(stderr),
+            line => Assert.Contains("reason=budget lost_records=1", line, StringComparison.Ordinal),
+            line =>
+            {
+                Assert.StartsWith("DIAGNOSTICS_WRITE_RECOVERED ", line, StringComparison.Ordinal);
+                Assert.Contains("reason=budget lost_records=4", line, StringComparison.Ordinal);
+            });
+    }
+
+    [WindowsFact]
+    public async Task SlowSuccessfulWritesDoNotDropTheSummaryOrPreventCooperativeStop()
+    {
+        TestClock clock = new();
+        TimeSpan budget = TimeSpan.FromMilliseconds(20);
+        TimeSpan delay = TimeSpan.FromMilliseconds(60);
+        WorkerRunHooks hooks = new(ShutdownTimeout: budget, DrainTimeout: TimeSpan.FromSeconds(5),
+            Diagnostics: new(Clock: clock, Budget: budget, DecorateSlot: slot => new ObservedDiagnosticSlot(slot, BeforeWrite)));
+
+        (int exit, string stdout, string stderr) = await RunSinglePassAsync(Data, hooks);
+
+        Assert.Equal(0, exit);
+        Assert.Contains("WORKER_STARTUP_PASS", stdout, StringComparison.Ordinal);
+        Assert.Empty(stderr);
+        Assert.Equal(new[] { "WORKER_RECOVERY_COMPLETED", "WORKER_STARTUP_PASS", "WORKER_STOPPING" },
+            ReadDiagnostics(Data).TakeLast(3).Select(Code));
+
+        void BeforeWrite(ReadOnlySpan<byte> record)
+        {
+            if (record.IndexOf("WORKER_RECOVERY_COMPLETED"u8) >= 0 || record.IndexOf("WORKER_STOPPING"u8) >= 0)
+            {
+                clock.Advance(delay);
+                Thread.Sleep(delay);
+            }
+        }
+    }
+
     [WindowsTheory]
     [InlineData(false)]
     [InlineData(true)]
@@ -187,7 +265,8 @@ public sealed partial class WorkerHostTests
     [InlineData(true)]
     public async Task FailedStopWriteOrCloseStillReleasesOwnership(bool failClose)
     {
-        WorkerRunHooks hooks = new(Diagnostics: new(DecorateSlot: slot => new StopFaultSlot(slot, failClose)));
+        WorkerRunHooks hooks = new(Diagnostics: new(DecorateSlot: slot => new ObservedDiagnosticSlot(slot,
+            beforeWrite: failClose ? null : BeforeWrite, afterClose: failClose ? Fail : null)));
         (int exit, string stdout, string stderr) = await RunSinglePassAsync(Data, hooks);
         Assert.Equal(0, exit);
         Assert.Contains("WORKER_STARTUP_PASS", stdout, StringComparison.Ordinal);
@@ -195,6 +274,16 @@ public sealed partial class WorkerHostTests
             Assert.Single(Lines(stderr)), StringComparison.Ordinal);
         Assert.DoesNotContain("synthetic slot fault", stderr, StringComparison.Ordinal);
         using WorkerStorageOwner next = await SqliteConnectionFactory.CreateForWorkerAsync(Data);
+
+        static void BeforeWrite(ReadOnlySpan<byte> record)
+        {
+            if (record.IndexOf("WORKER_STOPPING"u8) >= 0)
+            {
+                Fail();
+            }
+        }
+
+        static void Fail() => throw new IOException("synthetic slot fault");
     }
 
     private static string DiagnosticSlotPath(string data, int slot) =>
@@ -216,7 +305,10 @@ public sealed partial class WorkerHostTests
 
     private static string[] Lines(string output) => output.Split(Environment.NewLine, StringSplitOptions.RemoveEmptyEntries);
 
-    private sealed class StopFaultSlot(IDiagnosticSlot inner, bool failClose) : IDiagnosticSlot
+    private delegate void BeforeDiagnosticWrite(ReadOnlySpan<byte> record);
+
+    private sealed class ObservedDiagnosticSlot(
+        IDiagnosticSlot inner, BeforeDiagnosticWrite? beforeWrite, Action? afterClose = null) : IDiagnosticSlot
     {
         public long Length => inner.Length;
         public int Read(Span<byte> destination, long offset) => inner.Read(destination, offset);
@@ -224,21 +316,14 @@ public sealed partial class WorkerHostTests
 
         public void Write(ReadOnlySpan<byte> record, long offset)
         {
-            if (!failClose && record.IndexOf("WORKER_STOPPING"u8) >= 0)
-            {
-                throw new IOException("synthetic slot fault");
-            }
-
+            beforeWrite?.Invoke(record);
             inner.Write(record, offset);
         }
 
         public void Dispose()
         {
             inner.Dispose();
-            if (failClose)
-            {
-                throw new IOException("synthetic slot fault");
-            }
+            afterClose?.Invoke();
         }
     }
 }

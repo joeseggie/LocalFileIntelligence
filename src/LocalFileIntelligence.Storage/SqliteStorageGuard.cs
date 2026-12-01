@@ -117,7 +117,8 @@ internal sealed class SqliteStorageGuard : IDisposable
         {
             return VerifyWorkerFile(handle, path, bufferSize: 1, requireDacl: true);
         }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException or System.Security.SecurityException)
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or System.Security.SecurityException
+            or InvalidOperationException or NotSupportedException)
         {
             // A handle whose type, identity or ACL cannot be verified must never be written.
             throw new WorkerDiagnosticSlotException(WorkerDiagnosticSlotFailure.Unsafe, error);

@@ -28,6 +28,7 @@ internal sealed record WorkerDiagnosticHooks(
     Func<IDiagnosticSlot, IDiagnosticSlot>? DecorateSlot = null,
     Action<WorkerDiagnosticFallback>? CaptureFallback = null);
 
+// The worker's ExecuteAsync flow owns the sink and uses it serially.
 internal sealed class WorkerDiagnostics(
     Func<int, bool, IDiagnosticSlot?> openSlot,
     WorkerDiagnosticFallback fallback,
@@ -39,6 +40,7 @@ internal sealed class WorkerDiagnostics(
     internal const int SlotBytes = 1024 * 1024;
     internal const int RecordBytes = 1024;
     internal static readonly TimeSpan DefaultBudget = TimeSpan.FromMilliseconds(250);
+    private const long MaximumSegmentSequence = uint.MaxValue;
     private static readonly TimeSpan Cooldown = TimeSpan.FromMinutes(1);
 
     private Slot?[]? _slots;
@@ -49,11 +51,13 @@ internal sealed class WorkerDiagnostics(
     private DiagnosticLossReason? _disabled;
     private long? _retryFrom;
     private DiagnosticLossReason _retryReason;
+    private bool _openBudgetExceeded;
     private long _lost;
     private DiagnosticLossReason _lastLoss;
     private long? _lastNotice;
     private long _lastNotifiedCount;
     private bool _closeReported;
+    private bool _disposed;
 
     internal bool Write(WorkerDiagnosticEvent value) => Write(value, clock.GetTimestamp(), bypassCooldown: false);
 
@@ -67,6 +71,11 @@ internal sealed class WorkerDiagnostics(
 
     private bool Write(WorkerDiagnosticEvent value, long start, bool bypassCooldown)
     {
+        if (_disposed)
+        {
+            return Lose(DiagnosticLossReason.Close);
+        }
+
         ReadOnlyMemory<byte> record = value.Encode(fallback.WorkerId, clock.GetUtcNow(), _lost);
         if (record.IsEmpty || record.Length > recordBytes)
         {
@@ -97,10 +106,11 @@ internal sealed class WorkerDiagnostics(
         }
         catch (Exception error) when (IsIoFailure(error))
         {
-            _retryFrom = clock.GetTimestamp();
-            _retryReason = error is WorkerDiagnosticSlotException { Failure: WorkerDiagnosticSlotFailure.Busy }
+            _openBudgetExceeded = false;
+            DiagnosticLossReason reason = error is WorkerDiagnosticSlotException { Failure: WorkerDiagnosticSlotFailure.Busy }
                 ? DiagnosticLossReason.SlotBusy : DiagnosticLossReason.Io;
-            return Lose(_retryReason);
+            BeginCooldown(reason);
+            return Lose(reason);
         }
 
         _retryFrom = null;
@@ -117,11 +127,23 @@ internal sealed class WorkerDiagnostics(
 
     private bool TryAppend(ReadOnlySpan<byte> record, long start)
     {
-        if (Expired(start) || (_slots is null && !TryOpen(start)))
+        if (Expired(start))
         {
             return false;
         }
 
+        if (_slots is null && !TryOpen(start))
+        {
+            if (_openBudgetExceeded)
+            {
+                BeginCooldown(DiagnosticLossReason.Budget);
+            }
+
+            _openBudgetExceeded = true;
+            return false;
+        }
+
+        _openBudgetExceeded = false;
         if (_rollback is { } damaged)
         {
             if (Expired(start))
@@ -316,11 +338,12 @@ internal sealed class WorkerDiagnostics(
                 && code.ValueEquals(WorkerDiagnosticEvent.SegmentCode)
                 && HasVersion(root)
                 && root.TryGetProperty("segment", out JsonElement number) && number.ValueKind == JsonValueKind.Number
-                && number.TryGetInt64(out long sequence) && sequence > 0
+                && number.TryGetInt64(out long sequence) && sequence is > 0 and <= MaximumSegmentSequence
                 ? sequence : 0;
         }
-        catch (JsonException)
+        catch (Exception error) when (error is JsonException or InvalidOperationException)
         {
+            // JsonDocument can defer validation of escaped UTF-16 until a property lookup.
             return 0;
         }
     }
@@ -344,7 +367,7 @@ internal sealed class WorkerDiagnostics(
             using JsonDocument document = JsonDocument.Parse(tail[begin..^1]);
             return document.RootElement.ValueKind == JsonValueKind.Object && HasVersion(document.RootElement);
         }
-        catch (JsonException)
+        catch (Exception error) when (error is JsonException or InvalidOperationException)
         {
             return false;
         }
@@ -356,7 +379,7 @@ internal sealed class WorkerDiagnostics(
 
     private Slot? Rotate(Slot?[] slots, long start)
     {
-        if (_sequence == long.MaxValue)
+        if (_sequence == MaximumSegmentSequence)
         {
             _disabled = DiagnosticLossReason.SequenceExhausted;
             return null;
@@ -443,6 +466,12 @@ internal sealed class WorkerDiagnostics(
         _lastNotifiedCount = _lost;
     }
 
+    private void BeginCooldown(DiagnosticLossReason reason)
+    {
+        _retryFrom = clock.GetTimestamp();
+        _retryReason = reason;
+    }
+
     private bool Expired(long start) => clock.GetElapsedTime(start) >= budget;
 
     private static bool IsIoFailure(Exception error) => error is IOException or UnauthorizedAccessException or SecurityException;
@@ -471,6 +500,12 @@ internal sealed class WorkerDiagnostics(
 
     public void Dispose()
     {
+        if (_disposed)
+        {
+            return;
+        }
+
+        _disposed = true;
         if (_slots is { } slots)
         {
             _slots = null;

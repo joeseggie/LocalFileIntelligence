@@ -173,22 +173,29 @@ exception messages. Repeated failures are distinct records, including across wor
 
 Slots hold at most 1 MiB each, with 1 KiB per encoded record including LF. Use the
 `DIAGNOSTICS_SEGMENT` header's `segment` sequence to order files, not their slot number
-or timestamps. Rotation reuses the oldest slot when no free or invalid slot is
-available. A torn tail in a recognizable segment is sealed and ignored by readers;
-complete records remain until rotation reuses that slot. Retention is deliberately
-size-only for this redacted operational data: an idle slot has no age expiry.
-This is not database audit retention or secure erase.
+or timestamps. Headers with sequences outside `1` through `4,294,967,295` are
+reclaimable. If rotation reports `sequence_exhausted` at the ceiling, stop the worker
+and move aside only the four reserved diagnostic slots before restarting. Rotation
+reuses the oldest slot when no free or invalid slot is available. A torn tail in a
+recognizable segment is sealed and ignored by readers; complete records remain until
+rotation reuses that slot. Retention is deliberately size-only for this redacted
+operational data: an idle slot has no age expiry. This is not database audit retention
+or secure erase.
 
 Foreground sink failure/recovery lines have the format
 `CODE worker_id=<uuid> reason=<reason> lost_records=<n>`. Reasons include `slot_busy`,
 `slot_unsafe`, `io`, `budget`, `close`, `invalid_event`, `oversized_record`, and
 `sequence_exhausted`. `lost_records` counts attempted worker events not confirmed
 in the file and is also carried on the next confirmed append after a loss.
-Transient I/O retries occur on later events no more than once a minute, with one
-final stop attempt; unsafe slots disable the sink for the run. There is no queue
-or retry timer. Synchronous write-through appends have a 250 ms soft budget checked
-between operations, not a hard I/O timeout. A blocked device can still cause the
-existing stop timeout. `WORKER_STOPPING` does not prove storage was released.
+Unsafe slots disable the sink for the run. This includes denied open access or an
+unverifiable ACL: the worker fails closed even when access is denied by a read-only
+attribute rather than an unsafe ACL. Transient I/O faults and two consecutive
+over-budget slot initializations start a one-minute cooldown. A single over-budget
+attempt does not throttle later appends. Retries occur on later events, with one
+final stop attempt; there is no queue or retry timer. Synchronous write-through
+appends have a 250 ms soft budget checked between operations, not a hard I/O timeout.
+A blocked device can still cause the existing stop timeout. `WORKER_STOPPING` does
+not prove storage was released.
 SCM fallback uses the local `LocalFileIntelligence-WorkerDiagnostics` EventSource
 and requires an active ETW listener; installed delivery is not yet verified.
 
@@ -243,7 +250,7 @@ measured product guarantees from Phase 0.
 | Directory tree | Depth 1-8; 1-1,000 returned entries; explicit truncation |
 | Raw text read | `maxBytes` 1-65,536; reject oversized files, invalid encoding, and unsupported types |
 | IPC/MCP | IPC frame <=1 MiB; request <=64 KiB; encoded MCP response <=256 KiB; 10-second deadline |
-| Diagnostics | Four 1 MiB local slots; 1 KiB per encoded record; one-minute transient retry and repeat-notice cooldown |
+| Diagnostics | Four 1 MiB local slots; 1 KiB per encoded record; one-minute retry and repeat-notice cooldown |
 | Retention | Tombstones 7 days; redacted audit 30 days/100,000 rows, whichever limit is reached first |
 | Performance target | On documented hardware and 100,000 synthetic files: warm metadata p95 <200 ms, FTS p95 <500 ms |
 | Idle service target | CPU <1%, working set <250 MiB excluding parser/model workers |
