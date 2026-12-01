@@ -67,8 +67,11 @@ public enum ScanCheckpointOutcome
 // A null status means no terminal transition was committed by this operation.
 public sealed record ScanFinishResult(ScanStatus? Status, ScanTerminalReason? Reason);
 
-public sealed class ScanRunWriteException(Exception cause)
-    : Exception("The scan state could not be written.", cause);
+public sealed class ScanRunWriteException(Exception cause, ScanTerminalReason? terminalReason = null)
+    : Exception("The scan state could not be written.", cause)
+{
+    public ScanTerminalReason? TerminalReason { get; } = terminalReason;
+}
 
 public interface IScanRunRepository
 {

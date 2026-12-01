@@ -181,7 +181,7 @@ public sealed class SqliteScanRunRepository : IScanRunRepository
         }
         catch (SqliteException error)
         {
-            throw new ScanRunWriteException(error);
+            throw new ScanRunWriteException(error, reason);
         }
     }
 

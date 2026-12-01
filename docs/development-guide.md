@@ -121,9 +121,12 @@ Hash-only failures do not erase metadata coverage. Do not infer hash completion
 from `Enumeration.Exhausted` or `ToTerminalReason()`; use `HashCoverageComplete`.
 Neither result authorizes tombstoning by itself. Only the runner can issue
 completion evidence, and SQLite checks the bound run and progress at commit.
-`GetLatestAsync` returns redacted status and counts; only recover a run whose
-prior owner has stopped. A volume failure, stale scan or exclusion policy mismatch
-stops the walk. Expected snapshot read failures return `PolicyReadFailed`; expected
+`GetLatestAsync` returns redacted status and counts. If `RunAsync` throws after
+start without a terminal commit, the run stays `running` and an unchanged root
+stays `scanning`. Once the scan owner has stopped, use `RecoverInterruptedAsync`
+to close the run before starting a new one. LFI-030 owns wiring recovery at
+startup. A volume failure, stale scan or exclusion policy mismatch stops the
+walk. Expected snapshot read failures return `PolicyReadFailed`; expected
 scan and per-file eligibility read failures return `ScanContextReadFailed`.
 Only the opt-in repository API sets exclusion rules; configuration, CLI, and
 service startup do not call it. The runner and recovery are not wired into service startup.

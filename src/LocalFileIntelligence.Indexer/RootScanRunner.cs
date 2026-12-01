@@ -24,6 +24,12 @@ public sealed class RootScanRunner
         _clock = clock ?? throw new ArgumentNullException(nameof(clock));
     }
 
+    /// <summary>Runs a scan for one explicitly selected root.</summary>
+    /// <remarks>
+    /// If this throws after start without a terminal commit, the run stays running and
+    /// its root stays scanning unless another operation changed them. Once the owner has
+    /// stopped, close the interrupted run with <see cref="IScanRunRepository.RecoverInterruptedAsync"/>.
+    /// </remarks>
     public async Task<RootScanResult> RunAsync(
         long rootId, ScanType type, TimeSpan perRootBudget, TimeSpan? perFileHashBudget = null,
         CancellationToken cancellationToken = default)
@@ -35,16 +41,21 @@ public sealed class RootScanRunner
         RootMetadataCollectionResult collection = await _collector.CollectCoreAsync(
             run, perRootBudget, perFileHashBudget, CheckpointAsync, cancellationToken).ConfigureAwait(false);
 
+        ScanTerminalReason? walkReason = collection.Enumeration.ToTerminalReason();
         ScanFinishResult finish;
         try
         {
-            finish = collection.Enumeration.ToTerminalReason() is { } reason
+            finish = walkReason is { } reason
                 ? await FinishNonSuccessAsync(reason).ConfigureAwait(false)
                 : await CompleteAsync().ConfigureAwait(false);
         }
-        catch (ScanRunWriteException)
+        catch (ScanRunWriteException error)
         {
-            finish = await FinishNonSuccessAsync(ScanTerminalReason.WriteFailed).ConfigureAwait(false);
+            ScanTerminalReason? attemptedReason = walkReason ?? error.TerminalReason;
+            ScanTerminalReason retryReason = attemptedReason is { } known
+                && ScanDiagnostics.Describe(known).RootEffect == ScanRootEffect.Error
+                ? known : ScanTerminalReason.WriteFailed;
+            finish = await FinishNonSuccessAsync(retryReason).ConfigureAwait(false);
         }
 
         return new(run, finish, collection);

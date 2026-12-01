@@ -244,9 +244,15 @@ an explicit disable, offline, or access-denied state.
 | Ineligible root, stale policy/context, or exclusion mismatch | `root_ineligible`, `policy_changed`, `scan_context_stale`, `exclusion_policy_mismatch` | `Incomplete` | `ready/pending` |
 | Read, protocol, consumer, or deadline failure | `policy_read_failed`, `scan_context_read_failed`, `native_protocol_error`, `native_io_failed`, `consumer_failed`, `deadline` | `Incomplete` | `ready/pending` |
 | Coverage gaps without another failure | `coverage_gaps` | `Incomplete` | `ready/pending` |
-| Checkpoint or finish write failed and cleanup could commit | `write_failed` | `Incomplete` | `ready/pending` |
+| Checkpoint or terminal write failed without a known `error` diagnosis, and cleanup could commit | `write_failed` | `Incomplete` | `ready/pending` |
 | Prior owner stopped without finishing | `interrupted` | `Incomplete` | `ready/pending` |
 | Historical free text | `legacy` (read only) | Preserved | None |
+
+After a terminal write failure, the runner attempts one bounded non-success
+finish without sweeping. It retries any known `error` diagnosis, including
+`progress_mismatch` detected during completion, rather than reopening the file job
+gate with `write_failed`. If the retry also fails, the exception propagates and
+the still-running scan retains its committed observations and gap checkpoints.
 
 `GetLatestAsync` returns a root-scoped snapshot of committed status, UTC times,
 counts, correlation ID, verified-end marker and reason/gap codes. New runs never
