@@ -49,11 +49,16 @@ interrupted scans and expired job leases, and runs a serial startup pass for met
 and SHA-256 without Desktop or MCP. It scans only previously enrolled, enabled,
 eligible roots; roots overlapping its data directory in either direction are skipped.
 It does not enroll or enable folders, dispatch jobs, or watch for changes. No service
-is installed. SCM exit status, stop ordering, recovery, and diagnostics remain unverified.
+is installed. SCM exit status, stop ordering, and recovery remain unverified.
 
 LFI-032 adds service-internal queries for readiness and redacted per-root inventory,
 scan, and job status. Readiness is independent of index degradation. The queries
 do not change worker commands or stdout and are not exposed over IPC.
+
+LFI-033 adds [bounded, redacted JSONL diagnostics](docs/technical-specification.md#worker-diagnostics)
+under the guarded worker data directory. Foreground stdout and exit codes are unchanged;
+sink failures are reported separately on stderr. The SCM fallback requires an active local
+ETW session; installed service behavior remains unverified.
 
 `McpServer` fails explicitly until Phase 8; Desktop is a boundary-only library until Phase 6.
 

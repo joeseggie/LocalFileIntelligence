@@ -3,7 +3,10 @@ using LocalFileIntelligence.Application.Persistence;
 
 namespace LocalFileIntelligence.Indexer;
 
-public readonly record struct StartupIndexingEvent(string Code, Guid? CorrelationId = null, bool? HashCoverageComplete = null);
+public readonly record struct StartupIndexingEvent(string Code, Guid? CorrelationId = null, bool? HashCoverageComplete = null)
+{
+    public long? RootId { get; init; }
+}
 
 public readonly record struct StartupIndexingSummary(
     int RecoveredScans, int RecoveredLeases, int ScannedRoots, int DeferredRoots, int OverlappingRoots);
@@ -77,7 +80,7 @@ public sealed class StartupIndexingPass(
             {
                 overlappingRoots++;
                 observer?.RootObserved(root.Id, new(RootStartupState.StorageOverlap));
-                report(new(StartupIndexingDiagnostics.RootStorageOverlap));
+                report(new(StartupIndexingDiagnostics.RootStorageOverlap) { RootId = root.Id });
                 continue;
             }
 
@@ -98,7 +101,7 @@ public sealed class StartupIndexingPass(
                 ScanTerminalReason rejection = current is null ? ScanTerminalReason.RootNotFound : ScanTerminalReason.RootIneligible;
                 StartupRootObservation skipped = new(RootStartupState.Skipped, Reason: rejection);
                 observer?.RootObserved(root.Id, skipped);
-                report(new(ScanDiagnostics.Describe(rejection).Code));
+                report(new(ScanDiagnostics.Describe(rejection).Code) { RootId = root.Id });
                 await RecoverAsync(root.Id, clock.GetUtcNow(), skipped).ConfigureAwait(false);
                 continue;
             }
@@ -113,7 +116,7 @@ public sealed class StartupIndexingPass(
             observer?.RootObserved(root.Id, finished);
             string code = result.Finish.Reason is { } reason
                 ? ScanDiagnostics.Describe(reason).Code : StartupIndexingDiagnostics.ScanCompleted;
-            report(new(code, run.CorrelationId, result.Collection.HashCoverageComplete));
+            report(new(code, run.CorrelationId, result.Collection.HashCoverageComplete) { RootId = root.Id });
             if (result.Finish.Status is null && !cancellationToken.IsCancellationRequested)
             {
                 await RecoverAsync(root.Id, clock.GetUtcNow(), finished).ConfigureAwait(false);
@@ -136,7 +139,7 @@ public sealed class StartupIndexingPass(
                 case ScanRecoveryOutcome.DeferredClockSkew:
                     deferred.Add(rootId);
                     observer?.RootObserved(rootId, observation with { State = RootStartupState.ClockSkewDeferred });
-                    report(new(StartupIndexingDiagnostics.ScanRecoveryClockSkew));
+                    report(new(StartupIndexingDiagnostics.ScanRecoveryClockSkew) { RootId = rootId });
                     break;
                 default:
                     throw new InvalidOperationException("The repository returned an unknown recovery outcome.");

@@ -1,0 +1,221 @@
+using System.Buffers;
+using System.ComponentModel;
+using System.Security;
+using System.Text.Json;
+using LocalFileIntelligence.Application.Health;
+using LocalFileIntelligence.Application.Persistence;
+using LocalFileIntelligence.Indexer;
+using LocalFileIntelligence.Storage;
+using Microsoft.Data.Sqlite;
+
+namespace LocalFileIntelligence.WindowsService.Diagnostics;
+
+internal enum DiagnosticCode
+{
+    Invalid,
+    Started,
+    MigrationCompleted,
+    RecoveryCompleted,
+    StartupPass,
+    Stopping,
+    ScanCompleted,
+    RootStorageOverlap,
+    ScanRecoveryClockSkew,
+    ScanTerminal,
+    HostFailure,
+    Segment,
+    Rotated,
+}
+
+internal enum DiagnosticLevel
+{
+    Info,
+    Warning,
+    Error,
+}
+
+internal enum FailureCategory
+{
+    Unexpected,
+    Io,
+    Access,
+    Win32,
+    Sqlite,
+    InvalidData,
+}
+
+internal readonly record struct DiagnosticFailure(
+    FailureCategory Category, int? HResult = null, int? NativeError = null, int? SqliteExtendedError = null)
+{
+    internal static DiagnosticFailure Describe(Exception error) => error switch
+    {
+        WorkerStorageOpenException { InnerException: { } inner } => Describe(inner),
+        SqliteException sqlite => new(FailureCategory.Sqlite, SqliteExtendedError: sqlite.SqliteExtendedErrorCode),
+        Win32Exception native => new(FailureCategory.Win32, NativeError: native.NativeErrorCode),
+        UnauthorizedAccessException or SecurityException => new(FailureCategory.Access, error.HResult),
+        InvalidDataException or FormatException or ArgumentException => new(FailureCategory.InvalidData, error.HResult),
+        IOException => new(FailureCategory.Io, error.HResult),
+        _ => new(FailureCategory.Unexpected),
+    };
+
+    internal string? CategoryName => Category switch
+    {
+        FailureCategory.Unexpected => "unexpected",
+        FailureCategory.Io => "io",
+        FailureCategory.Access => "access",
+        FailureCategory.Win32 => "win32",
+        FailureCategory.Sqlite => "sqlite",
+        FailureCategory.InvalidData => "invalid_data",
+        _ => null,
+    };
+}
+
+internal readonly record struct WorkerDiagnosticEvent(
+    DiagnosticCode Code, Guid? PassId = null, Guid? ScanId = null, long? RootId = null,
+    bool? HashCoverageComplete = null, StartupIndexingSummary? Summary = null, ScanTerminalReason? ScanReason = null,
+    WorkerFailure? HostFailure = null, DiagnosticFailure? Failure = null, ServicePhase? Phase = null, long? Sequence = null)
+{
+    internal const int Version = 1;
+    internal const string SegmentCode = "DIAGNOSTICS_SEGMENT";
+
+    internal static WorkerDiagnosticEvent FromStartup(StartupIndexingEvent observation, Guid passId)
+    {
+        ScanTerminalReason? reason = observation.Code is { } code ? ScanDiagnostics.ParseTerminalCode(code) : null;
+        return new(observation.Code switch
+        {
+            StartupIndexingDiagnostics.RootStorageOverlap => DiagnosticCode.RootStorageOverlap,
+            StartupIndexingDiagnostics.ScanRecoveryClockSkew => DiagnosticCode.ScanRecoveryClockSkew,
+            StartupIndexingDiagnostics.ScanCompleted => DiagnosticCode.ScanCompleted,
+            _ when reason.HasValue => DiagnosticCode.ScanTerminal,
+            _ => DiagnosticCode.Invalid,
+        }, passId, observation.CorrelationId, observation.RootId, observation.HashCoverageComplete, ScanReason: reason);
+    }
+
+    internal (string? Code, DiagnosticLevel Level) Describe() => Code switch
+    {
+        DiagnosticCode.Started => ("WORKER_STARTED", DiagnosticLevel.Info),
+        DiagnosticCode.MigrationCompleted => ("WORKER_MIGRATION_COMPLETED", DiagnosticLevel.Info),
+        DiagnosticCode.RecoveryCompleted => ("WORKER_RECOVERY_COMPLETED", DiagnosticLevel.Info),
+        DiagnosticCode.StartupPass => (StartupIndexingDiagnostics.PassSummary, DiagnosticLevel.Info),
+        DiagnosticCode.Stopping => ("WORKER_STOPPING", DiagnosticLevel.Info),
+        DiagnosticCode.ScanCompleted => (StartupIndexingDiagnostics.ScanCompleted, DiagnosticLevel.Info),
+        DiagnosticCode.RootStorageOverlap => (StartupIndexingDiagnostics.RootStorageOverlap, DiagnosticLevel.Warning),
+        DiagnosticCode.ScanRecoveryClockSkew => (StartupIndexingDiagnostics.ScanRecoveryClockSkew, DiagnosticLevel.Warning),
+        DiagnosticCode.ScanTerminal when ScanReason is { } reason && reason != ScanTerminalReason.Legacy && Enum.IsDefined(reason)
+            => DescribeScan(reason),
+        DiagnosticCode.HostFailure when HostFailure is WorkerFailure.MigrationFailed or WorkerFailure.WorkerFailed
+            => (WorkerCommand.DescribeFailure(HostFailure.Value).Code, DiagnosticLevel.Error),
+        DiagnosticCode.Segment => (SegmentCode, DiagnosticLevel.Info),
+        DiagnosticCode.Rotated => ("DIAGNOSTICS_ROTATED", DiagnosticLevel.Info),
+        _ => (null, default),
+    };
+
+    internal ReadOnlyMemory<byte> Encode(Guid workerId, DateTimeOffset now, long lostRecords = 0)
+    {
+        (string? code, DiagnosticLevel level) = Describe();
+        string? phaseName = Phase switch
+        {
+            ServicePhase.Starting => "starting",
+            ServicePhase.Migrating => "migrating",
+            ServicePhase.Recovering => "recovering",
+            ServicePhase.Indexing => "indexing",
+            ServicePhase.Idle => "idle",
+            ServicePhase.Stopping => "stopping",
+            ServicePhase.Stopped => "stopped",
+            _ => null,
+        };
+        if (code is null || (Phase.HasValue && phaseName is null) || (Failure.HasValue && Failure.Value.CategoryName is null)
+            || PassId == Guid.Empty || ScanId == Guid.Empty || RootId is <= 0)
+        {
+            return default;
+        }
+
+        ArrayBufferWriter<byte> bytes = new();
+        using (Utf8JsonWriter json = new(bytes))
+        {
+            json.WriteStartObject();
+            json.WriteNumber("v", Version);
+            json.WriteString("utc", UtcTimestamp.Format(now));
+            json.WriteString("level", level switch
+            {
+                DiagnosticLevel.Warning => "warning",
+                DiagnosticLevel.Error => "error",
+                _ => "info",
+            });
+            json.WriteString("code", code);
+            json.WriteString("worker_id", workerId);
+            json.WriteString("correlation_id", ScanId ?? PassId ?? workerId);
+            if (PassId is { } pass)
+            {
+                json.WriteString("pass_id", pass);
+            }
+
+            if (RootId is { } root)
+            {
+                json.WriteNumber("root_id", root);
+            }
+
+            if (HashCoverageComplete is { } hash)
+            {
+                json.WriteString("hash_coverage", hash ? "complete" : "incomplete");
+            }
+
+            if (phaseName is not null)
+            {
+                json.WriteString("phase", phaseName);
+            }
+
+            if (Summary is { } summary)
+            {
+                json.WriteNumber("recovered_scans", summary.RecoveredScans);
+                json.WriteNumber("recovered_leases", summary.RecoveredLeases);
+                json.WriteNumber("scanned_roots", summary.ScannedRoots);
+                json.WriteNumber("deferred_roots", summary.DeferredRoots);
+                json.WriteNumber("overlapping_roots", summary.OverlappingRoots);
+            }
+
+            if (Failure is { } failure)
+            {
+                json.WriteString("failure_category", failure.CategoryName);
+                WriteNumber("hresult", failure.HResult);
+                WriteNumber("win32_error", failure.NativeError);
+                WriteNumber("sqlite_extended_error", failure.SqliteExtendedError);
+            }
+
+            if (Sequence is { } sequence)
+            {
+                json.WriteNumber("segment", sequence);
+            }
+
+            if (lostRecords != 0)
+            {
+                json.WriteNumber("lost_records", lostRecords);
+            }
+
+            json.WriteEndObject();
+
+            void WriteNumber(string name, int? value)
+            {
+                if (value is { } number)
+                {
+                    json.WriteNumber(name, number);
+                }
+            }
+        }
+
+        bytes.GetSpan(1)[0] = (byte)'\n';
+        bytes.Advance(1);
+        return bytes.WrittenMemory;
+    }
+
+    private static (string Code, DiagnosticLevel Level) DescribeScan(ScanTerminalReason reason)
+    {
+        ScanTermination scan = ScanDiagnostics.Describe(reason);
+        return (scan.Code, scan.Status switch
+        {
+            ScanStatus.Cancelled => DiagnosticLevel.Info,
+            ScanStatus.Failed => DiagnosticLevel.Error,
+            _ => DiagnosticLevel.Warning,
+        });
+    }
+}

@@ -1,8 +1,11 @@
 using System.Runtime.Versioning;
 using LocalFileIntelligence.Application.Enumeration;
+using LocalFileIntelligence.Application.Health;
+using LocalFileIntelligence.Application.Persistence;
 using LocalFileIntelligence.Indexer;
 using LocalFileIntelligence.Infrastructure.Enumeration;
 using LocalFileIntelligence.Storage;
+using LocalFileIntelligence.WindowsService.Diagnostics;
 using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.Hosting;
 
@@ -11,7 +14,7 @@ namespace LocalFileIntelligence.WindowsService;
 [SupportedOSPlatform("windows")]
 internal sealed class IndexingWorker(
     string dataDirectory, TextWriter output, IHostApplicationLifetime lifetime, WorkerHealthQueries health,
-    WorkerRunHooks? hooks) : BackgroundService
+    WorkerDiagnosticFallback fallback, WorkerRunHooks? hooks) : BackgroundService
 {
     internal WorkerFailure? Failure { get; private set; }
     internal bool StorageReleased { get; private set; } = true;
@@ -19,11 +22,15 @@ internal sealed class IndexingWorker(
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         WorkerStorageOwner? storage = null;
+        WorkerDiagnostics? diagnostics = null;
+        DiagnosticFailure? failureDetail = null;
         using CancellationTokenSource readStop = CancellationTokenSource.CreateLinkedTokenSource(lifetime.ApplicationStopping);
         try
         {
             storage = await (hooks?.OpenStorage ?? SqliteConnectionFactory.CreateForWorkerAsync)(dataDirectory, stoppingToken);
             StorageReleased = false;
+            diagnostics = CreateDiagnostics(storage);
+            diagnostics.Write(new(DiagnosticCode.Started, Phase: ServicePhase.Starting));
             health.BeginMigration();
             if (hooks?.BeforeMigration is { } beforeMigration)
             {
@@ -38,11 +45,13 @@ internal sealed class IndexingWorker(
                 or InvalidDataException or InvalidOperationException or FormatException or ArgumentException)
             {
                 Failure = WorkerFailure.MigrationFailed;
+                failureDetail = DiagnosticFailure.Describe(error);
                 return;
             }
 
+            diagnostics.Write(new(DiagnosticCode.MigrationCompleted, Phase: ServicePhase.Migrating));
             health.BeginRecovery(new(storage.Factory, hooks?.HealthReadCheckpoint), readStop.Token);
-            await RunStartupPassAsync(storage, stoppingToken);
+            await RunStartupPassAsync(storage, diagnostics, stoppingToken);
             await Task.Delay(Timeout.InfiniteTimeSpan, stoppingToken);
         }
         catch (WorkerStorageOpenException error)
@@ -56,6 +65,7 @@ internal sealed class IndexingWorker(
                 WorkerStorageFailure.LeaseUnavailable => WorkerFailure.LeaseUnavailable,
                 _ => WorkerFailure.WorkerFailed,
             };
+            failureDetail = DiagnosticFailure.Describe(error);
         }
         catch (OperationCanceledException error) when (stoppingToken.IsCancellationRequested && error.CancellationToken == stoppingToken)
         {
@@ -63,6 +73,7 @@ internal sealed class IndexingWorker(
         catch (Exception error) when (error is not OutOfMemoryException)
         {
             Failure = WorkerFailure.WorkerFailed;
+            failureDetail = DiagnosticFailure.Describe(error);
         }
         finally
         {
@@ -82,24 +93,74 @@ internal sealed class IndexingWorker(
             {
                 try
                 {
-                    storage?.Dispose();
-                    StorageReleased = true;
+                    using (diagnostics)
+                    {
+                        WorkerDiagnosticEvent? failureEvent = Failure is { } failed
+                            ? new(DiagnosticCode.HostFailure, HostFailure: failed, Failure: failureDetail,
+                                Phase: health.GetLifecycle().FailurePhase)
+                            : null;
+                        bool recorded = diagnostics?.Finish(failureEvent) == true;
+                        if (!recorded && Failure is { } unrecorded)
+                        {
+                            fallback.WriteUnrecordedFailure(unrecorded, failureDetail);
+                        }
+                    }
                 }
-                catch (Exception error) when (error is IOException or InvalidOperationException)
+                finally
                 {
-                    Failure = WorkerFailure.WorkerFailed;
-                }
+                    try
+                    {
+                        storage?.Dispose();
+                        StorageReleased = true;
+                    }
+                    catch (Exception error) when (error is IOException or InvalidOperationException)
+                    {
+                        Failure = WorkerFailure.WorkerFailed;
+                        fallback.WriteUnrecordedFailure(WorkerFailure.WorkerFailed, DiagnosticFailure.Describe(error));
+                    }
 
-                if (Failure is not null)
-                {
-                    health.BeginStopping(Failure);
-                    lifetime.StopApplication();
+                    if (Failure is not null)
+                    {
+                        health.BeginStopping(Failure);
+                        lifetime.StopApplication();
+                    }
                 }
             }
         }
     }
 
-    private async Task RunStartupPassAsync(WorkerStorageOwner storage, CancellationToken stoppingToken)
+    private WorkerDiagnostics CreateDiagnostics(WorkerStorageOwner storage)
+    {
+        WorkerDiagnosticHooks? diagnosticHooks = hooks?.Diagnostics;
+        return new(Open, fallback, diagnosticHooks?.Clock ?? TimeProvider.System,
+            diagnosticHooks?.Budget ?? WorkerDiagnostics.DefaultBudget);
+
+        IDiagnosticSlot? Open(int index, bool create)
+        {
+            if (storage.OpenDiagnosticSlot(index, create) is not { } stream)
+            {
+                return null;
+            }
+
+            FileDiagnosticSlot slot = new(stream);
+            if (diagnosticHooks?.DecorateSlot is not { } decorate)
+            {
+                return slot;
+            }
+
+            try
+            {
+                return decorate(slot);
+            }
+            catch
+            {
+                slot.Dispose();
+                throw;
+            }
+        }
+    }
+
+    private async Task RunStartupPassAsync(WorkerStorageOwner storage, WorkerDiagnostics diagnostics, CancellationToken stoppingToken)
     {
         SqliteIndexRootRepository roots = new(storage.Factory);
         SqliteScanRunRepository scans = new(storage.Factory);
@@ -114,20 +175,37 @@ internal sealed class IndexingWorker(
         RootScanRunner runner = new(scans, new(new(roots, reader), entries));
         StartupIndexingPass pass = new(roots, scans, jobs, runner, TimeProvider.System, storage.Overlaps);
         Guid correlationId = Guid.NewGuid();
-        StartupIndexingSummary summary = await pass.RunAsync(Report, health, stoppingToken);
+        StartupIndexingSummary summary = await pass.RunAsync(
+            observation => ReportStartupObservation(observation, correlationId, diagnostics, output),
+            new StartupObserver(health, diagnostics, correlationId), stoppingToken);
         health.PassCompleted();
+        diagnostics.Write(new(DiagnosticCode.StartupPass, PassId: correlationId, Summary: summary));
         await output.WriteLineAsync(FormattableString.Invariant(
             $"{StartupIndexingDiagnostics.PassSummary} correlation_id={correlationId:D} recovered_scans={summary.RecoveredScans} recovered_leases={summary.RecoveredLeases} scanned_roots={summary.ScannedRoots} deferred_roots={summary.DeferredRoots} overlapping_roots={summary.OverlappingRoots}"));
+    }
 
-        void Report(StartupIndexingEvent observation)
+    internal static void ReportStartupObservation(
+        StartupIndexingEvent observation, Guid passId, WorkerDiagnostics diagnostics, TextWriter output)
+    {
+        diagnostics.Write(WorkerDiagnosticEvent.FromStartup(observation, passId));
+        string hashCoverage = observation.HashCoverageComplete switch
         {
-            string hashCoverage = observation.HashCoverageComplete switch
-            {
-                true => " hash_coverage=complete",
-                false => " hash_coverage=incomplete",
-                null => string.Empty,
-            };
-            output.WriteLine($"{observation.Code} correlation_id={observation.CorrelationId ?? correlationId:D}{hashCoverage}");
+            true => " hash_coverage=complete",
+            false => " hash_coverage=incomplete",
+            null => string.Empty,
+        };
+        output.WriteLine($"{observation.Code} correlation_id={observation.CorrelationId ?? passId:D}{hashCoverage}");
+    }
+
+    private sealed class StartupObserver(WorkerHealthQueries health, WorkerDiagnostics diagnostics, Guid passId) : IStartupPassObserver
+    {
+        public void RecoveryCompleted()
+        {
+            health.RecoveryCompleted();
+            diagnostics.Write(new(DiagnosticCode.RecoveryCompleted, PassId: passId));
         }
+
+        public void ScanStarted(ScanRun run) => health.ScanStarted(run);
+        public void RootObserved(long rootId, StartupRootObservation observation) => health.RootObserved(rootId, observation);
     }
 }

@@ -36,8 +36,12 @@ Ctrl+C is a cooperative stop (`0`); window close and OS shutdown can cut off man
 cleanup. The worker process-kill test exercises recovery from abrupt exit, not Windows
 shutdown or SCM preshutdown behavior. Timeout is `9`; see all
 [foreground failure codes](technical-specification.md#worker-host-commands).
-SCM exit status, stop ordering, diagnostics, and recovery are not verified; installation
-and account behavior require an approved disposable Windows VM in LFI-031/LFI-034.
+For a foreground diagnostics smoke check, read the `worker-diagnostics-*.jsonl` slots
+in the disposable data directory while the empty worker idles, stop it cooperatively,
+then restart in the same fixture. Match the `WORKER_STARTUP_PASS` correlation against
+stdout and look for `WORKER_STOPPING`. See [read sharing and fallback](technical-specification.md#worker-diagnostics).
+Installed SCM exit status, stop ordering, recovery, and ETW delivery remain unverified;
+installation and account checks require an approved disposable Windows VM in LFI-031/LFI-034.
 
 ## Dependencies and network
 
@@ -95,7 +99,7 @@ not application/CI dependencies.
 | Suite | Current coverage | Does not prove |
 | --- | --- | --- |
 | UnitTests | Configuration policy, project boundaries, actual MCP JSON Schemas/examples | Live path containment, MCP transport or agent locality |
-| IntegrationTests | In-memory schema/FTS checks; on-disk SQLite connections/migrations; handle-verified enrollment, metadata and SHA-256 on synthetic NTFS trees; foreground indexing, serialization, bounded shutdown and crash/lease recovery | Installed-service storage/account access, cross-user ACL enforcement, real user or cloud-provider folders, removable media, or power-loss durability |
+| IntegrationTests | In-memory schema/FTS checks; on-disk SQLite connections/migrations; handle-verified enrollment, metadata and SHA-256 on synthetic NTFS trees; foreground indexing, bounded shutdown and crash/lease recovery; diagnostic redaction, rotation and injected I/O failures | Installed-service storage/account access or ETW delivery, cross-user ACL enforcement, real user or cloud-provider folders, removable media, or power-loss durability |
 | AcceptanceTests | Safe command arguments, config encoding/size, exit codes/redaction | Installed Windows Service or an interactive WinUI product |
 
 Run a focused suite/filter while developing, then the required checks before a PR:

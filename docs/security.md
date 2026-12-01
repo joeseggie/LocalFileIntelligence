@@ -179,8 +179,11 @@ DPAPI protects local profile capabilities only, not SQLite text or embeddings.
 Full-database encryption requires a reviewed provider, key-recovery policy, and ADR.
 
 Resolve a per-owner, non-roaming data directory, reject synchronized/reparse storage,
-and restrict the directory plus DB/WAL/SHM/log/backup files before writing. Fail closed
-if safe ACLs cannot be established. Never rely on `.gitignore` as a security control.
+and restrict the directory plus DB/WAL/SHM/backup files before writing. Fail closed
+if safe ACLs cannot be established. The worker verifies owner-restricted log ACLs
+(including inherited rules) before writing, using the existing owner/SYSTEM/Administrators
+policy. It disables the file sink on unsafe ACLs or identity instead of changing permissions.
+Never rely on `.gitignore` as a security control.
 
 The LFI-010 connection factory currently restricts Windows storage to the current
 owner's Local Application Data directory, rejects known sync roots exposed through
@@ -195,6 +198,12 @@ guarded data directory. It does not isolate a malicious process already running 
 the owner. Before scanning, compare storage's pinned canonical volume path with
 registered roots at component boundaries. The same directory, ancestors and
 descendants are skipped, including storage reached through a short-name alias.
+
+Diagnostic slots are service-owned and size-bounded. Only allowlisted codes, correlation,
+numeric details, and finite status values are written; paths, file contents, queries,
+credentials, protocol payloads, and exception text are excluded by the event shape.
+The owner's local access is not a product channel for Desktop or MCP. Future access
+by either process must go through authorized IPC, never a direct filesystem read.
 
 Use cryptographically random client capabilities, store only their hashes in SQLite,
 and protect the per-client local credential with owner-scoped DPAPI. Do not put the

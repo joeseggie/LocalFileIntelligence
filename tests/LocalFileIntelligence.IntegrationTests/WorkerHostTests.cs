@@ -4,6 +4,7 @@ using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
 using System.Text;
+using System.Text.Json;
 using LocalFileIntelligence.Application.Enrollment;
 using LocalFileIntelligence.Application.Enumeration;
 using LocalFileIntelligence.Application.Health;
@@ -14,8 +15,10 @@ using LocalFileIntelligence.Infrastructure.Enrollment;
 using LocalFileIntelligence.Infrastructure.Enumeration;
 using LocalFileIntelligence.Storage;
 using LocalFileIntelligence.WindowsService;
+using LocalFileIntelligence.WindowsService.Diagnostics;
 using Microsoft.Data.Sqlite;
 using static LocalFileIntelligence.IntegrationTests.SqliteConnectionFactoryTests;
+using static LocalFileIntelligence.IntegrationTests.WorkerDiagnosticsTests;
 
 namespace LocalFileIntelligence.IntegrationTests;
 
@@ -72,7 +75,8 @@ public sealed partial class WorkerHostTests : IDisposable
     public async Task ForegroundIndexesEnabledRootsWithoutClientsAndKeepsGoingAfterAReplacedRoot()
     {
         string replaced = CreateDirectory("replaced");
-        string selected = CreateDirectory("selected");
+        const string selectedName = "private-synthetic-selected";
+        string selected = CreateDirectory(selectedName);
         string disabled = CreateDirectory("disabled");
         string unregistered = CreateDirectory("unregistered");
         const string relativePath = @"folder\synthetic-filename.txt";
@@ -115,7 +119,8 @@ public sealed partial class WorkerHostTests : IDisposable
         SqliteScanRunRepository scans = new(factory);
         SqliteFileEntryRepository entries = new(factory);
         Assert.Equal(3, (await savedRoots.ListAsync()).Count);
-        Assert.Equal(ScanTerminalReason.RootReplaced, (await scans.GetLatestAsync(bad.Id))?.Reason);
+        ScanRunSnapshot rejected = Assert.IsType<ScanRunSnapshot>(await scans.GetLatestAsync(bad.Id));
+        Assert.Equal(ScanTerminalReason.RootReplaced, rejected.Reason);
         Assert.Null(await scans.GetLatestAsync(inactive.Id));
         Assert.Empty(await entries.ListChildrenAsync(inactive.Id, string.Empty, null, 10));
         ScanRunSnapshot successful = Assert.IsType<ScanRunSnapshot>(await scans.GetLatestAsync(good.Id));
@@ -127,6 +132,27 @@ public sealed partial class WorkerHostTests : IDisposable
         Assert.Equal(relativePath, file.RelativePath);
         Assert.Equal("d7a8fbb307d7809469ca9abcb0082e4f8d5651e46d3cdb762d02d0bf37c9e592", file.Sha256);
         Assert.Null(await entries.GetByPathAsync(good.Id, "excluded.txt"));
+
+        JsonElement[] records = ReadDiagnostics(Data);
+        JsonElement scanFailure = Assert.Single(records, record => Code(record) == "root_replaced");
+        JsonElement scanSuccess = Assert.Single(records, record => Code(record) == "SCAN_COMPLETED");
+        JsonElement summary = Assert.Single(records, record => Code(record) == "WORKER_STARTUP_PASS");
+        string[] lines = Lines(output);
+        Assert.Equal(ReadStdoutCorrelation(lines[0]), rejected.CorrelationId);
+        Assert.Equal(ReadStdoutCorrelation(lines[1]), successful.CorrelationId);
+        Assert.Equal(rejected.CorrelationId, scanFailure.GetProperty("correlation_id").GetGuid());
+        Assert.Equal(successful.CorrelationId, scanSuccess.GetProperty("correlation_id").GetGuid());
+        Assert.Equal(ReadStdoutCorrelation(lines[2]), summary.GetProperty("correlation_id").GetGuid());
+        Assert.Equal(bad.Id, scanFailure.GetProperty("root_id").GetInt64());
+        Assert.Equal(good.Id, scanSuccess.GetProperty("root_id").GetInt64());
+        Assert.Equal(summary.GetProperty("correlation_id").GetGuid(), scanSuccess.GetProperty("pass_id").GetGuid());
+        Assert.Equal(summary.GetProperty("worker_id").GetGuid(), scanSuccess.GetProperty("worker_id").GetGuid());
+        Assert.All(records, record =>
+        {
+            string json = record.GetRawText();
+            AssertRedacted(json, "synthetic-filename.txt", contents);
+            Assert.DoesNotContain(selectedName, json, StringComparison.OrdinalIgnoreCase);
+        });
     }
 
     [WindowsTheory]
@@ -172,7 +198,7 @@ public sealed partial class WorkerHostTests : IDisposable
         using CancellationTokenSource stop = new(TestTimeout);
         using StartupOutput output = new(() => idle.TrySetResult());
         using StringWriter error = new(CultureInfo.InvariantCulture);
-        Task<int> host = WorkerCommand.RunAsync(false, data, output, error, stop.Token, hooks);
+        Task<int> host = RunForegroundAsync(data, output, error, stop.Token, hooks);
         try
         {
             await idle.Task.WaitAsync(TestTimeout);
@@ -197,6 +223,11 @@ public sealed partial class WorkerHostTests : IDisposable
         if (overlaps)
         {
             Assert.Contains("ROOT_STORAGE_OVERLAP", output.ToString());
+            JsonElement overlap = Assert.Single(ReadDiagnostics(data), record => Code(record) == "ROOT_STORAGE_OVERLAP");
+            string[] lines = Lines(output.ToString());
+            Assert.Equal(ReadStdoutCorrelation(lines[0]), overlap.GetProperty("correlation_id").GetGuid());
+            Assert.Equal(overlap.GetProperty("correlation_id").GetGuid(), overlap.GetProperty("pass_id").GetGuid());
+            Assert.Equal(root.Id, overlap.GetProperty("root_id").GetInt64());
             Assert.Null(snapshot);
         }
         else
@@ -297,7 +328,7 @@ public sealed partial class WorkerHostTests : IDisposable
             return Task.Delay(Timeout.InfiniteTimeSpan, token);
         });
 
-        Task<int> run = WorkerCommand.RunAsync(false, Data, output, error, stop.Token, hooks);
+        Task<int> run = RunForegroundAsync(Data, output, error, stop.Token, hooks);
         await opened.Task.WaitAsync(TestTimeout);
         stop.Cancel();
         Assert.Equal(0, await run.WaitAsync(TestTimeout));
@@ -456,8 +487,21 @@ public sealed partial class WorkerHostTests : IDisposable
         using CancellationTokenSource stop = new(TestTimeout);
         using StartupOutput output = new(stop.Cancel);
         using StringWriter error = new(CultureInfo.InvariantCulture);
-        int result = await WorkerCommand.RunAsync(false, directory, output, error, stop.Token, hooks).WaitAsync(TestTimeout);
+        int result = await RunForegroundAsync(directory, output, error, stop.Token, hooks).WaitAsync(TestTimeout);
         return (result, output.ToString(), error.ToString());
+    }
+
+    private static Task<int> RunForegroundAsync(
+        string directory, TextWriter output, TextWriter error, CancellationToken stopToken, WorkerRunHooks? hooks = null)
+    {
+        WorkerRunHooks settings = hooks ?? new();
+        WorkerDiagnosticHooks diagnostics = settings.Diagnostics ?? new();
+        if (diagnostics is { Clock: null, Budget: null })
+        {
+            diagnostics = diagnostics with { Budget = TimeSpan.FromSeconds(30) };
+        }
+
+        return WorkerCommand.RunAsync(false, directory, output, error, stopToken, settings with { Diagnostics = diagnostics });
     }
 
     private void AssertRedacted(string diagnostic, string? fileName = null, string? contents = null)
