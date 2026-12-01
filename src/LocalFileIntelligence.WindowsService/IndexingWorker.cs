@@ -19,7 +19,7 @@ internal sealed class IndexingWorker(
         WorkerStorageOwner? storage = null;
         try
         {
-            storage = await SqliteConnectionFactory.CreateForWorkerAsync(dataDirectory, stoppingToken);
+            storage = await (hooks?.OpenStorage ?? SqliteConnectionFactory.CreateForWorkerAsync)(dataDirectory, stoppingToken);
             if (hooks?.BeforeMigration is { } beforeMigration)
             {
                 await beforeMigration(storage.Factory, stoppingToken);
@@ -93,7 +93,7 @@ internal sealed class IndexingWorker(
         Guid correlationId = Guid.NewGuid();
         StartupIndexingSummary summary = await pass.RunAsync(Report, stoppingToken);
         await output.WriteLineAsync(FormattableString.Invariant(
-            $"WORKER_STARTUP_PASS correlation_id={correlationId:D} recovered_scans={summary.RecoveredScans} recovered_leases={summary.RecoveredLeases} scanned_roots={summary.ScannedRoots} deferred_roots={summary.DeferredRoots} overlapping_roots={summary.OverlappingRoots}"));
+            $"{StartupIndexingDiagnostics.PassSummary} correlation_id={correlationId:D} recovered_scans={summary.RecoveredScans} recovered_leases={summary.RecoveredLeases} scanned_roots={summary.ScannedRoots} deferred_roots={summary.DeferredRoots} overlapping_roots={summary.OverlappingRoots}"));
 
         void Report(StartupIndexingEvent observation)
         {

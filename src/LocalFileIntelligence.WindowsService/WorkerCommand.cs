@@ -29,7 +29,8 @@ internal sealed record WorkerRunHooks(
     Func<IEnrolledTreeReader, IEnrolledTreeReader>? DecorateReader = null,
     TimeSpan? ShutdownTimeout = null,
     TimeSpan? DrainTimeout = null,
-    Func<string?>? GetUserSid = null);
+    Func<string?>? GetUserSid = null,
+    Func<string, CancellationToken, Task<WorkerStorageOwner>>? OpenStorage = null);
 
 internal static class WorkerCommand
 {
@@ -118,19 +119,15 @@ internal static class WorkerCommand
 
         if (worker?.ExecuteTask is Task executing)
         {
-            try
-            {
-                await executing.WaitAsync(hooks?.DrainTimeout ?? TimeSpan.FromSeconds(5));
-            }
-            catch (TimeoutException) when (!executing.IsCompleted)
+            WorkerFailure? completionFailure = await ObserveWorkerCompletionAsync(executing,
+                hooks?.DrainTimeout ?? TimeSpan.FromSeconds(5), stopToken, lifetime.ApplicationStopping);
+            if (completionFailure is WorkerFailure.StopTimeout)
             {
                 // The worker still owns storage. Do not dispose or detach it from its lifetime.
-                return WorkerFailure.StopTimeout;
+                return completionFailure;
             }
-            catch (Exception error) when (error is not OutOfMemoryException)
-            {
-                failure ??= WorkerFailure.WorkerFailed;
-            }
+
+            failure = completionFailure ?? worker.Failure ?? failure;
         }
 
         try
@@ -142,7 +139,32 @@ internal static class WorkerCommand
             failure ??= WorkerFailure.WorkerFailed;
         }
 
-        return worker?.Failure ?? failure;
+        return failure;
+    }
+
+    internal static async Task<WorkerFailure?> ObserveWorkerCompletionAsync(
+        Task executing, TimeSpan drainTimeout, CancellationToken stopToken, CancellationToken applicationStopping)
+    {
+        if (!executing.IsCompleted)
+        {
+            using CancellationTokenSource deadline = new();
+            await Task.WhenAny(executing, Task.Delay(drainTimeout, deadline.Token));
+            deadline.Cancel();
+        }
+
+        if (!executing.IsCompleted)
+        {
+            return WorkerFailure.StopTimeout;
+        }
+
+        if (executing.IsFaulted)
+        {
+            _ = executing.Exception;
+            return WorkerFailure.WorkerFailed;
+        }
+
+        return executing.IsCanceled && !stopToken.IsCancellationRequested && !applicationStopping.IsCancellationRequested
+            ? WorkerFailure.WorkerFailed : null;
     }
 
     [SupportedOSPlatform("windows")]

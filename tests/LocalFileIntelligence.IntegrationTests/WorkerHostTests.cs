@@ -99,7 +99,11 @@ public sealed partial class WorkerHostTests : IDisposable
 
         Assert.Equal(0, exit);
         Assert.Empty(error);
-        Assert.Contains("root_replaced correlation_id=", output);
+        const string uuid = "[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}";
+        Assert.Collection(output.Split(Environment.NewLine, StringSplitOptions.RemoveEmptyEntries),
+            line => Assert.Matches($"^root_replaced correlation_id={uuid} hash_coverage=incomplete$", line),
+            line => Assert.Matches($"^SCAN_COMPLETED correlation_id={uuid} hash_coverage=complete$", line),
+            line => Assert.Matches($"^WORKER_STARTUP_PASS correlation_id={uuid} recovered_scans=0 recovered_leases=0 scanned_roots=2 deferred_roots=0 overlapping_roots=0$", line));
         AssertRedacted(output + error, "synthetic-filename.txt", contents);
 
         using SqliteConnectionFactory factory = await SqliteConnectionFactory.CreateAsync(Data);
@@ -119,50 +123,42 @@ public sealed partial class WorkerHostTests : IDisposable
         Assert.Equal(relativePath, file.RelativePath);
         Assert.Equal("d7a8fbb307d7809469ca9abcb0082e4f8d5651e46d3cdb762d02d0bf37c9e592", file.Sha256);
         Assert.Null(await entries.GetByPathAsync(good.Id, "excluded.txt"));
-        Assert.Contains("hash_coverage=complete", output);
     }
 
     [WindowsTheory]
     [InlineData("equal")]
     [InlineData("ancestor")]
     [InlineData("descendant")]
-    [InlineData("alias")]
     [InlineData("prefix-sibling")]
     public async Task StartupSkipsStorageOverlapButNotPrefixSiblings(string relationship)
     {
         string data = Directory.CreateDirectory(Data).FullName;
         string selected = relationship switch
         {
-            "equal" or "alias" => data,
+            "equal" => data,
             "ancestor" => Fixture,
             "descendant" => Directory.CreateDirectory(Path.Combine(data, "inside")).FullName,
             _ => CreateDirectory("data-sibling"),
         };
-        if (relationship == "alias")
-        {
-            data = CreateDirectory("Long worker database directory");
-            selected = data;
-            StringBuilder buffer = new(32768);
-            uint length = GetShortPathName(data, buffer, buffer.Capacity);
-            if (length == 0 || length >= buffer.Capacity)
-            {
-                return;
-            }
+        await AssertStorageOverlapAsync(data, selected, relationship != "prefix-sibling");
+    }
 
-            data = Path.Combine(Fixture, Path.GetFileName(buffer.ToString()));
-            if (string.Equals(selected, data, StringComparison.OrdinalIgnoreCase))
-            {
-                return;
-            }
-        }
+    [ShortNameFact]
+    public async Task StartupSkipsStorageOverlapThroughAShortName()
+    {
+        string selected = CreateDirectory("Long worker database directory");
+        string shortName = Assert.IsType<string>(GetDistinctShortName(selected));
+        await AssertStorageOverlapAsync(Path.Combine(Fixture, shortName), selected, overlaps: true);
+    }
 
+    private static async Task AssertStorageOverlapAsync(string data, string selected, bool overlaps)
+    {
         IndexRoot root;
         using (SqliteConnectionFactory fixture = await CreateMigratedAsync(data))
         {
             root = await EnrollAsync(new(fixture), selected);
         }
 
-        bool overlaps = relationship != "prefix-sibling";
         int visited = 0;
         (int exit, string output, _) = await RunSinglePassAsync(data, new(DecorateReader: inner =>
             new ObservedReader(inner, (_, _) => Interlocked.Increment(ref visited))));
@@ -302,6 +298,27 @@ public sealed partial class WorkerHostTests : IDisposable
         AssertRedacted(error);
         using WorkerStorageOwner next = await SqliteConnectionFactory.CreateForWorkerAsync(Data);
         Assert.Equal(1L, await ScalarAsync<long>(next.Factory, "SELECT count(*) FROM sqlite_master WHERE name='synthetic_unmigrated_table';"));
+    }
+
+    [WindowsFact]
+    public async Task NonSqliteDatabaseIsReportedWithoutChangingItsBytes()
+    {
+        Directory.CreateDirectory(Data);
+        string database = Path.Combine(Data, "index.db");
+        const string contents = "synthetic content that is not a SQLite database";
+        byte[] bytes = Encoding.UTF8.GetBytes(contents);
+        await File.WriteAllBytesAsync(database, bytes);
+        using CancellationTokenSource stop = new(TestTimeout);
+        using StringWriter output = new(CultureInfo.InvariantCulture);
+        using StringWriter error = new(CultureInfo.InvariantCulture);
+
+        int exit = await ConfigurationCommand.RunAsync(["--foreground", "--data-directory", Data], output, error, stop.Token);
+
+        Assert.Equal(3, exit);
+        Assert.Empty(output.ToString());
+        Assert.Contains("DATA_DIRECTORY_UNAVAILABLE", error.ToString());
+        AssertRedacted(error.ToString(), contents: contents);
+        Assert.Equal(bytes, await File.ReadAllBytesAsync(database));
     }
 
     [WindowsFact]
@@ -493,6 +510,45 @@ public sealed partial class WorkerHostTests : IDisposable
                 onDispose?.Invoke();
             }
         }
+    }
+
+    private sealed class ShortNameFactAttribute : FactAttribute
+    {
+        public ShortNameFactAttribute()
+        {
+            if (!OperatingSystem.IsWindows())
+            {
+                Skip = "Windows short directory names are required.";
+                return;
+            }
+
+            string probe = Directory.CreateDirectory(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                $"lfi-worker-short-name-probe-{Guid.NewGuid():N}")).FullName;
+            try
+            {
+                if (GetDistinctShortName(probe) is null)
+                {
+                    Skip = "No distinct 8.3 directory name is available on the fixture volume.";
+                }
+            }
+            finally
+            {
+                Directory.Delete(probe);
+            }
+        }
+    }
+
+    private static string? GetDistinctShortName(string path)
+    {
+        StringBuilder buffer = new(32768);
+        uint length = GetShortPathName(path, buffer, buffer.Capacity);
+        if (length == 0 || length >= buffer.Capacity)
+        {
+            return null;
+        }
+
+        string shortName = Path.GetFileName(buffer.ToString());
+        return string.Equals(shortName, Path.GetFileName(path), StringComparison.OrdinalIgnoreCase) ? null : shortName;
     }
 
     [DllImport("kernel32.dll", EntryPoint = "GetShortPathNameW", CharSet = CharSet.Unicode, ExactSpelling = true)]

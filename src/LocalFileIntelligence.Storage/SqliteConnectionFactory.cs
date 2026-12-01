@@ -1,5 +1,4 @@
 using System.ComponentModel;
-using System.Diagnostics;
 using System.Runtime.Versioning;
 using LocalFileIntelligence.Core.Configuration;
 using Microsoft.Data.Sqlite;
@@ -66,8 +65,13 @@ public sealed class SqliteConnectionFactory : IDisposable
     }
 
     [SupportedOSPlatform("windows")]
-    public static async Task<WorkerStorageOwner> CreateForWorkerAsync(
-        string dataDirectory, CancellationToken cancellationToken = default)
+    public static Task<WorkerStorageOwner> CreateForWorkerAsync(
+        string dataDirectory, CancellationToken cancellationToken = default) =>
+        CreateForWorkerAsync(dataDirectory, TimeProvider.System, cancellationToken);
+
+    [SupportedOSPlatform("windows")]
+    internal static async Task<WorkerStorageOwner> CreateForWorkerAsync(
+        string dataDirectory, TimeProvider clock, CancellationToken cancellationToken)
     {
         SqliteConnectionFactory? factory = null;
         FileStream? workerLock = null;
@@ -76,7 +80,7 @@ public sealed class SqliteConnectionFactory : IDisposable
         {
             factory = CreateUnopened(dataDirectory, maxReaders: 4, forWorker: true, cancellationToken);
             string volumePath = factory._storageGuard.GetCanonicalVolumePath();
-            workerLock = await AcquireWorkerLockAsync(volumePath, cancellationToken).ConfigureAwait(false);
+            workerLock = await AcquireWorkerLockAsync(volumePath, clock, cancellationToken).ConfigureAwait(false);
             await factory.InitializeAsync(cancellationToken).ConfigureAwait(false);
             WorkerStorageOwner owner = new(factory, volumePath, workerLock);
             transferred = true;
@@ -101,9 +105,10 @@ public sealed class SqliteConnectionFactory : IDisposable
     }
 
     [SupportedOSPlatform("windows")]
-    private static async Task<FileStream> AcquireWorkerLockAsync(string volumePath, CancellationToken cancellationToken)
+    private static async Task<FileStream> AcquireWorkerLockAsync(
+        string volumePath, TimeProvider clock, CancellationToken cancellationToken)
     {
-        long start = Stopwatch.GetTimestamp();
+        long start = clock.GetTimestamp();
         while (true)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -113,14 +118,14 @@ public sealed class SqliteConnectionFactory : IDisposable
             }
             catch (Win32Exception error) when (error.NativeErrorCode == 32)
             {
-                TimeSpan remaining = WorkerLeaseWait - Stopwatch.GetElapsedTime(start);
+                TimeSpan remaining = WorkerLeaseWait - clock.GetElapsedTime(start);
                 if (remaining <= TimeSpan.Zero)
                 {
                     throw new WorkerStorageOpenException(WorkerStorageFailure.LeaseBusy, error);
                 }
 
                 await Task.Delay(remaining < WorkerLeaseRetryDelay ? remaining : WorkerLeaseRetryDelay,
-                    cancellationToken).ConfigureAwait(false);
+                    clock, cancellationToken).ConfigureAwait(false);
             }
             catch (Exception error) when (error is Win32Exception or IOException or UnauthorizedAccessException)
             {

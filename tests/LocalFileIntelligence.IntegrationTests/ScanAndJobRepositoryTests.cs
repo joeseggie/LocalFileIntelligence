@@ -1713,6 +1713,7 @@ public sealed class ScanAndJobRepositoryTests
         internal Func<ScanRun, ScanTerminalReason, DateTimeOffset, IReadOnlyDictionary<RootEnumerationGap, long>?,
             CancellationToken, Task<ScanFinishResult>>? Finish
         { get; init; }
+        internal Func<long, DateTimeOffset, CancellationToken, Task<ScanRecoveryOutcome>>? TryRecover { get; init; }
 
         public Task<ScanRun> StartAsync(long rootId, ScanType scanType, DateTimeOffset startedAt, CancellationToken cancellationToken) =>
             Start is null ? inner.StartAsync(rootId, scanType, startedAt, cancellationToken)
@@ -1739,7 +1740,8 @@ public sealed class ScanAndJobRepositoryTests
 
         public Task<ScanRecoveryOutcome> TryRecoverInterruptedAsync(
             long rootId, DateTimeOffset recoveredAt, CancellationToken cancellationToken) =>
-            inner.TryRecoverInterruptedAsync(rootId, recoveredAt, cancellationToken);
+            TryRecover is null ? inner.TryRecoverInterruptedAsync(rootId, recoveredAt, cancellationToken)
+                : TryRecover(rootId, recoveredAt, cancellationToken);
     }
 
     private sealed class DatabaseFixture : IAsyncDisposable

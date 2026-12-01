@@ -124,13 +124,25 @@ and a ten-second per-file hash budget, then idles. The budgets are cooperative.
 | --- | --- |
 | `0` | No arguments/help, valid configuration, or cooperative stop (including Ctrl+C) |
 | `2` | Invalid arguments/configuration, unsupported platform, or wrong host mode |
-| `3` | Config I/O/access failure or invalid/unavailable data directory |
+| `3` | Config I/O/access failure, invalid data directory, or guarded storage unavailable (`DATA_DIRECTORY_UNAVAILABLE`), including an `index.db` that cannot be read as SQLite |
 | `4` | `HOST_IDENTITY_UNSUPPORTED` |
 | `5` | `HOST_LEASE_BUSY` |
 | `6` | `HOST_LEASE_UNAVAILABLE` |
 | `7` | `MIGRATION_FAILED` |
 | `8` | `HOST_WORKER_FAILED` |
 | `9` | `HOST_STOP_TIMEOUT` |
+
+Foreground startup emits only these redacted diagnostic lines on stdout. Host codes
+are uppercase; persisted [scan reason codes](database-design.md#transaction-invariants)
+and field names are lowercase. `correlation_id` is a hyphenated UUID.
+
+| Line | When emitted |
+| --- | --- |
+| `WORKER_STARTUP_PASS correlation_id=<uuid> recovered_scans=<n> recovered_leases=<n> scanned_roots=<n> deferred_roots=<n> overlapping_roots=<n>` | After the pass; counts recovered scans and leases, attempted scans, roots deferred for clock skew, and roots skipped for storage overlap |
+| `ROOT_STORAGE_OVERLAP correlation_id=<uuid>` | A root overlaps the guarded storage directory |
+| `SCAN_RECOVERY_CLOCK_SKEW correlation_id=<uuid>` | A running scan starts after the recovery time and is left unchanged |
+| `root_not_found correlation_id=<uuid>` or `root_ineligible correlation_id=<uuid>` | Root admission loses a race with removal or loss of eligibility |
+| `SCAN_COMPLETED correlation_id=<uuid> hash_coverage=<coverage>` or `<scan_reason> correlation_id=<uuid> hash_coverage=<coverage>` | An admitted scan returns; `<coverage>` is `complete` or `incomplete`, independently of the metadata outcome |
 
 ## Initial engineering limits
 

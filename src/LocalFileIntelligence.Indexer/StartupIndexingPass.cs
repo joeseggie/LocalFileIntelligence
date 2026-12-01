@@ -7,6 +7,14 @@ public readonly record struct StartupIndexingEvent(string Code, Guid? Correlatio
 public readonly record struct StartupIndexingSummary(
     int RecoveredScans, int RecoveredLeases, int ScannedRoots, int DeferredRoots, int OverlappingRoots);
 
+public static class StartupIndexingDiagnostics
+{
+    public const string PassSummary = "WORKER_STARTUP_PASS";
+    public const string RootStorageOverlap = "ROOT_STORAGE_OVERLAP";
+    public const string ScanRecoveryClockSkew = "SCAN_RECOVERY_CLOCK_SKEW";
+    public const string ScanCompleted = "SCAN_COMPLETED";
+}
+
 public sealed class StartupIndexingPass(
     IIndexRootRepository roots,
     IScanRunRepository scans,
@@ -51,7 +59,7 @@ public sealed class StartupIndexingPass(
             if (overlapsStorage(root))
             {
                 overlappingRoots++;
-                report(new("ROOT_STORAGE_OVERLAP"));
+                report(new(StartupIndexingDiagnostics.RootStorageOverlap));
                 continue;
             }
 
@@ -69,7 +77,8 @@ public sealed class StartupIndexingPass(
                     throw;
                 }
 
-                report(new(current is null ? "root_not_found" : "root_ineligible"));
+                ScanTerminalReason rejection = current is null ? ScanTerminalReason.RootNotFound : ScanTerminalReason.RootIneligible;
+                report(new(ScanDiagnostics.Describe(rejection).Code));
                 await RecoverAsync(root.Id, clock.GetUtcNow()).ConfigureAwait(false);
                 continue;
             }
@@ -77,7 +86,8 @@ public sealed class StartupIndexingPass(
             RootScanResult result = await runner.RunStartedAsync(run, RootBudget, HashBudget, cancellationToken)
                 .ConfigureAwait(false);
             scannedRoots++;
-            string code = result.Finish.Reason is { } reason ? ScanDiagnostics.Describe(reason).Code : "SCAN_COMPLETED";
+            string code = result.Finish.Reason is { } reason
+                ? ScanDiagnostics.Describe(reason).Code : StartupIndexingDiagnostics.ScanCompleted;
             report(new(code, run.CorrelationId, result.Collection.HashCoverageComplete));
             if (result.Finish.Status is null && !cancellationToken.IsCancellationRequested)
             {
@@ -100,7 +110,7 @@ public sealed class StartupIndexingPass(
                     break;
                 case ScanRecoveryOutcome.DeferredClockSkew:
                     deferred.Add(rootId);
-                    report(new("SCAN_RECOVERY_CLOCK_SKEW"));
+                    report(new(StartupIndexingDiagnostics.ScanRecoveryClockSkew));
                     break;
                 default:
                     throw new InvalidOperationException("The repository returned an unknown recovery outcome.");

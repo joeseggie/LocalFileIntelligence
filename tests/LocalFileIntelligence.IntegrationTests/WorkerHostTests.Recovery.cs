@@ -3,15 +3,152 @@ using System.Diagnostics;
 using System.Globalization;
 using LocalFileIntelligence.Application.Enumeration;
 using LocalFileIntelligence.Application.Persistence;
+using LocalFileIntelligence.Indexer;
+using LocalFileIntelligence.Infrastructure.Enumeration;
 using LocalFileIntelligence.Storage;
 using LocalFileIntelligence.WindowsService;
 using Microsoft.Data.Sqlite;
+using static LocalFileIntelligence.IntegrationTests.RootTreeEnumeratorTests;
 using static LocalFileIntelligence.IntegrationTests.SqliteConnectionFactoryTests;
 
 namespace LocalFileIntelligence.IntegrationTests;
 
 public sealed partial class WorkerHostTests
 {
+    [WindowsTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task OwnershipWaitRetriesOrCancelsBeforeOpeningTheDatabase(bool cancelWhileWaiting)
+    {
+        Directory.CreateDirectory(Data);
+        string database = Path.Combine(Data, "index.db");
+        using FileStream heldLock = new(Path.Combine(Data, "index.db.worker.lock"),
+            FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None);
+        TestClock clock = new();
+        TaskCompletionSource<Task<WorkerStorageOwner>> attempted = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        WorkerRunHooks hooks = new(OpenStorage: (path, token) =>
+        {
+            Task<WorkerStorageOwner> opening = SqliteConnectionFactory.CreateForWorkerAsync(path, clock, token);
+            attempted.SetResult(opening);
+            return opening;
+        });
+        using CancellationTokenSource stop = new(TestTimeout);
+        using StartupOutput output = new(stop.Cancel);
+        using StringWriter error = new(CultureInfo.InvariantCulture);
+        Task<int> run = WorkerCommand.RunAsync(false, Data, output, error, stop.Token, hooks);
+        try
+        {
+            Task<WorkerStorageOwner> opening = await attempted.Task.WaitAsync(TestTimeout);
+            Assert.False(opening.IsCompleted);
+            Assert.False(File.Exists(database));
+            if (cancelWhileWaiting)
+            {
+                // Leave the retry timer pending so only cancellation can unblock the worker.
+                stop.Cancel();
+            }
+            else
+            {
+                heldLock.Dispose();
+                clock.Advance(TimeSpan.FromMilliseconds(300));
+            }
+
+            Assert.Equal(0, await run.WaitAsync(TestTimeout));
+            Assert.Empty(error.ToString());
+            if (cancelWhileWaiting)
+            {
+                Assert.Empty(output.ToString());
+                Assert.False(File.Exists(database));
+            }
+            else
+            {
+                Assert.Contains("WORKER_STARTUP_PASS ", output.ToString());
+                Assert.True(File.Exists(database));
+                using WorkerStorageOwner next = await SqliteConnectionFactory.CreateForWorkerAsync(Data);
+                Assert.Equal(1L, await ScalarAsync<long>(next.Factory, "SELECT 1 FROM sqlite_master WHERE name='schema_migrations';"));
+            }
+        }
+        finally
+        {
+            stop.Cancel();
+            heldLock.Dispose();
+            clock.Advance(TimeSpan.FromSeconds(2));
+            await run.WaitAsync(TestTimeout);
+        }
+    }
+
+    [WindowsTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AScanWithoutATerminalCommitIsRecoveredUnlessStopping(bool cancelDuringCompletion)
+    {
+        using SqliteConnectionFactory factory = await CreateMigratedAsync(Data);
+        SqliteIndexRootRepository roots = new(factory);
+        SqliteScanRunRepository scans = new(factory);
+        SqliteFileEntryRepository entries = new(factory);
+        IndexRoot first = await EnrollAsync(roots, CreateDirectory("no-terminal-commit"));
+        IndexRoot next = await EnrollAsync(roots, CreateDirectory("next"));
+        DateTimeOffset startedAt = UtcTimestamp.Parse(UtcTimestamp.Format(DateTimeOffset.UtcNow));
+        TestClock clock = new(startedAt);
+        await entries.UpsertAsync(first.Id, Observation("unseen.txt", startedAt));
+        using CancellationTokenSource stop = new(TestTimeout);
+        List<(long RootId, DateTimeOffset At)> recoveryCalls = [];
+        ScanAndJobRepositoryTests.ScanRepositoryProbe probe = new(scans)
+        {
+            Complete = (evidence, now, token) =>
+            {
+                if (evidence.Run.RootId != first.Id)
+                {
+                    return scans.CompleteAsync(evidence, now, token);
+                }
+
+                clock.Advance(TimeSpan.FromMinutes(1));
+                if (cancelDuringCompletion)
+                {
+                    stop.Cancel();
+                }
+
+                return Task.FromResult(new ScanFinishResult(null, ScanTerminalReason.ScanContextStale));
+            },
+            TryRecover = (rootId, when, token) =>
+            {
+                recoveryCalls.Add((rootId, when));
+                return scans.TryRecoverInterruptedAsync(rootId, when, token);
+            },
+        };
+        RootScanRunner runner = new(probe, new(new(roots, new WindowsEnrolledTreeReader()), entries), clock);
+        StartupIndexingPass pass = new(roots, probe, new SqliteIndexJobRepository(factory), runner, clock, _ => false);
+
+        List<(long RootId, DateTimeOffset At)> expectedRecoveryCalls = [(first.Id, startedAt), (next.Id, startedAt)];
+        if (cancelDuringCompletion)
+        {
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => pass.RunAsync(_ => { }, stop.Token));
+        }
+        else
+        {
+            StartupIndexingSummary summary = await pass.RunAsync(_ => { }, stop.Token);
+            Assert.Equal(1, summary.RecoveredScans);
+            Assert.Equal(2, summary.ScannedRoots);
+            expectedRecoveryCalls.Add((first.Id, clock.GetUtcNow()));
+        }
+
+        Assert.Equal(expectedRecoveryCalls, recoveryCalls);
+        ScanRunSnapshot firstScan = Assert.IsType<ScanRunSnapshot>(await scans.GetLatestAsync(first.Id));
+        Assert.False(firstScan.VerifiedEnd);
+        Assert.False(Assert.IsType<FileEntry>(await entries.GetByPathAsync(first.Id, "unseen.txt")).IsDeleted);
+        if (cancelDuringCompletion)
+        {
+            Assert.Equal(ScanStatus.Running, firstScan.Status);
+            Assert.Null(await scans.GetLatestAsync(next.Id));
+        }
+        else
+        {
+            Assert.Equal(ScanStatus.Incomplete, firstScan.Status);
+            Assert.Equal(ScanTerminalReason.Interrupted, firstScan.Reason);
+            Assert.Equal(clock.GetUtcNow(), firstScan.CompletedAt);
+            Assert.Equal(ScanStatus.Completed, (await scans.GetLatestAsync(next.Id))?.Status);
+        }
+    }
+
     [WindowsFact]
     public async Task CancellingAnActiveHashLeavesUnseenRowsAndDoesNotAdmitTheNextRoot()
     {
@@ -332,5 +469,41 @@ public sealed partial class WorkerHostTests
         }
 
         await child.WaitForExitAsync().WaitAsync(TestTimeout);
+    }
+}
+
+public sealed class WorkerCompletionTests
+{
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(false, false)]
+    public async Task CancelledExecutionIsCleanOnlyWhenStopping(bool tokenRequested, bool lifetimeStopping)
+    {
+        CancellationToken stopToken = new(tokenRequested);
+        CancellationToken applicationStopping = new(lifetimeStopping);
+        Task executing = Task.FromCanceled(new CancellationToken(canceled: true));
+
+        WorkerFailure? failure = await WorkerCommand.ObserveWorkerCompletionAsync(executing,
+            TimeSpan.Zero, stopToken, applicationStopping);
+
+        Assert.Equal(tokenRequested || lifetimeStopping ? null : WorkerFailure.WorkerFailed, failure);
+    }
+
+    [Fact]
+    public async Task CompletedAndFaultedWorkersHaveDistinctOutcomes()
+    {
+        Assert.Null(await WorkerCommand.ObserveWorkerCompletionAsync(Task.CompletedTask, TimeSpan.Zero, default, default));
+        Task faulted = Task.FromException(new TimeoutException("Synthetic worker fault."));
+        Assert.Equal(WorkerFailure.WorkerFailed,
+            await WorkerCommand.ObserveWorkerCompletionAsync(faulted, TimeSpan.Zero, default, default));
+    }
+
+    [Fact]
+    public async Task PendingExecutionReturnsStopTimeout()
+    {
+        Task executing = new TaskCompletionSource().Task;
+        Assert.Equal(WorkerFailure.StopTimeout,
+            await WorkerCommand.ObserveWorkerCompletionAsync(executing, TimeSpan.Zero, default, default));
     }
 }
