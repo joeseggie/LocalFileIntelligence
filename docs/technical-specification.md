@@ -161,8 +161,9 @@ line, IPC operation, or UI consumer. `GetLifecycle()` does not read storage.
 | `Stopping` | No | Admission closed; active work and the shared read are unwinding |
 | `Stopped` | No | Worker unwound and storage was released (or was never opened) |
 
-Fatal exits retain the stable host code and phase of failure. Cooperative shutdown
-does not set a fatal code. A stop timeout leaves the worker in `Stopping` with
+Lifecycle retains the first fatal host code and phase of failure; the CLI may
+report a later cleanup failure. Cooperative shutdown does not set a fatal code.
+A stop timeout takes precedence and leaves the worker in `Stopping` with
 `HOST_STOP_TIMEOUT` (exit `9`); it does not forcibly release active storage.
 
 | Status read failure | Meaning |
@@ -170,7 +171,7 @@ does not set a fatal code. A stop timeout leaves the worker in `Stopping` with
 | `INDEX_STATUS_UNAVAILABLE` | Not ready, or shutdown overtook the read |
 | `INDEX_STATUS_DEADLINE` | Read exceeded its cooperative budget, including reader admission |
 | `INDEX_STATUS_BUSY` | SQLite reported busy or locked before the deadline |
-| `INDEX_STATUS_READ_FAILED` | Storage could not produce a valid snapshot |
+| `INDEX_STATUS_READ_FAILED` | Storage settings or snapshot data are invalid, a storage read failed, or startup observations exceeded the root cap |
 
 Failures carry lifecycle, a code, and a correlation ID, not partial counts or
 an inferred health grade. Concurrent callers share one off-thread read without a

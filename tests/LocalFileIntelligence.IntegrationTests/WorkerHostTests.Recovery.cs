@@ -151,6 +151,46 @@ public sealed partial class WorkerHostTests
     }
 
     [WindowsFact]
+    public async Task ClockSkewDuringRecoveryKeepsUncommittedAttemptDetails()
+    {
+        using SqliteConnectionFactory factory = await CreateMigratedAsync(Data);
+        SqliteIndexRootRepository roots = new(factory);
+        await EnrollAsync(roots, CreateDirectory("clock-skew"));
+        SqliteScanRunRepository scans = new(factory);
+        TestClock clock = new(UtcTimestamp.Parse(UtcTimestamp.Format(DateTimeOffset.UtcNow)));
+        ScanAndJobRepositoryTests.ScanRepositoryProbe probe = new(scans)
+        {
+            Complete = (_, _, _) =>
+            {
+                clock.Advance(TimeSpan.FromMinutes(-1));
+                return Task.FromResult(new ScanFinishResult(null, ScanTerminalReason.ScanContextStale));
+            },
+        };
+        SqliteFileEntryRepository entries = new(factory);
+        RootScanRunner runner = new(probe, new(new(roots, new WindowsEnrolledTreeReader()), entries), clock);
+        StartupIndexingPass pass = new(roots, probe, new SqliteIndexJobRepository(factory), runner, clock, _ => false);
+        using CancellationTokenSource stop = new(TestTimeout);
+        WorkerHealthQueries health = new(clock, TimeSpan.FromSeconds(3));
+        health.BeginMigration();
+        health.BeginRecovery(new(factory), stop.Token);
+
+        StartupIndexingSummary summary = await pass.RunAsync(_ => { }, health, stop.Token);
+        Assert.Equal(1, summary.DeferredRoots);
+        health.PassCompleted();
+        clock.Advance(TimeSpan.FromMinutes(2));
+
+        IndexStatusResult.Success status = await ReadHealthAsync(health);
+        Assert.Equal(IndexHealth.Degraded, status.Health);
+        RootIndexHealth root = Assert.Single(status.Roots);
+        Assert.True(root.Index.LatestScan?.StartedAt < status.EvaluatedAt);
+        Assert.Equal(RootStartupState.ClockSkewDeferred, root.StartupState);
+        Assert.Equal(RunningScanState.ClockSkew, root.RunningScan);
+        Assert.Equal(ScanCoverage.Incomplete, root.MetadataCoverage);
+        Assert.Equal(ScanTerminalReason.ScanContextStale, root.UncommittedReason);
+        Assert.True(root.HashCoverageComplete);
+    }
+
+    [WindowsFact]
     public async Task CancellingAnActiveHashLeavesUnseenRowsAndDoesNotAdmitTheNextRoot()
     {
         string firstDirectory = CreateDirectory("first");

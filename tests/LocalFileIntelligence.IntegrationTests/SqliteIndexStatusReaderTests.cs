@@ -3,6 +3,7 @@ using System.Text.Json;
 using LocalFileIntelligence.Application.Enumeration;
 using LocalFileIntelligence.Application.Health;
 using LocalFileIntelligence.Application.Persistence;
+using LocalFileIntelligence.Core.Configuration;
 using LocalFileIntelligence.Storage;
 using LocalFileIntelligence.WindowsService;
 using Microsoft.Data.Sqlite;
@@ -177,6 +178,65 @@ public sealed class SqliteIndexStatusReaderTests(ITestOutputHelper output) : IDi
         Assert.Null(result.RunningScan);
     }
 
+    [Theory]
+    [InlineData(true, RunningScanState.Stranded, ScanCoverage.Incomplete, IndexHealth.Degraded)]
+    [InlineData(false, RunningScanState.Observed, ScanCoverage.Unknown, IndexHealth.Unknown)]
+    public async Task OnlyAMatchingUncommittedFinishReportsAttemptDetails(
+        bool matching, RunningScanState running, ScanCoverage coverage, IndexHealth expectedHealth)
+    {
+        using SqliteConnectionFactory factory = await OpenAsync(1);
+        ScanRun run = await new SqliteScanRunRepository(factory).StartAsync(1, ScanType.Initial, Now);
+        WorkerHealthQueries health = Ready(factory, idle: false);
+        health.RootObserved(run.RootId, new(RootStartupState.FinishUncommitted,
+            matching ? run.CorrelationId : Guid.Empty, ScanTerminalReason.WriteFailed, HashCoverageComplete: true));
+
+        IndexStatusResult.Success status = await SuccessAsync(health);
+        Assert.Equal(ServicePhase.Indexing, status.Lifecycle.Phase);
+        Assert.Equal(expectedHealth, status.Health);
+        RootIndexHealth root = Assert.Single(status.Roots);
+        Assert.Equal(expectedHealth, root.Health);
+        Assert.Equal(running, root.RunningScan);
+        Assert.Equal(coverage, root.MetadataCoverage);
+        Assert.Equal<ScanTerminalReason?>(matching ? ScanTerminalReason.WriteFailed : null, root.UncommittedReason);
+        Assert.Equal<bool?>(matching ? true : null, root.HashCoverageComplete);
+    }
+
+    [Fact]
+    public async Task ObservationOverflowFailsStatusReadsWithoutStoppingIndexing()
+    {
+        using SqliteConnectionFactory factory = await OpenAsync(1);
+        TaskCompletionSource entered = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        int checkpoints = 0;
+        WorkerHealthQueries health = Ready(factory, checkpoint: async token =>
+        {
+            Interlocked.Increment(ref checkpoints);
+            entered.TrySetResult();
+            await release.Task.WaitAsync(token);
+        }, idle: false);
+
+        Task<IndexStatusResult> reading = health.GetIndexStatusAsync();
+        try
+        {
+            await entered.Task.WaitAsync(Wait);
+            for (int id = 1; id <= IndexingConfiguration.MaximumSelectedFolders + 1; id++)
+            {
+                health.RootObserved(id, new(RootStartupState.Skipped));
+            }
+        }
+        finally
+        {
+            release.TrySetResult();
+            await reading.WaitAsync(Wait);
+        }
+
+        IndexStatusResult.Failure inFlight = Assert.IsType<IndexStatusResult.Failure>(await reading);
+        Assert.Equal(IndexStatusErrors.ReadFailed, inFlight.Code);
+        Assert.Equal(ServicePhase.Indexing, health.GetLifecycle().Phase);
+        await AssertFailureAsync(health, IndexStatusErrors.ReadFailed);
+        Assert.Equal(1, Volatile.Read(ref checkpoints));
+    }
+
     [Fact]
     public async Task ReadPreservesPhaseAndSqliteSnapshotAcrossBatches()
     {
@@ -279,6 +339,22 @@ public sealed class SqliteIndexStatusReaderTests(ITestOutputHelper output) : IDi
     }
 
     [Fact]
+    public async Task UnexpectedJournalModeReturnsReadFailedAndReleasesTheReaderSlot()
+    {
+        using SqliteConnectionFactory factory = await OpenAsync(1, maxReaders: 1);
+        await using (SqliteConnectionLease writer = await factory.OpenWriterAsync())
+        {
+            await using SqliteCommand command = writer.Connection.CreateCommand();
+            command.CommandText = "PRAGMA journal_mode=DELETE;";
+            Assert.Equal("delete", await command.ExecuteScalarAsync());
+        }
+
+        WorkerHealthQueries health = Ready(factory);
+        await AssertFailureAsync(health, IndexStatusErrors.ReadFailed);
+        await AssertFailureAsync(health, IndexStatusErrors.ReadFailed);
+    }
+
+    [Fact]
     public void ScanClassificationsCoverEveryReasonAndGap()
     {
         Assert.Equal(
@@ -311,18 +387,40 @@ public sealed class SqliteIndexStatusReaderTests(ITestOutputHelper output) : IDi
             """,
             ("$stamp", UtcTimestamp.Format(Now)));
         WorkerHealthQueries health = Ready(factory, TimeProvider.System);
-        _ = await health.GetIndexStatusAsync().WaitAsync(Wait);
-        Stopwatch timer = Stopwatch.StartNew();
-        IndexStatusResult measured = await health.GetIndexStatusAsync().WaitAsync(Wait);
-        if (measured is IndexStatusResult.Success success)
+        await MeasureAsync("100,000 synthetic files", 0, null);
+
+        const int historyRows = 100_000;
+        await ExecuteAsync(factory,
+            """
+            WITH RECURSIVE seq(n) AS (VALUES (1) UNION ALL SELECT n+1 FROM seq WHERE n < $count)
+            INSERT INTO scan_runs (root_id, generation, scan_type, status, started_at, completed_at)
+            SELECT 1, n, 'reconciliation', 'completed', $stamp, $stamp FROM seq;
+            WITH RECURSIVE seq(n) AS (VALUES (1) UNION ALL SELECT n+1 FROM seq WHERE n < $count)
+            INSERT INTO index_jobs (root_id, job_type, dedupe_key, status, created_at, next_attempt_at,
+                started_at, completed_at, expected_policy_revision)
+            SELECT 1, 'reconcile', 'history-' || n, 'completed', $stamp, $stamp, $stamp, $stamp, 1 FROM seq;
+            """,
+            ("$count", historyRows), ("$stamp", UtcTimestamp.Format(Now)));
+        await MeasureAsync("100,000 files, 100,000 jobs, 100,000 scans", historyRows, historyRows);
+
+        async Task MeasureAsync(string workload, long completedJobs, long? latestGeneration)
         {
-            Assert.Equal(99_999, success.Totals.CountedInventory.Files.Pending);
-            output.WriteLine($"100,000 synthetic files: {timer.Elapsed.TotalMilliseconds:F0} ms, exact counts.");
-        }
-        else
-        {
-            Assert.Equal(IndexStatusErrors.Deadline, Assert.IsType<IndexStatusResult.Failure>(measured).Code);
-            output.WriteLine($"100,000 synthetic files: {timer.Elapsed.TotalMilliseconds:F0} ms, explicit deadline.");
+            _ = await health.GetIndexStatusAsync().WaitAsync(Wait);
+            Stopwatch timer = Stopwatch.StartNew();
+            IndexStatusResult measured = await health.GetIndexStatusAsync().WaitAsync(Wait);
+            timer.Stop();
+            if (measured is IndexStatusResult.Success success)
+            {
+                Assert.Equal(99_999, success.Totals.CountedInventory.Files.Pending);
+                Assert.Equal(new IndexJobCounts(0, 0, completedJobs, 0, 0, 0, 0), success.Totals.Jobs);
+                Assert.Equal(latestGeneration, Assert.Single(success.Roots).Index.LatestScan?.Generation);
+                output.WriteLine($"{workload}: {timer.Elapsed.TotalMilliseconds:F0} ms, exact counts.");
+            }
+            else
+            {
+                Assert.Equal(IndexStatusErrors.Deadline, Assert.IsType<IndexStatusResult.Failure>(measured).Code);
+                output.WriteLine($"{workload}: {timer.Elapsed.TotalMilliseconds:F0} ms, explicit deadline.");
+            }
         }
     }
 

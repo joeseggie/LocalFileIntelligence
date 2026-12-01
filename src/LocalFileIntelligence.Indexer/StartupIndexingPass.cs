@@ -96,9 +96,10 @@ public sealed class StartupIndexingPass(
                 }
 
                 ScanTerminalReason rejection = current is null ? ScanTerminalReason.RootNotFound : ScanTerminalReason.RootIneligible;
-                observer?.RootObserved(root.Id, new(RootStartupState.Skipped, Reason: rejection));
+                StartupRootObservation skipped = new(RootStartupState.Skipped, Reason: rejection);
+                observer?.RootObserved(root.Id, skipped);
                 report(new(ScanDiagnostics.Describe(rejection).Code));
-                await RecoverAsync(root.Id, clock.GetUtcNow()).ConfigureAwait(false);
+                await RecoverAsync(root.Id, clock.GetUtcNow(), skipped).ConfigureAwait(false);
                 continue;
             }
 
@@ -106,21 +107,22 @@ public sealed class StartupIndexingPass(
             RootScanResult result = await runner.RunStartedAsync(run, RootBudget, HashBudget, cancellationToken)
                 .ConfigureAwait(false);
             scannedRoots++;
-            observer?.RootObserved(root.Id, new(
+            StartupRootObservation finished = new(
                 result.Finish.Status is null ? RootStartupState.FinishUncommitted : RootStartupState.ScanFinished,
-                run.CorrelationId, result.Finish.Reason, result.Collection.HashCoverageComplete));
+                run.CorrelationId, result.Finish.Reason, result.Collection.HashCoverageComplete);
+            observer?.RootObserved(root.Id, finished);
             string code = result.Finish.Reason is { } reason
                 ? ScanDiagnostics.Describe(reason).Code : StartupIndexingDiagnostics.ScanCompleted;
             report(new(code, run.CorrelationId, result.Collection.HashCoverageComplete));
             if (result.Finish.Status is null && !cancellationToken.IsCancellationRequested)
             {
-                await RecoverAsync(root.Id, clock.GetUtcNow()).ConfigureAwait(false);
+                await RecoverAsync(root.Id, clock.GetUtcNow(), finished).ConfigureAwait(false);
             }
         }
 
         return new(recoveredScans, recoveredLeases, scannedRoots, deferred.Count, overlappingRoots);
 
-        async Task RecoverAsync(long rootId, DateTimeOffset now)
+        async Task RecoverAsync(long rootId, DateTimeOffset now, StartupRootObservation observation = default)
         {
             ScanRecoveryOutcome outcome = await scans.TryRecoverInterruptedAsync(rootId, now, cancellationToken)
                 .ConfigureAwait(false);
@@ -133,7 +135,7 @@ public sealed class StartupIndexingPass(
                     break;
                 case ScanRecoveryOutcome.DeferredClockSkew:
                     deferred.Add(rootId);
-                    observer?.RootObserved(rootId, new(RootStartupState.ClockSkewDeferred));
+                    observer?.RootObserved(rootId, observation with { State = RootStartupState.ClockSkewDeferred });
                     report(new(StartupIndexingDiagnostics.ScanRecoveryClockSkew));
                     break;
                 default:

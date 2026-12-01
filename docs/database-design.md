@@ -391,7 +391,9 @@ over an old finish observation. Recovered `interrupted` scans are terminal, not
 stranded, but still degrade health while latest. Metadata is verified only with
 `verified_end`; active scans are in progress and known non-successful coverage is
 incomplete. Legacy or unverified completions are not proof of coverage. Hash
-coverage is separate and reported only for the matching in-process attempt.
+coverage is separate and reported only for the matching in-process attempt. If
+clock skew defers recovery after an uncommitted finish, the matching running row
+still reports that attempt's reason and hash coverage.
 
 | Scan reason classification | Codes |
 | --- | --- |
@@ -425,14 +427,18 @@ lease-time freshness.
 Indexed batches admit at most 1,024 entries, jobs, or scan history rows per step.
 Invalid data encountered by the projection (including a non-latest running scan,
 unknown stored codes, or invalid rules used for inventory) fails the whole read,
-not just one root. The read has a 3-second cooperative budget, including time
-waiting for a reader slot, and a health-only 1-second SQLite busy and command
-timeout. A native step may overrun; an expired read cannot publish success.
+not just one root. The startup pass uses the same root cap; if the health observer
+ever sees more distinct roots, it rejects status reads for that host without
+stopping indexing. The read has a 3-second cooperative budget, including time
+waiting for a reader slot, and a health-only 1-second SQLite busy and command timeout.
+A native step may overrun; an expired read cannot publish success.
 
 On Windows x64, fixed NTFS, and .NET SDK 10.0.404, the opt-in
-`MeasureIndexStatusOnSyntheticStore` fixture returned exact counts for 100,000
-synthetic file rows in a warm read of 326 ms. This is one run without substantial
-job/scan history, not a latency or polling CPU guarantee.
+`MeasureIndexStatusOnSyntheticStore` fixture returned exact counts in warm reads:
+568 ms for 100,000 synthetic files alone and 946 ms with 100,000 completed jobs
+and 100,000 completed scans added to the same root. Each read traverses both
+histories, so growth can exhaust the deadline despite bounded batches. These are
+single-run timings, not latency or polling CPU guarantees.
 
 ## FTS5
 

@@ -32,6 +32,11 @@ and LFI-045 owns stale-row hiding and invalidation. The first product milestone
 is a working local index through Phases 1-6, not the engineering scaffold or an
 AI demo.
 
+Before adding an IPC or polling consumer for index status (including LFI-061),
+bound read costs as job and scan histories grow. Define bounded history retention
+or use indexed running-state lookups and bounded job aggregates. Add any indexes
+in a new migration; see [index status snapshots](database-design.md#index-status-snapshots).
+
 | Phase | Deliverable | LFI issues | Done when |
 | --- | --- | --- | --- |
 | 0 | Engineering foundation | 001-006 | Clean Windows build, tests, boundaries/ADRs, Copilot instructions, working CI |

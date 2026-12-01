@@ -21,6 +21,10 @@ public enum ServicePhase
     Stopped,
 }
 
+/// <remarks>
+/// <c>FatalCode</c> preserves the first fatal cause unless stop times out.
+/// The CLI can report a later cleanup failure instead.
+/// </remarks>
 public sealed record ServiceLifecycle(ServicePhase Phase, string? FatalCode = null, ServicePhase? FailurePhase = null)
 {
     public bool IsReady => FatalCode is null && Phase is ServicePhase.Indexing or ServicePhase.Idle;

@@ -193,8 +193,18 @@ public sealed class SqliteConnectionFactory : IDisposable
     public Task<SqliteConnectionLease> OpenReaderAsync(CancellationToken cancellationToken = default) =>
         OpenReaderAsync(_readOnlyConnectionString, BusyTimeoutMilliseconds, cancellationToken);
 
-    internal Task<SqliteConnectionLease> OpenHealthReaderAsync(CancellationToken cancellationToken) =>
-        OpenReaderAsync(_healthConnectionString, HealthBusyTimeoutMilliseconds, cancellationToken);
+    internal async Task<SqliteConnectionLease> OpenHealthReaderAsync(CancellationToken cancellationToken)
+    {
+        try
+        {
+            return await OpenReaderAsync(_healthConnectionString, HealthBusyTimeoutMilliseconds, cancellationToken)
+                .ConfigureAwait(false);
+        }
+        catch (ConnectionSettingsException error)
+        {
+            throw new InvalidDataException("Could not verify the SQLite health reader settings.", error);
+        }
+    }
 
     private async Task<SqliteConnectionLease> OpenReaderAsync(
         string connectionString, int busyTimeoutMilliseconds, CancellationToken cancellationToken)
@@ -295,7 +305,7 @@ public sealed class SqliteConnectionFactory : IDisposable
             || synchronous != 2
             || queryOnly != (readOnly ? 1 : 0))
         {
-            throw new InvalidOperationException("SQLite connection settings did not match the required configuration.");
+            throw new ConnectionSettingsException("SQLite connection settings did not match the required configuration.");
         }
     }
 
@@ -307,10 +317,11 @@ public sealed class SqliteConnectionFactory : IDisposable
         await using SqliteCommand command = connection.CreateCommand();
         command.CommandText = sql;
         object? value = await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
-        object converted = Convert.ChangeType(value, typeof(T), System.Globalization.CultureInfo.InvariantCulture)
-            ?? throw new InvalidOperationException("SQLite returned no value for a required connection setting.");
-        return (T)converted;
+        return value is T setting ? setting
+            : throw new ConnectionSettingsException("SQLite returned an invalid value for a required connection setting.");
     }
+
+    private sealed class ConnectionSettingsException(string message) : InvalidOperationException(message);
 
     private static async Task ExecuteNonQueryAsync(
         SqliteConnection connection,

@@ -13,6 +13,7 @@ internal sealed class WorkerHealthQueries(TimeProvider clock, TimeSpan readBudge
     private readonly object _gate = new();
     private ServiceLifecycle _lifecycle = new(ServicePhase.Starting);
     private ImmutableDictionary<long, StartupRootObservation> _observations = ImmutableDictionary<long, StartupRootObservation>.Empty;
+    private bool _observationLimitExceeded;
     private SqliteIndexStatusReader? _reader;
     private CancellationToken _hostStopping;
     private CancellationToken _readStopping;
@@ -100,7 +101,8 @@ internal sealed class WorkerHealthQueries(TimeProvider clock, TimeSpan readBudge
 
             if (_observations.Count == IndexingConfiguration.MaximumSelectedFolders && !_observations.ContainsKey(rootId))
             {
-                throw new InvalidDataException("The startup observations exceed the supported root limit.");
+                _observationLimitExceeded = true;
+                return;
             }
 
             _observations = _observations.SetItem(rootId, observation);
@@ -191,6 +193,10 @@ internal sealed class WorkerHealthQueries(TimeProvider clock, TimeSpan readBudge
                 {
                     result = new IndexStatusResult.Failure(lifecycle, IndexStatusErrors.Deadline, correlationId);
                 }
+                else if (_observationLimitExceeded)
+                {
+                    result = new IndexStatusResult.Failure(lifecycle, IndexStatusErrors.ReadFailed, correlationId);
+                }
 
                 completion.SetResult(result);
                 _inFlight = null;
@@ -220,6 +226,11 @@ internal sealed class WorkerHealthQueries(TimeProvider clock, TimeSpan readBudge
             if (!lifecycle.IsReady)
             {
                 return new IndexStatusResult.Failure(lifecycle, IndexStatusErrors.Unavailable, correlationId);
+            }
+
+            if (_observationLimitExceeded)
+            {
+                return new IndexStatusResult.Failure(lifecycle, IndexStatusErrors.ReadFailed, correlationId);
             }
 
             reader = _reader ?? throw new InvalidOperationException("The ready worker has no index status reader.");
@@ -308,7 +319,8 @@ internal sealed class WorkerHealthQueries(TimeProvider clock, TimeSpan readBudge
     {
         ScanRunSnapshot? scan = root.LatestScan;
         bool matches = scan?.CorrelationId is { } id && observation.CorrelationId == id;
-        bool uncommitted = matches && observation.State == RootStartupState.FinishUncommitted;
+        // A deferral carries an attempt correlation only when recovery follows an uncommitted finish.
+        bool uncommitted = matches && observation.State is RootStartupState.FinishUncommitted or RootStartupState.ClockSkewDeferred;
         RunningScanState? running = scan is { Status: ScanStatus.Running } ? RunningState(scan) : null;
         ScanCoverage coverage = scan switch
         {
