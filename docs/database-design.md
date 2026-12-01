@@ -119,6 +119,10 @@ a transaction and verify it. Start with `synchronous=FULL`. Use one serialized w
 bounded readers, and short transactions; never extract or hash while holding a write
 transaction.
 
+The factory serializes lease opening and closing so validation cannot race the last
+connection's WAL sidecar cleanup. Queries and transactions on open leases can still
+run concurrently.
+
 Resolve an explicit non-roaming/non-synchronized owner-restricted directory before
 writing. DB, WAL, SHM, logs, and backups inherit the same restrictions. Do not use the
 working directory or a client-supplied database path.

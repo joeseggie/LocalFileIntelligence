@@ -33,6 +33,37 @@ public sealed class SqliteConnectionFactoryTests
         Assert.Equal(8, exception.SqliteErrorCode);
     }
 
+    [WindowsTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ReadersCanOpenWhileTheLastWriterLeaseCloses(bool disposeAsync)
+    {
+        using TemporaryDirectory directory = new();
+        using SqliteConnectionFactory factory = await SqliteConnectionFactory.CreateAsync(directory.Path);
+
+        for (int i = 1; i <= 100; i++)
+        {
+            await using SqliteConnectionLease writer = await factory.OpenWriterAsync();
+            await ExecuteAsync(writer.Connection,
+                "CREATE TABLE IF NOT EXISTS sample(x INTEGER); INSERT INTO sample VALUES (1);");
+            Task<long> read = Task.Run(async () =>
+            {
+                await using SqliteConnectionLease reader = await factory.OpenReaderAsync();
+                return await ScalarAsync<long>(reader.Connection, "SELECT count(*) FROM sample;");
+            });
+            if (disposeAsync)
+            {
+                await writer.DisposeAsync();
+            }
+            else
+            {
+                writer.Dispose();
+            }
+
+            Assert.Equal(i, await read);
+        }
+    }
+
     [WindowsFact]
     public async Task ReopeningWalWaitsForSharedMemoryMappingToBeReleased()
     {
