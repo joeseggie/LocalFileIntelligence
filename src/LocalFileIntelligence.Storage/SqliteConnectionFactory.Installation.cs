@@ -22,13 +22,12 @@ public sealed partial class SqliteConnectionFactory
 
             try
             {
-                return await ReadRootSnapshotAsync(afterRollbackRecovery: false, cancellationToken).ConfigureAwait(false);
+                return await ReadRootSnapshotAsync(cancellationToken).ConfigureAwait(false);
             }
             catch (SqliteException error) when (IsReadOnlyRecovery(error))
             {
                 await RecoverExistingAsync(cancellationToken).ConfigureAwait(false);
-                return await ReadRootSnapshotAsync(error.SqliteExtendedErrorCode == raw.SQLITE_READONLY_ROLLBACK, cancellationToken)
-                    .ConfigureAwait(false);
+                return await ReadRootSnapshotAsync(cancellationToken).ConfigureAwait(false);
             }
         }
         catch (InstalledStorageGuardException error)
@@ -59,7 +58,7 @@ public sealed partial class SqliteConnectionFactory
         }
     }
 
-    private async Task<IReadOnlyList<IndexRoot>> ReadRootSnapshotAsync(bool afterRollbackRecovery, CancellationToken cancellationToken)
+    private async Task<IReadOnlyList<IndexRoot>> ReadRootSnapshotAsync(CancellationToken cancellationToken)
     {
         IReadOnlyList<IndexRoot> roots;
         await using (SqliteConnection connection = CreateInstallationConnection(SqliteOpenMode.ReadOnly))
@@ -72,7 +71,8 @@ public sealed partial class SqliteConnectionFactory
             journal.Transaction = read;
             journal.CommandText = "PRAGMA journal_mode;";
             string? mode = await journal.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) as string;
-            if (mode is null || (migrated && !string.Equals(mode, "wal", StringComparison.OrdinalIgnoreCase) && !afterRollbackRecovery))
+            if (mode is null || (migrated && !string.Equals(mode, "wal", StringComparison.OrdinalIgnoreCase)
+                && !string.Equals(mode, "delete", StringComparison.OrdinalIgnoreCase)))
             {
                 throw new InvalidDataException("The existing index is not in the expected journal mode.");
             }

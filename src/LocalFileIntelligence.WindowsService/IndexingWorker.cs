@@ -252,7 +252,8 @@ internal sealed class IndexingWorker(
         }
 
         RootScanRunner runner = new(scans, new(new(roots, reader), entries));
-        StartupIndexingPass pass = new(roots, scans, jobs, runner, TimeProvider.System, storage.Overlaps);
+        StartupIndexingPass pass = new(roots, scans, jobs, runner, TimeProvider.System, storage.Overlaps,
+            error => installed is not null && error is InstalledStorageGuardException);
         Guid correlationId = Guid.NewGuid();
         StartupIndexingSummary summary = await pass.RunAsync(
             observation => ReportStartupObservation(observation, correlationId, diagnostics, output),

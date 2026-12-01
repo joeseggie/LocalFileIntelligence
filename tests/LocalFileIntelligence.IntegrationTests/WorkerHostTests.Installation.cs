@@ -3,6 +3,7 @@ using System.Security;
 using System.Security.AccessControl;
 using System.Security.Principal;
 using System.Text.Json;
+using LocalFileIntelligence.Application.Enumeration;
 using LocalFileIntelligence.Application.Health;
 using LocalFileIntelligence.Application.Persistence;
 using LocalFileIntelligence.Infrastructure.Enrollment;
@@ -169,6 +170,29 @@ public sealed partial class WorkerHostTests
 
             await ReadHealthAsync(health);
         });
+    }
+
+    [WindowsFact]
+    public async Task InstalledWorkerPreservesUnfinishedScanWhenAclDriftsDuringPersistence()
+    {
+        using InstalledStorageFixture fixture = new();
+        string selected = fixture.CreateFolder("selected");
+        IndexRoot root;
+        using (SqliteConnectionFactory seed = await CreateMigratedAsync(fixture.Data))
+        {
+            root = await EnrollAsync(new(seed), selected);
+        }
+
+        await WithInstalledIdleWorkerAsync(fixture, async health =>
+        {
+            fixture.SetPrivateDirectoryAcl(InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit);
+            IndexStatusResult.Success status = await ReadHealthAsync(health);
+            RootIndexHealth indexed = Assert.Single(status.Roots);
+            Assert.Equal(root.Id, indexed.Index.RootId);
+            Assert.Equal(RootStartupState.FinishUncommitted, indexed.StartupState);
+            Assert.Equal(ScanStatus.Running, Assert.IsType<ScanRunSnapshot>(indexed.Index.LatestScan).Status);
+        }, inner => new AclDriftingEnrolledTreeReader(inner, () =>
+            fixture.SetPrivateDirectoryAcl(InheritanceFlags.None)));
     }
 
     [WindowsFact]
@@ -395,7 +419,10 @@ public sealed partial class WorkerHostTests
         Assert.False(File.Exists(fixture.InData("index.db")));
     }
 
-    private static async Task WithInstalledIdleWorkerAsync(InstalledStorageFixture fixture, Func<IServiceHealthQueries, Task> inspect)
+    private static async Task WithInstalledIdleWorkerAsync(
+        InstalledStorageFixture fixture,
+        Func<IServiceHealthQueries, Task> inspect,
+        Func<IEnrolledTreeReader, IEnrolledTreeReader>? decorateReader = null)
     {
         TaskCompletionSource idle = new(TaskCreationOptions.RunContinuationsAsynchronously);
         IServiceHealthQueries? queries = null;
@@ -405,6 +432,7 @@ public sealed partial class WorkerHostTests
         using StringWriter error = new(CultureInfo.InvariantCulture);
         Task<int> host = WorkerCommand.RunServiceAsync(ServiceArguments(fixture.Data, ServiceTokenFactsFixture.OwnerSid),
             output, error, stop.Token, new(GetUserSid: UnexpectedForegroundIdentity, CaptureHealthQueries: value => queries = value,
+                DecorateReader: decorateReader,
                 Diagnostics: new(Budget: TestTimeout), Installed: SimulatedOwner(fixture) with
                 {
                     IsServiceContext = () => true,
@@ -430,6 +458,19 @@ public sealed partial class WorkerHostTests
         Assert.DoesNotContain(serviceStatuses, status => status != 0);
         Assert.Empty(error.ToString());
         Assert.Equal(new ServiceLifecycle(ServicePhase.Stopped), health.GetLifecycle());
+    }
+
+    private sealed class AclDriftingEnrolledTreeReader(IEnrolledTreeReader inner, Action driftAcl) : IEnrolledTreeReader
+    {
+        public IEnrolledTreeCursor Open(
+            IndexRoot root,
+            RootExclusionSnapshot exclusions,
+            int maximumDepth,
+            RootEnumerationMode mode = RootEnumerationMode.Discovery)
+        {
+            driftAcl();
+            return inner.Open(root, exclusions, maximumDepth, mode);
+        }
     }
 
     private static async Task<(int Exit, int ServiceStatus, int ServiceStatusAtResult, Guid Attempt, object?[] Event,
