@@ -5,6 +5,7 @@ using System.Security.Principal;
 using LocalFileIntelligence.Application.Enumeration;
 using LocalFileIntelligence.Application.Health;
 using LocalFileIntelligence.Storage;
+using LocalFileIntelligence.WindowsService.Diagnostics;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Hosting.WindowsServices;
@@ -35,7 +36,8 @@ internal sealed record WorkerRunHooks(
     Action<IServiceHealthQueries>? CaptureHealthQueries = null,
     Func<CancellationToken, ValueTask>? HealthReadCheckpoint = null,
     TimeProvider? HealthClock = null,
-    TimeSpan? HealthReadBudget = null);
+    TimeSpan? HealthReadBudget = null,
+    WorkerDiagnosticHooks? Diagnostics = null);
 
 internal static class WorkerCommand
 {
@@ -55,6 +57,8 @@ internal static class WorkerCommand
             return 2;
         }
 
+        WorkerDiagnosticFallback fallback = new(Guid.NewGuid(), serviceMode, error);
+        hooks?.Diagnostics?.CaptureFallback?.Invoke(fallback);
         WorkerHealthQueries health = new(hooks?.HealthClock ?? TimeProvider.System, hooks?.HealthReadBudget ?? TimeSpan.FromSeconds(3));
         hooks?.CaptureHealthQueries?.Invoke(health);
         string? userSid = (hooks?.GetUserSid ?? GetCurrentUserSid)();
@@ -62,17 +66,18 @@ internal static class WorkerCommand
         {
             health.BeginStopping(WorkerFailure.IdentityUnsupported);
             health.MarkStopped();
-            return await ReportFailureAsync(WorkerFailure.IdentityUnsupported, error);
+            fallback.WriteUnrecordedFailure(WorkerFailure.IdentityUnsupported);
+            return fallback.ReportExit(WorkerFailure.IdentityUnsupported);
         }
 
-        WorkerFailure? failure = await RunHostAsync(serviceMode, dataDirectory, output, stopToken, health, hooks);
-        return failure is { } known ? await ReportFailureAsync(known, error) : 0;
+        WorkerFailure? failure = await RunHostAsync(serviceMode, dataDirectory, output, stopToken, health, fallback, hooks);
+        return failure is { } known ? fallback.ReportExit(known) : 0;
     }
 
     [SupportedOSPlatform("windows")]
     private static async Task<WorkerFailure?> RunHostAsync(
         bool serviceMode, string dataDirectory, TextWriter output, CancellationToken stopToken, WorkerHealthQueries health,
-        WorkerRunHooks? hooks)
+        WorkerDiagnosticFallback fallback, WorkerRunHooks? hooks)
     {
         IHost host;
         IHostApplicationLifetime lifetime;
@@ -95,12 +100,13 @@ internal static class WorkerCommand
                 options => options.ShutdownTimeout = hooks?.ShutdownTimeout ?? TimeSpan.FromSeconds(30));
             builder.Services.AddSingleton<IServiceHealthQueries>(health);
             builder.Services.AddHostedService<IndexingWorker>(services =>
-                worker = new(dataDirectory, output, services.GetRequiredService<IHostApplicationLifetime>(), health, hooks));
+                worker = new(dataDirectory, output, services.GetRequiredService<IHostApplicationLifetime>(), health, fallback, hooks));
             host = builder.Build();
             lifetime = host.Services.GetRequiredService<IHostApplicationLifetime>();
         }
         catch (Exception error) when (error is not OutOfMemoryException)
         {
+            fallback.WriteUnrecordedFailure(WorkerFailure.WorkerFailed, DiagnosticFailure.Describe(error));
             health.BeginStopping(WorkerFailure.WorkerFailed);
             health.MarkStopped();
             return WorkerFailure.WorkerFailed;
@@ -120,6 +126,7 @@ internal static class WorkerCommand
         }
         catch (Exception error) when (error is not OutOfMemoryException)
         {
+            fallback.WriteUnrecordedFailure(WorkerFailure.WorkerFailed, DiagnosticFailure.Describe(error));
             failure = WorkerFailure.WorkerFailed;
             health.BeginStopping(failure);
         }
@@ -130,6 +137,7 @@ internal static class WorkerCommand
         }
         catch (Exception error) when (error is not OutOfMemoryException)
         {
+            fallback.WriteUnrecordedFailure(WorkerFailure.WorkerFailed, DiagnosticFailure.Describe(error));
             failure ??= WorkerFailure.WorkerFailed;
         }
 
@@ -144,6 +152,12 @@ internal static class WorkerCommand
                 return completionFailure;
             }
 
+            if (completionFailure is { } known)
+            {
+                Exception? cause = executing.Exception?.InnerException;
+                fallback.WriteUnrecordedFailure(known, cause is null ? null : DiagnosticFailure.Describe(cause));
+            }
+
             failure = completionFailure ?? worker.Failure ?? failure;
         }
 
@@ -153,6 +167,7 @@ internal static class WorkerCommand
         }
         catch (Exception error) when (error is not OutOfMemoryException)
         {
+            fallback.WriteUnrecordedFailure(WorkerFailure.WorkerFailed, DiagnosticFailure.Describe(error));
             failure ??= WorkerFailure.WorkerFailed;
         }
 
@@ -218,13 +233,6 @@ internal static class WorkerCommand
 
     private static bool ParseSidPart(string value, out uint id) =>
         uint.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out id);
-
-    private static async Task<int> ReportFailureAsync(WorkerFailure failure, TextWriter error)
-    {
-        (int exitCode, string code, string message) = DescribeFailure(failure);
-        await error.WriteLineAsync($"{code}: {message}");
-        return exitCode;
-    }
 
     internal static (int ExitCode, string Code, string Message) DescribeFailure(WorkerFailure failure) => failure switch
     {

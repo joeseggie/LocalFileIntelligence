@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Globalization;
+using System.Text.Json;
 using LocalFileIntelligence.Application.Enumeration;
 using LocalFileIntelligence.Application.Health;
 using LocalFileIntelligence.Application.Persistence;
@@ -8,9 +9,11 @@ using LocalFileIntelligence.Indexer;
 using LocalFileIntelligence.Infrastructure.Enumeration;
 using LocalFileIntelligence.Storage;
 using LocalFileIntelligence.WindowsService;
+using LocalFileIntelligence.WindowsService.Diagnostics;
 using Microsoft.Data.Sqlite;
 using static LocalFileIntelligence.IntegrationTests.RootTreeEnumeratorTests;
 using static LocalFileIntelligence.IntegrationTests.SqliteConnectionFactoryTests;
+using static LocalFileIntelligence.IntegrationTests.WorkerDiagnosticsTests;
 
 namespace LocalFileIntelligence.IntegrationTests;
 
@@ -234,7 +237,8 @@ public sealed partial class WorkerHostTests
 
         using WorkerStorageOwner afterStop = await SqliteConnectionFactory.CreateForWorkerAsync(Data);
         SqliteScanRunRepository scans = new(afterStop.Factory);
-        Assert.Equal(ScanStatus.Cancelled, (await scans.GetLatestAsync(first.Id))?.Status);
+        ScanRunSnapshot cancelled = Assert.IsType<ScanRunSnapshot>(await scans.GetLatestAsync(first.Id));
+        Assert.Equal(ScanStatus.Cancelled, cancelled.Status);
         Assert.Null(await scans.GetLatestAsync(next.Id));
         Assert.Equal(first.Id, Assert.Single(visits));
         Assert.Equal(1, hashes);
@@ -242,6 +246,11 @@ public sealed partial class WorkerHostTests
             await new SqliteFileEntryRepository(afterStop.Factory).GetByPathAsync(first.Id, "unseen.txt"));
         Assert.False(unseen.IsDeleted);
         Assert.Empty(error.ToString());
+        JsonElement[] records = ReadDiagnostics(Data);
+        JsonElement scan = Assert.Single(records, record => Code(record) == "cancelled");
+        Assert.Equal(cancelled.CorrelationId, scan.GetProperty("correlation_id").GetGuid());
+        Assert.Contains($"cancelled correlation_id={cancelled.CorrelationId:D} hash_coverage=incomplete", output.ToString(), StringComparison.Ordinal);
+        Assert.Single(records, record => Code(record) == "WORKER_STOPPING");
     }
 
     [WindowsFact]
@@ -459,6 +468,7 @@ public sealed partial class WorkerHostTests
         using ManualResetEventSlim release = new(false);
         int disposed = 0;
         IServiceHealthQueries? query = null;
+        WorkerDiagnosticFallback? fallback = null;
         WorkerRunHooks hooks = new(BeforeMigration: (factory, _) =>
         {
             storage.SetResult(factory);
@@ -472,7 +482,8 @@ public sealed partial class WorkerHostTests
             }
         }, () => Interlocked.Increment(ref disposed)),
             ShutdownTimeout: TimeSpan.FromMilliseconds(150), DrainTimeout: TimeSpan.FromMilliseconds(150),
-            CaptureHealthQueries: value => query = value);
+            CaptureHealthQueries: value => query = value,
+            Diagnostics: new(CaptureFallback: value => fallback = value));
         using CancellationTokenSource stop = new(TestTimeout);
         using StringWriter output = new(CultureInfo.InvariantCulture);
         using StringWriter error = new(CultureInfo.InvariantCulture);
@@ -490,7 +501,10 @@ public sealed partial class WorkerHostTests
                 health.GetLifecycle());
             Assert.Equal(0, Volatile.Read(ref disposed));
             Assert.DoesNotContain(fixture, error.ToString(), StringComparison.OrdinalIgnoreCase);
-            Assert.Contains("HOST_STOP_TIMEOUT", error.ToString());
+            Assert.StartsWith("HOST_STOP_TIMEOUT:", Assert.Single(Lines(error.ToString())), StringComparison.Ordinal);
+            WorkerDiagnosticFallback late = Assert.IsType<WorkerDiagnosticFallback>(fallback);
+            await Task.Run(() => late.WriteLoss(DiagnosticLossReason.Close, 1));
+            Assert.StartsWith("HOST_STOP_TIMEOUT:", Assert.Single(Lines(error.ToString())), StringComparison.Ordinal);
             string marker = Path.Combine(fixture, "timeout-ready");
             await File.WriteAllTextAsync(marker + ".tmp", Environment.ProcessId.ToString(CultureInfo.InvariantCulture));
             File.Move(marker + ".tmp", marker);

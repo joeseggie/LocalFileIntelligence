@@ -144,6 +144,54 @@ and field names are lowercase. `correlation_id` is a hyphenated UUID.
 | `root_not_found correlation_id=<uuid>` or `root_ineligible correlation_id=<uuid>` | Root admission loses a race with removal or loss of eligibility |
 | `SCAN_COMPLETED correlation_id=<uuid> hash_coverage=<coverage>` or `<scan_reason> correlation_id=<uuid> hash_coverage=<coverage>` | An admitted scan returns; `<coverage>` is `complete` or `incomplete`, independently of the metadata outcome |
 
+## Worker diagnostics
+
+The worker writes UTF-8 JSON Lines to up to four reserved `worker-diagnostics-<slot>.jsonl`
+files (`0` through `3`) directly under the guarded data directory. It holds verified slots
+under its exclusive database lease. The owner can read a live slot with read access
+and `FileShare.ReadWrite`; Desktop and MCP never read it directly. Help, config validation,
+and failures before ownership do not create diagnostic files.
+
+Each record uses `v: 1`, UTC ISO 8601 `utc`, `level`, `code`, `worker_id`, and
+`correlation_id`. Host events use the worker UUID for both IDs. Pass/scan records
+add `pass_id`, and their correlation matches the existing stdout ID. Scan IDs
+match the persisted scan run. Root events carry only an opaque numeric `root_id`.
+Other fields are allowlisted counts, phases, hash coverage, or a fixed failure category
+with numeric Win32, HRESULT, or SQLite extended codes when available. The typed event
+shape accepts no paths, contents, raw queries, credentials, protocol payloads, or
+exception messages. Repeated failures are distinct records, including across worker starts.
+
+| Level | Codes | Sinks |
+| --- | --- | --- |
+| `info` | `WORKER_STARTED`, `WORKER_MIGRATION_COMPLETED`, `WORKER_RECOVERY_COMPLETED`, `WORKER_STOPPING`, `DIAGNOSTICS_SEGMENT`, `DIAGNOSTICS_ROTATED` | JSONL |
+| `info` | `WORKER_STARTUP_PASS`, `SCAN_COMPLETED` | JSONL and existing stdout |
+| `warning` | `ROOT_STORAGE_OVERLAP`, `SCAN_RECOVERY_CLOCK_SKEW` | JSONL and existing stdout |
+| `info` / `warning` / `error` | Lowercase [scan reasons](database-design.md#transaction-invariants): cancelled / incomplete / failed, excluding `legacy` | JSONL and existing stdout |
+| `error` | `MIGRATION_FAILED`, `HOST_WORKER_FAILED` | JSONL if recorded under the lease; existing stderr for the selected failure; SCM ETW if not recorded |
+| `error` | `HOST_IDENTITY_UNSUPPORTED`, `DATA_DIRECTORY_INVALID`, `DATA_DIRECTORY_WORKING_DIRECTORY`, `DATA_DIRECTORY_UNAVAILABLE`, `HOST_LEASE_BUSY`, `HOST_LEASE_UNAVAILABLE`, `HOST_STOP_TIMEOUT` | Existing stderr and SCM ETW; not JSONL |
+| `warning` / `info` | `DIAGNOSTICS_WRITE_FAILED` / `DIAGNOSTICS_WRITE_RECOVERED` | Foreground stderr or SCM ETW; JSONL only carries the pending loss count |
+
+Slots hold at most 1 MiB each, with 1 KiB per encoded record including LF. Use the
+`DIAGNOSTICS_SEGMENT` header's `segment` sequence to order files, not their slot number
+or timestamps. Rotation reuses the oldest slot when no free or invalid slot is
+available. A torn tail in a recognizable segment is sealed and ignored by readers;
+complete records remain until rotation reuses that slot. Retention is deliberately
+size-only for this redacted operational data: an idle slot has no age expiry.
+This is not database audit retention or secure erase.
+
+Foreground sink failure/recovery lines have the format
+`CODE worker_id=<uuid> reason=<reason> lost_records=<n>`. Reasons include `slot_busy`,
+`slot_unsafe`, `io`, `budget`, `close`, `invalid_event`, `oversized_record`, and
+`sequence_exhausted`. `lost_records` counts attempted worker events not confirmed
+in the file and is also carried on the next confirmed append after a loss.
+Transient I/O retries occur on later events no more than once a minute, with one
+final stop attempt; unsafe slots disable the sink for the run. There is no queue
+or retry timer. Synchronous write-through appends have a 250 ms soft budget checked
+between operations, not a hard I/O timeout. A blocked device can still cause the
+existing stop timeout. `WORKER_STOPPING` does not prove storage was released.
+SCM fallback uses the local `LocalFileIntelligence-WorkerDiagnostics` EventSource
+and requires an active ETW listener; installed delivery is not yet verified.
+
 ## Worker health queries
 
 `IServiceHealthQueries` is in-process only; there is no new CLI command, stdout
@@ -195,6 +243,7 @@ measured product guarantees from Phase 0.
 | Directory tree | Depth 1-8; 1-1,000 returned entries; explicit truncation |
 | Raw text read | `maxBytes` 1-65,536; reject oversized files, invalid encoding, and unsupported types |
 | IPC/MCP | IPC frame <=1 MiB; request <=64 KiB; encoded MCP response <=256 KiB; 10-second deadline |
+| Diagnostics | Four 1 MiB local slots; 1 KiB per encoded record; one-minute transient retry and repeat-notice cooldown |
 | Retention | Tombstones 7 days; redacted audit 30 days/100,000 rows, whichever limit is reached first |
 | Performance target | On documented hardware and 100,000 synthetic files: warm metadata p95 <200 ms, FTS p95 <500 ms |
 | Idle service target | CPU <1%, working set <250 MiB excluding parser/model workers |

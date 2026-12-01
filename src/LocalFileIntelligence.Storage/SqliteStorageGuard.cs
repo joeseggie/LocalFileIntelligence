@@ -14,14 +14,18 @@ internal sealed class SqliteStorageGuard : IDisposable
     private const uint FileShareRead = 0x00000001;
     private const uint FileShareWrite = 0x00000002;
     private const uint GenericReadWrite = 0xC0000000;
+    private const uint CreateNew = 1;
     private const uint OpenExisting = 3;
     private const uint OpenAlways = 4;
     private const uint FileFlagOpenReparsePoint = 0x00200000;
     private const uint FileFlagBackupSemantics = 0x02000000;
+    private const uint FileFlagWriteThrough = 0x80000000;
     private const uint FileAttributeDirectory = 0x00000010;
     private const uint FileAttributeReparsePoint = 0x00000400;
     private const int ErrorFileNotFound = 2;
     private const int ErrorPathNotFound = 3;
+    private const int ErrorAccessDenied = 5;
+    private const int ErrorSharingViolation = 32;
 
     private readonly string _directoryPath;
     private readonly string _databasePath;
@@ -83,21 +87,67 @@ internal sealed class SqliteStorageGuard : IDisposable
             throw new Win32Exception(error, "Could not open the database ownership file.");
         }
 
+        return VerifyWorkerFile(handle, path, bufferSize: 4096);
+    }
+
+    [SupportedOSPlatform("windows")]
+    internal static FileStream? OpenDiagnosticSlot(string volumePath, int slot, bool create)
+    {
+        string path = FormattableString.Invariant($@"{volumePath}\worker-diagnostics-{slot}.jsonl");
+        SafeFileHandle handle = CreateFile(path, GenericReadWrite, FileShareRead, IntPtr.Zero,
+            create ? CreateNew : OpenExisting, FileFlagOpenReparsePoint | FileFlagWriteThrough, IntPtr.Zero);
+        if (handle.IsInvalid)
+        {
+            int error = Marshal.GetLastWin32Error();
+            handle.Dispose();
+            if (!create && error == ErrorFileNotFound)
+            {
+                return null;
+            }
+
+            throw new WorkerDiagnosticSlotException(error switch
+            {
+                ErrorSharingViolation => WorkerDiagnosticSlotFailure.Busy,
+                ErrorAccessDenied => WorkerDiagnosticSlotFailure.Unsafe,
+                _ => WorkerDiagnosticSlotFailure.Unavailable,
+            }, new Win32Exception(error));
+        }
+
+        try
+        {
+            return VerifyWorkerFile(handle, path, bufferSize: 1, requireDacl: true);
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or System.Security.SecurityException)
+        {
+            // A handle whose type, identity or ACL cannot be verified must never be written.
+            throw new WorkerDiagnosticSlotException(WorkerDiagnosticSlotFailure.Unsafe, error);
+        }
+    }
+
+    [SupportedOSPlatform("windows")]
+    private static FileStream VerifyWorkerFile(SafeFileHandle handle, string path, int bufferSize, bool requireDacl = false)
+    {
         try
         {
             _ = GetIdentity(handle, isDirectory: false);
             if (!string.Equals(path, GetCanonicalVolumePath(handle), StringComparison.OrdinalIgnoreCase))
             {
-                throw new IOException("The ownership file does not match the verified directory.");
+                throw new IOException("The worker file does not match the verified directory.");
             }
 
             using WindowsIdentity identity = WindowsIdentity.GetCurrent();
             SecurityIdentifier owner = identity.User
                 ?? throw new UnauthorizedAccessException("The current Windows owner SID could not be determined.");
-            FileStream stream = new(handle, FileAccess.ReadWrite);
+            FileStream stream = new(handle, FileAccess.ReadWrite, bufferSize);
             try
             {
-                VerifyRestrictedAccess(stream.GetAccessControl(), owner, identity.Owner);
+                FileSecurity security = stream.GetAccessControl();
+                if (requireDacl && new RawSecurityDescriptor(security.GetSecurityDescriptorBinaryForm(), 0).DiscretionaryAcl is null)
+                {
+                    throw new UnauthorizedAccessException("The diagnostic slot must have a restricted DACL.");
+                }
+
+                VerifyRestrictedAccess(security, owner, identity.Owner);
                 return stream;
             }
             catch

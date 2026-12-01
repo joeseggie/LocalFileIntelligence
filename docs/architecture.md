@@ -49,6 +49,12 @@ counts, and revisions to currently authorized roots rather than forwarding the
 owner view. Shutdown closes admission, cancels and drains the shared status read,
 then releases the database and ownership handle.
 
+LFI-033 writes typed, redacted operational events from the WindowsService host to
+bounded local JSONL slots. It opens only reserved names under the guarded data directory,
+holds the verified handles under the worker's existing lease, and uses an independent
+redacted fallback if the sink fails. The files are not a health or authorization store.
+Desktop and MCP must not open them; a future consumer needs an authorized IPC operation.
+
 The service is bound to one explicitly enrolled Windows owner account. It does not run
 as LocalSystem or interact with the desktop from Session 0. Installation validates
 service-logon support, the configured data directory, and access to selected roots.

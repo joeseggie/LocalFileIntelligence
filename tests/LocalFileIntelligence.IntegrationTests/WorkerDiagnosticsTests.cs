@@ -1,0 +1,318 @@
+using System.Diagnostics.Tracing;
+using System.Globalization;
+using System.Text;
+using System.Text.Json;
+using LocalFileIntelligence.Indexer;
+using LocalFileIntelligence.Storage;
+using LocalFileIntelligence.WindowsService;
+using LocalFileIntelligence.WindowsService.Diagnostics;
+using static LocalFileIntelligence.IntegrationTests.RootTreeEnumeratorTests;
+
+namespace LocalFileIntelligence.IntegrationTests;
+
+public sealed class WorkerDiagnosticsTests
+{
+    [Fact]
+    public void RotationRetainsRecentCorrelatedRecordsAcrossStarts()
+    {
+        using RingFixture fixture = new();
+        Guid pass = Guid.NewGuid();
+        Guid[] scans = Enumerable.Range(0, 29).Select(_ => Guid.NewGuid()).ToArray();
+        using (WorkerDiagnostics first = fixture.Start(slotBytes: 1024, recordBytes: 320))
+        {
+            foreach (Guid scan in scans[..^1])
+            {
+                Assert.True(first.Write(new(DiagnosticCode.ScanCompleted, pass, scan, RootId: 1, HashCoverageComplete: true)));
+            }
+        }
+
+        using (WorkerDiagnostics restarted = fixture.Start(slotBytes: 1024, recordBytes: 320))
+        {
+            Assert.True(restarted.Write(new(DiagnosticCode.ScanCompleted, pass, scans[^1], RootId: 1)));
+        }
+
+        JsonElement[][] segments = Enumerable.Range(0, WorkerStorageOwner.DiagnosticSlotCount).Select(index =>
+        {
+            byte[] bytes = fixture.Bytes(index);
+            Assert.InRange(bytes.Length, 1, 1024);
+            Assert.Equal((byte)'\n', bytes[^1]);
+            Assert.All(Encoding.UTF8.GetString(bytes).TrimEnd('\n').Split('\n'),
+                line => Assert.InRange(Encoding.UTF8.GetByteCount(line) + 1, 1, 320));
+            JsonElement[] records = Parse(bytes);
+            Assert.Equal("DIAGNOSTICS_SEGMENT", Code(records[0]));
+            Assert.Equal("DIAGNOSTICS_ROTATED", Code(records[1]));
+            return records;
+        }).OrderBy(segment => segment[0].GetProperty("segment").GetInt64()).ToArray();
+        Guid[] retained = segments.SelectMany(segment => segment.Skip(2))
+            .Select(record => record.GetProperty("correlation_id").GetGuid()).ToArray();
+        Assert.InRange(retained.Length, 2, scans.Length - 1);
+        Assert.Equal(scans[^retained.Length..], retained);
+        Assert.Empty(fixture.Error.ToString());
+    }
+
+    [Theory]
+    [InlineData("torn-tail")]
+    [InlineData("full")]
+    [InlineData("oversized")]
+    public void RestartRotatesWithoutResettingTheNewestRecognizableSegment(string damage)
+    {
+        using RingFixture fixture = new();
+        byte[] header = Header(7);
+        byte[] record = new WorkerDiagnosticEvent(DiagnosticCode.Started).Encode(Guid.NewGuid(), DateTimeOffset.UnixEpoch).ToArray();
+        byte[] original = [.. header, .. record];
+        if (damage == "torn-tail")
+        {
+            original = [.. original, .. new byte[2500]];
+        }
+        else
+        {
+            while (original.Length <= 4096 - 1024 || (damage == "oversized" && original.Length <= 4096))
+            {
+                original = [.. original, .. record];
+            }
+        }
+
+        fixture.Seed(0, original);
+        using WorkerDiagnostics writer = fixture.Start(slotBytes: 4096);
+        Assert.True(writer.Write(new(DiagnosticCode.StartupPass)));
+        Assert.Equal(original[..Math.Min(original.Length, 4096)], fixture.Bytes(0));
+        JsonElement[] next = Parse(fixture.Bytes(1));
+        Assert.Equal(8, next[0].GetProperty("segment").GetInt64());
+        Assert.Equal("DIAGNOSTICS_ROTATED", Code(next[1]));
+        Assert.Equal("WORKER_STARTUP_PASS", Code(next[2]));
+    }
+
+    [Theory]
+    [InlineData("empty")]
+    [InlineData("nul")]
+    [InlineData("torn")]
+    [InlineData("unknown")]
+    [InlineData("oversized")]
+    public void RestartReclaimsInvalidHeadersAndStartsAtOne(string contents)
+    {
+        using RingFixture fixture = new();
+        fixture.Seed(0, contents switch
+        {
+            "nul" => new byte[500],
+            "torn" => Header(100)[..^3],
+            "unknown" => [.. """{"v":99,"code":"DIAGNOSTICS_SEGMENT","segment":100}"""u8, (byte)'\n'],
+            "oversized" => new byte[4097],
+            _ => [],
+        });
+        using WorkerDiagnostics writer = fixture.Start(slotBytes: 4096);
+        Assert.True(writer.Write(new(DiagnosticCode.Started)));
+        JsonElement[] records = Parse(fixture.Bytes(0));
+        Assert.Equal(1, records[0].GetProperty("segment").GetInt64());
+        Assert.Equal("WORKER_STARTED", Code(records[^1]));
+    }
+
+    [Fact]
+    public void DuplicateSequenceKeepsTheLowestSlotAndReusesTheOther()
+    {
+        using RingFixture fixture = new();
+        byte[] header = Header(9);
+        byte[] record = new WorkerDiagnosticEvent(DiagnosticCode.Started).Encode(Guid.NewGuid(), DateTimeOffset.UnixEpoch).ToArray();
+        byte[] full = [.. header, .. record, .. record, .. record, .. record];
+        fixture.Seed(0, full);
+        fixture.Seed(1, header);
+        using WorkerDiagnostics writer = fixture.Start(slotBytes: 1024, recordBytes: 320);
+        Assert.True(writer.Write(new(DiagnosticCode.Started)));
+        Assert.Equal(full, fixture.Bytes(0));
+        Assert.Equal(10, Parse(fixture.Bytes(1))[0].GetProperty("segment").GetInt64());
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void PartialWriteIsRolledBackAndCooldownLossIsReportedOnRecovery(bool rotation)
+    {
+        using RingFixture fixture = new();
+        if (rotation)
+        {
+            fixture.Seed(0, [.. Header(1), .. new byte[700]]);
+        }
+
+        using WorkerDiagnostics writer = fixture.Start(slotBytes: 1024, recordBytes: 320);
+        if (!rotation)
+        {
+            Assert.True(writer.Write(new(DiagnosticCode.Started)));
+        }
+
+        fixture.BeforeWrite = (_, stream) =>
+        {
+            stream.Write("{\"torn\":"u8);
+            throw new IOException("Synthetic write failure");
+        };
+        Assert.False(writer.Write(new(DiagnosticCode.ScanCompleted)));
+        Assert.False(writer.Write(new(DiagnosticCode.ScanCompleted)));
+        Assert.Single(ErrorLines(fixture.Error));
+        Assert.Contains("reason=io lost_records=1", fixture.Error.ToString(), StringComparison.Ordinal);
+
+        fixture.Clock.Advance(TimeSpan.FromMinutes(1));
+        fixture.BeforeWrite = null;
+        Assert.True(writer.Write(new(DiagnosticCode.Stopping)));
+        JsonElement[] repaired = Parse(fixture.Bytes(rotation ? 1 : 0));
+        Assert.Equal("WORKER_STOPPING", Code(repaired[^1]));
+        Assert.Equal(2, repaired[^1].GetProperty("lost_records").GetInt64());
+        Assert.DoesNotContain("torn", Encoding.UTF8.GetString(fixture.Bytes(rotation ? 1 : 0)), StringComparison.Ordinal);
+        Assert.Contains("DIAGNOSTICS_WRITE_RECOVERED", ErrorLines(fixture.Error)[1], StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void BudgetSkipAndLateSuccessfulWriteDoNotTriggerCooldown()
+    {
+        using RingFixture fixture = new();
+        TimeSpan latency = TimeSpan.FromMilliseconds(300);
+        fixture.BeforeOpen = () => fixture.Clock.Advance(latency);
+        using WorkerDiagnostics writer = fixture.Start();
+        Assert.False(writer.Write(new(DiagnosticCode.Started)));
+        Assert.Contains("reason=budget lost_records=1", fixture.Error.ToString(), StringComparison.Ordinal);
+
+        fixture.BeforeOpen = null;
+        Assert.True(writer.Write(new(DiagnosticCode.Started)));
+        fixture.BeforeWrite = (_, _) => fixture.Clock.Advance(latency);
+        Assert.True(writer.Write(new(DiagnosticCode.RecoveryCompleted)));
+        fixture.BeforeWrite = null;
+        Assert.True(writer.Write(new(DiagnosticCode.StartupPass)));
+        writer.Finish(null);
+        Assert.Equal(new[]
+        {
+            "DIAGNOSTICS_SEGMENT", "WORKER_STARTED", "WORKER_RECOVERY_COMPLETED", "WORKER_STARTUP_PASS", "WORKER_STOPPING",
+        }, Parse(fixture.Bytes(0)).Select(Code));
+    }
+
+    [Fact]
+    public void UnknownEventsAndByteOversizeNeverReachTheFile()
+    {
+        const string sentinel = @"C:\Synthetic\private-query-secret.dat";
+        using RingFixture fixture = new();
+        using WorkerDiagnostics writer = fixture.Start(slotBytes: 1024, recordBytes: 230);
+        Assert.False(writer.Write(WorkerDiagnosticEvent.FromStartup(new(sentinel), Guid.NewGuid())));
+        Assert.False(writer.Write(new((DiagnosticCode)int.MaxValue)));
+        Assert.False(writer.Write(new(DiagnosticCode.StartupPass, PassId: Guid.NewGuid(), Summary: new(1, 2, 3, 4, 5))));
+        Assert.True(writer.Write(new(DiagnosticCode.Started)));
+
+        JsonElement[] records = Parse(fixture.Bytes(0));
+        Assert.Equal("WORKER_STARTED", Code(records[1]));
+        Assert.Equal(3, records[1].GetProperty("lost_records").GetInt64());
+        Assert.Equal(2, records.Length);
+        Assert.Contains("reason=invalid_event", fixture.Error.ToString(), StringComparison.Ordinal);
+        Assert.DoesNotContain(sentinel, fixture.Error.ToString(), StringComparison.Ordinal);
+        Assert.DoesNotContain(sentinel, Encoding.UTF8.GetString(fixture.Bytes(0)), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void LocalEtwFallbackUsesOnlyTypedPayloadAndSealsAfterTimeout()
+    {
+        using DiagnosticListener listener = new();
+        using StringWriter stderr = new(CultureInfo.InvariantCulture);
+        Guid worker = Guid.NewGuid();
+        List<object?[]> received = [];
+        listener.EventWritten += (_, args) =>
+        {
+            if (args.Payload is { Count: > 1 } payload && Equals(worker, payload[0]))
+            {
+                received.Add(payload.ToArray());
+            }
+        };
+
+        WorkerDiagnosticFallback fallback = new(worker, serviceMode: true, stderr);
+        fallback.WriteLoss(DiagnosticLossReason.SlotBusy, 1);
+        fallback.WriteLoss(DiagnosticLossReason.SlotBusy, 3, recovered: true);
+        fallback.WriteUnrecordedFailure(WorkerFailure.MigrationFailed, new(FailureCategory.Sqlite, SqliteExtendedError: 14));
+        Assert.Equal(9, fallback.ReportExit(WorkerFailure.StopTimeout));
+        fallback.WriteLoss(DiagnosticLossReason.Close, 4);
+
+        Assert.Equal(new[] { "DIAGNOSTICS_WRITE_FAILED", "DIAGNOSTICS_WRITE_RECOVERED", "MIGRATION_FAILED", "HOST_STOP_TIMEOUT" },
+            received.Select(payload => Assert.IsType<string>(payload[1])));
+        Assert.Equal(new object?[] { worker, "DIAGNOSTICS_WRITE_FAILED", "slot_busy", 1L }, received[0]);
+        Assert.Equal(new object?[] { worker, "MIGRATION_FAILED", "sqlite", 0, 0, 14 }, received[2]);
+        Assert.StartsWith("HOST_STOP_TIMEOUT:", Assert.Single(ErrorLines(stderr)), StringComparison.Ordinal);
+    }
+
+    internal static string Code(JsonElement record) => record.GetProperty("code").GetString() ?? string.Empty;
+
+    internal static JsonElement[] Parse(byte[] bytes) => Encoding.UTF8.GetString(bytes)
+        .Split('\n', StringSplitOptions.RemoveEmptyEntries).Select(line =>
+        {
+            using JsonDocument document = JsonDocument.Parse(line);
+            return document.RootElement.Clone();
+        }).ToArray();
+
+    private static string[] ErrorLines(StringWriter writer) => writer.ToString().Split(Environment.NewLine, StringSplitOptions.RemoveEmptyEntries);
+
+    private static byte[] Header(long segment) => new WorkerDiagnosticEvent(DiagnosticCode.Segment, Sequence: segment)
+        .Encode(Guid.NewGuid(), DateTimeOffset.UnixEpoch).ToArray();
+
+    private sealed class DiagnosticListener : EventListener
+    {
+        protected override void OnEventSourceCreated(EventSource eventSource)
+        {
+            if (eventSource.Name == WorkerDiagnosticFallback.ProviderName)
+            {
+                EnableEvents(eventSource, EventLevel.Verbose);
+            }
+        }
+    }
+
+    private sealed class RingFixture : IDisposable
+    {
+        private readonly MemoryStream?[] _files = new MemoryStream?[WorkerStorageOwner.DiagnosticSlotCount];
+        internal TestClock Clock { get; } = new(DateTimeOffset.UnixEpoch);
+        internal StringWriter Error { get; } = new(CultureInfo.InvariantCulture);
+        internal Action? BeforeOpen { get; set; }
+        internal Action<int, MemoryStream>? BeforeWrite { get; set; }
+
+        internal WorkerDiagnostics Start(int slotBytes = WorkerDiagnostics.SlotBytes, int recordBytes = WorkerDiagnostics.RecordBytes) =>
+            new(Open, new(Guid.NewGuid(), serviceMode: false, Error), Clock, WorkerDiagnostics.DefaultBudget, slotBytes, recordBytes);
+
+        internal void Seed(int index, byte[] bytes)
+        {
+            MemoryStream stream = new();
+            stream.Write(bytes);
+            _files[index] = stream;
+        }
+
+        internal byte[] Bytes(int index) => _files[index]?.ToArray() ?? [];
+
+        private IDiagnosticSlot? Open(int index, bool create)
+        {
+            BeforeOpen?.Invoke();
+            MemoryStream? file = create ? _files[index] ??= new() : _files[index];
+            return file is null ? null : new MemorySlot(this, index, file);
+        }
+
+        public void Dispose()
+        {
+            foreach (MemoryStream? stream in _files)
+            {
+                stream?.Dispose();
+            }
+
+            Error.Dispose();
+        }
+    }
+
+    private sealed class MemorySlot(RingFixture fixture, int index, MemoryStream stream) : IDiagnosticSlot
+    {
+        public long Length => stream.Length;
+
+        public int Read(Span<byte> destination, long offset)
+        {
+            stream.Position = offset;
+            return stream.Read(destination);
+        }
+
+        public void Write(ReadOnlySpan<byte> record, long offset)
+        {
+            stream.Position = offset;
+            fixture.BeforeWrite?.Invoke(index, stream);
+            stream.Write(record);
+        }
+
+        public void SetLength(long length) => stream.SetLength(length);
+        public void Dispose()
+        {
+        }
+    }
+}

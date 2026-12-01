@@ -1,3 +1,4 @@
+using System.Runtime.Versioning;
 using LocalFileIntelligence.Application.Persistence;
 using LocalFileIntelligence.Core.Configuration;
 
@@ -23,10 +24,31 @@ public sealed class WorkerStorageOpenException : Exception
     public WorkerStorageFailure Failure { get; }
 }
 
+public enum WorkerDiagnosticSlotFailure
+{
+    Busy,
+    Unsafe,
+    Unavailable,
+}
+
+public sealed class WorkerDiagnosticSlotException : IOException
+{
+    internal WorkerDiagnosticSlotException(WorkerDiagnosticSlotFailure failure, Exception? cause = null)
+        : base("The worker could not open a diagnostic slot safely.", cause)
+    {
+        Failure = failure;
+    }
+
+    public WorkerDiagnosticSlotFailure Failure { get; }
+}
+
 public sealed class WorkerStorageOwner : IDisposable
 {
+    public const int DiagnosticSlotCount = 4;
+
     private readonly string _volumePath;
     private readonly FileStream _workerLock;
+    private bool _disposed;
 
     internal WorkerStorageOwner(SqliteConnectionFactory factory, string volumePath, FileStream workerLock)
     {
@@ -43,8 +65,18 @@ public sealed class WorkerStorageOwner : IDisposable
         return SelectedFolderPath.Overlaps(_volumePath, root.VolumeIdentity + path[3..]);
     }
 
+    [SupportedOSPlatform("windows")]
+    public FileStream? OpenDiagnosticSlot(int slot, bool create)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        ArgumentOutOfRangeException.ThrowIfNegative(slot);
+        ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(slot, DiagnosticSlotCount);
+        return SqliteStorageGuard.OpenDiagnosticSlot(_volumePath, slot, create);
+    }
+
     public void Dispose()
     {
+        _disposed = true;
         try
         {
             Factory.Dispose();

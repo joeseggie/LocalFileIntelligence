@@ -27,8 +27,10 @@ installed SCM behavior and account validation. LFI-032 reports lifecycle,
 inventory, stranded or clock-skewed runs, storage overlap, and job status through
 service-internal queries only. Future enrollment should reject roots that overlap
 storage, or a later crawler policy must supply a verified storage-subtree
-exclusion. LFI-042/044 own generation coordination with incremental writers,
-and LFI-045 owns stale-row hiding and invalidation. The first product milestone
+exclusion. LFI-033 adds bounded, redacted worker diagnostics and makes loss and
+rotation visible without changing scan or health semantics. LFI-064/093 own
+diagnostic views and support workflows. LFI-042/044 own generation coordination
+with incremental writers, and LFI-045 owns stale-row hiding and invalidation. The first product milestone
 is a working local index through Phases 1-6, not the engineering scaffold or an
 AI demo.
 
