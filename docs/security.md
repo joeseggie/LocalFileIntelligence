@@ -134,9 +134,13 @@ exhaustion, with routine checks no more often than every 250 ms, including durin
 cooperative consumer waits. An observed revocation stops delivery. Scheduling, a
 repository read or a synchronous native call can delay observation and cancellation; polling
 is not an instantaneous revoke or a hard I/O timeout. Later commit and query checks
-must remain independent of polling. A state change away from `scanning` prevents
-the existing run from writing or sweeping even if the root resumes between reads:
-only a new bound generation can reenter `scanning`.
+must remain independent of polling.
+
+Once a root leaves `scanning`, the existing run can no longer write file entries,
+sweep unseen entries, or update the root on finish, even if the root resumes
+between policy reads. Only a new bound generation can return the root to `scanning`.
+While its bound scan row is still running, the old run can checkpoint its own gap
+counts and close that row with a non-success status and a redacted reason.
 
 Selecting a root does not grant an MCP client access to it. Every client/root pair
 gets a separate grant, metadata first; extracted content is an additional opt-in.
