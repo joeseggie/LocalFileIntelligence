@@ -78,6 +78,7 @@ public sealed partial class WindowsEnrolledTreeReaderTests
     public async Task MeasureRecursiveExclusionReplacement()
     {
         const int rowCount = 10000;
+        const int smallCount = 3;
         Directory.CreateDirectory(Selected);
         using SqliteConnectionFactory database = await CreateDatabaseAsync();
         SqliteIndexRootRepository roots = new(database);
@@ -89,17 +90,20 @@ public sealed partial class WindowsEnrolledTreeReaderTests
             command.Transaction = transaction;
             command.CommandText =
                 """
-                WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i < $count)
+                WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i < $count),
+                    paths AS (SELECT i, CASE WHEN i <= $dense_count THEN 'cache' ELSE 'small' END AS folder FROM n)
                 INSERT INTO file_entries (
                     root_id, relative_path, path_key, parent_path_key, name, extension, entry_type, size_bytes,
                     created_at_fs, modified_at_fs, last_seen_at, extraction_status, indexing_status, sha256)
-                SELECT $root, 'cache\file-' || i, 'CACHE\FILE-' || i, 'CACHE', 'file-' || i, '', 'file', 20,
-                       $stamp, $stamp, $stamp, 'extracted', 'indexed', lower(hex(zeroblob(32))) FROM n;
+                SELECT $root, folder || '\file-' || i, upper(folder) || '\FILE-' || i, upper(folder), 'file-' || i,
+                       '', 'file', 20, $stamp, $stamp, $stamp, 'extracted', 'indexed', lower(hex(zeroblob(32)))
+                FROM paths;
                 INSERT INTO file_contents (
                     file_id, file_revision, extracted_text, extractor, extractor_version, extracted_at, content_length)
                 SELECT id, revision, 'syntheticcacheterm', 'synthetic', '1', $stamp, 18 FROM file_entries;
                 """;
-            command.Parameters.AddWithValue("$count", rowCount);
+            command.Parameters.AddWithValue("$count", rowCount + smallCount);
+            command.Parameters.AddWithValue("$dense_count", rowCount);
             command.Parameters.AddWithValue("$root", root.Id);
             command.Parameters.AddWithValue("$stamp", UtcTimestamp.Format(Start));
             await command.ExecuteNonQueryAsync();
@@ -108,35 +112,115 @@ public sealed partial class WindowsEnrolledTreeReaderTests
 
         await using (SqliteConnectionLease reader = await database.OpenReaderAsync())
         {
-            foreach (string keyPredicate in new[] { "path_key = $key", @"path_key >= ($key || '\') AND path_key < ($key || ']')" })
+            (string Name, string Sql, string Constraint)[] plans =
+            [
+                ("mark point", SqliteExclusionPolicy.MarkExact, "root_id=? AND path_key=?"),
+                ("mark range", SqliteExclusionPolicy.MarkDescendants, "root_id=? AND path_key>? AND path_key<?"),
+                ("reset point", SqliteExclusionPolicy.ResetExact, "root_id=? AND path_key=?"),
+                ("reset range", SqliteExclusionPolicy.ResetDescendants, "root_id=? AND path_key>? AND path_key<?"),
+            ];
+            foreach (var (name, sql, constraint) in plans)
             {
                 await using SqliteCommand explain = reader.Connection.CreateCommand();
-                explain.CommandText =
-                    $"""
-                    EXPLAIN QUERY PLAN UPDATE file_entries SET indexing_status = 'excluded'
-                    WHERE root_id = $root AND is_deleted = 0 AND indexing_status <> 'excluded' AND {keyPredicate};
-                    """;
-                explain.Parameters.AddWithValue("$root", root.Id);
-                explain.Parameters.AddWithValue("$key", "CACHE");
+                explain.CommandText = $"EXPLAIN QUERY PLAN {sql}";
+                explain.Parameters.AddWithValue("$root_id", root.Id);
+                explain.Parameters.AddWithValue("$key", "SMALL");
                 await using SqliteDataReader plan = await explain.ExecuteReaderAsync();
                 Assert.True(await plan.ReadAsync());
                 string detail = plan.GetString(3);
-                Assert.Contains("SEARCH file_entries", detail, StringComparison.Ordinal);
-                Assert.Contains("path_key", detail, StringComparison.Ordinal);
-                output.WriteLine(detail);
+                Assert.StartsWith("SEARCH ", detail, StringComparison.Ordinal);
+                Assert.Contains(constraint, detail, StringComparison.Ordinal);
+                output.WriteLine($"{name}: {detail}");
+                while (await plan.ReadAsync())
+                {
+                    output.WriteLine(plan.GetString(3));
+                }
             }
         }
 
+        SqliteFileEntryRepository entries = new(database);
+        root = await roots.ReplaceExclusionsAsync(root.Id, root.PolicyRevision,
+            [new("small", true), new(@"cache\file-1", false)], Start);
+        const string stillExcluded = @"small\file-10001";
         Stopwatch timer = Stopwatch.StartNew();
+        root = await roots.ReplaceExclusionsAsync(root.Id, root.PolicyRevision, [new(stillExcluded, false)], Start);
+        timer.Stop();
+        output.WriteLine($"Sparse replacement ({smallCount + 1} marked of {rowCount + smallCount:N0} rows): {timer.Elapsed.TotalMilliseconds:F1} ms");
+        Assert.Equal(FileEntryIndexingStatus.Excluded, (await ReadEntryAsync(entries, root.Id, stillExcluded)).IndexingStatus);
+        Assert.Equal(smallCount - 1, (await entries.ListChildrenAsync(root.Id, "small", null, 10)).Count);
+        Assert.Equal(FileEntryIndexingStatus.Pending,
+            (await ReadEntryAsync(entries, root.Id, @"cache\file-1")).IndexingStatus);
+        Assert.Equal(rowCount - 1, (await FtsAssertions.FtsRowIdsAsync(database, "syntheticcacheterm")).Length);
+
+        timer.Restart();
         await roots.ReplaceExclusionsAsync(root.Id, root.PolicyRevision, [new("cache", true)], Start);
         timer.Stop();
-        output.WriteLine($"Uncontended policy replacement ({rowCount:N0} rows with content/FTS): {timer.Elapsed.TotalMilliseconds:F1} ms");
+        output.WriteLine($"Dense replacement ({rowCount:N0} matched rows): {timer.Elapsed.TotalMilliseconds:F1} ms");
 
-        SqliteFileEntryRepository entries = new(database);
         Assert.Empty(await entries.ListChildrenAsync(root.Id, "cache", null, 10));
-        Assert.Equal(rowCount, await CountEntriesAsync(database, root.Id));
+        Assert.Equal(rowCount + smallCount, await CountEntriesAsync(database, root.Id));
         Assert.Empty(await FtsAssertions.FtsRowIdsAsync(database, "syntheticcacheterm"));
         await FtsAssertions.AssertFtsIntegrityAsync(database);
+    }
+
+    [WindowsFact]
+    public async Task ExactExcludedDirectoryKeyConflictDoesNotMergeSubtrees()
+    {
+        IndexRoot root = OpenSyntheticRoot();
+        Directory.CreateDirectory(Path.Combine(Selected, "first"));
+        Directory.CreateDirectory(Path.Combine(Selected, "second"));
+        File.WriteAllText(Path.Combine(Selected, @"first\visible.txt"), "synthetic");
+        File.WriteAllText(Path.Combine(Selected, @"second\hidden.txt"), "synthetic");
+        Guid firstId, secondId;
+        using (SafeFileHandle parent = WindowsRootDirectoryVerifier.OpenForScan(root, out _, default))
+        using (SafeFileHandle first = RootDirectoryHandles.OpenDirectory("first", parent, list: false, forScan: true))
+        using (SafeFileHandle second = RootDirectoryHandles.OpenDirectory("second", parent, list: false, forScan: true))
+        {
+            firstId = RootDirectoryHandles.GetIdentity(first).Id;
+            secondId = RootDirectoryHandles.GetIdentity(second).Id;
+        }
+
+        TestRootRepository roots = new(root)
+        {
+            ReadExclusions = (id, revision, _) => Task.FromResult<RootExclusionSnapshot?>(
+                new(id, revision, new([new("sample", false)]))),
+        };
+        SafeFileHandle? firstDirectory = null, conflictingDirectory = null;
+        bool rootListed = false;
+        WindowsEnrolledTreeReader reader = new((SafeFileHandle handle, Span<byte> page, out nuint bytes) =>
+        {
+            Assert.False(ReferenceEquals(handle, conflictingDirectory));
+            if (ReferenceEquals(handle, firstDirectory))
+            {
+                return WindowsDirectoryCursor.QueryPage(handle, page, out bytes);
+            }
+
+            if (rootListed)
+            {
+                bytes = 0;
+                return unchecked((int)0x80000006);
+            }
+
+            // Simulate two different native directories whose listed names fold to one index key.
+            rootListed = true;
+            int offset = WriteRecord(page, "Sample", firstId, last: false, attributes: FileAttributes.Directory);
+            bytes = (nuint)(offset + WriteRecord(page[offset..], "sample", secondId, last: true,
+                attributes: FileAttributes.Directory));
+            return 0;
+        }, openChild: (parent, name) => name switch
+        {
+            "Sample" => firstDirectory = RootDirectoryHandles.OpenDirectory("first", parent, list: true, forScan: true),
+            "sample" => conflictingDirectory = RootDirectoryHandles.OpenDirectory("second", parent, list: true, forScan: true),
+            _ => throw new InvalidOperationException("Unexpected directory open."),
+        });
+
+        var (result, entries) = await WalkAsync(roots, root.Id, reader);
+
+        Assert.Equal(@"Sample\visible.txt", Assert.Single(entries).RelativePath);
+        Assert.Equal(new(RootEnumerationGap.NormalizedPathConflict, 1L), Assert.Single(result.GapCounts));
+        Assert.False(result.Exhausted);
+        Assert.Null(result.Failure);
+        Assert.True(Assert.IsType<SafeFileHandle>(conflictingDirectory).IsClosed);
     }
 
     [WindowsTheory]
@@ -186,6 +270,60 @@ public sealed partial class WindowsEnrolledTreeReaderTests
             restoreDirectory();
             Directory.Delete(junction, recursive: false);
         }
+    }
+
+    [WindowsTheory]
+    [InlineData(RecallOnOpen, false)]
+    [InlineData(RecallOnDataAccess, true)]
+    public async Task ExactExcludedDirectoryThatBecomesAPlaceholderIsNotListed(FileAttributes flag, bool hash)
+    {
+        const string placeholder = "a-folder", safe = "z-safe.txt";
+        string folder = Directory.CreateDirectory(Path.Combine(Selected, placeholder)).FullName;
+        File.WriteAllText(Path.Combine(folder, "hidden.txt"), "synthetic");
+        WriteHashFixtures(safe);
+        using SqliteConnectionFactory database = await CreateDatabaseAsync();
+        var (root, run, roots, entries, _) = await StartHashScanAsync(database);
+        root = await roots.ReplaceExclusionsAsync(root.Id, root.PolicyRevision, [new(placeholder, false)], Start);
+        SafeFileHandle? affected = null;
+        WindowsEnrolledTreeReader reader = new((SafeFileHandle directory, Span<byte> page, out nuint bytes) =>
+        {
+            Assert.False(ReferenceEquals(affected, directory));
+            return WindowsDirectoryCursor.QueryPage(directory, page, out bytes);
+        }, openChild: (parent, name) =>
+        {
+            Assert.Equal(placeholder, name);
+            return affected = RootDirectoryHandles.OpenDirectory(name, parent, list: true, forScan: true);
+        }, readBasicInfo: handle =>
+        {
+            RootDirectoryHandles.BasicInfo basic = RootDirectoryHandles.GetBasicInfo(handle);
+            if (ReferenceEquals(affected, handle))
+            {
+                basic.Attributes |= flag;
+            }
+
+            return basic;
+        }, openFile: (parent, name) =>
+        {
+            Assert.Equal(safe, name);
+            return RootDirectoryHandles.OpenFileForMetadata(parent, name);
+        }, openHashFile: (parent, name) =>
+        {
+            Assert.True(hash);
+            Assert.Equal(safe, name);
+            return RootDirectoryHandles.OpenFileForHash(parent, name);
+        });
+        RootMetadataCollector collector = new(new(roots, reader), entries);
+
+        RootMetadataCollectionResult result = hash
+            ? await collector.CollectAndHashAsync(run, root.PolicyRevision, Budget, HashBudget)
+            : await collector.CollectAsync(run, root.PolicyRevision, Budget);
+
+        Assert.Equal(new(RootEnumerationGap.PlaceholderSkipped, 1L), Assert.Single(result.Enumeration.GapCounts));
+        Assert.False(result.Enumeration.Exhausted);
+        Assert.Null(result.Enumeration.Failure);
+        Assert.True(Assert.IsType<SafeFileHandle>(affected).IsClosed);
+        Assert.Equal(1, await CountEntriesAsync(database, root.Id));
+        Assert.Equal(hash, (await ReadEntryAsync(entries, root.Id, safe)).Sha256 is not null);
     }
 
     [WindowsFact]

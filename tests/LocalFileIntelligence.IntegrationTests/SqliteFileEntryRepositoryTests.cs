@@ -603,6 +603,41 @@ public sealed class SqliteFileEntryRepositoryTests
     }
 
     [Fact]
+    public async Task PagesBelowAnExactExcludedDirectoryAndRejectsRenamingItsPopulatedAncestor()
+    {
+        using TemporaryDirectory directory = new();
+        using SqliteConnectionFactory factory = await CreateMigratedFactoryAsync(directory.Path);
+        long rootId = await AddReadyRootAsync(factory);
+        SqliteIndexRootRepository roots = new(factory);
+        SqliteFileEntryRepository entries = new(factory);
+        const string parent = @"a\exact";
+        FileEntry ancestor = await entries.UpsertAsync(rootId, Observation("a", IndexEntryType.Directory, size: 0));
+        IndexRoot root = Assert.IsType<IndexRoot>(await roots.GetByIdAsync(rootId));
+        await roots.ReplaceExclusionsAsync(rootId, root.PolicyRevision, [new(parent, false)], Timestamp);
+        FileEntry[] children = [
+            await entries.UpsertAsync(rootId, Observation(@"a\exact\f1")),
+            await entries.UpsertAsync(rootId, Observation(@"a\exact\f2")),
+            await entries.UpsertAsync(rootId, Observation(@"a\exact\f3")),
+        ];
+        Assert.Null(await entries.GetByPathAsync(rootId, parent));
+
+        string? afterPath = null;
+        foreach (FileEntry child in children)
+        {
+            Assert.Equal(child, Assert.Single(await entries.ListChildrenAsync(rootId, parent, afterPath, limit: 1)));
+            afterPath = child.RelativePath;
+        }
+
+        Assert.Empty(await entries.ListChildrenAsync(rootId, parent, afterPath, limit: 1));
+        InvalidOperationException error = await Assert.ThrowsAsync<InvalidOperationException>(
+            () => entries.RenameAsync(rootId, ancestor.RelativePath, Observation("b", IndexEntryType.Directory, size: 0)));
+        Assert.Equal("Renaming a populated directory is not supported.", error.Message);
+        Assert.Equal(ancestor, await entries.GetByPathAsync(rootId, ancestor.RelativePath));
+        Assert.Null(await entries.GetByPathAsync(rootId, "b"));
+        Assert.Equal(children, await entries.ListChildrenAsync(rootId, parent, null, limit: 10));
+    }
+
+    [Fact]
     public async Task NonScanMetadataWritesCannotMakeExcludedRowsEligible()
     {
         using TemporaryDirectory directory = new();

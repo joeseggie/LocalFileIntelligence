@@ -54,6 +54,7 @@ public interface IIndexRootRepository
     Task<RootExclusionSnapshot?> GetExclusionsAsync(
         long id, long expectedPolicyRevision, CancellationToken cancellationToken = default);
 
+    /// <summary>Replaces the complete policy. Equivalent keys and recursive flags keep the saved spellings.</summary>
     Task<IndexRoot> ReplaceExclusionsAsync(
         long id,
         long expectedPolicyRevision,

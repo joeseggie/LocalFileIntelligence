@@ -156,10 +156,19 @@ public sealed class SqliteIndexRootRepository : IIndexRootRepository
             throw new InvalidOperationException("The expected exclusion policy revision is no longer current.");
         }
 
-        RootExclusionRules previous = await ReadExclusionsAsync(connection, transaction, id, cancellationToken)
-            .ConfigureAwait(false);
+        RootExclusionRules? previous;
+        try
+        {
+            previous = await ReadExclusionsAsync(connection, transaction, id, cancellationToken).ConfigureAwait(false);
+        }
+        catch (InvalidDataException)
+        {
+            // An explicit replacement can repair malformed policy data, but cannot trust its old key ranges.
+            previous = null;
+        }
+
         cancellationToken.ThrowIfCancellationRequested();
-        if (previous.Rules.Count == replacement.Rules.Count && previous.Rules.All(rule =>
+        if (previous is not null && previous.Rules.Count == replacement.Rules.Count && previous.Rules.All(rule =>
             replacement.MatchOwnKey(rule.PathKey) == (rule.Recursive ? ExclusionMatch.Recursive : ExclusionMatch.Exact)))
         {
             return current;
@@ -172,7 +181,8 @@ public sealed class SqliteIndexRootRepository : IIndexRootRepository
         await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
         await InsertExclusionsAsync(connection, transaction, id, timestamp, replacement, cancellationToken)
             .ConfigureAwait(false);
-        await ApplyExclusionsAsync(connection, transaction, id, replacement, cancellationToken).ConfigureAwait(false);
+        await ApplyExclusionsAsync(connection, transaction, id, replacement, previous, cancellationToken)
+            .ConfigureAwait(false);
         command.CommandText =
             """
             UPDATE index_roots
@@ -363,8 +373,7 @@ public sealed class SqliteIndexRootRepository : IIndexRootRepository
             }
 
             long recursive = reader.GetInt64(2);
-            if (recursive is not (0 or 1) || IndexEntryPath.Normalize(relativePath) != relativePath
-                || relativePath.ToUpperInvariant() != ReadExclusionText(reader, 1))
+            if (recursive is not (0 or 1) || !IsCanonicalPath(relativePath, ReadExclusionText(reader, 1)))
             {
                 throw new InvalidDataException("The stored exclusion rule is invalid.");
             }
@@ -373,6 +382,18 @@ public sealed class SqliteIndexRootRepository : IIndexRootRepository
         }
 
         return new(exclusions);
+    }
+
+    private static bool IsCanonicalPath(string path, string key)
+    {
+        try
+        {
+            return IndexEntryPath.Normalize(path) == path && path.ToUpperInvariant() == key;
+        }
+        catch (FormatException error)
+        {
+            throw new InvalidDataException("A stored exclusion path is invalid.", error);
+        }
     }
 
     private static string ReadExclusionText(SqliteDataReader reader, int ordinal)
@@ -413,43 +434,44 @@ public sealed class SqliteIndexRootRepository : IIndexRootRepository
     }
 
     private static async Task ApplyExclusionsAsync(
-        SqliteConnection connection, SqliteTransaction transaction, long rootId, RootExclusionRules rules,
-        CancellationToken cancellationToken)
+        SqliteConnection connection, SqliteTransaction transaction, long rootId,
+        RootExclusionRules replacement, RootExclusionRules? previous, CancellationToken cancellationToken)
     {
-        await using SqliteCommand mark = connection.CreateCommand();
-        mark.Transaction = transaction;
-        mark.Parameters.AddWithValue("$root_id", rootId);
-        SqliteParameter key = mark.Parameters.Add("$key", SqliteType.Text);
-        const string markEntries =
-            """
-            UPDATE file_entries
-            SET indexing_status = 'excluded', extraction_status = 'pending', sha256 = NULL, last_indexed_at = NULL
-            WHERE root_id = $root_id AND is_deleted = 0 AND indexing_status <> 'excluded' AND
-            """;
-        string point = $"{markEntries} path_key = $key;";
-        string range = $"{markEntries} {SqliteExclusionPolicy.DescendantRange("path_key", "$key")};";
+        await using SqliteCommand command = connection.CreateCommand();
+        command.Transaction = transaction;
+        command.Parameters.AddWithValue("$root_id", rootId);
+        await UpdateExclusionRowsAsync(command, replacement, SqliteExclusionPolicy.MarkExact,
+            SqliteExclusionPolicy.MarkDescendants, cancellationToken).ConfigureAwait(false);
+
+        if (previous is null)
+        {
+            command.CommandText = SqliteExclusionPolicy.ResetUnmatched;
+            await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+        }
+        else
+        {
+            await UpdateExclusionRowsAsync(command, previous, SqliteExclusionPolicy.ResetExact,
+                SqliteExclusionPolicy.ResetDescendants, cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    private static async Task UpdateExclusionRowsAsync(
+        SqliteCommand command, RootExclusionRules rules, string point, string range, CancellationToken cancellationToken)
+    {
+        SqliteParameter key = command.Parameters.Add("$key", SqliteType.Text);
         foreach (RootExclusionRules.Rule rule in rules.Rules)
         {
             key.Value = rule.PathKey;
-            mark.CommandText = point;
-            await mark.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            command.CommandText = point;
+            await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
             if (rule.Recursive)
             {
-                mark.CommandText = range;
-                await mark.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+                command.CommandText = range;
+                await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
             }
         }
 
-        await using SqliteCommand reset = connection.CreateCommand();
-        reset.Transaction = transaction;
-        reset.CommandText =
-            $"""
-            UPDATE file_entries AS f SET indexing_status = 'pending'
-            WHERE f.root_id = $root_id AND f.is_deleted = 0 AND f.indexing_status = 'excluded'
-              AND NOT {SqliteExclusionPolicy.Matches("f.root_id", "f.path_key")};
-            """;
-        reset.Parameters.AddWithValue("$root_id", rootId);
-        await reset.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+        command.Parameters.Remove(key);
     }
 
     private static async Task<IndexRoot?> GetByIdAsync(

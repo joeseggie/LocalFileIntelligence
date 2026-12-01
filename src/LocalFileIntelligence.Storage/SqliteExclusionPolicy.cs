@@ -4,6 +4,26 @@ namespace LocalFileIntelligence.Storage;
 
 internal static class SqliteExclusionPolicy
 {
+    private const string MarkEntries =
+        """
+        UPDATE file_entries
+        SET indexing_status = 'excluded', extraction_status = 'pending', sha256 = NULL, last_indexed_at = NULL
+        WHERE root_id = $root_id AND is_deleted = 0 AND indexing_status <> 'excluded' AND
+        """;
+
+    internal const string MarkExact = MarkEntries + " path_key = $key;";
+    internal static readonly string MarkDescendants = $"{MarkEntries} {DescendantRange("path_key", "$key")};";
+
+    internal static readonly string ResetUnmatched =
+        $"""
+        UPDATE file_entries AS f SET indexing_status = 'pending'
+        WHERE f.root_id = $root_id AND f.is_deleted = 0 AND f.indexing_status = 'excluded'
+          AND NOT {Matches("f.root_id", "f.path_key")}
+        """;
+
+    internal static readonly string ResetExact = $"{ResetUnmatched} AND f.path_key = $key;";
+    internal static readonly string ResetDescendants = $"{ResetUnmatched} AND {DescendantRange("f.path_key", "$key")};";
+
     internal static string DescendantRange(string path, string key) =>
         $"({path} >= ({key} || '\\') AND {path} < ({key} || ']'))";
 

@@ -172,9 +172,13 @@ result covers only eligible paths at the checked policy revision, and is necessa
 but not sufficient for `ScanStatus.Completed`. In hash mode `Exhausted` still
 describes metadata coverage only. `HashCoverageComplete` also requires no busy
 reads, changed files, failures or deferrals. Intentional skips are not gaps.
-Do not pass `Completed` based on a collector result until LFI-025 durably verifies
-coverage and progress under the current scan generation and policy. A scan must
-not implicitly tombstone or resurrect excluded rows.
+`FinishAsync` does not yet know the walk's policy revision. If a rule is narrowed
+after a walk, previously skipped entries return to `pending` but still look unseen
+to that generation. Do not pass `Completed` based on a collector result until
+LFI-025 verifies durable coverage and progress and compares the walk's policy
+revision to the root's current revision inside the finish transaction. On mismatch,
+finish as incomplete without sweeping unseen entries. A scan must not implicitly
+tombstone or resurrect excluded rows.
 
 LFI-022 uses one short transaction per observation so a directory conflict is known
 before its subtree is read. Under `synchronous=FULL`, even an unchanged entry with
@@ -187,8 +191,8 @@ be reread in hash mode.
 
 The default test covers multiple pages with 300 files. On fixed NTFS, the opt-in
 1,000-file fixture reports initial and repeat collection times with an exclusion.
-The separate policy-edit fixture measures replacement over 10,000 synthetic rows
-with content and FTS:
+The separate policy-edit fixture starts with 10,003 synthetic rows with content
+and FTS and measures both sparse and dense replacements:
 
 ```powershell
 $env:LFI_RUN_PERFORMANCE = '1'
@@ -229,17 +233,27 @@ a future job must use its own lease guard in addition to the file/policy predica
 
 **Exclusions:** `ReplaceExclusionsAsync` is the only supported writer of exclusion
 rules; direct SQLite edits do not update policy history or invalidate cached data.
-The repository checks the expected revision even for a no-op. A changed set and
-its root policy and index revisions commit together with updates to existing live
-rows. Marked rows become `excluded` and lose their digest, last-indexed time,
+The repository checks the expected revision even for a no-op. A replacement with
+the same normalized keys and recursive flags leaves the saved spellings and
+revisions unchanged, regardless of case, slash style, or input order. A changed set
+and its root policy and index revisions commit together with updates to existing
+live rows. Marked rows become `excluded` and lose their digest, last-indexed time,
 revision-bound extracted content, and FTS terms. Previously excluded live rows
 that no longer match return to `pending` without restoring derived data or
-resurrecting tombstones. Point and range updates use the `(root_id, path_key)`
-index; resetting no-longer-matching rows checks the marked rows of that root.
-One Windows run of the 10,000-row fixture measured about 192 ms for an uncontended
-replacement, an upper bound on writer-hold time for that run, not a latency
-guarantee. The atomic edit may stall the single writer for a large subtree, but
-other transactions cannot see new rules while old derived data remains eligible.
+resurrecting tombstones. Marking under the new rules and resetting under the prior
+rules use indexed point and range updates on `(root_id, path_key)`.
+In one Windows run, the sparse edit (4 marked rows of 10,003) took about 15 ms
+and the dense edit (10,000 matches) took about 185 ms. The fixture verifies the
+point/range plans for both marking and resetting using the production SQL.
+These are uncontended upper bounds for that run, not latency guarantees.
+
+Malformed persisted rules stop scans. An explicit replacement at the current
+revision can repair those rows without re-enrolling: replace the invalid set with
+validated rules and sweep that root's live `excluded` rows for unmatched entries,
+since the prior ranges cannot be trusted. Storage and database errors are not
+repaired this way. The atomic edit may stall the single writer for a large subtree
+or a repair, but other transactions cannot see new rules while old derived data
+remains eligible.
 
 Metadata writers check the current rule predicate in their write transaction;
 file jobs and child paging reject both matching rules and marked rows. Internal

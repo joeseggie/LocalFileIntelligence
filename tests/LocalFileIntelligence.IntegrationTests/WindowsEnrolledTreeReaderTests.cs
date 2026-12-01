@@ -1257,14 +1257,15 @@ public sealed partial class WindowsEnrolledTreeReaderTests(ITestOutputHelper out
         BufferOverflow,
     }
 
-    private static int WriteRecord(Span<byte> buffer, string name, Guid id, bool last)
+    private static int WriteRecord(
+        Span<byte> buffer, string name, Guid id, bool last, FileAttributes attributes = FileAttributes.Normal)
     {
         // Build an independent FILE_ID_EXTD_DIR_INFORMATION fixture, including alignment between records.
         int length = 88 + name.Length * sizeof(char);
         int alignedLength = (length + 7) & ~7;
         buffer[..alignedLength].Clear();
         BinaryPrimitives.WriteUInt32LittleEndian(buffer, last ? 0u : (uint)alignedLength);
-        BinaryPrimitives.WriteUInt32LittleEndian(buffer[56..], (uint)FileAttributes.Normal);
+        BinaryPrimitives.WriteUInt32LittleEndian(buffer[56..], (uint)attributes);
         BinaryPrimitives.WriteInt32LittleEndian(buffer[60..], length - 88);
         Assert.True(id.TryWriteBytes(buffer[72..88]));
         MemoryMarshal.AsBytes(name.AsSpan()).CopyTo(buffer[88..]);

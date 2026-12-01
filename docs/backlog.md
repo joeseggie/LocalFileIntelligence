@@ -16,10 +16,11 @@ LFI-024 applies normalized exact and recursive exclusions in all three walk mode
 Rules can be set only by the opt-in repository API; it has no production caller.
 The collector does not finalize scans or tombstone entries. LFI-025 must durably
 establish same-run exhaustion and progress under the current policy and generation
-before allowing completion and reconciliation. Exhaustion covers eligible paths only,
-and completion must not tombstone or resurrect excluded entries. Service wiring is
-not implemented. The first product milestone is a working local index through
-Phases 1-6, not the engineering scaffold or an AI demo.
+before allowing completion and reconciliation. If the policy revision changed since
+the walk, finish as incomplete without sweeping unseen entries. Exhaustion covers
+eligible paths only, and completion must not tombstone or resurrect excluded entries.
+Service wiring is not implemented. The first product milestone is a working local
+index through Phases 1-6, not the engineering scaffold or an AI demo.
 
 | Phase | Deliverable | LFI issues | Done when |
 | --- | --- | --- | --- |

@@ -79,6 +79,7 @@ public sealed class WindowsEnrolledTreeReader : IEnrolledTreeReader
         private readonly List<WindowsDirectoryCursor> _stack = [];
         private readonly StringBuilder _path = new();
         private readonly StringBuilder _key = new();
+        private HashSet<string>? _enteredExactDirectoryKeys;
         private FileHashCapability? _lastFileHash;
         private ulong _volumeSerial;
         private bool _exhausted;
@@ -203,7 +204,7 @@ public sealed class WindowsEnrolledTreeReader : IEnrolledTreeReader
             int separatorLength = _path.Length == 0 ? 0 : 1;
             bool supported = _path.Length + separatorLength + child.Name.Length <= 32767 && IsSupportedComponent(child.Name);
             bool isDirectory = (child.Attributes & FileAttributes.Directory) != 0;
-            ExclusionMatch match = ExclusionMatch.None;
+            string? traversalOnlyKey = null;
             if (supported && exclusions.Rules.Count != 0)
             {
                 _key.Length = parent.KeyLength;
@@ -213,10 +214,16 @@ public sealed class WindowsEnrolledTreeReader : IEnrolledTreeReader
                 }
 
                 _key.Append(child.Name.ToUpperInvariant());
-                match = exclusions.MatchOwnKey(_key.ToString());
+                string key = _key.ToString();
+                ExclusionMatch match = exclusions.MatchOwnKey(key);
                 if (match == ExclusionMatch.Recursive || (match == ExclusionMatch.Exact && !isDirectory))
                 {
                     return new RootEnumerationRecord.PolicySkip();
+                }
+
+                if (match == ExclusionMatch.Exact)
+                {
+                    traversalOnlyKey = key;
                 }
             }
 
@@ -238,7 +245,7 @@ public sealed class WindowsEnrolledTreeReader : IEnrolledTreeReader
             _path.Append(child.Name);
             if (isDirectory)
             {
-                return InspectDirectory(parent, child, match == ExclusionMatch.Exact, token);
+                return InspectDirectory(parent, child, traversalOnlyKey, token);
             }
 
             return mode == RootEnumerationMode.Discovery
@@ -247,7 +254,7 @@ public sealed class WindowsEnrolledTreeReader : IEnrolledTreeReader
         }
 
         private RootEnumerationRecord InspectDirectory(
-            WindowsDirectoryCursor parent, WindowsDirectoryRecord child, bool traversalOnly, CancellationToken token)
+            WindowsDirectoryCursor parent, WindowsDirectoryRecord child, string? traversalOnlyKey, CancellationToken token)
         {
             SafeFileHandle? handle = null;
             try
@@ -255,10 +262,8 @@ public sealed class WindowsEnrolledTreeReader : IEnrolledTreeReader
                 token.ThrowIfCancellationRequested();
                 handle = reader._openChild(parent.Handle, child.Name);
                 token.ThrowIfCancellationRequested();
-                bool collect = mode != RootEnumerationMode.Discovery && !traversalOnly;
-                RootDirectoryHandles.BasicInfo basic = collect ? reader._readBasicInfo(handle) : default;
-                FileAttributes attributes = collect ? basic.Attributes : RootDirectoryHandles.GetAttributes(handle);
-                if (OpenedAttributeGap(attributes, isDirectory: true) is { } openedGap)
+                RootDirectoryHandles.BasicInfo basic = reader._readBasicInfo(handle);
+                if (OpenedAttributeGap(basic.Attributes, isDirectory: true) is { } openedGap)
                 {
                     return new RootEnumerationRecord.Gap(openedGap);
                 }
@@ -276,9 +281,16 @@ public sealed class WindowsEnrolledTreeReader : IEnrolledTreeReader
                     return new RootEnumerationRecord.Gap(RootEnumerationGap.UnsupportedCaseSensitivity);
                 }
 
-                RootEnumerationRecord entry = traversalOnly ? new RootEnumerationRecord.PolicySkip()
+                if (traversalOnlyKey is not null
+                    && !(_enteredExactDirectoryKeys ??= new(StringComparer.Ordinal)).Add(traversalOnlyKey))
+                {
+                    return new RootEnumerationRecord.Gap(RootEnumerationGap.NormalizedPathConflict);
+                }
+
+                bool collect = mode != RootEnumerationMode.Discovery && traversalOnlyKey is null;
+                RootEnumerationRecord entry = traversalOnlyKey is not null ? new RootEnumerationRecord.PolicySkip()
                     : collect ? Verified(IndexEntryType.Directory, identity, basic, size: 0)
-                    : Discovery(child.Id, IndexEntryType.Directory, attributes);
+                    : Discovery(child.Id, IndexEntryType.Directory, basic.Attributes);
                 if (entry is RootEnumerationRecord.Gap)
                 {
                     return entry;

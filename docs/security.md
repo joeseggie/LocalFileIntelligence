@@ -102,7 +102,9 @@ valid rule, recursive matches and exact non-directory matches skip without an
 open, even when marked offline or reparse. Exact directory rules exclude only
 the directory entry; descendants remain eligible. The walker verifies such a
 directory before listing it. An exact-excluded directory link, placeholder or
-unsupported case-sensitive directory still leaves a gap. Depth and malformed
+unsupported case-sensitive directory still leaves a gap. If two verified
+traversal-only directories reach the same normalized key in one walk, the second
+is not listed and the walk reports a normalized-path conflict. Depth and malformed
 names cannot be bypassed by a rule.
 
 Rules match enumerated long names, not 8.3 aliases or physical identities. Other
