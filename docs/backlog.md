@@ -22,8 +22,10 @@ or reconciles a partial or interrupted scan. First-observation credits share the
 metadata transaction, and gap checkpoints are batched without bumping the root's
 index revision; query-visible writes retain their existing revision semantics.
 Hash outcomes stay per attempt. LFI-030 wires the worker's bounded startup scan and
-interrupted-scan/expired-lease recovery into the Generic Host. LFI-031/034 own
-installed SCM behavior and account validation. LFI-032 reports lifecycle,
+interrupted-scan/expired-lease recovery into the Generic Host. LFI-034 adds installed
+identity and permission checks and a non-indexing preflight. The proposed account
+matrix and actual SCM behavior still require approval and VM evidence. LFI-031
+owns installation and preflight orchestration. LFI-032 reports lifecycle,
 inventory, stranded or clock-skewed runs, storage overlap, and job status through
 service-internal queries only. Future enrollment should reject roots that overlap
 storage, or a later crawler policy must supply a verified storage-subtree

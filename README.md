@@ -60,6 +60,12 @@ under the guarded worker data directory. Foreground stdout and exit codes are un
 sink failures are reported separately on stderr. The SCM fallback requires an active local
 ETW session; installed service behavior remains unverified.
 
+LFI-034 gates installed startup on the actual service logon, enrolled owner SID,
+and private storage. A separate [SCM validation mode](docs/technical-specification.md#installed-worker-validation)
+reports selected-root access warnings without scanning. The installer remains
+LFI-031; the proposed account support and live SCM behavior require approval and
+disposable Windows VM verification.
+
 `McpServer` fails explicitly until Phase 8; Desktop is a boundary-only library until Phase 6.
 
 ## Build and run
@@ -101,7 +107,7 @@ failure codes `4`-`9` are listed in the [CLI specification](docs/technical-speci
 | --- | --- |
 | [Technical specification](docs/technical-specification.md) | User-supplied baseline, scope, limits, and working-index acceptance criteria |
 | [Architecture](docs/architecture.md) | Components, project references, identity, IPC, and pipeline |
-| [Architecture decisions](docs/decisions/README.md) | ADR-001 through ADR-015 |
+| [Architecture decisions](docs/decisions/README.md) | ADR-001 through ADR-016 |
 | [Database design](docs/database-design.md) | Initial tables, ISO 8601 timestamps, FTS5, and migration rules |
 | [MCP contracts](docs/mcp-contracts.md) | Nine read-only tools, three resources, three prompts, and privacy boundaries |
 | [Security](docs/security.md) | Least privilege, path/ACL checks, consent, storage, and agent locality |

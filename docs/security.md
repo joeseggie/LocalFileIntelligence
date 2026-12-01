@@ -44,12 +44,14 @@ not a hidden privilege-elevation fallback.
 This model must be verified on the supported account types before Phase 3 is release-ready.
 Changing to a broker/impersonation design requires a new ADR and security review.
 
-The worker admits local/domain account SID shapes (excluding Guest, DefaultAccount and
-WDAGUtilityAccount) and Entra user SID shapes. It rejects well-known system and
-service SIDs before opening storage. The shape check is not installed-account verification. An
-otherwise eligible elevated owner token is accepted for development/CI; the worker
-does not elevate or use backup/restore privileges to bypass access checks. Installed
-token and service-logon policy remain LFI-034.
+Foreground admits local/domain and Entra owner SID shapes, excluding well-known
+system, service, and built-in non-owner accounts. That is a developer check, not
+installed-account verification. Installed mode verifies the primary token, Service
+logon session, unlinked local SAM account, and least-privilege policy against
+the independently enrolled owner before opening storage. No fallback account,
+impersonation, or enabling backup/restore privileges is permitted. The proposed
+account matrix in [ADR-016](decisions/016-service-owner-validation.md) remains gated
+on approval and live SCM evidence.
 
 ## Root consent and revocation
 
@@ -189,9 +191,15 @@ The LFI-010 connection factory currently restricts Windows storage to the curren
 owner's Local Application Data directory, rejects known sync roots exposed through
 standard environment variables, verifies the owner/DACL on the data directory and
 existing database sidecars, and pins directory/database identities while the factory
-is alive. This does not identify arbitrary or unregistered sync software. A future
-owner-enrollment location policy must establish that property before the service relies
-on this factory for a production index; a local path alone is not proof of non-sync.
+is alive. Installed mode further requires a preprovisioned directory, exact owner
+SID, and a DACL on the verified handles allowing only that SID, SYSTEM, and
+Administrators. The directory must grant the owner inheritable file read/write
+access without an inheritable deny of those rights. Opens verify effective
+directory create/cleanup and existing reserved-file read/write access. Preflight
+holds the same lease as the normal worker; it verifies reserved names without
+enumerating unrelated files and never repairs permissions. It cannot identify
+arbitrary sync software, and known sync environment variables may be absent
+under SCM. Provisioning needs explicit selection of a nonsynchronized location.
 
 Worker ownership is per database, using an exclusive, verified lock file under the
 guarded data directory. It does not isolate a malicious process already running as
