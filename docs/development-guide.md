@@ -55,10 +55,12 @@ to the worker or use it to bypass denied files.
 Stop the persistent worker before validation. Use a separate demand-start,
 own-process SCM entry with the same binary, configured owner, storage, and
 privileges, no per-service SID, and no restart actions. Subscribe to local ETW
-before starting it. Match both pass and failure results against the attempt,
-time window, and ETW header PID from `QueryServiceStatusEx`. Display root
-findings before accepting a completed pass-with-warnings. Do not remove or
-rebind registrations. Wait for installer-requested STOPPED with status zero
+before starting it. Match `InstallationResult` (event ID 4) against the attempt,
+time window, and ETW header PID from `QueryServiceStatusEx`. A faulted preflight
+can also emit `HostFailure` (event ID 3), keyed by worker ID; it is supplementary,
+not the attempt result. Display root findings before accepting a completed
+pass-with-warnings. Do not remove or rebind registrations. Wait for
+installer-requested STOPPED with status zero
 before accepting any pass; enforce a hard wait independently of the worker's
 cooperative budget. `HOST_LEASE_BUSY` means release the existing lease and
 retry. Clean up the temporary entry, then restart or roll back the persistent
@@ -79,6 +81,9 @@ synthetic accounts and fixtures, verify:
   status and stop ordering, and absence of restart loops on configuration
   failure. Verify held-lease retry, interrupted-service recovery, and reinstall
   with unavailable roots and preserved data.
+- For an installed worker drain timeout, check ETW event 3 for
+  `HOST_STOP_TIMEOUT`. The drain timeout is not reported through SCM; do not
+  expect status `1460` or treat `STOPPED` as proof that storage drained.
 - Which known sync-root variables are available under SCM. The owner must
   select a nonsynchronized location; absence of those variables is not proof.
 

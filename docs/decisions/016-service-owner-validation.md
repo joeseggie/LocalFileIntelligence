@@ -41,6 +41,12 @@ rights under the service token. The worker does not create the directory or
 repair ACLs. No configuration file or installer token substitutes for the
 running token or live filesystem handles.
 
+Recheck installed database storage on each connection open. After startup a
+failed check denies the affected scan or status read without stopping the
+worker or changing SCM status. This avoids restart loops for a permission
+change while still refusing unsafe opens. It is not continuous ACL monitoring
+and does not revoke already-open handles.
+
 Use a separate, demand-start SCM entry for the one-shot validation, not a
 change to the persistent service or a normal indexing run. It holds the worker
 lease while reading a bounded snapshot of root registrations. It does not

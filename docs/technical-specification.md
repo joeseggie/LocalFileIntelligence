@@ -198,8 +198,17 @@ require a successful installer-requested stop. Missing or unmatched ETW,
 failure before host startup, and zero SCM status alone cannot pass.
 
 Normal installed startup also sets SCM failure status for identity and storage
-rejections. Service installation, propagation of live SCM status, and ETW delivery
-require the [approved-VM checks](development-guide.md#installed-worker-validation).
+rejections. Installed database connections recheck guarded storage before and
+after each open. After startup, an ACL or access rejection on an open is an
+operation failure (a scan failure or `INDEX_STATUS_READ_FAILED` for health
+reads), not a fatal worker failure or SCM status change. The checks do not
+monitor ACLs in the background or revoke already-open handles.
+
+An installed worker drain timeout is detected after host stop and does not
+update SCM status. Use ETW `HOST_STOP_TIMEOUT` (the process reports exit `9`);
+`STOPPED` alone does not establish that the worker drained. Service
+installation, propagation of live SCM status, and ETW delivery require the
+[approved-VM checks](development-guide.md#installed-worker-validation).
 
 ## Worker diagnostics
 
@@ -260,10 +269,12 @@ appends have a 250 ms soft budget checked between operations, not a hard I/O tim
 A blocked device can still cause the existing stop timeout. `WORKER_STOPPING` does
 not prove storage was released.
 SCM fallback uses the local `LocalFileIntelligence-WorkerDiagnostics` EventSource
-and requires an active ETW listener. Each `HostFailure` event identifies a
-failure site, not the selected result; more than one can be emitted per normal
-run. Use the SCM exit code for normal startup failure and the correlated
-`InstallationResult` and clean stop for preflight, not a process exit number.
+and requires an active ETW listener. `HostFailure` (event ID 3) is keyed by
+worker ID and identifies a failure site; more than one can be emitted per
+normal run. A faulted preflight can also emit it. Use the SCM exit code for
+normal startup failure. For preflight, only the correlated `InstallationResult`
+(event ID 4) is the result; a pass also requires a clean installer-requested
+stop. Neither a `HostFailure` nor a process exit number substitutes for it.
 
 ## Worker health queries
 

@@ -1,6 +1,9 @@
 using System.Globalization;
 using System.Security;
 using System.Security.AccessControl;
+using System.Security.Principal;
+using System.Text.Json;
+using LocalFileIntelligence.Application.Health;
 using LocalFileIntelligence.Application.Persistence;
 using LocalFileIntelligence.Infrastructure.Enrollment;
 using LocalFileIntelligence.Storage;
@@ -78,6 +81,9 @@ public sealed partial class WorkerHostTests
         Assert.Equal(1359, result.ServiceStatusAtResult);
         Assert.Equal(1359, result.ServiceStatus);
         Assert.Equal("HOST_WORKER_FAILED", result.Event[1]);
+        Assert.Contains(result.HostFailures, payload => Equals("HOST_WORKER_FAILED", payload[1]));
+        Assert.All(result.HostFailures.Prepend(result.Event), payload =>
+            Assert.DoesNotContain(payload.OfType<string>(), field => field.Contains(detail, StringComparison.Ordinal)));
         Assert.Contains("HOST_WORKER_FAILED", result.Error);
         Assert.DoesNotContain(detail, result.Error);
         Assert.False(Directory.Exists(Data));
@@ -101,6 +107,68 @@ public sealed partial class WorkerHostTests
         Assert.Empty(output.ToString());
         Assert.Contains("HOST_OWNER_MISMATCH", error.ToString());
         Assert.False(Directory.Exists(Data));
+    }
+
+    [WindowsFact]
+    public async Task InstalledWorkerScansSelectedRootAndAllowsPreflightAfterCooperativeStop()
+    {
+        using InstalledStorageFixture fixture = new();
+        string selected = fixture.CreateFolder("selected");
+        await File.WriteAllTextAsync(Path.Combine(selected, "synthetic.txt"), "synthetic contents");
+        IndexRoot root;
+        using (SqliteConnectionFactory seed = await CreateMigratedAsync(fixture.Data))
+        {
+            root = await EnrollAsync(new(seed), selected);
+        }
+
+        await WithInstalledIdleWorkerAsync(fixture, async health =>
+        {
+            JsonElement startup = Assert.Single(ReadDiagnostics(fixture.Data), record => Code(record) == "WORKER_STARTUP_PASS");
+            Assert.Equal(1, startup.GetProperty("scanned_roots").GetInt32());
+            IndexStatusResult.Success status = await ReadHealthAsync(health);
+            Assert.Equal(new ServiceLifecycle(ServicePhase.Idle), status.Lifecycle);
+            RootIndexHealth indexed = Assert.Single(status.Roots);
+            Assert.Equal(root.Id, indexed.Index.RootId);
+            ScanRunSnapshot scan = Assert.IsType<ScanRunSnapshot>(indexed.Index.LatestScan);
+            Assert.Equal(ScanStatus.Completed, scan.Status);
+            Assert.Equal(1L, scan.Progress.FilesProcessed);
+        });
+
+        var preflight = await RunInstallationAttemptAsync(fixture.Data, ServiceTokenFactsFixture.OwnerSid, SimulatedOwner(fixture));
+        Assert.Equal(0, preflight.Exit);
+        Assert.Equal(0, preflight.ServiceStatus);
+        Assert.Equal("INSTALL_VALIDATION_PASSED", preflight.Event[1]);
+        Assert.Equal(1, preflight.Event[4]);
+    }
+
+    [WindowsFact]
+    public async Task InstalledWorkerRejectsStatusReadAfterAclDriftWithoutStopping()
+    {
+        using InstalledStorageFixture fixture = new();
+        var preflight = await RunInstallationAttemptAsync(fixture.Data, ServiceTokenFactsFixture.OwnerSid, SimulatedOwner(fixture));
+        Assert.Equal(0, preflight.Exit);
+        Assert.Equal("INSTALL_VALIDATION_PASSED", preflight.Event[1]);
+        Assert.False(File.Exists(fixture.InData("index.db")));
+
+        await WithInstalledIdleWorkerAsync(fixture, async health =>
+        {
+            await ReadHealthAsync(health);
+            try
+            {
+                fixture.AddDirectoryRule(new(new SecurityIdentifier(WellKnownSidType.WorldSid, null),
+                    FileSystemRights.ReadPermissions, AccessControlType.Allow));
+                IndexStatusResult.Failure denied = Assert.IsType<IndexStatusResult.Failure>(
+                    await health.GetIndexStatusAsync().WaitAsync(TestTimeout));
+                Assert.Equal(IndexStatusErrors.ReadFailed, denied.Code);
+                Assert.Equal(new ServiceLifecycle(ServicePhase.Idle), denied.Lifecycle);
+            }
+            finally
+            {
+                fixture.SetPrivateDirectoryAcl(InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit);
+            }
+
+            await ReadHealthAsync(health);
+        });
     }
 
     [WindowsFact]
@@ -327,29 +395,78 @@ public sealed partial class WorkerHostTests
         Assert.False(File.Exists(fixture.InData("index.db")));
     }
 
-    private static async Task<(int Exit, int ServiceStatus, int ServiceStatusAtResult, Guid Attempt, object?[] Event, string Error)>
+    private static async Task WithInstalledIdleWorkerAsync(InstalledStorageFixture fixture, Func<IServiceHealthQueries, Task> inspect)
+    {
+        TaskCompletionSource idle = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        IServiceHealthQueries? queries = null;
+        List<int> serviceStatuses = [];
+        using CancellationTokenSource stop = new(TestTimeout);
+        using StartupOutput output = new(() => idle.TrySetResult());
+        using StringWriter error = new(CultureInfo.InvariantCulture);
+        Task<int> host = WorkerCommand.RunServiceAsync(ServiceArguments(fixture.Data, ServiceTokenFactsFixture.OwnerSid),
+            output, error, stop.Token, new(GetUserSid: UnexpectedForegroundIdentity, CaptureHealthQueries: value => queries = value,
+                Diagnostics: new(Budget: TestTimeout), Installed: SimulatedOwner(fixture) with
+                {
+                    IsServiceContext = () => true,
+                    SetServiceExitCode = serviceStatuses.Add,
+                }));
+
+        IServiceHealthQueries health;
+        try
+        {
+            await Task.WhenAny(idle.Task, host).WaitAsync(TestTimeout);
+            Assert.True(idle.Task.IsCompleted, $"Missing startup pass. {error}");
+            health = Assert.IsAssignableFrom<IServiceHealthQueries>(queries);
+            await inspect(health);
+            Assert.False(host.IsCompleted);
+        }
+        finally
+        {
+            stop.Cancel();
+            await host.WaitAsync(TestTimeout);
+        }
+
+        Assert.Equal(0, await host);
+        Assert.DoesNotContain(serviceStatuses, status => status != 0);
+        Assert.Empty(error.ToString());
+        Assert.Equal(new ServiceLifecycle(ServicePhase.Stopped), health.GetLifecycle());
+    }
+
+    private static async Task<(int Exit, int ServiceStatus, int ServiceStatusAtResult, Guid Attempt, object?[] Event,
+        string Error, IReadOnlyList<object?[]> HostFailures)>
         RunInstallationAttemptAsync(
         string data, string sid, InstalledWorkerHooks hooks, CancellationToken cancellationToken = default,
         Func<Task>? afterResult = null, bool requestStop = true)
     {
         Guid attempt = Guid.NewGuid();
+        Guid workerId = Guid.Empty;
         TaskCompletionSource published = new(TaskCreationOptions.RunContinuationsAsynchronously);
         List<object?[]> events = [];
+        List<object?[]> hostFailures = [];
         List<object?> providerErrors = [];
         int serviceStatus = -1;
         int serviceStatusAtResult = -1;
         using DiagnosticListener listener = new();
         listener.EventWritten += (_, message) =>
         {
-            if (message.EventId == 4 && message.Payload is { } payload && Equals(attempt, payload[0]))
+            if (message.Payload is not { Count: > 0 } payload)
+            {
+                return;
+            }
+
+            if (message.EventId == 4 && Equals(attempt, payload[0]))
             {
                 serviceStatusAtResult = serviceStatus;
                 events.Add(payload.ToArray());
                 published.TrySetResult();
             }
-            else if (message.EventId == 0 && message.Payload is { Count: > 0 } diagnostic)
+            else if (message.EventId == 3 && Equals(workerId, payload[0]))
             {
-                providerErrors.Add(diagnostic[0]);
+                hostFailures.Add(payload.ToArray());
+            }
+            else if (message.EventId == 0)
+            {
+                providerErrors.Add(payload[0]);
             }
         };
         using CancellationTokenSource stop = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -358,6 +475,7 @@ public sealed partial class WorkerHostTests
         Task<int> run = WorkerCommand.RunServiceAsync(ServiceArguments(data, sid, attempt.ToString("D")), output, error, stop.Token,
             new(GetUserSid: UnexpectedForegroundIdentity, BeforeMigration: (_, _) => throw new InvalidOperationException("No migration."),
                 DecorateReader: _ => throw new InvalidOperationException("No scans."),
+                Diagnostics: new(CaptureFallback: fallback => workerId = fallback.WorkerId),
                 Installed: hooks with { IsServiceContext = () => true, SetServiceExitCode = code => serviceStatus = code }));
 
         try
@@ -379,7 +497,7 @@ public sealed partial class WorkerHostTests
 
         int exit = await run.WaitAsync(TestTimeout);
         Assert.Empty(output.ToString());
-        return (exit, serviceStatus, serviceStatusAtResult, attempt, Assert.Single(events), error.ToString());
+        return (exit, serviceStatus, serviceStatusAtResult, attempt, Assert.Single(events), error.ToString(), hostFailures);
     }
 
     private static string[] ServiceArguments(string data, string ownerSid, string? attempt = null)

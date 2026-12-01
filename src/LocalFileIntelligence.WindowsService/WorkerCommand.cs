@@ -306,7 +306,7 @@ internal static class WorkerCommand
         WorkerFailure.LeaseBusy => 170,
         WorkerFailure.ValidationCancelled => 1223,
         WorkerFailure.IdentityUnavailable or WorkerFailure.StorageRecoveryRequired => 1237,
-        WorkerFailure.ValidationTimeout or WorkerFailure.StopTimeout => 1460,
+        WorkerFailure.ValidationTimeout => 1460,
         _ => 1359,
     };
 
