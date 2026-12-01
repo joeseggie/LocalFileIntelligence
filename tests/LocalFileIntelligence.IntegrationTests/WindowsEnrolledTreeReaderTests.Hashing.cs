@@ -98,6 +98,7 @@ public sealed partial class WindowsEnrolledTreeReaderTests
         File.WriteAllBytes(path, "old"u8.ToArray());
         File.SetLastWriteTimeUtc(path, Start.UtcDateTime);
         DateTime lastWriteTime = File.GetLastWriteTimeUtc(path);
+        PrimeHashFixture(path);
 
         using SqliteConnectionFactory database = await CreateDatabaseAsync();
         var (root, run, roots, entries, scans) = await StartHashScanAsync(database);
@@ -116,6 +117,7 @@ public sealed partial class WindowsEnrolledTreeReaderTests
 
         File.SetLastWriteTimeUtc(path, lastWriteTime);
         Assert.Equal(lastWriteTime, File.GetLastWriteTimeUtc(path));
+        PrimeHashFixture(path);
 
         run = await RestartHashScanAsync(scans, run);
         RootMetadataCollectionResult repeat = await collector.CollectAndHashAsync(run, root.PolicyRevision, Budget, HashBudget);
@@ -143,6 +145,7 @@ public sealed partial class WindowsEnrolledTreeReaderTests
         using SqliteConnectionFactory database = await CreateDatabaseAsync();
         var (root, run, roots, entries, scans) = await StartHashScanAsync(database);
         RootMetadataCollector collector = new(new(roots, new WindowsEnrolledTreeReader()), entries);
+        FileEntry safeInitially;
         using (FileStream held = File.Open(Path.Combine(Selected, busy), FileMode.Open,
             useRangeLock ? FileAccess.Read : FileAccess.Write, FileShare.ReadWrite))
         {
@@ -156,14 +159,16 @@ public sealed partial class WindowsEnrolledTreeReaderTests
             Assert.False(result.HashCoverageComplete);
             Assert.Equal(1, result.HashCounts[RootHashOutcome.Busy]);
             Assert.Null((await ReadEntryAsync(entries, root.Id, busy)).Sha256);
-            Assert.NotNull((await ReadEntryAsync(entries, root.Id, safe)).Sha256);
+            safeInitially = await ReadEntryAsync(entries, root.Id, safe);
+            Assert.NotNull(safeInitially.Sha256);
         }
 
+        PrimeHashFixture(Path.Combine(Selected, busy));
         run = await RestartHashScanAsync(scans, run);
         RootMetadataCollectionResult retry = await collector.CollectAndHashAsync(run, root.PolicyRevision, Budget, HashBudget);
-        Assert.True(retry.HashCoverageComplete, retry.Enumeration.Failure?.ToString());
-        Assert.Equal(1, retry.HashCounts[RootHashOutcome.Hashed]);
-        Assert.Equal(1, retry.HashCounts[RootHashOutcome.SkippedCurrent]);
+        Assert.True(retry.HashCoverageComplete, DescribeHashOutcomes(retry));
+        Assert.Equal(safeInitially.Sha256, (await ReadEntryAsync(entries, root.Id, busy)).Sha256);
+        Assert.Equal(safeInitially.Sha256, (await ReadEntryAsync(entries, root.Id, safe)).Sha256);
     }
 
     [WindowsTheory]
@@ -335,8 +340,8 @@ public sealed partial class WindowsEnrolledTreeReaderTests
             run = await RestartHashScanAsync(scans, run);
             RootMetadataCollector retrying = new(new(roots, new WindowsEnrolledTreeReader()), entries);
             RootMetadataCollectionResult retry = await retrying.CollectAndHashAsync(run, root.PolicyRevision, Budget, HashBudget);
-            Assert.True(retry.HashCoverageComplete, retry.Enumeration.Failure?.ToString());
-            Assert.Equal(trigger == "file" ? 2 : 1, retry.HashCounts[RootHashOutcome.SkippedCurrent]);
+            Assert.True(retry.HashCoverageComplete, DescribeHashOutcomes(retry));
+            Assert.NotNull((await ReadEntryAsync(entries, root.Id, blocked)).Sha256);
         }
     }
 
@@ -350,7 +355,7 @@ public sealed partial class WindowsEnrolledTreeReaderTests
         TestClock clock = new();
         TimeSpan fileBudget = TimeSpan.FromMilliseconds(500);
         TestScanRepository repository = new(entries.IsScanContextCurrentAsync, entries.UpsertFromScanAsync,
-            entries.HasHashBlockingExclusionsAsync, async (context, id, revision, identity, digest, token) =>
+            entries.CheckHashEligibilityAsync, async (context, id, revision, identity, digest, token) =>
             {
                 using (File.Open(Path.Combine(Selected, name), FileMode.Open, FileAccess.Write)) { }
 
@@ -367,18 +372,26 @@ public sealed partial class WindowsEnrolledTreeReaderTests
     }
 
     [WindowsTheory]
-    [InlineData("empty")]
-    [InlineData("before")]
-    [InlineData("commit")]
-    public async Task ExclusionsBlockContentReadsAndPublicationWithoutChangingMetadataMode(string phase)
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public async Task ExclusionEditsAtAdmissionOrCommitPreventStaleWork(bool atCommit, bool rawInsert)
     {
         const string first = "a-first.bin", second = "z-second.bin";
-        WriteHashFixtures(phase == "empty" ? [] : [first, second]);
+        WriteHashFixtures(first, second);
         using SqliteConnectionFactory database = await CreateDatabaseAsync();
         var (root, run, roots, entries, _) = await StartHashScanAsync(database);
-        if (phase != "commit")
+        async Task EditAsync(CancellationToken token)
         {
-            await SqliteFileEntryRepositoryTests.AddHashBlockingExclusionAsync(database, root.Id);
+            if (rawInsert)
+            {
+                await SqliteFileEntryRepositoryTests.InsertRawExclusionAsync(database, root.Id, first, recursive: false);
+            }
+            else
+            {
+                await roots.ReplaceExclusionsAsync(root.Id, root.PolicyRevision, [new(first, false)], Start, token);
+            }
         }
 
         int contentOpens = 0;
@@ -388,43 +401,41 @@ public sealed partial class WindowsEnrolledTreeReaderTests
             return RootDirectoryHandles.OpenFileForHash(parent, name);
         });
         TestScanRepository repository = new(entries.IsScanContextCurrentAsync, entries.UpsertFromScanAsync,
-            entries.HasHashBlockingExclusionsAsync, async (context, id, revision, identity, digest, token) =>
+            async (context, id, revision, identity, token) =>
             {
-                Assert.Equal("commit", phase);
-                await SqliteFileEntryRepositoryTests.AddHashBlockingExclusionAsync(database, root.Id);
+                if (!atCommit)
+                {
+                    await EditAsync(token);
+                }
+
+                return await entries.CheckHashEligibilityAsync(context, id, revision, identity, token);
+            }, async (context, id, revision, identity, digest, token) =>
+            {
+                Assert.True(atCommit);
+                await EditAsync(token);
                 return await entries.TryCommitHashAsync(context, id, revision, identity, digest, token);
             });
-        RootMetadataCollector collector = new(new(roots, reader), repository);
-        RootMetadataCollectionResult metadata = await collector.CollectAsync(run, root.PolicyRevision, Budget);
-        Assert.True(metadata.Enumeration.Exhausted);
-        Assert.Empty(metadata.HashCounts);
-        Assert.Equal(0, contentOpens);
+        TestClock clock = new();
+        RootMetadataCollector collector = new(new RootTreeEnumerator(roots, reader, clock, 4), repository, clock);
 
         RootMetadataCollectionResult result = await collector.CollectAndHashAsync(run, root.PolicyRevision, Budget, HashBudget);
-        Assert.True(result.Enumeration.Exhausted, result.Enumeration.Failure?.ToString());
+
         Assert.False(result.HashCoverageComplete);
-        Assert.Equal(phase == "commit" ? 1 : 0, contentOpens);
-        if (phase != "empty")
-        {
-            Assert.Equal(2, result.HashCounts[RootHashOutcome.PolicyBlocked]);
-            Assert.Null((await ReadEntryAsync(entries, root.Id, first)).Sha256);
-            Assert.Null((await ReadEntryAsync(entries, root.Id, second)).Sha256);
-        }
-        else
-        {
-            Assert.Empty(result.HashCounts);
-        }
+        Assert.Equal(rawInsert ? RootEnumerationFailure.ExclusionPolicyMismatch : RootEnumerationFailure.ScanContextStale,
+            result.Enumeration.Failure);
+        Assert.Equal(atCommit ? 1 : 0, contentOpens);
+        Assert.Null((await ReadEntryAsync(entries, root.Id, first)).Sha256);
+        Assert.Null(await entries.GetByPathAsync(root.Id, second));
     }
 
     [WindowsTheory]
-    [InlineData(1)]
-    [InlineData(2)]
-    public async Task ExclusionLookupFailuresNeverAuthorizeARead(int failAt)
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ExclusionLookupFailuresPreventPublicationAndFurtherReads(bool atCommit)
     {
-        WriteHashFixtures("synthetic.bin");
+        WriteHashFixtures("a-first.bin", "z-second.bin");
         using SqliteConnectionFactory database = await CreateDatabaseAsync();
         var (root, run, roots, entries, _) = await StartHashScanAsync(database);
-        int lookups = 0;
         int opens = 0;
         WindowsEnrolledTreeReader reader = new(WindowsDirectoryCursor.QueryPage, openHashFile: (parent, name) =>
         {
@@ -432,14 +443,17 @@ public sealed partial class WindowsEnrolledTreeReaderTests
             return RootDirectoryHandles.OpenFileForHash(parent, name);
         });
         TestScanRepository repository = new(entries.IsScanContextCurrentAsync, entries.UpsertFromScanAsync,
-            (id, token) => ++lookups == failAt
-                ? Task.FromException<bool>(new ScanContextReadException(new IOException("Synthetic lookup failure.")))
-                : entries.HasHashBlockingExclusionsAsync(id, token));
+            (context, id, revision, identity, token) => atCommit
+                ? entries.CheckHashEligibilityAsync(context, id, revision, identity, token)
+                : throw new ScanContextReadException(new IOException("Synthetic admission failure.")),
+            (_, _, _, _, _, _) => throw new ScanContextReadException(new IOException("Synthetic commit lookup failure.")));
         RootMetadataCollectionResult result = await new RootMetadataCollector(new(roots, reader), repository)
             .CollectAndHashAsync(run, root.PolicyRevision, Budget, HashBudget);
 
         Assert.Equal(RootEnumerationFailure.ScanContextReadFailed, result.Enumeration.Failure);
-        Assert.Equal(0, opens);
+        Assert.Equal(atCommit ? 1 : 0, opens);
+        Assert.Null((await ReadEntryAsync(entries, root.Id, "a-first.bin")).Sha256);
+        Assert.Null(await entries.GetByPathAsync(root.Id, "z-second.bin"));
     }
 
     [WindowsFact]
@@ -457,13 +471,14 @@ public sealed partial class WindowsEnrolledTreeReaderTests
                 opens++;
                 return RootDirectoryHandles.OpenFileForHash(parent, name);
             });
-            using (IEnrolledTreeCursor metadata = reader.Open(root, 4, RootEnumerationMode.Metadata))
+            RootExclusionSnapshot exclusions = EmptyExclusions(root);
+            using (IEnrolledTreeCursor metadata = reader.Open(root, exclusions, 4, RootEnumerationMode.Metadata))
             {
                 Assert.True(metadata.TryReadNext(out RootEnumerationRecord? record, default));
                 Assert.Null(Assert.IsType<RootEnumerationRecord.VerifiedEntry>(record).Hash);
             }
 
-            using IEnrolledTreeCursor cursor = reader.Open(root, 4, RootEnumerationMode.MetadataAndHash);
+            using IEnrolledTreeCursor cursor = reader.Open(root, exclusions, 4, RootEnumerationMode.MetadataAndHash);
             IVerifiedFileHash first = ReadHashCapability(cursor);
             Assert.Equal(FileHashOutcome.Verified, (await first.HashAsync(default)).Outcome);
             await Assert.ThrowsAsync<InvalidOperationException>(() => first.HashAsync(default).AsTask());
@@ -478,7 +493,7 @@ public sealed partial class WindowsEnrolledTreeReaderTests
 
             cursor.Dispose();
             await Assert.ThrowsAsync<InvalidOperationException>(() => last.HashAsync(default).AsTask());
-            using IEnrolledTreeCursor disposed = reader.Open(root, 4, RootEnumerationMode.MetadataAndHash);
+            using IEnrolledTreeCursor disposed = reader.Open(root, exclusions, 4, RootEnumerationMode.MetadataAndHash);
             IVerifiedFileHash held = ReadHashCapability(disposed);
             disposed.Dispose();
             await Assert.ThrowsAsync<InvalidOperationException>(() => held.HashAsync(default).AsTask());
@@ -599,8 +614,19 @@ public sealed partial class WindowsEnrolledTreeReaderTests
         Directory.CreateDirectory(Selected);
         foreach (string name in names)
         {
-            File.WriteAllText(Path.Combine(Selected, name), "synthetic test bytes");
+            string path = Path.Combine(Selected, name);
+            File.WriteAllText(path, "synthetic test bytes");
+            PrimeHashFixture(path);
         }
+    }
+
+    private static void PrimeHashFixture(string path)
+    {
+        // A first data open can update NTFS ChangeTime. Prime the synthetic fixture before taking snapshots.
+        using SafeFileHandle directory = RootDirectoryHandles.OpenDirectory(
+            @"\??\" + Path.GetDirectoryName(path), parent: null, list: false, forScan: true);
+        using SafeFileHandle file = RootDirectoryHandles.OpenFileForHash(directory, Path.GetFileName(path));
+        _ = RandomAccess.Read(file, stackalloc byte[1], 0);
     }
 
     private async Task<(IndexRoot Root, ScanRun Run, SqliteIndexRootRepository Roots,

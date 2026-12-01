@@ -213,6 +213,7 @@ public sealed class SqliteScanRunRepository : IScanRunRepository
                     indexing_status = 'pending', last_error = NULL
                 WHERE root_id = $root_id
                   AND is_deleted = 0
+                  AND indexing_status <> 'excluded'
                   AND last_seen_generation < $generation;
                 """;
             tombstoneCommand.Parameters.AddWithValue("$completed_at", timestamp);

@@ -78,14 +78,26 @@ public sealed record ScanObservationContext
 public sealed class ScanContextReadException(Exception cause)
     : Exception("The scan observation context could not be read.", cause);
 
+public sealed class IndexEntryExcludedException()
+    : InvalidOperationException("The entry is excluded by the current root policy.");
+
 public enum ScanObservationOutcome
 {
     Applied,
     Conflict,
     Stale,
+    Excluded,
 }
 
 public sealed record ScanObservationResult(ScanObservationOutcome Outcome, FileEntry? Entry = null);
+
+public enum HashEligibility
+{
+    Eligible,
+    FileStale,
+    ScanStale,
+    Excluded,
+}
 
 public enum HashCommitOutcome
 {
@@ -93,7 +105,7 @@ public enum HashCommitOutcome
     Unchanged,
     FileStale,
     ScanStale,
-    PolicyBlocked,
+    Excluded,
 }
 
 public interface IScanFileEntryRepository
@@ -101,14 +113,21 @@ public interface IScanFileEntryRepository
     /// <exception cref="ScanContextReadException">Storage access prevented the check.</exception>
     Task<bool> IsScanContextCurrentAsync(ScanObservationContext context, CancellationToken cancellationToken = default);
 
+    /// <exception cref="ScanContextReadException">Storage access prevented an eligibility check before writing.</exception>
     Task<ScanObservationResult> UpsertFromScanAsync(
         ScanObservationContext context,
         FileEntryObservation observation,
         CancellationToken cancellationToken = default);
 
     /// <exception cref="ScanContextReadException">Storage access prevented the check.</exception>
-    Task<bool> HasHashBlockingExclusionsAsync(long rootId, CancellationToken cancellationToken = default);
+    Task<HashEligibility> CheckHashEligibilityAsync(
+        ScanObservationContext context,
+        long fileId,
+        long expectedRevision,
+        string expectedIdentity,
+        CancellationToken cancellationToken = default);
 
+    /// <exception cref="ScanContextReadException">Storage access prevented an eligibility check before publication.</exception>
     Task<HashCommitOutcome> TryCommitHashAsync(
         ScanObservationContext context,
         long fileId,
@@ -120,6 +139,7 @@ public interface IScanFileEntryRepository
 
 public interface IFileEntryRepository
 {
+    // ID and path lookups return raw rows, including excluded entries. They do not authorize access.
     Task<FileEntry?> GetByIdAsync(long rootId, long id, CancellationToken cancellationToken = default);
 
     Task<FileEntry?> GetByPathAsync(
@@ -134,6 +154,7 @@ public interface IFileEntryRepository
         int limit,
         CancellationToken cancellationToken = default);
 
+    /// <exception cref="IndexEntryExcludedException">The observation would insert a new excluded entry.</exception>
     Task<FileEntry> UpsertAsync(
         long rootId,
         FileEntryObservation observation,

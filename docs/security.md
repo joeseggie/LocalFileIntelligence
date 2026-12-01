@@ -77,8 +77,9 @@ they provide no rename protection. Directory handles keep the LFI-021 lifetime.
 Hard links are observed only by their in-root names; other links are not located
 or opened.
 
-Reparse and offline/recall entries are not traversed or emitted. These and
-normalized-path conflicts count as coverage gaps; safe siblings still proceed.
+Reparse and offline/recall entries are not traversed or emitted. Unless intentionally
+pruned by policy, these and normalized-path conflicts count as coverage gaps; safe
+siblings still proceed.
 On a directory conflict the crawler skips its descendants. A coverage gap prevents
 exhaustion. The collector writes metadata only for the active scan and current
 root policy. It neither finalizes the scan nor permits deletion.
@@ -95,9 +96,29 @@ work for that file. Recognized volume failures, including an unrecognized volume
 stop the walk even if the per-file deadline has elapsed. Other unclassified
 errors also stop the walk. No retry follows a link or hydrates a placeholder.
 
-Until LFI-024 implements exclusion matching, persisted rules block hashing for
-the entire root. Exclusion lookups and policy checks fail closed; publication
-also checks the scan, root policy, file revision and exclusions transactionally.
+LFI-024 matches rules from a bounded root- and revision-specific snapshot before
+opening child objects. After checking depth and whether a listed name can match a
+valid rule, recursive matches and exact non-directory matches skip without an
+open, even when marked offline or reparse. Exact directory rules exclude only
+the directory entry; descendants remain eligible. The walker verifies such a
+directory before listing it. An exact-excluded directory link, placeholder or
+unsupported case-sensitive directory still leaves a gap. Depth and malformed
+names cannot be bypassed by a rule.
+
+Rules match enumerated long names, not 8.3 aliases or physical identities. Other
+hard-link names remain eligible. Unicode normalization forms are distinct, and
+.NET invariant uppercase may differ from a volume's NTFS case mapping. Typed
+aliases can under-exclude; LFI-066 should select verified on-disk names. An exact
+directory rule does not hide that component in the paths of its descendants.
+
+Only the opt-in repository API edits rules today. Edits advance the root policy
+revision and mark and invalidate existing matching live rows in one transaction,
+independent of later scans. Unmatched files can still be hashed. Snapshot and
+eligibility lookup failures fail closed. Before reusing a digest or opening the
+hash capability, check the current scan, file revision and exclusion policy;
+publication independently checks them transactionally. A rule change can race an
+already admitted read, but the stale result cannot be published.
+
 A stored digest is sensitive derived content, not live proof or authorization.
 Repeat scans compare the full native NTFS change time before reusing a digest,
 so preserving the last-write time alone cannot hide a change to that marker.
@@ -106,10 +127,10 @@ publication, and a change that leaves the marker and all other metadata unchange
 can escape detection. Future readers must independently verify live access and
 freshness before using a digest.
 
-The walker checks policy before root verification and before reporting exhaustion,
-with routine checks no more often than every 250 ms, including during cooperative
-consumer waits. An observed revocation stops delivery. Scheduling, a repository
-read or a synchronous native call can delay observation and cancellation; polling
+The walker checks policy before root verification and before reporting eligible-scope
+exhaustion, with routine checks no more often than every 250 ms, including during
+cooperative consumer waits. An observed revocation stops delivery. Scheduling, a
+repository read or a synchronous native call can delay observation and cancellation; polling
 is not an instantaneous revoke or a hard I/O timeout. Later commit and query checks
 must remain independent of polling. Pause/resume entirely between reads may not be
 observable until LFI-025 supplies scan lifecycle guards.

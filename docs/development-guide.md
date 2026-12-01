@@ -114,11 +114,14 @@ being reported as retryable read failures.
 
 `CollectAndHashAsync` opts into hashing and takes a per-file read budget. Its
 `HashCounts` reports new/current digests, busy files, changes, read failures,
-deferrals and blocking exclusions. Hash-only failures do not erase metadata
-coverage. Do not infer hash completion from `Enumeration.Exhausted` or
-`ToNonSuccessStatus()`; use `HashCoverageComplete`. Neither result authorizes
-tombstoning. A volume failure or stale scan stops the walk; expected failures
-reading the hash exclusion gate stop it with `ScanContextReadFailed`.
+and deferrals. Intentional policy skips do not count as gaps or hash failures.
+Hash-only failures do not erase metadata coverage. Do not infer hash completion
+from `Enumeration.Exhausted` or `ToNonSuccessStatus()`; use `HashCoverageComplete`.
+Neither result authorizes tombstoning. A volume failure, stale scan or exclusion policy mismatch stops
+the walk. Expected snapshot read failures return `PolicyReadFailed`; expected
+scan and per-file eligibility read failures return `ScanContextReadFailed`.
+Only the opt-in repository API sets exclusion rules; configuration, CLI, and
+service startup do not call it.
 
 Copy the empty example to `config/indexing.local.json` for private config experiments;
 only lexical validation is implemented. Never commit the local file, DBs, logs, dumps,

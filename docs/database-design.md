@@ -7,7 +7,8 @@ checksummed SQL migration runner, root repository, and root-scoped file-entry
 repository. LFI-014 adds scan-run and index-job repositories, tested on the migrated
 database for recovery, transaction rollback, and FTS invalidation. LFI-015 adds
 external-content FTS5 consistency guards and migration-backed tests. LFI-023 adds
-guarded digest writes and invalidation on root disable or loss of access. The repositories
+guarded digest writes and invalidation on root disable or loss of access. LFI-024
+adds revision-bound exclusion snapshots and edit-time invalidation. The repositories
 are not wired into service startup; file-path validation is lexical and does not
 authorize or verify filesystem access.
 
@@ -59,6 +60,18 @@ Windows policy; preserve display spelling separately. Reject unsupported case-se
 directories. SQLite's ASCII NOCASE is not sufficient for Unicode Windows paths.
 Entries are unique by `(root_id, path_key)`; hard links remain distinct path entries.
 Directory sizes are zero and SHA-256 is null.
+
+Exclusions preserve display spelling but match binary equality of normalized keys.
+Recursive rules also match descendants in the range from `key + '\'` (inclusive)
+to `key + ']'` (exclusive), not separator-prefix siblings. Rules are limited to
+256 per root and 32,768 UTF-16 code units across normalized paths. Exact directory
+rules may leave children with a `parent_path_key` that has no visible row. Those
+children are still available by their explicit parent key. Use a recursive rule
+to exclude the entire subtree.
+
+Rules use enumerated long names, not 8.3 aliases. Neither Unicode normalization
+nor hard-link alias expansion is performed. NTFS and .NET case mapping may differ;
+select a verified on-disk spelling rather than assuming a typed alias will match.
 
 LFI-021 preserves the native name and observed file ID without deduplicating by
 path key. The volume's case-folding semantics can differ from .NET's. In LFI-022,
@@ -140,7 +153,8 @@ migrations. The runner is not wired into service startup.
 
 **Scan:** persist a new generation/run, stream idempotent batches, and update progress.
 Only a completed scan with no failures, all reported discoveries processed, and a
-root that is enabled and `scanning` may mark unseen entries deleted. Tombstones
+root that is enabled and `scanning` may mark unseen eligible entries deleted. The
+unseen-entry sweep leaves rows marked `excluded` alone. Tombstones
 increment the file revision and reset its hash, index timestamp, and processing
 states. Counters are caller-reported, not cross-checked against observed rows.
 `Completed` with default zero counters can tombstone every live entry if none were
@@ -154,12 +168,13 @@ Coverage gaps map to `Incomplete`; caller cancellation maps to `Cancelled`. The
 walker itself writes no rows.
 
 The collector neither writes progress nor finalizes or tombstones. An `Exhausted`
-result for the same scan is necessary but not sufficient for `ScanStatus.Completed`.
-In hash mode `Exhausted` still describes metadata coverage only. `HashCoverageComplete`
-also requires no blocked root, busy reads, changed files, failures or deferrals.
+result covers only eligible paths at the checked policy revision, and is necessary
+but not sufficient for `ScanStatus.Completed`. In hash mode `Exhausted` still
+describes metadata coverage only. `HashCoverageComplete` also requires no busy
+reads, changed files, failures or deferrals. Intentional skips are not gaps.
 Do not pass `Completed` based on a collector result until LFI-025 durably verifies
-coverage and progress under the current scan generation and policy. LFI-024/LFI-025
-must decide which deterministic policy skips, if any, can still permit tombstoning.
+coverage and progress under the current scan generation and policy. A scan must
+not implicitly tombstone or resurrect excluded rows.
 
 LFI-022 uses one short transaction per observation so a directory conflict is known
 before its subtree is read. Under `synchronous=FULL`, even an unchanged entry with
@@ -170,13 +185,14 @@ without weakening stale-page checks. A case-only directory rename can invalidate
 hashes and extracted content for unchanged descendants, requiring their bytes to
 be reread in hash mode.
 
-The default test covers multiple pages with 300 files. To measure throughput on
-fixed NTFS, build the Release solution and opt in to the 1,000-file synthetic fixture.
-The detailed logger reports collect-only times for initial and unchanged repeat passes:
+The default test covers multiple pages with 300 files. On fixed NTFS, the opt-in
+1,000-file fixture reports initial and repeat collection times with an exclusion.
+The separate policy-edit fixture measures replacement over 10,000 synthetic rows
+with content and FTS:
 
 ```powershell
 $env:LFI_RUN_PERFORMANCE = '1'
-dotnet test tests\LocalFileIntelligence.IntegrationTests --configuration Release --no-build --filter FullyQualifiedName~MeasureMetadataCollectionAcrossDirectoryPages --logger 'console;verbosity=detailed'
+dotnet test tests\LocalFileIntelligence.IntegrationTests --configuration Release --no-build --filter 'FullyQualifiedName~MeasureMetadataCollectionAcrossDirectoryPages|FullyQualifiedName~MeasureRecursiveExclusionReplacement' --logger 'console;verbosity=detailed'
 Remove-Item Env:\LFI_RUN_PERFORMANCE
 ```
 
@@ -205,10 +221,31 @@ leaves `scanning`.
 file revision on change, clear stale SHA-256, and invalidate content in the same
 metadata transaction. The inline hasher verifies native identity, size and times
 through the end of the read and closes its handle before waiting for SQLite.
-Publication requires the expected file and root policy revisions, a live file row
-from the same running scan generation and no blocking exclusions. It changes only
-the digest and root index revision. The reserved `hash` job type is not executed;
+Hash admission and publication independently require the expected file and policy
+revisions, a live file row from the same running generation, and no matching
+exclusion. Publication changes only the digest and root index revision. The
+reserved `hash` job type is not executed;
 a future job must use its own lease guard in addition to the file/policy predicate.
+
+**Exclusions:** `ReplaceExclusionsAsync` is the only supported writer of exclusion
+rules; direct SQLite edits do not update policy history or invalidate cached data.
+The repository checks the expected revision even for a no-op. A changed set and
+its root policy and index revisions commit together with updates to existing live
+rows. Marked rows become `excluded` and lose their digest, last-indexed time,
+revision-bound extracted content, and FTS terms. Previously excluded live rows
+that no longer match return to `pending` without restoring derived data or
+resurrecting tombstones. Point and range updates use the `(root_id, path_key)`
+index; resetting no-longer-matching rows checks the marked rows of that root.
+One Windows run of the 10,000-row fixture measured about 192 ms for an uncontended
+replacement, an upper bound on writer-hold time for that run, not a latency
+guarantee. The atomic edit may stall the single writer for a large subtree, but
+other transactions cannot see new rules while old derived data remains eligible.
+
+Metadata writers check the current rule predicate in their write transaction;
+file jobs and child paging reject both matching rules and marked rows. Internal
+`GetByIdAsync` and `GetByPathAsync` return raw rows, not authorization decisions.
+Future metadata, browse, content, and job producers must enforce the same
+predicate and current policy before serving or publishing results.
 
 **Content:** set the current file to indexed/extracted and insert the matching
 `file_contents` revision in one transaction. Replace extractor/version, text, length,

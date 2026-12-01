@@ -154,9 +154,9 @@ public sealed partial class WindowsEnrolledTreeReaderTests(ITestOutputHelper out
     public Task MetadataIsIdempotentAcrossDirectoryPages() => CheckRepeatedMetadataCollectionAsync(fileCount: 300);
 
     [MetadataPerformanceFact]
-    public Task MeasureMetadataCollectionAcrossDirectoryPages() => CheckRepeatedMetadataCollectionAsync(fileCount: 1000);
+    public Task MeasureMetadataCollectionAcrossDirectoryPages() => CheckRepeatedMetadataCollectionAsync(fileCount: 1000, withExclusions: true);
 
-    private async Task CheckRepeatedMetadataCollectionAsync(int fileCount)
+    private async Task CheckRepeatedMetadataCollectionAsync(int fileCount, bool withExclusions = false)
     {
         TimeSpan budget = TimeSpan.FromMinutes(5);
         Directory.CreateDirectory(Selected);
@@ -170,6 +170,13 @@ public sealed partial class WindowsEnrolledTreeReaderTests(ITestOutputHelper out
         SqliteFileEntryRepository entries = new(database);
         SqliteScanRunRepository scans = new(database);
         IndexRoot root = await EnrollEnabledAsync(roots);
+        if (withExclusions)
+        {
+            Directory.CreateDirectory(Path.Combine(Selected, "excluded"));
+            WriteHashFixtures(@"excluded\pruned.txt");
+            root = await roots.ReplaceExclusionsAsync(root.Id, root.PolicyRevision, [new("excluded", true)], Start);
+        }
+
         RootMetadataCollector collector = new(new(roots, new WindowsEnrolledTreeReader()), entries);
 
         async Task<FileEntry[]> CollectAsync(ScanType type, DateTimeOffset started)
@@ -497,7 +504,7 @@ public sealed partial class WindowsEnrolledTreeReaderTests(ITestOutputHelper out
                 ? throw new DirectoryNativeException(5)
                 : RootDirectoryHandles.OpenFileForMetadata(directory, leaf));
         RootEnumerationMode mode = scenario == "discovery" ? RootEnumerationMode.Discovery : RootEnumerationMode.Metadata;
-        using IEnrolledTreeCursor cursor = reader.Open(root, RootEnumerationLimits.MaximumDepth, mode);
+        using IEnrolledTreeCursor cursor = reader.Open(root, EmptyExclusions(root), RootEnumerationLimits.MaximumDepth, mode);
 
         RootEnumerationRecord Read()
         {
@@ -684,16 +691,7 @@ public sealed partial class WindowsEnrolledTreeReaderTests(ITestOutputHelper out
         string trailingSpace = @"\\?\" + Path.Combine(Selected, "4-space ");
         const string junctionName = "0link";
         string junction = Path.Combine(Selected, junctionName);
-        ProcessStartInfo start = new(Path.Combine(Environment.SystemDirectory, "cmd.exe"),
-            $@"/d /c mklink /J selected\{junctionName} selected-sibling")
-        {
-            WorkingDirectory = Parent,
-            UseShellExecute = false,
-            RedirectStandardOutput = true,
-        };
-        using Process mklink = Process.Start(start) ?? throw new InvalidOperationException("Could not create fixture junction.");
-        await mklink.WaitForExitAsync().WaitAsync(TestTimeout);
-        Assert.Equal(0, mklink.ExitCode);
+        CreateFixtureJunction($@"selected\{junctionName}", "selected-sibling");
 
         Action? restoreOffline = null;
         Action? restoreAcl = null;
@@ -999,6 +997,7 @@ public sealed partial class WindowsEnrolledTreeReaderTests(ITestOutputHelper out
                 Assert.Equal("replacement", File.ReadAllText(renamed));
             }
 
+            Assert.ThrowsAny<IOException>(() => Directory.Move(nested, nested + "-move"));
             Assert.ThrowsAny<IOException>(() => Directory.Move(Selected, Selected + "-move"));
             if (deadlineExpires)
             {
@@ -1019,6 +1018,7 @@ public sealed partial class WindowsEnrolledTreeReaderTests(ITestOutputHelper out
 
         Assert.Equal(expectedFailure, result.Failure);
         Assert.Equal(expectedStatus, result.ToNonSuccessStatus());
+        Directory.Move(nested, nested + "-released");
         Directory.Move(Parent, Parent + "-released");
     }
 
@@ -1169,6 +1169,9 @@ public sealed partial class WindowsEnrolledTreeReaderTests(ITestOutputHelper out
             1, 0, Start, Start, null, null);
     }
 
+    private static RootExclusionSnapshot EmptyExclusions(IndexRoot root) =>
+        new(root.Id, root.PolicyRevision, new([]));
+
     private async Task<SqliteConnectionFactory> CreateDatabaseAsync()
     {
         SqliteConnectionFactory database = await SqliteConnectionFactory.CreateAsync(Path.Combine(_fixture, "db"));
@@ -1309,7 +1312,7 @@ public sealed partial class WindowsEnrolledTreeReaderTests(ITestOutputHelper out
 
     private sealed class NeverOpenReader : IEnrolledTreeReader
     {
-        public IEnrolledTreeCursor Open(IndexRoot root, int maximumDepth, RootEnumerationMode mode) =>
+        public IEnrolledTreeCursor Open(IndexRoot root, RootExclusionSnapshot exclusions, int maximumDepth, RootEnumerationMode mode) =>
             throw new InvalidOperationException("A disabled root must not be opened.");
     }
 }

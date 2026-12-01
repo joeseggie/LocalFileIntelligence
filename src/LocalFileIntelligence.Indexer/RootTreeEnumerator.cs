@@ -134,6 +134,28 @@ public sealed class RootTreeEnumerator
                 return Result(root is null ? RootEnumerationFailure.RootNotFound : RootEnumerationFailure.RootIneligible);
             }
 
+            RootExclusionSnapshot? exclusions;
+            try
+            {
+                exclusions = await _roots.GetExclusionsAsync(id, root.PolicyRevision, token).ConfigureAwait(false);
+            }
+            catch (IndexRootReadException)
+            {
+                CheckStop();
+                return Result(RootEnumerationFailure.PolicyReadFailed);
+            }
+
+            CheckStop();
+            if (exclusions is null)
+            {
+                return Result(RootEnumerationFailure.PolicyChanged);
+            }
+
+            if (exclusions.RootId != id || exclusions.PolicyRevision != root.PolicyRevision)
+            {
+                return Result(RootEnumerationFailure.PolicyReadFailed);
+            }
+
             if (metadata is not null)
             {
                 RootEnumerationFailure? contextFailure = await CheckScanContextAsync(metadata, root, token)
@@ -146,7 +168,7 @@ public sealed class RootTreeEnumerator
             }
 
             RootPolicy policy = new(_roots, root, _clock, lookupAt);
-            using IEnrolledTreeCursor cursor = _reader.Open(root, _maximumDepth,
+            using IEnrolledTreeCursor cursor = _reader.Open(root, exclusions, _maximumDepth,
                 metadata?.Mode ?? RootEnumerationMode.Discovery);
             while (true)
             {
@@ -167,6 +189,8 @@ public sealed class RootTreeEnumerator
 
                 switch (record)
                 {
+                    case RootEnumerationRecord.PolicySkip:
+                        continue;
                     case RootEnumerationRecord.Gap gap:
                         gaps[gap.Reason] = gaps.GetValueOrDefault(gap.Reason) + 1;
                         continue;
@@ -211,6 +235,8 @@ public sealed class RootTreeEnumerator
                         return Result(RootEnumerationFailure.ScanContextReadFailed);
                     case RootMetadataOutcome.StopVolumeUnavailable:
                         return Result(RootEnumerationFailure.VolumeUnavailable);
+                    case RootMetadataOutcome.StopExclusionPolicyMismatch:
+                        return Result(RootEnumerationFailure.ExclusionPolicyMismatch);
                     case RootMetadataOutcome.ConflictGap:
                         const RootEnumerationGap conflict = RootEnumerationGap.NormalizedPathConflict;
                         gaps[conflict] = gaps.GetValueOrDefault(conflict) + 1;

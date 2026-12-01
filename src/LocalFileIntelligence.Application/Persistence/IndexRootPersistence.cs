@@ -1,4 +1,5 @@
 using System.Globalization;
+using LocalFileIntelligence.Core.Configuration;
 
 namespace LocalFileIntelligence.Application.Persistence;
 
@@ -36,8 +37,10 @@ public sealed record IndexRootRegistration(
     string DirectoryIdentity,
     DateTimeOffset CreatedAt);
 
+public sealed record RootExclusionSnapshot(long RootId, long PolicyRevision, RootExclusionRules Rules);
+
 public sealed class IndexRootReadException(Exception cause)
-    : Exception("The registered root could not be read.", cause);
+    : Exception("The registered root or its policy could not be read.", cause);
 
 public interface IIndexRootRepository
 {
@@ -45,6 +48,18 @@ public interface IIndexRootRepository
 
     /// <exception cref="IndexRootReadException">Storage access or persisted root data prevented the read.</exception>
     Task<IndexRoot?> GetByIdAsync(long id, CancellationToken cancellationToken = default);
+
+    /// <returns>Null if the root is missing or its policy revision is no longer current.</returns>
+    /// <exception cref="IndexRootReadException">Storage access or persisted policy data prevented the read.</exception>
+    Task<RootExclusionSnapshot?> GetExclusionsAsync(
+        long id, long expectedPolicyRevision, CancellationToken cancellationToken = default);
+
+    Task<IndexRoot> ReplaceExclusionsAsync(
+        long id,
+        long expectedPolicyRevision,
+        IReadOnlyList<IndexPathExclusion> exclusions,
+        DateTimeOffset updatedAt,
+        CancellationToken cancellationToken = default);
 
     Task<IReadOnlyList<IndexRoot>> ListAsync(CancellationToken cancellationToken = default);
 

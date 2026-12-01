@@ -50,6 +50,7 @@ public enum RootEnumerationFailure
     NativeIoFailed,
     ScanContextStale,
     ScanContextReadFailed,
+    ExclusionPolicyMismatch,
 }
 
 public sealed record RootEnumerationEntry(
@@ -81,6 +82,7 @@ public enum RootMetadataOutcome
     StopStale,
     StopContextReadFailed,
     StopVolumeUnavailable,
+    StopExclusionPolicyMismatch,
 }
 
 public delegate ValueTask<RootMetadataOutcome> RootMetadataConsumer(
@@ -114,6 +116,7 @@ public abstract record RootEnumerationRecord
 
     public sealed record Entry(RootEnumerationEntry Discovery) : RootEnumerationRecord;
     public sealed record VerifiedEntry(VerifiedRootMetadata Metadata, IVerifiedFileHash? Hash = null) : RootEnumerationRecord;
+    public sealed record PolicySkip : RootEnumerationRecord;
     public sealed record Gap(RootEnumerationGap Reason) : RootEnumerationRecord;
     public sealed record Fatal(RootEnumerationFailure Reason) : RootEnumerationRecord;
 }
@@ -134,7 +137,9 @@ public sealed record RootEnumerationResult(
 
 public interface IEnrolledTreeReader
 {
-    IEnrolledTreeCursor Open(IndexRoot root, int maximumDepth, RootEnumerationMode mode = RootEnumerationMode.Discovery);
+    IEnrolledTreeCursor Open(
+        IndexRoot root, RootExclusionSnapshot exclusions, int maximumDepth,
+        RootEnumerationMode mode = RootEnumerationMode.Discovery);
 }
 
 public interface IEnrolledTreeCursor : IDisposable

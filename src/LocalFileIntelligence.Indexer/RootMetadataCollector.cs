@@ -12,7 +12,6 @@ public enum RootHashOutcome
     Changed,
     ReadFailed,
     Deferred,
-    PolicyBlocked,
 }
 
 public sealed record RootMetadataCollectionResult(ScanObservationContext Context, RootEnumerationResult Enumeration)
@@ -57,7 +56,6 @@ public sealed class RootMetadataCollector
         CancellationToken cancellationToken)
     {
         ScanObservationContext context = new(run, expectedPolicyRevision);
-        bool hashBlocked = false;
         Dictionary<RootHashOutcome, long> hashes = [];
         RootEnumerationResult result = perFileHashBudget is not null
             ? await _enumerator.EnumerateMetadataAndHashAsync(run.RootId, ConsumeAsync, CheckContextAsync,
@@ -67,31 +65,13 @@ public sealed class RootMetadataCollector
         return new(context, result)
         {
             HashCounts = hashes.ToFrozenDictionary(),
-            HashCoverageComplete = perFileHashBudget is not null && result.Exhausted && !hashBlocked
+            HashCoverageComplete = perFileHashBudget is not null && result.Exhausted
                 && hashes.Keys.All(static outcome => outcome is RootHashOutcome.Hashed or RootHashOutcome.SkippedCurrent),
         };
 
-        async Task<bool> IsHashBlockedAsync(CancellationToken token)
-        {
-            hashBlocked = hashBlocked || await _entries.HasHashBlockingExclusionsAsync(run.RootId, token).ConfigureAwait(false);
-            return hashBlocked;
-        }
-
-        async Task<bool> CheckContextAsync(IndexRoot root, CancellationToken token)
-        {
-            if (root.PolicyRevision != expectedPolicyRevision || root.Status != IndexRootStatus.Scanning
-                || !await _entries.IsScanContextCurrentAsync(context, token).ConfigureAwait(false))
-            {
-                return false;
-            }
-
-            if (perFileHashBudget is not null)
-            {
-                await IsHashBlockedAsync(token).ConfigureAwait(false);
-            }
-
-            return true;
-        }
+        Task<bool> CheckContextAsync(IndexRoot root, CancellationToken token) =>
+            root.PolicyRevision == expectedPolicyRevision && root.Status == IndexRootStatus.Scanning
+                ? _entries.IsScanContextCurrentAsync(context, token) : Task.FromResult(false);
 
         RootMetadataOutcome Count(RootHashOutcome outcome)
         {
@@ -110,8 +90,16 @@ public sealed class RootMetadataCollector
             FileEntryObservation observation = new(entry.RelativePath, entry.EntryType, entry.SizeBytes,
                 entry.CreatedAtFs, entry.ModifiedAtFs, _clock.GetUtcNow(), entry.VolumeFileIdentity, run.Generation,
                 entry.NtfsChangeTimeTicks);
-            ScanObservationResult applied = await _entries.UpsertFromScanAsync(context, observation, token)
-                .ConfigureAwait(false);
+            ScanObservationResult applied;
+            try
+            {
+                applied = await _entries.UpsertFromScanAsync(context, observation, token).ConfigureAwait(false);
+            }
+            catch (ScanContextReadException)
+            {
+                return RootMetadataOutcome.StopContextReadFailed;
+            }
+
             return applied.Outcome switch
             {
                 ScanObservationOutcome.Applied when perFileHashBudget is { } budget && entry.EntryType == IndexEntryType.File =>
@@ -119,6 +107,7 @@ public sealed class RootMetadataCollector
                 ScanObservationOutcome.Applied => RootMetadataOutcome.Continue,
                 ScanObservationOutcome.Conflict => RootMetadataOutcome.ConflictGap,
                 ScanObservationOutcome.Stale => RootMetadataOutcome.StopStale,
+                ScanObservationOutcome.Excluded => RootMetadataOutcome.StopExclusionPolicyMismatch,
                 _ => throw new InvalidOperationException("The repository returned an unknown scan observation outcome."),
             };
         }
@@ -132,26 +121,35 @@ public sealed class RootMetadataCollector
                 throw new InvalidOperationException("Hashing requires a capability and an applied NTFS file revision.");
             }
 
-            if (hashBlocked)
+            HashEligibility eligibility;
+            try
             {
-                return Count(RootHashOutcome.PolicyBlocked);
+                eligibility = await _entries.CheckHashEligibilityAsync(
+                    context, applied.Id, applied.Revision, entry.VolumeFileIdentity, token).ConfigureAwait(false);
+            }
+            catch (ScanContextReadException)
+            {
+                return RootMetadataOutcome.StopContextReadFailed;
+            }
+
+            token.ThrowIfCancellationRequested();
+            switch (eligibility)
+            {
+                case HashEligibility.Eligible:
+                    break;
+                case HashEligibility.FileStale:
+                    return Count(RootHashOutcome.Changed);
+                case HashEligibility.ScanStale:
+                    return RootMetadataOutcome.StopStale;
+                case HashEligibility.Excluded:
+                    return RootMetadataOutcome.StopExclusionPolicyMismatch;
+                default:
+                    throw new InvalidOperationException("The hash eligibility outcome is unknown.");
             }
 
             if (applied.Sha256 is not null)
             {
                 return Count(RootHashOutcome.SkippedCurrent);
-            }
-
-            try
-            {
-                if (await IsHashBlockedAsync(token).ConfigureAwait(false))
-                {
-                    return Count(RootHashOutcome.PolicyBlocked);
-                }
-            }
-            catch (ScanContextReadException)
-            {
-                return RootMetadataOutcome.StopContextReadFailed;
             }
 
             FileHashResult file;
@@ -192,11 +190,15 @@ public sealed class RootMetadataCollector
             }
 
             string digest = file.Digest ?? throw new InvalidOperationException("A verified hash must include a digest.");
-            HashCommitOutcome commit = await _entries.TryCommitHashAsync(
-                context, applied.Id, applied.Revision, entry.VolumeFileIdentity, digest, token).ConfigureAwait(false);
-            if (commit == HashCommitOutcome.PolicyBlocked)
+            HashCommitOutcome commit;
+            try
             {
-                hashBlocked = true;
+                commit = await _entries.TryCommitHashAsync(
+                    context, applied.Id, applied.Revision, entry.VolumeFileIdentity, digest, token).ConfigureAwait(false);
+            }
+            catch (ScanContextReadException)
+            {
+                return RootMetadataOutcome.StopContextReadFailed;
             }
 
             return commit switch
@@ -204,7 +206,7 @@ public sealed class RootMetadataCollector
                 HashCommitOutcome.Committed or HashCommitOutcome.Unchanged => Count(RootHashOutcome.Hashed),
                 HashCommitOutcome.FileStale => Count(RootHashOutcome.Changed),
                 HashCommitOutcome.ScanStale => RootMetadataOutcome.StopStale,
-                HashCommitOutcome.PolicyBlocked => Count(RootHashOutcome.PolicyBlocked),
+                HashCommitOutcome.Excluded => RootMetadataOutcome.StopExclusionPolicyMismatch,
                 _ => throw new InvalidOperationException("The repository returned an unknown hash commit outcome."),
             };
         }
