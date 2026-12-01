@@ -230,6 +230,19 @@ public sealed class SqliteScanRunRepository : IScanRunRepository
     public async Task<bool> RecoverInterruptedAsync(
         long rootId, DateTimeOffset recoveredAt, CancellationToken cancellationToken = default)
     {
+        ScanRecoveryOutcome outcome = await TryRecoverInterruptedAsync(rootId, recoveredAt, cancellationToken)
+            .ConfigureAwait(false);
+        return outcome switch
+        {
+            ScanRecoveryOutcome.NoRunningScan => false,
+            ScanRecoveryOutcome.Recovered => true,
+            _ => throw new InvalidOperationException("The recovery time precedes the running scan's start."),
+        };
+    }
+
+    public async Task<ScanRecoveryOutcome> TryRecoverInterruptedAsync(
+        long rootId, DateTimeOffset recoveredAt, CancellationToken cancellationToken = default)
+    {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(rootId);
         string timestamp = UtcTimestamp.Format(recoveredAt);
         await using SqliteConnectionLease lease = await _connectionFactory.OpenWriterAsync(cancellationToken)
@@ -245,22 +258,27 @@ public sealed class SqliteScanRunRepository : IScanRunRepository
         await using SqliteDataReader reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
         if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
         {
-            return false;
+            return ScanRecoveryOutcome.NoRunningScan;
         }
 
         long id = reader.GetInt64(0);
         long generation = reader.GetInt64(1);
-        EnsureTimestamp(reader.GetString(2), timestamp, "The recovery time precedes the running scan's start.");
+        DateTimeOffset startedAt = UtcTimestamp.Parse(reader.GetString(2));
         if (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
         {
             throw new InvalidDataException("More than one scan is running for the root.");
+        }
+
+        if (startedAt > recoveredAt)
+        {
+            return ScanRecoveryOutcome.DeferredClockSkew;
         }
 
         await reader.DisposeAsync().ConfigureAwait(false);
         await WriteTerminalStateAsync(connection, transaction, id, rootId, generation, timestamp,
             ScanTerminalReason.Interrupted, cancellationToken).ConfigureAwait(false);
         await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
-        return true;
+        return ScanRecoveryOutcome.Recovered;
     }
 
     internal static void AddRunParameters(SqliteCommand command, ScanRun run)

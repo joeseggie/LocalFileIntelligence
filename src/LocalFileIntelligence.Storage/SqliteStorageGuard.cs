@@ -13,7 +13,9 @@ internal sealed class SqliteStorageGuard : IDisposable
     private const uint FileReadAttributes = 0x0080;
     private const uint FileShareRead = 0x00000001;
     private const uint FileShareWrite = 0x00000002;
+    private const uint GenericReadWrite = 0xC0000000;
     private const uint OpenExisting = 3;
+    private const uint OpenAlways = 4;
     private const uint FileFlagOpenReparsePoint = 0x00200000;
     private const uint FileFlagBackupSemantics = 0x02000000;
     private const uint FileAttributeDirectory = 0x00000010;
@@ -63,6 +65,75 @@ internal sealed class SqliteStorageGuard : IDisposable
         }
 
         ValidateDatabaseObjects();
+    }
+
+    [SupportedOSPlatform("windows")]
+    internal string GetCanonicalVolumePath() => GetCanonicalVolumePath(_directoryHandles[^1]);
+
+    [SupportedOSPlatform("windows")]
+    internal static FileStream OpenWorkerLock(string volumePath)
+    {
+        string path = volumePath + @"\index.db.worker.lock";
+        SafeFileHandle handle = CreateFile(path, GenericReadWrite, (uint)FileShare.None,
+            IntPtr.Zero, OpenAlways, FileFlagOpenReparsePoint, IntPtr.Zero);
+        if (handle.IsInvalid)
+        {
+            int error = Marshal.GetLastWin32Error();
+            handle.Dispose();
+            throw new Win32Exception(error, "Could not open the database ownership file.");
+        }
+
+        try
+        {
+            _ = GetIdentity(handle, isDirectory: false);
+            if (!string.Equals(path, GetCanonicalVolumePath(handle), StringComparison.OrdinalIgnoreCase))
+            {
+                throw new IOException("The ownership file does not match the verified directory.");
+            }
+
+            using WindowsIdentity identity = WindowsIdentity.GetCurrent();
+            SecurityIdentifier owner = identity.User
+                ?? throw new UnauthorizedAccessException("The current Windows owner SID could not be determined.");
+            FileStream stream = new(handle, FileAccess.ReadWrite);
+            try
+            {
+                VerifyRestrictedAccess(stream.GetAccessControl(), owner, identity.Owner);
+                return stream;
+            }
+            catch
+            {
+                stream.Dispose();
+                throw;
+            }
+        }
+        catch
+        {
+            handle.Dispose();
+            throw;
+        }
+    }
+
+    private static string GetCanonicalVolumePath(SafeFileHandle handle)
+    {
+        const uint volumeNameGuid = 1;
+        const string prefix = @"\\?\Volume";
+        char[] buffer = new char[32768];
+        uint length = GetFinalPathNameByHandle(handle, buffer, buffer.Length, volumeNameGuid);
+        if (length == 0)
+        {
+            throw new IOException("The storage path could not be resolved on a local volume.",
+                new Win32Exception(Marshal.GetLastWin32Error()));
+        }
+
+        int volumeEnd = prefix.Length + 38;
+        if (length <= volumeEnd + 1 || length >= buffer.Length
+            || !buffer.AsSpan(0, prefix.Length).Equals(prefix, StringComparison.OrdinalIgnoreCase)
+            || !Guid.TryParseExact(buffer.AsSpan(prefix.Length, 38), "B", out _) || buffer[volumeEnd] != '\\')
+        {
+            throw new IOException("The storage path does not identify a directory or file on a local volume.");
+        }
+
+        return new string(buffer, 0, (int)length).TrimEnd('\\');
     }
 
     public void PinDatabaseFile()
@@ -343,6 +414,10 @@ internal sealed class SqliteStorageGuard : IDisposable
     private static extern bool GetFileInformationByHandle(
         SafeFileHandle file,
         out ByHandleFileInformation information);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true,
+        EntryPoint = "GetFinalPathNameByHandleW")]
+    private static extern uint GetFinalPathNameByHandle(SafeFileHandle handle, [Out] char[] path, int length, uint flags);
 
     [StructLayout(LayoutKind.Sequential)]
     private struct ByHandleFileInformation

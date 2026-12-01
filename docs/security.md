@@ -10,8 +10,7 @@ unauthorized local/network clients must be denied. Administrators, SYSTEM, and
 malware already executing as the owner can compromise owner data and are not
 isolated by Named Pipes or DPAPI. Do not claim otherwise.
 
-Phase 0 performs configuration-only validation. None of the future file-access, IPC,
-service-account, or extraction protections is implemented by a lexical path check.
+Configuration validation is lexical. It never grants access or configures the worker.
 
 ## Threats and required mitigations
 
@@ -44,6 +43,13 @@ not a hidden privilege-elevation fallback.
 
 This model must be verified on the supported account types before Phase 3 is release-ready.
 Changing to a broker/impersonation design requires a new ADR and security review.
+
+The worker admits local/domain account SID shapes (excluding Guest, DefaultAccount and
+WDAGUtilityAccount) and Entra user SID shapes. It rejects well-known system and
+service SIDs before opening storage. The shape check is not installed-account verification. An
+otherwise eligible elevated owner token is accepted for development/CI; the worker
+does not elevate or use backup/restore privileges to bypass access checks. Installed
+token and service-logon policy remain LFI-034.
 
 ## Root consent and revocation
 
@@ -183,6 +189,12 @@ existing database sidecars, and pins directory/database identities while the fac
 is alive. This does not identify arbitrary or unregistered sync software. A future
 owner-enrollment location policy must establish that property before the service relies
 on this factory for a production index; a local path alone is not proof of non-sync.
+
+Worker ownership is per database, using an exclusive, verified lock file under the
+guarded data directory. It does not isolate a malicious process already running as
+the owner. Before scanning, compare storage's pinned canonical volume path with
+registered roots at component boundaries. The same directory, ancestors and
+descendants are skipped, including storage reached through a short-name alias.
 
 Use cryptographically random client capabilities, store only their hashes in SQLite,
 and protect the per-client local credential with owner-scoped DPAPI. Do not put the

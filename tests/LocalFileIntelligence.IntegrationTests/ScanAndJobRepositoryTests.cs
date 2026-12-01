@@ -1625,6 +1625,40 @@ public sealed class ScanAndJobRepositoryTests
         Assert.Equal(expected, actual);
     }
 
+    [Fact]
+    public async Task StartupRecoveryDefersFutureTimeAndRecoversAtTheRecordedStart()
+    {
+        await using DatabaseFixture fixture = await DatabaseFixture.CreateAsync();
+        SqliteScanRunRepository scans = new(fixture.Factory);
+        Assert.Equal(ScanRecoveryOutcome.NoRunningScan, await scans.TryRecoverInterruptedAsync(1, StartTime));
+        ScanRun run = await scans.StartAsync(1, ScanType.Initial, StartTime);
+
+        Assert.Equal(ScanRecoveryOutcome.DeferredClockSkew,
+            await scans.TryRecoverInterruptedAsync(1, StartTime.AddMilliseconds(-1)));
+        Assert.Equal(ScanStatus.Running, (await scans.GetLatestAsync(1))?.Status);
+        Assert.Equal(ScanRecoveryOutcome.Recovered, await scans.TryRecoverInterruptedAsync(1, StartTime));
+        ScanRunSnapshot recovered = Assert.IsType<ScanRunSnapshot>(await scans.GetLatestAsync(1));
+        Assert.Equal(run.Id, recovered.Id);
+        Assert.Equal(ScanTerminalReason.Interrupted, recovered.Reason);
+        Assert.Equal(StartTime, recovered.CompletedAt);
+    }
+
+    [Fact]
+    public async Task StartupRecoveryRejectsMultipleRunningRowsBeforeCheckingClockSkew()
+    {
+        await using DatabaseFixture fixture = await DatabaseFixture.CreateAsync();
+        SqliteScanRunRepository scans = new(fixture.Factory);
+        await scans.StartAsync(1, ScanType.Initial, StartTime.AddDays(1));
+        await fixture.ExecuteAsync(
+            """
+            INSERT INTO scan_runs (root_id, generation, scan_type, status, started_at)
+            VALUES (1, 2, 'initial', 'running', $start);
+            """, ("$start", UtcTimestamp.Format(StartTime)));
+
+        await Assert.ThrowsAsync<InvalidDataException>(() => scans.TryRecoverInterruptedAsync(1, StartTime));
+        Assert.Equal(ScanStatus.Running, (await scans.GetLatestAsync(1))?.Status);
+    }
+
     private static FileEntryObservation Observation(string relativePath, long generation)
     {
         return new FileEntryObservation(
@@ -1673,6 +1707,7 @@ public sealed class ScanAndJobRepositoryTests
 
     internal sealed class ScanRepositoryProbe(IScanRunRepository inner) : IScanRunRepository
     {
+        internal Func<long, ScanType, DateTimeOffset, CancellationToken, Task<ScanRun>>? Start { get; init; }
         internal Func<ScanCompletionEvidence, DateTimeOffset, CancellationToken, Task<ScanFinishResult>>? Complete { get; init; }
         internal Func<ScanRun, IReadOnlyDictionary<RootEnumerationGap, long>, CancellationToken, Task<ScanCheckpointOutcome>>? Checkpoint { get; init; }
         internal Func<ScanRun, ScanTerminalReason, DateTimeOffset, IReadOnlyDictionary<RootEnumerationGap, long>?,
@@ -1680,7 +1715,8 @@ public sealed class ScanAndJobRepositoryTests
         { get; init; }
 
         public Task<ScanRun> StartAsync(long rootId, ScanType scanType, DateTimeOffset startedAt, CancellationToken cancellationToken) =>
-            inner.StartAsync(rootId, scanType, startedAt, cancellationToken);
+            Start is null ? inner.StartAsync(rootId, scanType, startedAt, cancellationToken)
+                : Start(rootId, scanType, startedAt, cancellationToken);
 
         public Task<ScanCheckpointOutcome> RecordGapsAsync(
             ScanRun run, IReadOnlyDictionary<RootEnumerationGap, long> gaps, CancellationToken cancellationToken) =>
@@ -1700,6 +1736,10 @@ public sealed class ScanAndJobRepositoryTests
 
         public Task<bool> RecoverInterruptedAsync(long rootId, DateTimeOffset recoveredAt, CancellationToken cancellationToken) =>
             inner.RecoverInterruptedAsync(rootId, recoveredAt, cancellationToken);
+
+        public Task<ScanRecoveryOutcome> TryRecoverInterruptedAsync(
+            long rootId, DateTimeOffset recoveredAt, CancellationToken cancellationToken) =>
+            inner.TryRecoverInterruptedAsync(rootId, recoveredAt, cancellationToken);
     }
 
     private sealed class DatabaseFixture : IAsyncDisposable

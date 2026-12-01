@@ -84,7 +84,7 @@ reserved pending operations.
 - Make locality visible, but label it as client-declared/unknown, not proven.
   Local indexing does not prevent a cloud-backed agent from exporting approved results.
 
-## Configuration-only behavior implemented in Phase 0
+## Configuration validation
 
 ```json
 {
@@ -108,6 +108,29 @@ optional UTF-8 BOM. It does not open or authorize selected folders, create an in
 install a service, or start a watcher. Exit `0`: valid/help; `2`: invalid arguments or
 configuration; `3`: configuration I/O/access failure. Errors are explicit and redacted.
 Malformed UTF-8/Unicode is rejected rather than replaced silently.
+
+## Worker host commands
+
+- `WindowsService --foreground --data-directory <absolute-path>` starts the worker
+  under the current owner outside SCM, including with redirected output.
+- `WindowsService --service --data-directory <absolute-path>` requires SCM context.
+  It does not register/install a service. Installed exit status and recovery are unverified.
+
+The worker uses only enrolled, enabled roots and one guarded owner database. It
+migrates and recovers at startup, scans serially with a ten-minute per-root budget
+and a ten-second per-file hash budget, then idles. The budgets are cooperative.
+
+| CLI/foreground exit | Meaning |
+| --- | --- |
+| `0` | No arguments/help, valid configuration, or cooperative stop (including Ctrl+C) |
+| `2` | Invalid arguments/configuration, unsupported platform, or wrong host mode |
+| `3` | Config I/O/access failure or invalid/unavailable data directory |
+| `4` | `HOST_IDENTITY_UNSUPPORTED` |
+| `5` | `HOST_LEASE_BUSY` |
+| `6` | `HOST_LEASE_UNAVAILABLE` |
+| `7` | `MIGRATION_FAILED` |
+| `8` | `HOST_WORKER_FAILED` |
+| `9` | `HOST_STOP_TIMEOUT` |
 
 ## Initial engineering limits
 

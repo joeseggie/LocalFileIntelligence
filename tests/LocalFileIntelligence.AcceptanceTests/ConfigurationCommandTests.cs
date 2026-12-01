@@ -117,6 +117,8 @@ public sealed class ConfigurationCommandTests
     [InlineData("--scan")]
     [InlineData("--install-service")]
     [InlineData("--validate-config")]
+    [InlineData("--foreground")]
+    [InlineData("--service")]
     public async Task UnsupportedOrIncompleteCommandsCannotStartIndexing(string argument)
     {
         using StringWriter output = new();
@@ -126,6 +128,37 @@ public sealed class ConfigurationCommandTests
 
         Assert.Equal(2, exitCode);
         Assert.Contains("USAGE_ERROR", error.ToString());
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task HelpAndNoArgumentsDescribeWorkerModesWithoutStartingThem(bool explicitHelp)
+    {
+        using StringWriter output = new();
+        using StringWriter error = new();
+
+        Assert.Equal(0, await ConfigurationCommand.RunAsync(explicitHelp ? ["--help"] : [], output, error));
+        Assert.Contains("--foreground --data-directory", output.ToString());
+        Assert.Contains("No mode installs a service", output.ToString());
+        Assert.Empty(error.ToString());
+    }
+
+    [Theory]
+    [InlineData("--foreground", "--validate-config", "USAGE_ERROR")]
+    [InlineData("--service", "--data-directory", "HOST_MODE_INVALID")]
+    public async Task RejectedWorkerModeDoesNotCreateStorage(string mode, string option, string code)
+    {
+        string directory = Path.Combine(Path.GetTempPath(), $"lfi-not-created-{Guid.NewGuid():N}");
+        using StringWriter output = new();
+        using StringWriter error = new();
+
+        Assert.Equal(2, await ConfigurationCommand.RunAsync([mode, option, directory], output, error));
+        Assert.Contains(mode == "--service" && !OperatingSystem.IsWindows() ? "HOST_PLATFORM_UNSUPPORTED" : code,
+            error.ToString());
+        Assert.DoesNotContain(directory, error.ToString());
+        Assert.Empty(output.ToString());
+        Assert.False(Directory.Exists(directory));
     }
 
     private sealed class ConfigurationFile : IDisposable

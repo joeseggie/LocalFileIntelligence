@@ -1,3 +1,7 @@
+using System.ComponentModel;
+using System.Diagnostics;
+using System.Runtime.Versioning;
+using LocalFileIntelligence.Core.Configuration;
 using Microsoft.Data.Sqlite;
 
 namespace LocalFileIntelligence.Storage;
@@ -7,6 +11,8 @@ public sealed class SqliteConnectionFactory : IDisposable
     private const int BusyTimeoutMilliseconds = 5000;
     private const int WalReopenMaxRetries = 60;
     private const int WalReopenRetryDelayMilliseconds = 50;
+    private static readonly TimeSpan WorkerLeaseWait = TimeSpan.FromSeconds(2);
+    private static readonly TimeSpan WorkerLeaseRetryDelay = TimeSpan.FromMilliseconds(100);
     private readonly string _databasePath;
     private readonly string _connectionString;
     private readonly string _readOnlyConnectionString;
@@ -46,48 +52,123 @@ public sealed class SqliteConnectionFactory : IDisposable
         int maxReaders = 4,
         CancellationToken cancellationToken = default)
     {
+        SqliteConnectionFactory factory = CreateUnopened(dataDirectory, maxReaders, forWorker: false, cancellationToken);
+        try
+        {
+            await factory.InitializeAsync(cancellationToken).ConfigureAwait(false);
+            return factory;
+        }
+        catch
+        {
+            factory.Dispose();
+            throw;
+        }
+    }
+
+    [SupportedOSPlatform("windows")]
+    public static async Task<WorkerStorageOwner> CreateForWorkerAsync(
+        string dataDirectory, CancellationToken cancellationToken = default)
+    {
+        SqliteConnectionFactory? factory = null;
+        FileStream? workerLock = null;
+        bool transferred = false;
+        try
+        {
+            factory = CreateUnopened(dataDirectory, maxReaders: 4, forWorker: true, cancellationToken);
+            string volumePath = factory._storageGuard.GetCanonicalVolumePath();
+            workerLock = await AcquireWorkerLockAsync(volumePath, cancellationToken).ConfigureAwait(false);
+            await factory.InitializeAsync(cancellationToken).ConfigureAwait(false);
+            WorkerStorageOwner owner = new(factory, volumePath, workerLock);
+            transferred = true;
+            return owner;
+        }
+        catch (Exception error) when (error is ArgumentException or FormatException or NotSupportedException)
+        {
+            throw new WorkerStorageOpenException(WorkerStorageFailure.InvalidDirectory, error);
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or SqliteException)
+        {
+            throw new WorkerStorageOpenException(WorkerStorageFailure.DirectoryUnavailable, error);
+        }
+        finally
+        {
+            if (!transferred)
+            {
+                factory?.Dispose();
+                workerLock?.Dispose();
+            }
+        }
+    }
+
+    [SupportedOSPlatform("windows")]
+    private static async Task<FileStream> AcquireWorkerLockAsync(string volumePath, CancellationToken cancellationToken)
+    {
+        long start = Stopwatch.GetTimestamp();
+        while (true)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            try
+            {
+                return SqliteStorageGuard.OpenWorkerLock(volumePath);
+            }
+            catch (Win32Exception error) when (error.NativeErrorCode == 32)
+            {
+                TimeSpan remaining = WorkerLeaseWait - Stopwatch.GetElapsedTime(start);
+                if (remaining <= TimeSpan.Zero)
+                {
+                    throw new WorkerStorageOpenException(WorkerStorageFailure.LeaseBusy, error);
+                }
+
+                await Task.Delay(remaining < WorkerLeaseRetryDelay ? remaining : WorkerLeaseRetryDelay,
+                    cancellationToken).ConfigureAwait(false);
+            }
+            catch (Exception error) when (error is Win32Exception or IOException or UnauthorizedAccessException)
+            {
+                throw new WorkerStorageOpenException(WorkerStorageFailure.LeaseUnavailable, error);
+            }
+        }
+    }
+
+    private static SqliteConnectionFactory CreateUnopened(
+        string dataDirectory, int maxReaders, bool forWorker, CancellationToken cancellationToken)
+    {
         if (maxReaders < 1)
         {
             throw new ArgumentOutOfRangeException(nameof(maxReaders), "At least one reader is required.");
         }
 
-        string fullPath = ValidateDataDirectory(dataDirectory);
+        cancellationToken.ThrowIfCancellationRequested();
+        string fullPath = ValidateDataDirectory(dataDirectory, forWorker);
         Directory.CreateDirectory(fullPath);
         ValidatePathComponents(fullPath);
 
         string databasePath = Path.Combine(fullPath, "index.db");
-        SqliteStorageGuard storageGuard = SqliteStorageGuard.Create(fullPath, databasePath);
-        try
-        {
-            SqliteConnectionFactory factory = new(databasePath, maxReaders, storageGuard);
-            for (int attempt = 0; ; attempt++)
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                try
-                {
-                    storageGuard.ValidateBeforeOpen();
-                    await using SqliteConnection connection = new(factory._connectionString);
-                    await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
-                    storageGuard.PinDatabaseFile();
-                    await ConfigureConnectionAsync(connection, setWal: true, readOnly: false, cancellationToken)
-                        .ConfigureAwait(false);
+        return new SqliteConnectionFactory(databasePath, maxReaders, SqliteStorageGuard.Create(fullPath, databasePath));
+    }
 
-                    return factory;
-                }
-                catch (SqliteException exception) when (
-                    OperatingSystem.IsWindows()
-                    && exception.SqliteExtendedErrorCode == SQLitePCL.raw.SQLITE_IOERR_TRUNCATE
-                    && attempt < WalReopenMaxRetries)
-                {
-                    // Windows can retain a crashed process's SHM mapping after its exit is signaled.
-                    await Task.Delay(WalReopenRetryDelayMilliseconds, cancellationToken).ConfigureAwait(false);
-                }
-            }
-        }
-        catch
+    private async Task InitializeAsync(CancellationToken cancellationToken)
+    {
+        for (int attempt = 0; ; attempt++)
         {
-            storageGuard.Dispose();
-            throw;
+            cancellationToken.ThrowIfCancellationRequested();
+            try
+            {
+                _storageGuard.ValidateBeforeOpen();
+                await using SqliteConnection connection = new(_connectionString);
+                await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
+                _storageGuard.PinDatabaseFile();
+                await ConfigureConnectionAsync(connection, setWal: true, readOnly: false, cancellationToken)
+                    .ConfigureAwait(false);
+                return;
+            }
+            catch (SqliteException exception) when (
+                OperatingSystem.IsWindows()
+                && exception.SqliteExtendedErrorCode == SQLitePCL.raw.SQLITE_IOERR_TRUNCATE
+                && attempt < WalReopenMaxRetries)
+            {
+                // Windows can retain a crashed process's SHM mapping after its exit is signaled.
+                await Task.Delay(WalReopenRetryDelayMilliseconds, cancellationToken).ConfigureAwait(false);
+            }
         }
     }
 
@@ -222,14 +303,14 @@ public sealed class SqliteConnectionFactory : IDisposable
         await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
     }
 
-    private static string ValidateDataDirectory(string dataDirectory)
+    private static string ValidateDataDirectory(string dataDirectory, bool forWorker)
     {
         if (string.IsNullOrWhiteSpace(dataDirectory) || !Path.IsPathFullyQualified(dataDirectory))
         {
             throw new ArgumentException("An absolute local data directory must be supplied.", nameof(dataDirectory));
         }
 
-        string fullPath = Path.GetFullPath(dataDirectory);
+        string fullPath = Path.GetFullPath(forWorker ? SelectedFolderPath.Normalize(dataDirectory) : dataDirectory);
         string? pathRoot = Path.GetPathRoot(fullPath);
         StringComparison pathComparison = OperatingSystem.IsWindows()
             ? StringComparison.OrdinalIgnoreCase
@@ -240,6 +321,11 @@ public sealed class SqliteConnectionFactory : IDisposable
             || (!Path.IsPathRooted(relativeToCurrentDirectory)
                 && relativeToCurrentDirectory != ".."
                 && !relativeToCurrentDirectory.StartsWith($"..{Path.DirectorySeparatorChar}", pathComparison));
+        if (isUnderCurrentDirectory && forWorker)
+        {
+            throw new WorkerStorageOpenException(WorkerStorageFailure.WorkingDirectory);
+        }
+
         if (pathRoot is null
             || string.Equals(
                 Path.TrimEndingDirectorySeparator(fullPath),

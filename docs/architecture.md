@@ -23,18 +23,23 @@ are deliberately narrower until an implementation needs an adapter.
 SQLite directly.** Keep IPC clients separate from filesystem implementations by
 namespace/interface; presentation code must not use the filesystem adapter.
 
-Core currently owns the immutable configuration model and lexical selection policy.
-The other libraries are boundary scaffolds, not placeholder implementations returning
-success. WindowsService runs only `--help`/`--validate-config`; the real worker is
-Phase 3. Desktop becomes a WinUI executable in Phase 6. McpServer exits with a clear
-stderr error until Phase 8 rather than pretending to serve MCP.
+Core owns the immutable configuration model and lexical selection policy. WindowsService
+preserves syntax-only validation and composes the Generic Host, storage and worker
+lifecycle. Indexer's startup pass coordinates recovery and scans on Application repositories.
+Desktop becomes a WinUI executable in Phase 6. McpServer exits with a clear stderr
+error until Phase 8 rather than pretending to serve MCP.
 
 ## Process model
 
-Each agent launches its own `McpServer` stdio process. The desktop and all MCP
+In the target deployment, each agent launches its own `McpServer` stdio process. The desktop and all MCP
 processes use the same versioned IPC contract to reach one WindowsService instance.
 The service alone opens SQLite and performs indexing. Indexing continues with no UI
 or MCP processes running.
+
+LFI-030 acquires exclusive ownership of an explicit database, applies migrations, and
+runs one startup pass before idling. Shutdown stops admission and releases storage
+only after active work unwinds. There is no enrollment, durable dispatch or IPC
+listener in this slice. Installed service lifecycle and recovery remain unverified.
 
 The service is bound to one explicitly enrolled Windows owner account. It does not run
 as LocalSystem or interact with the desktop from Session 0. Installation validates

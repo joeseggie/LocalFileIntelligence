@@ -1,6 +1,11 @@
 ﻿<Project Sdk="Microsoft.NET.Sdk">
 
   <ItemGroup>
+    <PackageReference Include="Microsoft.Extensions.Hosting" />
+    <PackageReference Include="Microsoft.Extensions.Hosting.WindowsServices" />
+  </ItemGroup>
+
+  <ItemGroup>
     <ProjectReference Include="..\LocalFileIntelligence.Application\LocalFileIntelligence.Application.csproj" />
     <ProjectReference Include="..\LocalFileIntelligence.Contracts\LocalFileIntelligence.Contracts.csproj" />
     <ProjectReference Include="..\LocalFileIntelligence.Storage\LocalFileIntelligence.Storage.csproj" />

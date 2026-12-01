@@ -10,7 +10,7 @@ of an explicitly selected Windows directory. The operation persists new roots
 disabled; neither configuration parsing nor service startup invokes it. LFI-021
 adds bounded, in-process recursive enumeration of enabled, verified roots.
 LFI-022 adds guarded, in-process metadata collection for a caller-owned active scan
-over one selected root; only synthetic tests invoke it. LFI-023 adds opt-in,
+over one selected root. LFI-023 adds opt-in,
 revision-guarded streaming SHA-256. Hash outcomes are separate from metadata gaps.
 LFI-024 applies normalized exact and recursive exclusions in all three walk modes.
 Rules can be set only by the opt-in repository API; it has no production caller.
@@ -21,7 +21,11 @@ permit the runner to sweep unseen eligible entries. It never sweeps excluded row
 or reconciles a partial or interrupted scan. First-observation credits share the
 metadata transaction, and gap checkpoints are batched without bumping the root's
 index revision; query-visible writes retain their existing revision semantics.
-Hash outcomes stay per attempt. LFI-030 owns startup recovery, LFI-042/044 own
+Hash outcomes stay per attempt. LFI-030 wires the worker's bounded startup scan and
+interrupted-scan/expired-lease recovery into the Generic Host. LFI-031/034 own
+installed SCM behavior and account validation. LFI-032 should surface stranded or
+clock-skewed runs; future enrollment should reject roots that overlap storage, or a
+later crawler policy must supply a verified storage-subtree exclusion. LFI-042/044 own
 generation coordination with incremental writers, and LFI-045 owns stale-row
 hiding and invalidation. The first product milestone is a working local
 index through Phases 1-6, not the engineering scaffold or an AI demo.
@@ -73,5 +77,4 @@ belong only to Phase 10. Mutating operations require a future approval-workflow 
 the reserved table is not an executor. Locality declarations are visible but not proof
 that an external agent/model stays local.
 
-The next host slice is **LFI-030**. Service startup and recovery are not implemented;
-real authorization precedes exposing agent tools.
+Real authorization precedes exposing agent tools.

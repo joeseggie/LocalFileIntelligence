@@ -4,7 +4,7 @@ Local-first Windows file indexing and AI-agent intelligence, targeting **Windows
 .NET 10, WinUI 3, SQLite + FTS5, a Windows Service, and multiple MCP-compatible agents**.
 Only explicitly selected folders are indexed; application processing stays local.
 
-## Current state: persistence, root registration, and in-process scans
+## Current state: persistence, root registration, and a foreground indexing worker
 
 The engineering foundation contains the nine source projects, three test projects,
 central package management, CI, agent instructions, 15 ADRs, an executable initial
@@ -14,11 +14,9 @@ readers, cancellable leases, and verified connection settings. On Windows, it va
 the data location and owner-restricted access, and pins storage identities while the
 factory is alive.
 
-**The working local index is not implemented yet.** The connection factory and migration
-runner are not wired into `WindowsService`; the migration runner is not invoked at
-service startup. LFI-012 adds an opt-in Storage root repository that persists roots as
-disabled until an explicit state update; it does not verify physical folders or enroll
-roots. LFI-013 adds root-scoped file-entry upsert, rename, tombstone, and direct-child
+**The working-index milestone is not complete.** LFI-012 adds a Storage root repository
+that persists roots as disabled until an explicit state update; it does not verify
+physical folders or enroll roots. LFI-013 adds root-scoped file-entry upsert, rename, tombstone, and direct-child
 lookup operations over the initial schema. LFI-014 adds Application contracts and
 Storage repositories for scan runs and leased index jobs, with migration-backed tests
 for recovery, atomic transitions, and FTS cleanup on successful reconciliation.
@@ -31,10 +29,10 @@ explicitly selected, enabled roots. It streams handle-verified directory discove
 and file hints one at a time; discovery alone does not write to the index. A walk
 with non-pruned reparse entries (including junctions, symlinks, and cloud
 placeholders) can discover safe siblings but cannot report exhaustion. LFI-022
-adds an opt-in metadata collector, exercised only by synthetic tests. It records
+adds a metadata collector, now used by the worker. It records
 handle-verified descendant metadata with a guarded scan-generation upsert, without
 reading file contents, finalizing scans, or tombstoning entries. LFI-023 adds an opt-in
-`CollectAndHashAsync` mode for the same verified roots, exercised by synthetic tests.
+`CollectAndHashAsync` mode for the same verified roots.
 It streams SHA-256 for file revisions missing a digest, reports hash completion
 separately from metadata coverage, and discards results when the file changes
 during the read or the scan or revision is stale at commit. LFI-024 applies per-root
@@ -44,19 +42,21 @@ caller. Rule edits invalidate excluded digests and extracted content immediately
 LFI-025 adds an opt-in runner for one selected root. It persists observation counts
 and redacted reasons, and sweeps unseen eligible entries only after verified
 exhaustion of the current run under the current policy. Interrupted runs can be
-recovered without sweeping. Synthetic tests exercise the runner and database
-reopen; startup recovery is not wired into the service.
+recovered without sweeping.
 
-The service does not invoke enrollment or scans. No service
-is installed, no personal folders are scanned, and no desktop UI or MCP endpoint is active.
-`WindowsService` currently offers a safe, configuration-only
-command; `McpServer` fails explicitly until Phase 8 is implemented. The Desktop project
-is a boundary-only Windows library; WinUI/MVVM/tray work is Phase 6.
+LFI-030 adds a Generic Host that migrates one service-owned database, recovers
+interrupted scans and expired job leases, and runs a serial startup pass for metadata
+and SHA-256 without Desktop or MCP. It scans only previously enrolled, enabled,
+eligible roots; roots overlapping its data directory in either direction are skipped.
+It does not enroll or enable folders, dispatch jobs, or watch for changes. No service
+is installed. SCM exit status, stop ordering, recovery, and diagnostics remain unverified.
+`McpServer` fails explicitly until Phase 8; Desktop is a boundary-only library until Phase 6.
 
-## Build and run the safe starter
+## Build and run
 
 Use Windows 11 and a stable .NET 10 SDK. `global.json` prevents an installed .NET 11
-preview from changing the build. No admin rights or WinUI workload is needed for Phase 0.
+preview from changing the build. No service install or WinUI workload is needed for
+the foreground worker or tests.
 
 ```powershell
 git clone https://github.com/joeseggie/LocalFileIntelligence.git
@@ -72,6 +72,18 @@ The example selects **zero folders**. The validator reads only the configuration
 file named on the command line, not the folders it contains. Path checks are lexical,
 not proof of filesystem access or authorization. Private experiments belong in
 `config\indexing.local.json`, which is ignored by Git.
+
+For an empty foreground smoke run, start from the repository root and use a new
+disposable directory under the current owner's LocalAppData:
+
+```powershell
+$data = Join-Path $env:LOCALAPPDATA ("lfi-smoke-" + [Guid]::NewGuid().ToString("N"))
+dotnet run --project src\LocalFileIntelligence.WindowsService --configuration Release --no-build -- --foreground --data-directory $data
+```
+
+An empty database migrates and idles; no folders are selected automatically. Ctrl+C
+returns `0` on cooperative stop. Usage/input failures return `2` or `3`; worker
+failure codes `4`-`9` are listed in the [CLI specification](docs/technical-specification.md#worker-host-commands).
 
 ## Design and implementation
 
@@ -90,21 +102,13 @@ The initial bootstrap establishes `main`. Subsequent work follows **issue -> sma
 plan -> feature branch -> implementation -> tests -> review -> PR -> merge**.
 Do not generate the entire application in one pass.
 
-The next host slice is **LFI-030: Worker Service host**. The first product
-milestone is a working local index through the service and desktop, not an AI demo; its
-criteria remain open.
+The first product milestone is a working local index through the service and desktop,
+not an AI demo; its install, identity, UI and change-detection criteria remain open.
 
 ```powershell
 gh issue list --repo joeseggie/LocalFileIntelligence --state open
 copilot
 ```
-
-Suggested prompt:
-
-> Implement LFI-030 only. Read AGENTS.md, the issue, docs/security.md, and the relevant ADRs.
-> Inspect the existing projects, propose a small plan, and work on a feature
-> branch. Add focused tests and report changed files, validation, and unresolved risks.
-> Do not install the service, index my folders, or implement later issues.
 
 ## Privacy
 

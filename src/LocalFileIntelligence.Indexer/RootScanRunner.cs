@@ -37,6 +37,12 @@ public sealed class RootScanRunner
         RootMetadataCollector.ValidateBudgets(perRootBudget, perFileHashBudget);
         cancellationToken.ThrowIfCancellationRequested();
         ScanRun run = await _runs.StartAsync(rootId, type, _clock.GetUtcNow(), cancellationToken).ConfigureAwait(false);
+        return await RunStartedAsync(run, perRootBudget, perFileHashBudget, cancellationToken).ConfigureAwait(false);
+    }
+
+    internal async Task<RootScanResult> RunStartedAsync(
+        ScanRun run, TimeSpan perRootBudget, TimeSpan? perFileHashBudget, CancellationToken cancellationToken)
+    {
         int gapsSinceCheckpoint = 0;
         RootMetadataCollectionResult collection = await _collector.CollectCoreAsync(
             run, perRootBudget, perFileHashBudget, CheckpointAsync, cancellationToken).ConfigureAwait(false);

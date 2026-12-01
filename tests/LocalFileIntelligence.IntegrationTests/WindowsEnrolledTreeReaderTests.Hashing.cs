@@ -704,7 +704,7 @@ public sealed partial class WindowsEnrolledTreeReaderTests
         }
     }
 
-    private static void PrimeHashFixture(string path)
+    internal static void PrimeHashFixture(string path)
     {
         // A first data open can update NTFS ChangeTime. Prime the synthetic fixture before taking snapshots.
         using SafeFileHandle file = OpenHashFixtureReader(path);

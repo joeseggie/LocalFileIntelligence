@@ -1,0 +1,194 @@
+using System.Globalization;
+using System.Runtime.Versioning;
+using System.Security;
+using System.Security.Principal;
+using LocalFileIntelligence.Application.Enumeration;
+using LocalFileIntelligence.Storage;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Hosting.WindowsServices;
+using Microsoft.Extensions.Logging;
+
+namespace LocalFileIntelligence.WindowsService;
+
+internal enum WorkerFailure
+{
+    IdentityUnsupported,
+    InvalidDirectory,
+    WorkingDirectory,
+    DirectoryUnavailable,
+    LeaseBusy,
+    LeaseUnavailable,
+    MigrationFailed,
+    WorkerFailed,
+    StopTimeout,
+}
+
+internal sealed record WorkerRunHooks(
+    Func<SqliteConnectionFactory, CancellationToken, Task>? BeforeMigration = null,
+    Func<IEnrolledTreeReader, IEnrolledTreeReader>? DecorateReader = null,
+    TimeSpan? ShutdownTimeout = null,
+    TimeSpan? DrainTimeout = null,
+    Func<string?>? GetUserSid = null);
+
+internal static class WorkerCommand
+{
+    internal static async Task<int> RunAsync(
+        bool serviceMode, string dataDirectory, TextWriter output, TextWriter error, CancellationToken stopToken,
+        WorkerRunHooks? hooks = null)
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            await error.WriteLineAsync("HOST_PLATFORM_UNSUPPORTED: The worker requires Windows.");
+            return 2;
+        }
+
+        if (serviceMode != WindowsServiceHelpers.IsWindowsService())
+        {
+            await error.WriteLineAsync("HOST_MODE_INVALID: Use --service only under SCM and --foreground outside SCM.");
+            return 2;
+        }
+
+        string? userSid = (hooks?.GetUserSid ?? GetCurrentUserSid)();
+        if (!IsOwnerSid(userSid))
+        {
+            return await ReportFailureAsync(WorkerFailure.IdentityUnsupported, error);
+        }
+
+        WorkerFailure? failure = await RunHostAsync(serviceMode, dataDirectory, output, stopToken, hooks);
+        return failure is { } known ? await ReportFailureAsync(known, error) : 0;
+    }
+
+    [SupportedOSPlatform("windows")]
+    private static async Task<WorkerFailure?> RunHostAsync(
+        bool serviceMode, string dataDirectory, TextWriter output, CancellationToken stopToken, WorkerRunHooks? hooks)
+    {
+        IHost host;
+        IHostApplicationLifetime lifetime;
+        IndexingWorker? worker = null;
+        try
+        {
+            HostApplicationBuilder builder = Host.CreateEmptyApplicationBuilder(new()
+            {
+                ContentRootPath = AppContext.BaseDirectory,
+                ApplicationName = typeof(WorkerCommand).Assembly.GetName().Name,
+            });
+            if (serviceMode)
+            {
+                builder.Services.AddWindowsService();
+            }
+
+            builder.Logging.ClearProviders();
+            builder.Services.Configure<ConsoleLifetimeOptions>(options => options.SuppressStatusMessages = true);
+            builder.Services.Configure<HostOptions>(
+                options => options.ShutdownTimeout = hooks?.ShutdownTimeout ?? TimeSpan.FromSeconds(30));
+            builder.Services.AddHostedService<IndexingWorker>(services =>
+                worker = new(dataDirectory, output, services.GetRequiredService<IHostApplicationLifetime>(), hooks));
+            host = builder.Build();
+            lifetime = host.Services.GetRequiredService<IHostApplicationLifetime>();
+        }
+        catch (Exception error) when (error is not OutOfMemoryException)
+        {
+            return WorkerFailure.WorkerFailed;
+        }
+
+        using CancellationTokenRegistration stopRegistration = stopToken.Register(lifetime.StopApplication);
+        WorkerFailure? failure = null;
+        try
+        {
+            await host.StartAsync(stopToken);
+            await Task.Delay(Timeout.InfiniteTimeSpan, lifetime.ApplicationStopping);
+        }
+        catch (OperationCanceledException) when (stopToken.IsCancellationRequested || lifetime.ApplicationStopping.IsCancellationRequested)
+        {
+        }
+        catch (Exception error) when (error is not OutOfMemoryException)
+        {
+            failure = WorkerFailure.WorkerFailed;
+        }
+
+        try
+        {
+            await host.StopAsync();
+        }
+        catch (Exception error) when (error is not OutOfMemoryException)
+        {
+            failure ??= WorkerFailure.WorkerFailed;
+        }
+
+        if (worker?.ExecuteTask is Task executing)
+        {
+            try
+            {
+                await executing.WaitAsync(hooks?.DrainTimeout ?? TimeSpan.FromSeconds(5));
+            }
+            catch (TimeoutException) when (!executing.IsCompleted)
+            {
+                // The worker still owns storage. Do not dispose or detach it from its lifetime.
+                return WorkerFailure.StopTimeout;
+            }
+            catch (Exception error) when (error is not OutOfMemoryException)
+            {
+                failure ??= WorkerFailure.WorkerFailed;
+            }
+        }
+
+        try
+        {
+            host.Dispose();
+        }
+        catch (Exception error) when (error is not OutOfMemoryException)
+        {
+            failure ??= WorkerFailure.WorkerFailed;
+        }
+
+        return worker?.Failure ?? failure;
+    }
+
+    [SupportedOSPlatform("windows")]
+    private static string? GetCurrentUserSid()
+    {
+        try
+        {
+            using WindowsIdentity identity = WindowsIdentity.GetCurrent();
+            return identity.User?.Value;
+        }
+        catch (Exception error) when (error is SecurityException or UnauthorizedAccessException)
+        {
+            return null;
+        }
+    }
+
+    internal static bool IsOwnerSid(string? value) => value?.Split('-') switch
+    {
+        ["S", "1", "5", "21", var a, var b, var c, var rid] =>
+            IsSidPart(a) && IsSidPart(b) && IsSidPart(c)
+            && ParseSidPart(rid, out uint id) && id is not (501 or 503 or 504),
+        ["S", "1", "12", "1", var a, var b, var c, var d] =>
+            IsSidPart(a) && IsSidPart(b) && IsSidPart(c) && IsSidPart(d),
+        _ => false,
+    };
+
+    private static bool IsSidPart(string value) => ParseSidPart(value, out _);
+
+    private static bool ParseSidPart(string value, out uint id) =>
+        uint.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out id);
+
+    private static async Task<int> ReportFailureAsync(WorkerFailure failure, TextWriter error)
+    {
+        (int exitCode, string message) = failure switch
+        {
+            WorkerFailure.IdentityUnsupported => (4, "HOST_IDENTITY_UNSUPPORTED: Run under the Windows owner account."),
+            WorkerFailure.InvalidDirectory => (3, "DATA_DIRECTORY_INVALID: Supply an absolute local data directory below LocalAppData."),
+            WorkerFailure.WorkingDirectory => (3, "DATA_DIRECTORY_WORKING_DIRECTORY: Launch from a directory that does not contain the data directory."),
+            WorkerFailure.DirectoryUnavailable => (3, "DATA_DIRECTORY_UNAVAILABLE: Could not open guarded database storage."),
+            WorkerFailure.LeaseBusy => (5, "HOST_LEASE_BUSY: The database ownership file is in use."),
+            WorkerFailure.LeaseUnavailable => (6, "HOST_LEASE_UNAVAILABLE: Could not secure the database ownership file."),
+            WorkerFailure.MigrationFailed => (7, "MIGRATION_FAILED: Could not verify or migrate the database."),
+            WorkerFailure.StopTimeout => (9, "HOST_STOP_TIMEOUT: The worker did not stop in time."),
+            _ => (8, "HOST_WORKER_FAILED: The worker could not start, finish, or release its resources."),
+        };
+        await error.WriteLineAsync(message);
+        return exitCode;
+    }
+}
