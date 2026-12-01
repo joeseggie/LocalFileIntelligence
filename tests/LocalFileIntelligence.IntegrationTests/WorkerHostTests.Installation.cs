@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Security;
 using System.Security.AccessControl;
 using LocalFileIntelligence.Application.Persistence;
 using LocalFileIntelligence.Infrastructure.Enrollment;
@@ -35,7 +36,7 @@ public sealed partial class WorkerHostTests
             "extra-option" => [.. ServiceArguments(Data, sid), "--owner-sid", sid],
             _ => throw new ArgumentOutOfRangeException(nameof(scenario)),
         };
-        ServiceTokenFactsFixture facts = new() { BeforeLocalUser = () => Assert.Fail("Identity must not run.") };
+        ServiceTokenFactsFixture facts = new() { BeforeLocalUser = _ => Assert.Fail("Identity must not run.") };
         using StringWriter output = new(CultureInfo.InvariantCulture);
         using StringWriter error = new(CultureInfo.InvariantCulture);
 
@@ -62,6 +63,23 @@ public sealed partial class WorkerHostTests
         Assert.Contains("HOST_ACCOUNT_UNSUPPORTED", result.Error);
         Assert.DoesNotContain(ServiceTokenFactsFixture.OwnerSid, result.Error);
         Assert.DoesNotContain(Data, result.Error);
+        Assert.False(Directory.Exists(Data));
+    }
+
+    [WindowsFact]
+    public async Task UnexpectedIdentityFailurePublishesFailureStatusAndNoPrivateDetails()
+    {
+        const string detail = "synthetic private reader detail";
+        ServiceTokenFactsFixture facts = new() { BeforeLocalUser = _ => throw new NotSupportedException(detail) };
+
+        var result = await RunInstallationAttemptAsync(Data, ServiceTokenFactsFixture.OwnerSid, new(IdentityReader: facts));
+
+        Assert.Equal(8, result.Exit);
+        Assert.Equal(1359, result.ServiceStatusAtResult);
+        Assert.Equal(1359, result.ServiceStatus);
+        Assert.Equal("HOST_WORKER_FAILED", result.Event[1]);
+        Assert.Contains("HOST_WORKER_FAILED", result.Error);
+        Assert.DoesNotContain(detail, result.Error);
         Assert.False(Directory.Exists(Data));
     }
 
@@ -173,16 +191,95 @@ public sealed partial class WorkerHostTests
         }
     }
 
+    [WindowsTheory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task RootAccessSecurityErrorIsAWarningButUnclassifiedFaultFailsPreflight(bool accessIssue)
+    {
+        using InstalledStorageFixture fixture = new();
+        IndexRoot blocked;
+        using (WorkerStorageOwner seed = await fixture.OpenWorkerAsync())
+        {
+            await SqliteMigrationRunner.ApplyAsync(seed.Factory);
+            SqliteIndexRootRepository roots = new(seed.Factory);
+            _ = await EnrollAsync(roots, fixture.CreateFolder("checked"));
+            blocked = await EnrollAsync(roots, fixture.CreateFolder("blocked"));
+            _ = await EnrollAsync(roots, fixture.CreateFolder("sibling"));
+        }
+
+        var result = await RunInstallationAttemptAsync(fixture.Data, ServiceTokenFactsFixture.OwnerSid,
+            SimulatedOwner(fixture) with
+            {
+                ProbeRoot = (root, token) =>
+                {
+                    if (root.Id != blocked.Id)
+                    {
+                        return WindowsRootDirectoryVerifier.ProbeRegisteredAccess(root, token);
+                    }
+
+                    if (accessIssue)
+                    {
+                        throw new SecurityException();
+                    }
+
+                    throw new NotSupportedException();
+                },
+            },
+            afterResult: async () => Assert.Equal(3, (await fixture.ReadSelectionAsync()).Count));
+
+        Assert.Equal(accessIssue ? 0 : 8, result.Exit);
+        Assert.Equal(accessIssue ? 0 : 1359, result.ServiceStatusAtResult);
+        Assert.Equal(result.ServiceStatusAtResult, result.ServiceStatus);
+        Assert.Equal(new object?[]
+        {
+            result.Attempt, accessIssue ? "INSTALL_VALIDATION_PASSED_WITH_WARNINGS" : "HOST_WORKER_FAILED",
+            accessIssue ? "INSTALL_ROOT_UNSAFE" : string.Empty, accessIssue ? blocked.Id : 0L,
+            accessIssue ? 2 : 1, 0, 0, 0, accessIssue ? 1 : 0, 0, 0, 0,
+        }, result.Event);
+
+        using WorkerStorageOwner next = await fixture.OpenWorkerAsync();
+        Assert.Equal(0L, await ScalarAsync<long>(next.Factory, "SELECT count(*) FROM scan_runs;"));
+    }
+
     [WindowsFact]
     public async Task StoppingDuringValidationCannotPublishAPass()
     {
         using CancellationTokenSource stop = new();
-        ServiceTokenFactsFixture facts = new() { BeforeLocalUser = stop.Cancel };
+        ServiceTokenFactsFixture facts = new() { BeforeLocalUser = _ => stop.Cancel() };
 
         var result = await RunInstallationAttemptAsync(Data, ServiceTokenFactsFixture.OwnerSid, new(IdentityReader: facts), stop.Token);
 
         Assert.Equal(1223, result.ServiceStatus);
         Assert.Equal("INSTALL_VALIDATION_CANCELLED", result.Event[1]);
+        Assert.False(Directory.Exists(Data));
+    }
+
+    [WindowsTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task LateIdentityRejectionKeepsItsReasonInsteadOfTimeoutOrCancellation(bool stopRequested)
+    {
+        using CancellationTokenSource stop = new();
+        ServiceTokenFactsFixture facts = new()
+        {
+            Unlinked = false,
+            BeforeLocalUser = token =>
+            {
+                if (stopRequested)
+                {
+                    stop.Cancel();
+                }
+
+                Assert.True(token.WaitHandle.WaitOne(TestTimeout));
+            },
+        };
+
+        var result = await RunInstallationAttemptAsync(Data, ServiceTokenFactsFixture.OwnerSid,
+            new(IdentityReader: facts, ValidationBudget: stopRequested ? null : TimeSpan.FromSeconds(1)), stop.Token);
+
+        Assert.Equal(4, result.Exit);
+        Assert.Equal(50, result.ServiceStatusAtResult);
+        Assert.Equal("HOST_ACCOUNT_UNSUPPORTED", result.Event[1]);
         Assert.False(Directory.Exists(Data));
     }
 
@@ -224,12 +321,14 @@ public sealed partial class WorkerHostTests
             SimulatedOwner(fixture) with { ResultHold = TimeSpan.Zero }, requestStop: false);
 
         Assert.Equal(9, result.Exit);
+        Assert.Equal(0, result.ServiceStatusAtResult);
         Assert.Equal(1460, result.ServiceStatus);
         Assert.Equal("INSTALL_VALIDATION_PASSED", result.Event[1]);
         Assert.False(File.Exists(fixture.InData("index.db")));
     }
 
-    private static async Task<(int Exit, int ServiceStatus, Guid Attempt, object?[] Event, string Error)> RunInstallationAttemptAsync(
+    private static async Task<(int Exit, int ServiceStatus, int ServiceStatusAtResult, Guid Attempt, object?[] Event, string Error)>
+        RunInstallationAttemptAsync(
         string data, string sid, InstalledWorkerHooks hooks, CancellationToken cancellationToken = default,
         Func<Task>? afterResult = null, bool requestStop = true)
     {
@@ -237,11 +336,14 @@ public sealed partial class WorkerHostTests
         TaskCompletionSource published = new(TaskCreationOptions.RunContinuationsAsynchronously);
         List<object?[]> events = [];
         List<object?> providerErrors = [];
+        int serviceStatus = -1;
+        int serviceStatusAtResult = -1;
         using DiagnosticListener listener = new();
         listener.EventWritten += (_, message) =>
         {
             if (message.EventId == 4 && message.Payload is { } payload && Equals(attempt, payload[0]))
             {
+                serviceStatusAtResult = serviceStatus;
                 events.Add(payload.ToArray());
                 published.TrySetResult();
             }
@@ -253,7 +355,6 @@ public sealed partial class WorkerHostTests
         using CancellationTokenSource stop = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         using StringWriter output = new(CultureInfo.InvariantCulture);
         using StringWriter error = new(CultureInfo.InvariantCulture);
-        int serviceStatus = -1;
         Task<int> run = WorkerCommand.RunServiceAsync(ServiceArguments(data, sid, attempt.ToString("D")), output, error, stop.Token,
             new(GetUserSid: UnexpectedForegroundIdentity, BeforeMigration: (_, _) => throw new InvalidOperationException("No migration."),
                 DecorateReader: _ => throw new InvalidOperationException("No scans."),
@@ -278,7 +379,7 @@ public sealed partial class WorkerHostTests
 
         int exit = await run.WaitAsync(TestTimeout);
         Assert.Empty(output.ToString());
-        return (exit, serviceStatus, attempt, Assert.Single(events), error.ToString());
+        return (exit, serviceStatus, serviceStatusAtResult, attempt, Assert.Single(events), error.ToString());
     }
 
     private static string[] ServiceArguments(string data, string ownerSid, string? attempt = null)

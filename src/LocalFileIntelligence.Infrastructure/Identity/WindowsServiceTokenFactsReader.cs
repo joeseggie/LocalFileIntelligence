@@ -61,18 +61,13 @@ internal sealed class WindowsServiceTokenFactsReader : IServiceTokenFactsReader
             cancellationToken);
         TokenLuid authenticationId = ReadToken(token, TokenStatistics,
             buffer => ReadStruct<TokenStatisticsPrefix>(buffer).AuthenticationId, cancellationToken);
-        string[] groups = ReadToken(token, TokenGroups, buffer =>
-        {
-            int offset = Marshal.OffsetOf<GroupArray>(nameof(GroupArray.First)).ToInt32();
-            return ReadArray<SidAndAttributes>(buffer, offset).Select(group => RequiredSid(group.Sid)).ToArray();
-        }, cancellationToken);
-        PrivilegeAndAttributes[] privileges = ReadToken(token, TokenPrivileges,
-            buffer => ReadArray<PrivilegeAndAttributes>(buffer, sizeof(uint)), cancellationToken);
+        string[] groups = ReadToken(token, TokenGroups, ReadAllGroupSids, cancellationToken);
+        TokenLuid[] privileges = ReadToken(token, TokenPrivileges, ReadAllPrivilegeLuids, cancellationToken);
         string[] names = new string[privileges.Length];
         for (int i = 0; i < privileges.Length; i++)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            TokenLuid luid = privileges[i].Luid;
+            TokenLuid luid = privileges[i];
             StringBuilder name = new(128);
             int length = name.Capacity;
             if (!LookupPrivilegeName(null, in luid, name, ref length))
@@ -91,6 +86,32 @@ internal sealed class WindowsServiceTokenFactsReader : IServiceTokenFactsReader
         }
 
         return new(sid, authenticationId, groups, names);
+    }
+
+    // The policy needs every entry, including deny-only groups and disabled privileges.
+    internal static string[] ReadAllGroupSids(ReadOnlySpan<byte> buffer)
+    {
+        int offset = Marshal.OffsetOf<GroupArray>(nameof(GroupArray.First)).ToInt32();
+        ReadOnlySpan<SidAndAttributes> entries = ReadArray<SidAndAttributes>(buffer, offset);
+        string[] sids = new string[entries.Length];
+        for (int i = 0; i < entries.Length; i++)
+        {
+            sids[i] = RequiredSid(entries[i].Sid);
+        }
+
+        return sids;
+    }
+
+    internal static TokenLuid[] ReadAllPrivilegeLuids(ReadOnlySpan<byte> buffer)
+    {
+        ReadOnlySpan<PrivilegeAndAttributes> entries = ReadArray<PrivilegeAndAttributes>(buffer, sizeof(uint));
+        TokenLuid[] luids = new TokenLuid[entries.Length];
+        for (int i = 0; i < entries.Length; i++)
+        {
+            luids[i] = entries[i].Luid;
+        }
+
+        return luids;
     }
 
     public ServiceLogonFacts ReadLogon(TokenLuid authenticationId, CancellationToken cancellationToken)
@@ -266,7 +287,7 @@ internal sealed class WindowsServiceTokenFactsReader : IServiceTokenFactsReader
         MemoryMarshal.TryRead(buffer, out T value) ? value
             : throw new InvalidDataException("Windows returned truncated token information.");
 
-    private static T[] ReadArray<T>(ReadOnlySpan<byte> buffer, int offset) where T : unmanaged
+    private static ReadOnlySpan<T> ReadArray<T>(ReadOnlySpan<byte> buffer, int offset) where T : unmanaged
     {
         uint count = ReadStruct<uint>(buffer);
         if (count == 0)
@@ -280,7 +301,7 @@ internal sealed class WindowsServiceTokenFactsReader : IServiceTokenFactsReader
         }
 
         ReadOnlySpan<T> entries = MemoryMarshal.Cast<byte, T>(buffer[offset..]);
-        return count <= entries.Length ? entries[..(int)count].ToArray()
+        return count <= entries.Length ? entries[..(int)count]
             : throw new InvalidDataException("Windows returned truncated token information.");
     }
 

@@ -187,8 +187,11 @@ identity names or SIDs, credentials, or raw exception messages are included.
 `firstFinding` is one of `INSTALL_ROOT_ACCESS_DENIED`, `INSTALL_ROOT_UNAVAILABLE`,
 `INSTALL_ROOT_REPLACED`, `INSTALL_ROOT_UNSAFE`, `INSTALL_ROOT_TIMEOUT`, or
 `INSTALL_ROOT_STORAGE_OVERLAP`. Overall expiry or SCM cancellation during
-validation is a failure, even if some roots were checked. The probe waits up to
-15 seconds after any result for SCM stop unless already stopping. A pass without
+validation is a failure, even if some roots were checked. Neither replaces an
+already determined failure. A root-local security error is an unsafe-root
+warning; an unclassified validation fault is `HOST_WORKER_FAILED`, not a pass.
+The probe waits up to 15 seconds after any result for SCM stop unless already
+stopping. A pass without
 installer-requested stop becomes a timeout. The installer must match the attempt
 GUID, ETW header PID and time window to the temporary service's SCM status, then
 require a successful installer-requested stop. Missing or unmatched ETW,

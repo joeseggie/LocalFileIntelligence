@@ -26,9 +26,13 @@ Allow only `SeChangeNotifyPrivilege`, `SeIncreaseWorkingSetPrivilege`,
 `SeShutdownPrivilege`, `SeTimeZonePrivilege`, `SeUndockPrivilege`,
 `SeImpersonatePrivilege` and `SeCreateGlobalPrivilege` in the token. Reject all
 other privileges, even disabled ones. The validation path does not impersonate
-or enable privileges. LFI-031 must configure the temporary and permanent entries
-with the same privileges and no per-service SID. Start by testing
-`SeChangeNotifyPrivilege` alone; prove the minimum actually needed.
+or enable privileges. `SeImpersonatePrivilege` is tolerated in default service
+tokens, but it raises privilege-escalation risk if the process is compromised.
+LFI-031 must validate `SERVICE_CONFIG_REQUIRED_PRIVILEGES_INFO` with only
+`SeChangeNotifyPrivilege` for both temporary and permanent entries, with no
+per-service SID. Remove `SeImpersonatePrivilege` and `SeCreateGlobalPrivilege`
+from the allowlist once the stripped token works in the approved VM; any need
+for broader privileges must be reviewed before adoption.
 
 Require preprovisioned, unsynchronized storage below the verified owner's
 Windows LocalAppData on fixed local NTFS. Before access, pin the storage and

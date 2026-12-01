@@ -159,33 +159,37 @@ internal sealed class IndexingWorker(
     {
         using CancellationTokenSource stop = CancellationTokenSource.CreateLinkedTokenSource(
             stoppingToken, lifetime.ApplicationStopping);
-        InstallationResult result = await InstallationPreflight.RunAsync(dataDirectory,
-            token => VerifyInstalledOwnerAsync(options, token), hooks?.Installed, stop.Token);
-        if (stop.IsCancellationRequested)
-        {
-            result = result with { Failure = WorkerFailure.ValidationCancelled };
-        }
-
-        Failure = result.Failure;
-        setServiceExitCode(WorkerCommand.ServiceExitCode(Failure));
-        fallback.WriteInstallationResult(attempt, result);
+        RootPreflightReport roots = new();
+        WorkerFailure? failure = WorkerFailure.WorkerFailed;
         try
         {
-            await Task.Delay(hooks?.Installed?.ResultHold ?? TimeSpan.FromSeconds(15), stop.Token);
-            if (Failure is null)
-            {
-                Failure = WorkerFailure.ValidationTimeout;
-                setServiceExitCode(WorkerCommand.ServiceExitCode(Failure));
-            }
-        }
-        catch (OperationCanceledException) when (stop.IsCancellationRequested)
-        {
-            // SCM has consumed the result or requested cancellation.
+            failure = await InstallationPreflight.RunAsync(dataDirectory,
+                token => VerifyInstalledOwnerAsync(options, token), roots, hooks?.Installed, stop.Token);
         }
         finally
         {
-            health.BeginStopping(Failure);
-            lifetime.StopApplication();
+            // Report the default failure on unexpected unwind, after validation has released its handles.
+            Failure = failure ?? (stop.IsCancellationRequested ? WorkerFailure.ValidationCancelled : null);
+            try
+            {
+                setServiceExitCode(WorkerCommand.ServiceExitCode(Failure));
+                fallback.WriteInstallationResult(attempt, new(Failure, roots));
+                await Task.Delay(hooks?.Installed?.ResultHold ?? TimeSpan.FromSeconds(15), stop.Token);
+                if (Failure is null)
+                {
+                    Failure = WorkerFailure.ValidationTimeout;
+                    setServiceExitCode(WorkerCommand.ServiceExitCode(Failure));
+                }
+            }
+            catch (OperationCanceledException error) when (stop.IsCancellationRequested && error.CancellationToken == stop.Token)
+            {
+                // SCM has consumed the result or requested cancellation.
+            }
+            finally
+            {
+                health.BeginStopping(Failure);
+                lifetime.StopApplication();
+            }
         }
     }
 

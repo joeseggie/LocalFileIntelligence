@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Runtime.Versioning;
+using System.Security;
 using LocalFileIntelligence.Application.Enumeration;
 using LocalFileIntelligence.Application.Persistence;
 using LocalFileIntelligence.Infrastructure.Enrollment;
@@ -90,11 +91,10 @@ internal readonly record struct InstallationResult(WorkerFailure? Failure, RootP
 [SupportedOSPlatform("windows")]
 internal static class InstallationPreflight
 {
-    internal static async Task<InstallationResult> RunAsync(string directory,
-        Func<CancellationToken, Task<InstalledStorageOwner>> verifyOwner, InstalledWorkerHooks? hooks,
+    internal static async Task<WorkerFailure?> RunAsync(string directory,
+        Func<CancellationToken, Task<InstalledStorageOwner>> verifyOwner, RootPreflightReport report, InstalledWorkerHooks? hooks,
         CancellationToken stoppingToken)
     {
-        RootPreflightReport report = new();
         TimeSpan budget = hooks?.ValidationBudget ?? TimeSpan.FromSeconds(30);
         long start = Stopwatch.GetTimestamp();
         using CancellationTokenSource deadline = new(budget);
@@ -127,14 +127,10 @@ internal static class InstallationPreflight
         {
             // The controlling token determines the terminal reason below.
         }
-        catch (Exception error) when (error is IOException or InvalidOperationException or UnauthorizedAccessException)
-        {
-            failure = WorkerFailure.WorkerFailed;
-        }
 
-        return new(stoppingToken.IsCancellationRequested ? WorkerFailure.ValidationCancelled
+        return failure ?? (stoppingToken.IsCancellationRequested ? WorkerFailure.ValidationCancelled
             : deadline.IsCancellationRequested || Stopwatch.GetElapsedTime(start) >= budget
-                ? WorkerFailure.ValidationTimeout : failure, report);
+                ? WorkerFailure.ValidationTimeout : null);
     }
 
     private static RootPreflightFinding CheckRoot(
@@ -173,7 +169,7 @@ internal static class InstallationPreflight
                 _ => RootPreflightFinding.Unsafe,
             };
         }
-        catch (FormatException)
+        catch (Exception error) when (error is FormatException or SecurityException)
         {
             return RootPreflightFinding.Unsafe;
         }

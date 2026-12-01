@@ -1,4 +1,6 @@
+using System.Buffers.Binary;
 using System.ComponentModel;
+using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
 using System.Security.Principal;
 using LocalFileIntelligence.Infrastructure.Identity;
@@ -20,6 +22,10 @@ public sealed class ServiceIdentityTests
     [InlineData("owner", "HOST_OWNER_MISMATCH")]
     [InlineData("interactive", "HOST_LOGON_UNSUPPORTED")]
     [InlineData("session-sid", "HOST_LOGON_UNSUPPORTED")]
+    [InlineData("session-sid-mismatch", "HOST_LOGON_UNSUPPORTED")]
+    [InlineData("session-domain-mismatch", "HOST_ACCOUNT_UNSUPPORTED")]
+    [InlineData("session-name-empty", "HOST_ACCOUNT_UNSUPPORTED")]
+    [InlineData("session-name-whitespace", "HOST_ACCOUNT_UNSUPPORTED")]
     [InlineData("system", "HOST_ACCOUNT_UNSUPPORTED")]
     [InlineData("admin", "HOST_ACCOUNT_UNSUPPORTED")]
     [InlineData("privileged-group", "HOST_ACCOUNT_UNSUPPORTED")]
@@ -38,6 +44,10 @@ public sealed class ServiceIdentityTests
             case "owner": expected = ServiceTokenFactsFixture.DomainSid + "-1002"; break;
             case "interactive": fixture.Logon = fixture.Logon with { Type = WindowsLogonType.Interactive }; break;
             case "session-sid": fixture.Logon = fixture.Logon with { UserSid = null }; break;
+            case "session-sid-mismatch": fixture.Logon = fixture.Logon with { UserSid = ServiceTokenFactsFixture.DomainSid + "-1002" }; break;
+            case "session-domain-mismatch": fixture.Logon = fixture.Logon with { Domain = "OtherSyntheticDomain" }; break;
+            case "session-name-empty": fixture.Logon = fixture.Logon with { Name = string.Empty }; break;
+            case "session-name-whitespace": fixture.Logon = fixture.Logon with { Name = " " }; break;
             case "system": fixture.Token = fixture.Token with { UserSid = "S-1-5-18" }; break;
             case "admin": fixture.Token = fixture.Token with { GroupSids = ["S-1-5-32-544"] }; break;
             case "privileged-group": fixture.Token = fixture.Token with { GroupSids = ["S-1-5-32-578"] }; break;
@@ -46,7 +56,7 @@ public sealed class ServiceIdentityTests
             case "domain": fixture.Domain = fixture.Domain with { Sid = "S-1-5-21-9-8-7" }; break;
             case "entra": fixture.Token = fixture.Token with { UserSid = "S-1-12-1-1-2-3-4" }; break;
             case "linked": fixture.Unlinked = false; break;
-            case "native-denied": fixture.BeforeLocalUser = () => throw new Win32Exception(5); break;
+            case "native-denied": fixture.BeforeLocalUser = _ => throw new Win32Exception(5); break;
             default: throw new ArgumentOutOfRangeException(nameof(scenario));
         }
 
@@ -59,7 +69,7 @@ public sealed class ServiceIdentityTests
     public async Task RetriesOnlyBoundedTransientAccountLookupAndHonorsCancellation()
     {
         int calls = 0;
-        ServiceTokenFactsFixture fixture = new() { BeforeLocalUser = () => { calls++; throw new Win32Exception(1722); } };
+        ServiceTokenFactsFixture fixture = new() { BeforeLocalUser = _ => { calls++; throw new Win32Exception(1722); } };
         ServiceIdentityValidator validator = new(fixture);
         ServiceIdentityException failure = await Assert.ThrowsAsync<ServiceIdentityException>(
             () => validator.ValidateAsync(ServiceTokenFactsFixture.OwnerSid, CancellationToken.None));
@@ -73,18 +83,68 @@ public sealed class ServiceIdentityTests
 
     [WindowsFact]
     [SupportedOSPlatform("windows")]
-    public void ReadsCurrentPrimaryTokenAndItsLogonSession()
+    public void ReadsNativeFactsForCurrentProcessAndMachine()
     {
         WindowsServiceTokenFactsReader reader = new();
         ServiceTokenFacts token = reader.ReadPrimaryToken(CancellationToken.None);
         using WindowsIdentity current = WindowsIdentity.GetCurrent();
-        Assert.Equal(current.User?.Value, token.UserSid);
+        Assert.True(current.User?.Value == token.UserSid, "The primary token SID does not match the test process identity.");
         Assert.NotEqual(default, token.AuthenticationId);
+        LocalAccountDomain domain = reader.ReadAccountDomain(CancellationToken.None);
+        Assert.True(ServiceIdentityValidator.IsCanonicalAccountSid(domain.Sid + "-1000"), "Expected a canonical machine account-domain SID.");
+        Assert.False(string.IsNullOrWhiteSpace(domain.Name), "Expected a local account-domain name.");
+
         if (!current.IsSystem)
         {
             // Windows does not maintain a real logon session for LocalSystem.
-            Assert.True(Enum.IsDefined(reader.ReadLogon(token.AuthenticationId, CancellationToken.None).Type));
+            ServiceLogonFacts logon = reader.ReadLogon(token.AuthenticationId, CancellationToken.None);
+            Assert.True(Enum.IsDefined(logon.Type));
+            string expectedProfile = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData,
+                Environment.SpecialFolderOption.DoNotVerify);
+            Assert.True(string.Equals(expectedProfile, reader.ReadLocalAppData(CancellationToken.None), StringComparison.OrdinalIgnoreCase),
+                "The explicit token resolved a different LocalAppData folder.");
+
+            if (token.UserSid.StartsWith(domain.Sid + "-", StringComparison.Ordinal))
+            {
+                Assert.False(string.IsNullOrWhiteSpace(logon.Name), "Expected the local session to have an account name.");
+                _ = reader.IsUnlinkedLocalUser(logon.Name, token.UserSid, CancellationToken.None);
+            }
         }
+    }
+
+    [WindowsFact]
+    [SupportedOSPlatform("windows")]
+    public void TokenBuffersRetainDenyOnlyGroupsAndDisabledPrivileges()
+    {
+        const string administrators = "S-1-5-32-544";
+        const uint useForDenyOnly = 0x10;
+        SecurityIdentifier sid = new(administrators);
+        byte[] binarySid = new byte[sid.BinaryLength];
+        sid.GetBinaryForm(binarySid, 0);
+        nint sidAddress = Marshal.AllocHGlobal(binarySid.Length);
+        try
+        {
+            Marshal.Copy(binarySid, 0, sidAddress, binarySid.Length);
+            // TOKEN_GROUPS aligns the first entry to a pointer boundary.
+            Span<byte> groups = stackalloc byte[3 * IntPtr.Size];
+            groups.Clear();
+            BinaryPrimitives.WriteUInt32LittleEndian(groups, 1);
+            MemoryMarshal.Write(groups[IntPtr.Size..], in sidAddress);
+            BinaryPrimitives.WriteUInt32LittleEndian(groups[(2 * IntPtr.Size)..], useForDenyOnly);
+            Assert.Equal(administrators, Assert.Single(WindowsServiceTokenFactsReader.ReadAllGroupSids(groups)));
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(sidAddress);
+        }
+
+        TokenLuid privilege = new(8, 3);
+        Span<byte> privileges = stackalloc byte[4 * sizeof(uint)];
+        BinaryPrimitives.WriteUInt32LittleEndian(privileges, 1);
+        BinaryPrimitives.WriteUInt32LittleEndian(privileges[sizeof(uint)..], privilege.LowPart);
+        BinaryPrimitives.WriteInt32LittleEndian(privileges[(2 * sizeof(uint))..], privilege.HighPart);
+        BinaryPrimitives.WriteUInt32LittleEndian(privileges[(3 * sizeof(uint))..], 0);
+        Assert.Equal(privilege, Assert.Single(WindowsServiceTokenFactsReader.ReadAllPrivilegeLuids(privileges)));
     }
 }
 
@@ -97,7 +157,7 @@ internal sealed class ServiceTokenFactsFixture : IServiceTokenFactsReader
     internal ServiceLogonFacts Logon { get; set; } = new(WindowsLogonType.Service, OwnerSid, "SyntheticOwner", "Synthetic");
     internal LocalAccountDomain Domain { get; set; } = new(DomainSid, "Synthetic");
     internal bool Unlinked { get; set; } = true;
-    internal Action? BeforeLocalUser { get; set; }
+    internal Action<CancellationToken>? BeforeLocalUser { get; set; }
     internal string? LocalAppData { get; set; }
 
     public ServiceTokenFacts ReadPrimaryToken(CancellationToken cancellationToken) => Token;
@@ -108,7 +168,7 @@ internal sealed class ServiceTokenFactsFixture : IServiceTokenFactsReader
 
     public bool IsUnlinkedLocalUser(string name, string expectedSid, CancellationToken cancellationToken)
     {
-        BeforeLocalUser?.Invoke();
+        BeforeLocalUser?.Invoke(cancellationToken);
         return Unlinked;
     }
 
