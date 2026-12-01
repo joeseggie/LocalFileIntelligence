@@ -81,6 +81,18 @@ public sealed class ServiceIdentityTests
         Assert.Equal(2, calls);
     }
 
+    [Fact]
+    public async Task CallerCancellationDuringIdentityValidationPreservesCallerToken()
+    {
+        using CancellationTokenSource stop = new();
+        ServiceTokenFactsFixture fixture = new() { BeforeLocalUser = _ => stop.Cancel() };
+
+        OperationCanceledException error = await Assert.ThrowsAnyAsync<OperationCanceledException>(
+            () => new ServiceIdentityValidator(fixture).ValidateAsync(ServiceTokenFactsFixture.OwnerSid, stop.Token));
+
+        Assert.Equal(stop.Token, error.CancellationToken);
+    }
+
     [WindowsFact]
     [SupportedOSPlatform("windows")]
     public void ReadsNativeFactsForCurrentProcessAndMachine()

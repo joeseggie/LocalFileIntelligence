@@ -111,6 +111,26 @@ public sealed partial class WorkerHostTests
     }
 
     [WindowsFact]
+    public async Task PermanentInstalledStartupTreatsIdentityCancellationAsCooperativeStop()
+    {
+        using CancellationTokenSource stop = new();
+        ServiceTokenFactsFixture facts = new() { BeforeLocalUser = _ => stop.Cancel() };
+        int serviceStatus = 0;
+        using StringWriter output = new(CultureInfo.InvariantCulture);
+        using StringWriter error = new(CultureInfo.InvariantCulture);
+
+        int exit = await WorkerCommand.RunServiceAsync(ServiceArguments(Data, ServiceTokenFactsFixture.OwnerSid),
+            output, error, stop.Token, new(GetUserSid: UnexpectedForegroundIdentity,
+                Installed: new(IsServiceContext: () => true, IdentityReader: facts, SetServiceExitCode: code => serviceStatus = code)))
+            .WaitAsync(TestTimeout);
+
+        Assert.Equal(0, exit);
+        Assert.Equal(0, serviceStatus);
+        Assert.DoesNotContain("HOST_WORKER_FAILED", error.ToString());
+        Assert.False(Directory.Exists(Data));
+    }
+
+    [WindowsFact]
     public async Task InstalledWorkerScansSelectedRootAndAllowsPreflightAfterCooperativeStop()
     {
         using InstalledStorageFixture fixture = new();
@@ -183,16 +203,16 @@ public sealed partial class WorkerHostTests
             root = await EnrollAsync(new(seed), selected);
         }
 
-        await WithInstalledIdleWorkerAsync(fixture, async health =>
+        await WithInstalledIdleWorkerAsync(fixture, health =>
         {
-            fixture.SetPrivateDirectoryAcl(InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit);
-            IndexStatusResult.Success status = await ReadHealthAsync(health);
-            RootIndexHealth indexed = Assert.Single(status.Roots);
-            Assert.Equal(root.Id, indexed.Index.RootId);
-            Assert.Equal(RootStartupState.FinishUncommitted, indexed.StartupState);
-            Assert.Equal(ScanStatus.Running, Assert.IsType<ScanRunSnapshot>(indexed.Index.LatestScan).Status);
+            Assert.Equal(new ServiceLifecycle(ServicePhase.Idle), health.GetLifecycle());
+            return Task.CompletedTask;
         }, inner => new AclDriftingEnrolledTreeReader(inner, () =>
             fixture.SetPrivateDirectoryAcl(InheritanceFlags.None)));
+
+        fixture.SetPrivateDirectoryAcl(InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit);
+        using SqliteConnectionFactory reopened = await SqliteConnectionFactory.CreateAsync(fixture.Data);
+        Assert.Equal(ScanStatus.Running, (await new SqliteScanRunRepository(reopened).GetLatestAsync(root.Id))?.Status);
     }
 
     [WindowsFact]

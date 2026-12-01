@@ -56,7 +56,11 @@ internal sealed class ServiceIdentityValidator(IServiceTokenFactsReader reader)
                 }
             }
         }
-        catch (OperationCanceledException error) when (budget.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+        catch (OperationCanceledException error) when (cancellationToken.IsCancellationRequested)
+        {
+            throw new OperationCanceledException(error.Message, error, cancellationToken);
+        }
+        catch (OperationCanceledException error) when (budget.IsCancellationRequested)
         {
             throw new ServiceIdentityException(WorkerFailure.IdentityUnavailable, error);
         }
