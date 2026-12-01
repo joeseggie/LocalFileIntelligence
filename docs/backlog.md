@@ -14,12 +14,16 @@ over one selected root; only synthetic tests invoke it. LFI-023 adds opt-in,
 revision-guarded streaming SHA-256. Hash outcomes are separate from metadata gaps.
 LFI-024 applies normalized exact and recursive exclusions in all three walk modes.
 Rules can be set only by the opt-in repository API; it has no production caller.
-The collector does not finalize scans or tombstone entries. LFI-025 must durably
-establish same-run exhaustion and progress under the current policy and generation
-before allowing completion and reconciliation. If the policy revision changed since
-the walk, finish as incomplete without sweeping unseen entries. Exhaustion covers
-eligible paths only, and completion must not tombstone or resurrect excluded entries.
-Service wiring is not implemented. The first product milestone is a working local
+LFI-025 adds an in-process runner with durable scan counts, redacted reasons, and
+interrupted-run recovery. The collector does not finalize scans. Only verified
+exhaustion and matching durable progress for the current run, generation and policy
+permit the runner to sweep unseen eligible entries. It never sweeps excluded rows
+or reconciles a partial or interrupted scan. First-observation credits share the
+metadata transaction, and gap checkpoints are batched without bumping the root's
+index revision; query-visible writes retain their existing revision semantics.
+Hash outcomes stay per attempt. LFI-030 owns startup recovery, LFI-042/044 own
+generation coordination with incremental writers, and LFI-045 owns stale-row
+hiding and invalidation. The first product milestone is a working local
 index through Phases 1-6, not the engineering scaffold or an AI demo.
 
 | Phase | Deliverable | LFI issues | Done when |
@@ -69,5 +73,5 @@ belong only to Phase 10. Mutating operations require a future approval-workflow 
 the reserved table is not an executor. Locality declarations are visible but not proof
 that an external agent/model stays local.
 
-The next crawler slice is **LFI-025**. Persistence and recovery precede
-crawling; real authorization precedes exposing agent tools.
+The next host slice is **LFI-030**. Service startup and recovery are not implemented;
+real authorization precedes exposing agent tools.

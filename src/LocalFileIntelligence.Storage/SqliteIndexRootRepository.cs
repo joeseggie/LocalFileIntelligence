@@ -290,6 +290,11 @@ public sealed class SqliteIndexRootRepository : IIndexRootRepository
             return current;
         }
 
+        if (status == IndexRootStatus.Scanning)
+        {
+            throw new InvalidOperationException("Only a new scan run can put the root into the scanning state.");
+        }
+
         await using SqliteCommand update = connection.CreateCommand();
         update.Transaction = transaction;
         update.CommandText =
@@ -544,8 +549,11 @@ public sealed class SqliteIndexRootRepository : IIndexRootRepository
             UtcTimestamp.Parse(reader.GetString(10)),
             UtcTimestamp.Parse(reader.GetString(11)),
             reader.IsDBNull(12) ? null : UtcTimestamp.Parse(reader.GetString(12)),
-            reader.IsDBNull(13) ? null : reader.GetString(13));
+            reader.IsDBNull(13) ? null : ReadLastError(reader.GetString(13)));
     }
+
+    private static string ReadLastError(string code) =>
+        ScanDiagnostics.ParseTerminalCode(code) is not null ? code : ScanDiagnostics.LegacyCode;
 
     private static IndexRootStatus ParseDatabaseStatus(string status)
     {

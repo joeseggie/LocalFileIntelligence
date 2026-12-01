@@ -1,4 +1,6 @@
+using System.Collections.Frozen;
 using System.Globalization;
+using LocalFileIntelligence.Application.Enumeration;
 using LocalFileIntelligence.Application.Persistence;
 using Microsoft.Data.Sqlite;
 
@@ -6,6 +8,13 @@ namespace LocalFileIntelligence.Storage;
 
 public sealed class SqliteScanRunRepository : IScanRunRepository
 {
+    internal const string BoundRunningRun =
+        """
+        scan.id = $run_id AND scan.root_id = $root_id AND scan.generation = $generation
+        AND scan.status = 'running' AND scan.expected_policy_revision = $policy_revision
+        AND scan.correlation_id = $correlation_id
+        """;
+
     private readonly SqliteConnectionFactory _connectionFactory;
 
     public SqliteScanRunRepository(SqliteConnectionFactory connectionFactory)
@@ -14,21 +23,20 @@ public sealed class SqliteScanRunRepository : IScanRunRepository
     }
 
     public async Task<ScanRun> StartAsync(
-        long rootId,
-        ScanType scanType,
-        DateTimeOffset startedAt,
-        CancellationToken cancellationToken = default)
+        long rootId, ScanType scanType, DateTimeOffset startedAt, CancellationToken cancellationToken = default)
     {
-        if (rootId <= 0)
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(rootId);
+        if (!Enum.IsDefined(scanType))
         {
-            throw new ArgumentOutOfRangeException(nameof(rootId));
+            throw new ArgumentOutOfRangeException(nameof(scanType));
         }
 
-        string timestamp = SqliteRepositoryValues.FormatTimestamp(startedAt);
+        string timestamp = UtcTimestamp.Format(startedAt);
+        Guid correlationId = Guid.NewGuid();
         await using SqliteConnectionLease lease = await _connectionFactory.OpenWriterAsync(cancellationToken)
             .ConfigureAwait(false);
         SqliteConnection connection = lease.Connection;
-        await using SqliteTransaction transaction = connection.BeginTransaction();
+        await using SqliteTransaction transaction = connection.BeginTransaction(deferred: false);
 
         await using SqliteCommand generationCommand = connection.CreateCommand();
         generationCommand.Transaction = transaction;
@@ -43,266 +51,465 @@ public sealed class SqliteScanRunRepository : IScanRunRepository
               AND NOT EXISTS (
                   SELECT 1 FROM scan_runs WHERE root_id = $root_id AND status = 'running'
               )
-            RETURNING scan_generation;
+            RETURNING scan_generation, policy_revision;
             """;
         generationCommand.Parameters.AddWithValue("$root_id", rootId);
         generationCommand.Parameters.AddWithValue("$started_at", timestamp);
-        object? generationValue = await generationCommand.ExecuteScalarAsync(cancellationToken)
+        await using SqliteDataReader generationReader = await generationCommand.ExecuteReaderAsync(cancellationToken)
             .ConfigureAwait(false);
-        if (generationValue is null)
+        if (!await generationReader.ReadAsync(cancellationToken).ConfigureAwait(false))
         {
-            throw new InvalidOperationException("The root is unavailable or already has an active scan.");
+            await generationReader.DisposeAsync().ConfigureAwait(false);
+            throw await InactiveReasonAsync(connection, transaction, rootId, cancellationToken).ConfigureAwait(false)
+                == ScanTerminalReason.RootNotFound
+                ? new KeyNotFoundException("The selected scan root is not registered.")
+                : new InvalidOperationException("The root is unavailable or already has an active scan.");
         }
 
-        long generation = Convert.ToInt64(generationValue, CultureInfo.InvariantCulture);
+        long generation = generationReader.GetInt64(0);
+        long policyRevision = generationReader.GetInt64(1);
+        await generationReader.DisposeAsync().ConfigureAwait(false);
+
         await using SqliteCommand insertCommand = connection.CreateCommand();
         insertCommand.Transaction = transaction;
         insertCommand.CommandText =
             """
-            INSERT INTO scan_runs (root_id, generation, scan_type, status, started_at)
-            VALUES ($root_id, $generation, $scan_type, 'running', $started_at)
+            INSERT INTO scan_runs (root_id, generation, scan_type, status, started_at, expected_policy_revision, correlation_id)
+            VALUES ($root_id, $generation, $scan_type, 'running', $started_at, $policy_revision, $correlation_id)
             RETURNING id;
             """;
         insertCommand.Parameters.AddWithValue("$root_id", rootId);
         insertCommand.Parameters.AddWithValue("$generation", generation);
         insertCommand.Parameters.AddWithValue("$scan_type", scanType.ToString().ToLowerInvariant());
         insertCommand.Parameters.AddWithValue("$started_at", timestamp);
+        insertCommand.Parameters.AddWithValue("$policy_revision", policyRevision);
+        insertCommand.Parameters.AddWithValue("$correlation_id", correlationId.ToString("D"));
         long id = Convert.ToInt64(
-            await insertCommand.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false),
+            await insertCommand.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false)
+                ?? throw new InvalidOperationException("The scan run was not inserted."),
             CultureInfo.InvariantCulture);
 
         await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
-        return new ScanRun(id, rootId, generation);
+        return new ScanRun(id, rootId, generation, policyRevision, correlationId);
     }
 
-    public async Task RecordProgressAsync(
-        long scanRunId,
-        ScanProgress progress,
-        CancellationToken cancellationToken = default)
+    public async Task<ScanCheckpointOutcome> RecordGapsAsync(
+        ScanRun run, IReadOnlyDictionary<RootEnumerationGap, long> gaps, CancellationToken cancellationToken = default)
     {
-        ArgumentNullException.ThrowIfNull(progress);
-        if (scanRunId <= 0)
+        ArgumentNullException.ThrowIfNull(run);
+        ArgumentNullException.ThrowIfNull(gaps);
+        try
         {
-            throw new ArgumentOutOfRangeException(nameof(scanRunId));
-        }
-
-        if (progress.FilesDiscovered < 0
-            || progress.FilesProcessed < 0
-            || progress.FilesFailed < 0
-            || (long)progress.FilesProcessed + progress.FilesFailed > progress.FilesDiscovered)
-        {
-            throw new ArgumentOutOfRangeException(nameof(progress), "Scan progress counts are inconsistent.");
-        }
-
-        SqliteRepositoryValues.ValidateRelativePath(progress.LastRelativePath);
-        await using SqliteConnectionLease lease = await _connectionFactory.OpenWriterAsync(cancellationToken)
-            .ConfigureAwait(false);
-        await using SqliteCommand command = lease.Connection.CreateCommand();
-        command.CommandText =
-            """
-            UPDATE scan_runs
-            SET files_discovered = $discovered,
-                files_processed = $processed,
-                files_failed = $failed,
-                last_relative_path = COALESCE($last_path, last_relative_path)
-            WHERE id = $scan_run_id
-              AND status = 'running'
-              AND files_discovered <= $discovered
-              AND files_processed <= $processed
-              AND files_failed <= $failed
-            RETURNING id;
-            """;
-        command.Parameters.AddWithValue("$scan_run_id", scanRunId);
-        command.Parameters.AddWithValue("$discovered", progress.FilesDiscovered);
-        command.Parameters.AddWithValue("$processed", progress.FilesProcessed);
-        command.Parameters.AddWithValue("$failed", progress.FilesFailed);
-        command.Parameters.AddWithValue("$last_path", (object?)progress.LastRelativePath ?? DBNull.Value);
-        if (await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is null)
-        {
-            throw new InvalidOperationException("The scan is not active or its progress cannot move backwards.");
-        }
-    }
-
-    public async Task FinishAsync(
-        long scanRunId,
-        ScanStatus status,
-        DateTimeOffset completedAt,
-        string? errorMessage = null,
-        CancellationToken cancellationToken = default)
-    {
-        if (scanRunId <= 0)
-        {
-            throw new ArgumentOutOfRangeException(nameof(scanRunId));
-        }
-
-        string timestamp = SqliteRepositoryValues.FormatTimestamp(completedAt);
-        SqliteRepositoryValues.ValidateErrorMessage(errorMessage);
-        await using SqliteConnectionLease lease = await _connectionFactory.OpenWriterAsync(cancellationToken)
-            .ConfigureAwait(false);
-        SqliteConnection connection = lease.Connection;
-        await using SqliteTransaction transaction = connection.BeginTransaction();
-
-        await using SqliteCommand finishCommand = connection.CreateCommand();
-        finishCommand.Transaction = transaction;
-        finishCommand.CommandText =
-            """
-            UPDATE scan_runs
-            SET status = $status, completed_at = $completed_at, error_message = $error_message
-            WHERE id = $scan_run_id AND status = 'running' AND started_at <= $completed_at
-            RETURNING root_id, generation, files_discovered, files_processed, files_failed;
-            """;
-        finishCommand.Parameters.AddWithValue("$status", status.ToString().ToLowerInvariant());
-        finishCommand.Parameters.AddWithValue("$completed_at", timestamp);
-        finishCommand.Parameters.AddWithValue("$error_message", (object?)errorMessage ?? DBNull.Value);
-        finishCommand.Parameters.AddWithValue("$scan_run_id", scanRunId);
-        await using SqliteDataReader reader = await finishCommand.ExecuteReaderAsync(cancellationToken)
-            .ConfigureAwait(false);
-        if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
-        {
-            await reader.DisposeAsync().ConfigureAwait(false);
-            await using SqliteCommand activeCommand = connection.CreateCommand();
-            activeCommand.Transaction = transaction;
-            activeCommand.CommandText = "SELECT 1 FROM scan_runs WHERE id = $scan_run_id AND status = 'running';";
-            activeCommand.Parameters.AddWithValue("$scan_run_id", scanRunId);
-            bool isActive = await activeCommand.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is not null;
-            throw new InvalidOperationException(isActive
-                ? "The scan completion time precedes its start."
-                : "The scan is not active.");
-        }
-
-        long rootId = reader.GetInt64(0);
-        long generation = reader.GetInt64(1);
-        int filesDiscovered = reader.GetInt32(2);
-        int filesProcessed = reader.GetInt32(3);
-        int filesFailed = reader.GetInt32(4);
-        await reader.DisposeAsync().ConfigureAwait(false);
-
-        if (status == ScanStatus.Completed && filesFailed != 0)
-        {
-            throw new InvalidOperationException("A scan with failed files cannot be completed successfully.");
-        }
-
-        if (status == ScanStatus.Completed && filesProcessed != filesDiscovered)
-        {
-            throw new InvalidOperationException(
-                "A scan with unprocessed discovered files cannot be completed successfully.");
-        }
-
-        if (status == ScanStatus.Completed)
-        {
-            await using SqliteCommand rootStateCommand = connection.CreateCommand();
-            rootStateCommand.Transaction = transaction;
-            rootStateCommand.CommandText =
-                """
-                SELECT 1 FROM index_roots
-                WHERE id = $root_id AND enabled = 1 AND status = 'scanning';
-                """;
-            rootStateCommand.Parameters.AddWithValue("$root_id", rootId);
-            if (await rootStateCommand.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is null)
+            await using SqliteConnectionLease lease = await _connectionFactory.OpenWriterAsync(cancellationToken)
+                .ConfigureAwait(false);
+            SqliteConnection connection = lease.Connection;
+            await using SqliteTransaction transaction = connection.BeginTransaction(deferred: false);
+            if (await ReadRunningAsync(connection, transaction, run, cancellationToken).ConfigureAwait(false) is null)
             {
-                throw new InvalidOperationException("The root changed state while the scan was running.");
+                return ScanCheckpointOutcome.Stale;
             }
 
-            await using SqliteCommand tombstoneCommand = connection.CreateCommand();
-            tombstoneCommand.Transaction = transaction;
-            tombstoneCommand.CommandText =
-                """
-                UPDATE file_entries
-                SET is_deleted = 1, deleted_at = $completed_at, revision = revision + 1,
-                    sha256 = NULL, last_indexed_at = NULL, extraction_status = 'pending',
-                    indexing_status = 'pending', last_error = NULL
-                WHERE root_id = $root_id
-                  AND is_deleted = 0
-                  AND indexing_status <> 'excluded'
-                  AND last_seen_generation < $generation;
-                """;
-            tombstoneCommand.Parameters.AddWithValue("$completed_at", timestamp);
-            tombstoneCommand.Parameters.AddWithValue("$root_id", rootId);
-            tombstoneCommand.Parameters.AddWithValue("$generation", generation);
-            await tombstoneCommand.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            await ApplyGapsAsync(connection, transaction, run.Id, gaps, cancellationToken).ConfigureAwait(false);
+            await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+            return ScanCheckpointOutcome.Recorded;
+        }
+        catch (SqliteException error)
+        {
+            throw new ScanRunWriteException(error);
+        }
+    }
+
+    public Task<ScanFinishResult> FinishAsync(
+        ScanRun run, ScanTerminalReason reason, DateTimeOffset completedAt,
+        IReadOnlyDictionary<RootEnumerationGap, long>? gaps = null, CancellationToken cancellationToken = default)
+    {
+        _ = ScanDiagnostics.Describe(reason);
+        return FinishCoreAsync(run, completedAt, reason, firstObservations: null, gaps, cancellationToken);
+    }
+
+    public Task<ScanFinishResult> CompleteAsync(
+        ScanCompletionEvidence evidence, DateTimeOffset completedAt, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(evidence);
+        return FinishCoreAsync(evidence.Run, completedAt, reason: null, evidence.FirstObservations, gaps: null, cancellationToken);
+    }
+
+    private async Task<ScanFinishResult> FinishCoreAsync(
+        ScanRun run, DateTimeOffset completedAt, ScanTerminalReason? reason, long? firstObservations,
+        IReadOnlyDictionary<RootEnumerationGap, long>? gaps, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(run);
+        string timestamp = UtcTimestamp.Format(completedAt);
+        try
+        {
+            await using SqliteConnectionLease lease = await _connectionFactory.OpenWriterAsync(cancellationToken)
+                .ConfigureAwait(false);
+            SqliteConnection connection = lease.Connection;
+            await using SqliteTransaction transaction = connection.BeginTransaction(deferred: false);
+            RunningScan? current = await ReadRunningAsync(connection, transaction, run, cancellationToken).ConfigureAwait(false);
+            if (current is null)
+            {
+                return new(null, await InactiveReasonAsync(connection, transaction, run.RootId, cancellationToken)
+                    .ConfigureAwait(false));
+            }
+
+            EnsureTimestamp(current.StartedAt, timestamp, "The scan completion time precedes its start.");
+            if (reason == ScanTerminalReason.RootNotFound)
+            {
+                throw new InvalidOperationException("A registered root cannot finish as an absent registration.");
+            }
+
+            if (firstObservations is { } count)
+            {
+                reason = GetCompletionRejection(current, count);
+                if (reason is null)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    await SweepUnseenAsync(connection, transaction, run, timestamp, cancellationToken).ConfigureAwait(false);
+                }
+            }
+            else if (gaps is not null)
+            {
+                await ApplyGapsAsync(connection, transaction, run.Id, gaps, cancellationToken).ConfigureAwait(false);
+            }
+
+            ScanStatus status = await WriteTerminalStateAsync(connection, transaction, run.Id, run.RootId, run.Generation,
+                timestamp, reason, cancellationToken).ConfigureAwait(false);
+            cancellationToken.ThrowIfCancellationRequested();
+            await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+            return new(status, reason);
+        }
+        catch (SqliteException error)
+        {
+            throw new ScanRunWriteException(error);
+        }
+    }
+
+    public async Task<ScanRunSnapshot?> GetLatestAsync(long rootId, CancellationToken cancellationToken = default)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(rootId);
+        await using SqliteConnectionLease lease = await _connectionFactory.OpenReaderAsync(cancellationToken)
+            .ConfigureAwait(false);
+        SqliteConnection connection = lease.Connection;
+        await using SqliteTransaction transaction = connection.BeginTransaction(deferred: true);
+        await using SqliteCommand command = connection.CreateCommand();
+        command.Transaction = transaction;
+        command.CommandText =
+            """
+            SELECT id, generation, scan_type, status, started_at, completed_at, files_discovered, files_processed,
+                   files_failed, expected_policy_revision, correlation_id, verified_end, reason_code, error_message IS NOT NULL
+            FROM scan_runs WHERE root_id = $root_id ORDER BY generation DESC LIMIT 1;
+            """;
+        command.Parameters.AddWithValue("$root_id", rootId);
+        await using SqliteDataReader reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        {
+            return null;
         }
 
-        await using SqliteCommand rootUpdateCommand = connection.CreateCommand();
-        rootUpdateCommand.Transaction = transaction;
-        rootUpdateCommand.CommandText =
-            """
-            UPDATE index_roots
-            SET status = CASE $status
-                    WHEN 'completed' THEN 'ready'
-                    WHEN 'cancelled' THEN 'pending'
-                    WHEN 'incomplete' THEN CASE WHEN last_scan_at IS NULL THEN 'pending' ELSE 'ready' END
-                    ELSE 'error'
-                END,
-                updated_at = $completed_at,
-                last_scan_at = CASE WHEN $status = 'completed' THEN $completed_at ELSE last_scan_at END,
-                last_error = CASE WHEN $status = 'completed' THEN NULL ELSE $error_message END,
-                index_revision = index_revision + 1
-            WHERE id = $root_id AND enabled = 1 AND status = 'scanning';
-            """;
-        rootUpdateCommand.Parameters.AddWithValue("$status", status.ToString().ToLowerInvariant());
-        rootUpdateCommand.Parameters.AddWithValue("$completed_at", timestamp);
-        rootUpdateCommand.Parameters.AddWithValue("$error_message", (object?)errorMessage ?? DBNull.Value);
-        rootUpdateCommand.Parameters.AddWithValue("$root_id", rootId);
-        await rootUpdateCommand.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-        await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+        ScanTerminalReason? reason = reader.IsDBNull(12)
+            ? reader.GetBoolean(13) ? ScanTerminalReason.Legacy : null
+            : ScanDiagnostics.ParseTerminalCode(reader.GetString(12))
+                ?? throw new InvalidDataException("The scan contains an unknown terminal code.");
+        ScanRunSnapshot snapshot = new(reader.GetInt64(0), rootId, reader.GetInt64(1),
+            Enum.Parse<ScanType>(reader.GetString(2), ignoreCase: true),
+            Enum.Parse<ScanStatus>(reader.GetString(3), ignoreCase: true), UtcTimestamp.Parse(reader.GetString(4)),
+            reader.IsDBNull(5) ? null : UtcTimestamp.Parse(reader.GetString(5)),
+            new ScanProgress(reader.GetInt64(6), reader.GetInt64(7), reader.GetInt64(8)),
+            reader.IsDBNull(9) ? null : reader.GetInt64(9),
+            reader.IsDBNull(10) ? null : ParseCorrelationId(reader.GetString(10)),
+            reader.GetBoolean(11), reason, GapCounts: null);
+        await reader.DisposeAsync().ConfigureAwait(false);
+
+        return snapshot.ExpectedPolicyRevision is null || snapshot.CorrelationId is null ? snapshot : snapshot with
+        {
+            GapCounts = await ReadGapsAsync(connection, transaction, snapshot.Id, cancellationToken).ConfigureAwait(false),
+        };
     }
 
     public async Task<bool> RecoverInterruptedAsync(
-        long rootId,
-        DateTimeOffset recoveredAt,
-        CancellationToken cancellationToken = default)
+        long rootId, DateTimeOffset recoveredAt, CancellationToken cancellationToken = default)
     {
-        if (rootId <= 0)
-        {
-            throw new ArgumentOutOfRangeException(nameof(rootId));
-        }
-
-        string timestamp = SqliteRepositoryValues.FormatTimestamp(recoveredAt);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(rootId);
+        string timestamp = UtcTimestamp.Format(recoveredAt);
         await using SqliteConnectionLease lease = await _connectionFactory.OpenWriterAsync(cancellationToken)
             .ConfigureAwait(false);
         SqliteConnection connection = lease.Connection;
-        await using SqliteTransaction transaction = connection.BeginTransaction();
+        await using SqliteTransaction transaction = connection.BeginTransaction(deferred: false);
 
-        await using SqliteCommand recoverCommand = connection.CreateCommand();
-        recoverCommand.Transaction = transaction;
-        recoverCommand.CommandText =
+        await using SqliteCommand command = connection.CreateCommand();
+        command.Transaction = transaction;
+        command.CommandText =
+            "SELECT id, generation, started_at FROM scan_runs WHERE root_id = $root_id AND status = 'running' LIMIT 2;";
+        command.Parameters.AddWithValue("$root_id", rootId);
+        await using SqliteDataReader reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        {
+            return false;
+        }
+
+        long id = reader.GetInt64(0);
+        long generation = reader.GetInt64(1);
+        EnsureTimestamp(reader.GetString(2), timestamp, "The recovery time precedes the running scan's start.");
+        if (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        {
+            throw new InvalidDataException("More than one scan is running for the root.");
+        }
+
+        await reader.DisposeAsync().ConfigureAwait(false);
+        await WriteTerminalStateAsync(connection, transaction, id, rootId, generation, timestamp,
+            ScanTerminalReason.Interrupted, cancellationToken).ConfigureAwait(false);
+        await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+        return true;
+    }
+
+    internal static void AddRunParameters(SqliteCommand command, ScanRun run)
+    {
+        command.Parameters.AddWithValue("$run_id", run.Id);
+        command.Parameters.AddWithValue("$root_id", run.RootId);
+        command.Parameters.AddWithValue("$generation", run.Generation);
+        command.Parameters.AddWithValue("$policy_revision", run.ExpectedPolicyRevision);
+        command.Parameters.AddWithValue("$correlation_id", run.CorrelationId.ToString("D"));
+    }
+
+    private static async Task<RunningScan?> ReadRunningAsync(
+        SqliteConnection connection, SqliteTransaction transaction, ScanRun run, CancellationToken cancellationToken)
+    {
+        await using SqliteCommand command = connection.CreateCommand();
+        command.Transaction = transaction;
+        command.CommandText =
+            $"""
+            SELECT scan.started_at, scan.files_discovered, scan.files_processed, scan.files_failed,
+                   root.enabled = 1 AND root.status = 'scanning' AND root.scan_generation = scan.generation,
+                   root.policy_revision = scan.expected_policy_revision,
+                   EXISTS (SELECT 1 FROM scan_run_gaps AS gap WHERE gap.scan_run_id = scan.id)
+            FROM scan_runs AS scan JOIN index_roots AS root ON root.id = scan.root_id
+            WHERE {BoundRunningRun};
+            """;
+        AddRunParameters(command, run);
+        await using SqliteDataReader reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        return await reader.ReadAsync(cancellationToken).ConfigureAwait(false)
+            ? new(reader.GetString(0), new(reader.GetInt64(1), reader.GetInt64(2), reader.GetInt64(3)),
+                reader.GetBoolean(4), reader.GetBoolean(5), reader.GetBoolean(6))
+            : null;
+    }
+
+    private static async Task<ScanTerminalReason> InactiveReasonAsync(
+        SqliteConnection connection, SqliteTransaction transaction, long rootId, CancellationToken cancellationToken)
+    {
+        await using SqliteCommand command = connection.CreateCommand();
+        command.Transaction = transaction;
+        command.CommandText = "SELECT 1 FROM index_roots WHERE id = $root_id;";
+        command.Parameters.AddWithValue("$root_id", rootId);
+        return await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is null
+            ? ScanTerminalReason.RootNotFound : ScanTerminalReason.ScanContextStale;
+    }
+
+    private static async Task ApplyGapsAsync(
+        SqliteConnection connection, SqliteTransaction transaction, long id,
+        IReadOnlyDictionary<RootEnumerationGap, long> gaps, CancellationToken cancellationToken)
+    {
+        if (gaps.Count == 0)
+        {
+            return;
+        }
+
+        await using SqliteCommand total = connection.CreateCommand();
+        total.Transaction = transaction;
+        total.CommandText = "SELECT COALESCE(SUM(gap_count), 0) FROM scan_run_gaps WHERE scan_run_id = $id;";
+        total.Parameters.AddWithValue("$id", id);
+        long before = Convert.ToInt64(await total.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false), CultureInfo.InvariantCulture);
+
+        await using SqliteCommand upsert = connection.CreateCommand();
+        upsert.Transaction = transaction;
+        upsert.CommandText =
+            """
+            INSERT INTO scan_run_gaps (scan_run_id, reason_code, gap_count) VALUES ($id, $reason, $count)
+            ON CONFLICT(scan_run_id, reason_code) DO UPDATE SET gap_count = excluded.gap_count
+            WHERE scan_run_gaps.gap_count < excluded.gap_count;
+            """;
+        upsert.Parameters.AddWithValue("$id", id);
+        SqliteParameter code = upsert.Parameters.Add("$reason", SqliteType.Text);
+        SqliteParameter count = upsert.Parameters.Add("$count", SqliteType.Integer);
+        foreach (var (gap, occurrences) in gaps)
+        {
+            if (occurrences <= 0)
+            {
+                throw new ArgumentOutOfRangeException(nameof(gaps), "Gap counts must be positive.");
+            }
+
+            code.Value = ScanDiagnostics.GapCode(gap);
+            count.Value = occurrences;
+            await upsert.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+        }
+
+        long after = Convert.ToInt64(await total.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false), CultureInfo.InvariantCulture);
+        if (after > before)
+        {
+            await AddProgressAsync(connection, transaction, id, processed: 0, failed: after - before, cancellationToken)
+                .ConfigureAwait(false);
+        }
+    }
+
+    internal static async Task AddProgressAsync(
+        SqliteConnection connection, SqliteTransaction transaction, long id, long processed, long failed,
+        CancellationToken cancellationToken)
+    {
+        await using SqliteCommand command = connection.CreateCommand();
+        command.Transaction = transaction;
+        command.CommandText =
             """
             UPDATE scan_runs
-            SET status = 'incomplete', completed_at = $recovered_at, error_message = 'interrupted'
-            WHERE root_id = $root_id AND status = 'running' AND started_at <= $recovered_at
-            RETURNING id;
+            SET files_discovered = files_discovered + $processed + $failed,
+                files_processed = files_processed + $processed, files_failed = files_failed + $failed
+            WHERE id = $id AND status = 'running';
             """;
-        recoverCommand.Parameters.AddWithValue("$recovered_at", timestamp);
-        recoverCommand.Parameters.AddWithValue("$root_id", rootId);
-        bool recovered = await recoverCommand.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is not null;
-        if (recovered)
+        command.Parameters.AddWithValue("$id", id);
+        command.Parameters.AddWithValue("$processed", processed);
+        command.Parameters.AddWithValue("$failed", failed);
+        if (await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false) != 1)
         {
-            await using SqliteCommand rootCommand = connection.CreateCommand();
-            rootCommand.Transaction = transaction;
-            rootCommand.CommandText =
-                """
-                UPDATE index_roots
-                SET status = CASE WHEN last_scan_at IS NULL THEN 'pending' ELSE 'ready' END,
-                    updated_at = $recovered_at, last_error = 'interrupted', index_revision = index_revision + 1
-                WHERE id = $root_id AND enabled = 1 AND status = 'scanning';
-                """;
-            rootCommand.Parameters.AddWithValue("$recovered_at", timestamp);
-            rootCommand.Parameters.AddWithValue("$root_id", rootId);
-            await rootCommand.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            throw new InvalidOperationException("The running scan's progress could not be updated.");
         }
-        else
+    }
+
+    private static async Task<FrozenDictionary<RootEnumerationGap, long>> ReadGapsAsync(
+        SqliteConnection connection, SqliteTransaction transaction, long id, CancellationToken cancellationToken)
+    {
+        await using SqliteCommand command = connection.CreateCommand();
+        command.Transaction = transaction;
+        command.CommandText = "SELECT reason_code, gap_count FROM scan_run_gaps WHERE scan_run_id = $id;";
+        command.Parameters.AddWithValue("$id", id);
+        Dictionary<RootEnumerationGap, long> gaps = [];
+        await using SqliteDataReader reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
         {
-            await using SqliteCommand activeCommand = connection.CreateCommand();
-            activeCommand.Transaction = transaction;
-            activeCommand.CommandText = "SELECT 1 FROM scan_runs WHERE root_id = $root_id AND status = 'running' LIMIT 1;";
-            activeCommand.Parameters.AddWithValue("$root_id", rootId);
-            if (await activeCommand.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is not null)
-            {
-                throw new InvalidOperationException("The recovery time precedes the running scan's start.");
-            }
+            RootEnumerationGap gap = ScanDiagnostics.ParseGapCode(reader.GetString(0))
+                ?? throw new InvalidDataException("The scan contains an unknown gap code.");
+            gaps.Add(gap, reader.GetInt64(1));
         }
 
-        await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
-        return recovered;
+        return gaps.ToFrozenDictionary();
     }
+
+    private static async Task SweepUnseenAsync(
+        SqliteConnection connection, SqliteTransaction transaction, ScanRun run, string timestamp,
+        CancellationToken cancellationToken)
+    {
+        await using SqliteCommand command = connection.CreateCommand();
+        command.Transaction = transaction;
+        command.CommandText =
+            $"""
+            UPDATE file_entries AS f
+            SET is_deleted = 1, deleted_at = $completed_at, revision = revision + 1,
+                sha256 = NULL, last_indexed_at = NULL, extraction_status = 'pending',
+                indexing_status = 'pending', last_error = NULL
+            WHERE f.root_id = $root_id
+              AND f.is_deleted = 0
+              AND f.indexing_status <> 'excluded'
+              AND f.last_seen_generation < $generation
+              AND NOT {SqliteExclusionPolicy.Matches("f.root_id", "f.path_key")};
+            """;
+        command.Parameters.AddWithValue("$completed_at", timestamp);
+        command.Parameters.AddWithValue("$root_id", run.RootId);
+        command.Parameters.AddWithValue("$generation", run.Generation);
+        await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    private static async Task<ScanStatus> WriteTerminalStateAsync(
+        SqliteConnection connection, SqliteTransaction transaction, long id, long rootId, long generation,
+        string timestamp, ScanTerminalReason? reason, CancellationToken cancellationToken)
+    {
+        ScanTermination? termination = reason is { } value ? ScanDiagnostics.Describe(value) : null;
+        ScanStatus status = termination?.Status ?? ScanStatus.Completed;
+        string statusText = status.ToString().ToLowerInvariant();
+        object reasonCode = (object?)termination?.Code ?? DBNull.Value;
+        await using SqliteCommand finish = connection.CreateCommand();
+        finish.Transaction = transaction;
+        finish.CommandText =
+            """
+            UPDATE scan_runs
+            SET status = $status, completed_at = $completed_at, reason_code = $reason, verified_end = $verified_end
+            WHERE id = $id AND status = 'running';
+            """;
+        finish.Parameters.AddWithValue("$id", id);
+        finish.Parameters.AddWithValue("$status", statusText);
+        finish.Parameters.AddWithValue("$completed_at", timestamp);
+        finish.Parameters.AddWithValue("$reason", reasonCode);
+        finish.Parameters.AddWithValue("$verified_end", status == ScanStatus.Completed);
+        if (await finish.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false) != 1)
+        {
+            throw new InvalidOperationException("The running scan could not be closed.");
+        }
+
+        string? rootStatus = termination?.RootEffect switch
+        {
+            null => "ready",
+            ScanRootEffect.Pending => "pending",
+            ScanRootEffect.Error => "error",
+            ScanRootEffect.ReadyOrPending => null,
+            _ => throw new InvalidOperationException("The persisted scan has no root transition."),
+        };
+        await using SqliteCommand root = connection.CreateCommand();
+        root.Transaction = transaction;
+        root.CommandText =
+            """
+            UPDATE index_roots
+            SET status = COALESCE($root_status, CASE WHEN last_scan_at IS NULL THEN 'pending' ELSE 'ready' END),
+                updated_at = $completed_at,
+                last_scan_at = CASE WHEN $completed THEN $completed_at ELSE last_scan_at END,
+                last_error = $reason, index_revision = index_revision + 1
+            WHERE id = $root_id AND enabled = 1 AND status = 'scanning' AND scan_generation = $generation;
+            """;
+        root.Parameters.AddWithValue("$root_id", rootId);
+        root.Parameters.AddWithValue("$generation", generation);
+        root.Parameters.AddWithValue("$root_status", (object?)rootStatus ?? DBNull.Value);
+        root.Parameters.AddWithValue("$completed_at", timestamp);
+        root.Parameters.AddWithValue("$completed", status == ScanStatus.Completed);
+        root.Parameters.AddWithValue("$reason", reasonCode);
+        if (await root.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false) != 1 && status == ScanStatus.Completed)
+        {
+            throw new InvalidOperationException("The scanned root could not be updated.");
+        }
+
+        return status;
+    }
+
+    private static ScanTerminalReason? GetCompletionRejection(RunningScan scan, long firstObservations)
+    {
+        if (!scan.RootCurrent)
+        {
+            return ScanTerminalReason.ScanContextStale;
+        }
+
+        if (!scan.PolicyCurrent)
+        {
+            return ScanTerminalReason.PolicyChanged;
+        }
+
+        return scan.HasGaps || scan.Progress.FilesFailed != 0
+            || scan.Progress.FilesDiscovered != firstObservations || scan.Progress.FilesProcessed != firstObservations
+            ? ScanTerminalReason.ProgressMismatch : null;
+    }
+
+    private static void EnsureTimestamp(string startedAt, string finishedAt, string error)
+    {
+        if (string.CompareOrdinal(startedAt, finishedAt) > 0)
+        {
+            throw new InvalidOperationException(error);
+        }
+    }
+
+    private static Guid ParseCorrelationId(string value)
+    {
+        if (!Guid.TryParseExact(value, "D", out Guid id) || id == Guid.Empty || id.ToString("D") != value)
+        {
+            throw new InvalidDataException("The scan correlation ID is not a canonical UUID.");
+        }
+
+        return id;
+    }
+
+    private sealed record RunningScan(
+        string StartedAt, ScanProgress Progress, bool RootCurrent, bool PolicyCurrent, bool HasGaps);
 }

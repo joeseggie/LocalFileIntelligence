@@ -4,7 +4,7 @@ Local-first Windows file indexing and AI-agent intelligence, targeting **Windows
 .NET 10, WinUI 3, SQLite + FTS5, a Windows Service, and multiple MCP-compatible agents**.
 Only explicitly selected folders are indexed; application processing stays local.
 
-## Current state: persistence, root registration, metadata, and hashing
+## Current state: persistence, root registration, and in-process scans
 
 The engineering foundation contains the nine source projects, three test projects,
 central package management, CI, agent instructions, 15 ADRs, an executable initial
@@ -41,9 +41,13 @@ during the read or the scan or revision is stale at commit. LFI-024 applies per-
 exact and recursive exclusions in discovery, metadata collection, and hashing.
 Rules can be set only through the opt-in repository API, which has no production
 caller. Rule edits invalidate excluded digests and extracted content immediately.
-Durable progress and reconciliation remain later work.
+LFI-025 adds an opt-in runner for one selected root. It persists observation counts
+and redacted reasons, and sweeps unseen eligible entries only after verified
+exhaustion of the current run under the current policy. Interrupted runs can be
+recovered without sweeping. Synthetic tests exercise the runner and database
+reopen; startup recovery is not wired into the service.
 
-The service does not invoke enrollment, enumeration, metadata collection, or hashing. No service
+The service does not invoke enrollment or scans. No service
 is installed, no personal folders are scanned, and no desktop UI or MCP endpoint is active.
 `WindowsService` currently offers a safe, configuration-only
 command; `McpServer` fails explicitly until Phase 8 is implemented. The Desktop project
@@ -86,7 +90,7 @@ The initial bootstrap establishes `main`. Subsequent work follows **issue -> sma
 plan -> feature branch -> implementation -> tests -> review -> PR -> merge**.
 Do not generate the entire application in one pass.
 
-The next crawler slice is **LFI-025: Scan progress persistence**. The first product
+The next host slice is **LFI-030: Worker Service host**. The first product
 milestone is a working local index through the service and desktop, not an AI demo; its
 criteria remain open.
 
@@ -97,7 +101,7 @@ copilot
 
 Suggested prompt:
 
-> Implement LFI-025 only. Read AGENTS.md, the issue, docs/security.md, and ADR-011.
+> Implement LFI-030 only. Read AGENTS.md, the issue, docs/security.md, and the relevant ADRs.
 > Inspect the existing projects, propose a small plan, and work on a feature
 > branch. Add focused tests and report changed files, validation, and unresolved risks.
 > Do not install the service, index my folders, or implement later issues.

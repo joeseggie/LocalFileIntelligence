@@ -20,6 +20,8 @@ public sealed record RootMetadataCollectionResult(ScanObservationContext Context
         FrozenDictionary<RootHashOutcome, long>.Empty;
 
     public bool HashCoverageComplete { get; internal init; }
+
+    internal long FirstObservations { get; init; }
 }
 
 public sealed class RootMetadataCollector
@@ -39,38 +41,46 @@ public sealed class RootMetadataCollector
     }
 
     public Task<RootMetadataCollectionResult> CollectAsync(
-        ScanRun run, long expectedPolicyRevision, TimeSpan perRootBudget, CancellationToken cancellationToken = default)
-        => CollectCoreAsync(run, expectedPolicyRevision, perRootBudget, perFileHashBudget: null, cancellationToken);
+        ScanRun run, TimeSpan perRootBudget, CancellationToken cancellationToken = default)
+        => CollectCoreAsync(run, perRootBudget, perFileHashBudget: null, checkpoint: null, cancellationToken);
 
     public Task<RootMetadataCollectionResult> CollectAndHashAsync(
-        ScanRun run, long expectedPolicyRevision, TimeSpan perRootBudget, TimeSpan perFileHashBudget,
+        ScanRun run, TimeSpan perRootBudget, TimeSpan perFileHashBudget,
         CancellationToken cancellationToken = default)
+        => CollectCoreAsync(run, perRootBudget, perFileHashBudget, checkpoint: null, cancellationToken);
+
+    internal static void ValidateBudgets(TimeSpan perRootBudget, TimeSpan? perFileHashBudget)
     {
-        ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(perFileHashBudget, TimeSpan.Zero);
-        ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(perFileHashBudget, perRootBudget);
-        return CollectCoreAsync(run, expectedPolicyRevision, perRootBudget, perFileHashBudget, cancellationToken);
+        RootTreeEnumerator.ValidateBudget(perRootBudget);
+        if (perFileHashBudget is { } hashBudget && (hashBudget <= TimeSpan.Zero || hashBudget >= perRootBudget))
+        {
+            throw new ArgumentOutOfRangeException(nameof(perFileHashBudget), "The hash budget must be positive and shorter than the root budget.");
+        }
     }
 
-    private async Task<RootMetadataCollectionResult> CollectCoreAsync(
-        ScanRun run, long expectedPolicyRevision, TimeSpan perRootBudget, TimeSpan? perFileHashBudget,
-        CancellationToken cancellationToken)
+    internal async Task<RootMetadataCollectionResult> CollectCoreAsync(
+        ScanRun run, TimeSpan perRootBudget, TimeSpan? perFileHashBudget,
+        MetadataGapCheckpoint? checkpoint, CancellationToken cancellationToken)
     {
-        ScanObservationContext context = new(run, expectedPolicyRevision);
+        ValidateBudgets(perRootBudget, perFileHashBudget);
+        ScanObservationContext context = new(run);
+        long firstObservations = 0;
         Dictionary<RootHashOutcome, long> hashes = [];
         RootEnumerationResult result = perFileHashBudget is not null
-            ? await _enumerator.EnumerateMetadataAndHashAsync(run.RootId, ConsumeAsync, CheckContextAsync,
+            ? await _enumerator.EnumerateMetadataAndHashAsync(run, ConsumeAsync, CheckContextAsync, checkpoint,
                 perRootBudget, cancellationToken).ConfigureAwait(false)
-            : await _enumerator.EnumerateMetadataAsync(run.RootId, (entry, id, token) => ConsumeAsync(entry, null, id, token),
-                CheckContextAsync, perRootBudget, cancellationToken).ConfigureAwait(false);
+            : await _enumerator.EnumerateMetadataAsync(run, (entry, id, token) => ConsumeAsync(entry, null, id, token),
+                CheckContextAsync, checkpoint, perRootBudget, cancellationToken).ConfigureAwait(false);
         return new(context, result)
         {
+            FirstObservations = firstObservations,
             HashCounts = hashes.ToFrozenDictionary(),
             HashCoverageComplete = perFileHashBudget is not null && result.Exhausted
                 && hashes.Keys.All(static outcome => outcome is RootHashOutcome.Hashed or RootHashOutcome.SkippedCurrent),
         };
 
         Task<bool> CheckContextAsync(IndexRoot root, CancellationToken token) =>
-            root.PolicyRevision == expectedPolicyRevision && root.Status == IndexRootStatus.Scanning
+            root.PolicyRevision == run.ExpectedPolicyRevision && root.Status == IndexRootStatus.Scanning
                 ? _entries.IsScanContextCurrentAsync(context, token) : Task.FromResult(false);
 
         RootMetadataOutcome Count(RootHashOutcome outcome)
@@ -82,7 +92,7 @@ public sealed class RootMetadataCollector
         async ValueTask<RootMetadataOutcome> ConsumeAsync(
             VerifiedRootMetadata entry, IVerifiedFileHash? hash, Guid _, CancellationToken token)
         {
-            if (entry.RootId != run.RootId || entry.PolicyRevision != expectedPolicyRevision)
+            if (entry.RootId != run.RootId || entry.PolicyRevision != run.ExpectedPolicyRevision)
             {
                 return RootMetadataOutcome.StopStale;
             }
@@ -98,6 +108,11 @@ public sealed class RootMetadataCollector
             catch (ScanContextReadException)
             {
                 return RootMetadataOutcome.StopContextReadFailed;
+            }
+
+            if (applied.FirstObservation)
+            {
+                firstObservations = checked(firstObservations + 1);
             }
 
             return applied.Outcome switch

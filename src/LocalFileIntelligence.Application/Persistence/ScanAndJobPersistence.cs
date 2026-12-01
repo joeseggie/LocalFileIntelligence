@@ -1,3 +1,5 @@
+using LocalFileIntelligence.Application.Enumeration;
+
 namespace LocalFileIntelligence.Application.Persistence;
 
 public enum ScanType
@@ -13,15 +15,60 @@ public enum ScanStatus
     Incomplete,
     Cancelled,
     Failed,
+    Running,
 }
 
-public sealed record ScanRun(long Id, long RootId, long Generation);
+public sealed record ScanRun(long Id, long RootId, long Generation, long ExpectedPolicyRevision, Guid CorrelationId);
 
-public sealed record ScanProgress(
-    int FilesDiscovered,
-    int FilesProcessed,
-    int FilesFailed,
-    string? LastRelativePath);
+public sealed record ScanProgress(long FilesDiscovered, long FilesProcessed, long FilesFailed);
+
+public sealed record ScanRunSnapshot(
+    long Id,
+    long RootId,
+    long Generation,
+    ScanType Type,
+    ScanStatus Status,
+    DateTimeOffset StartedAt,
+    DateTimeOffset? CompletedAt,
+    ScanProgress Progress,
+    long? ExpectedPolicyRevision,
+    Guid? CorrelationId,
+    bool VerifiedEnd,
+    ScanTerminalReason? Reason,
+    IReadOnlyDictionary<RootEnumerationGap, long>? GapCounts)
+{
+    public string? ReasonCode => Reason switch
+    {
+        null => null,
+        ScanTerminalReason.Legacy => ScanDiagnostics.LegacyCode,
+        { } reason => ScanDiagnostics.Describe(reason).Code,
+    };
+}
+
+public sealed class ScanCompletionEvidence
+{
+    internal ScanCompletionEvidence(ScanRun run, long firstObservations)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(firstObservations);
+        Run = run;
+        FirstObservations = firstObservations;
+    }
+
+    public ScanRun Run { get; }
+    public long FirstObservations { get; }
+}
+
+public enum ScanCheckpointOutcome
+{
+    Recorded,
+    Stale,
+}
+
+// A null status means no terminal transition was committed by this operation.
+public sealed record ScanFinishResult(ScanStatus? Status, ScanTerminalReason? Reason);
+
+public sealed class ScanRunWriteException(Exception cause)
+    : Exception("The scan state could not be written.", cause);
 
 public interface IScanRunRepository
 {
@@ -31,18 +78,28 @@ public interface IScanRunRepository
         DateTimeOffset startedAt,
         CancellationToken cancellationToken = default);
 
-    Task RecordProgressAsync(
-        long scanRunId,
-        ScanProgress progress,
+    Task<ScanCheckpointOutcome> RecordGapsAsync(
+        ScanRun run,
+        IReadOnlyDictionary<RootEnumerationGap, long> gaps,
         CancellationToken cancellationToken = default);
 
-    Task FinishAsync(
-        long scanRunId,
-        ScanStatus status,
+    Task<ScanFinishResult> FinishAsync(
+        ScanRun run,
+        ScanTerminalReason reason,
         DateTimeOffset completedAt,
-        string? errorMessage = null,
+        IReadOnlyDictionary<RootEnumerationGap, long>? gaps = null,
         CancellationToken cancellationToken = default);
 
+    Task<ScanFinishResult> CompleteAsync(
+        ScanCompletionEvidence evidence,
+        DateTimeOffset completedAt,
+        CancellationToken cancellationToken = default);
+
+    Task<ScanRunSnapshot?> GetLatestAsync(
+        long rootId,
+        CancellationToken cancellationToken = default);
+
+    /// <summary>Closes an interrupted run only after its previous owner has stopped.</summary>
     Task<bool> RecoverInterruptedAsync(
         long rootId,
         DateTimeOffset recoveredAt,

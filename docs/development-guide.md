@@ -112,16 +112,21 @@ return `ScanContextReadFailed`; unexpected faults such as SQLite connection sett
 mismatches or a disposed repository propagate from `CollectAsync` rather than
 being reported as retryable read failures.
 
-`CollectAndHashAsync` opts into hashing and takes a per-file read budget. Its
+`RootScanRunner.RunAsync` runs one explicitly selected root. It collects metadata
+by default; a positive per-file hash budget shorter than the root budget opts into
+hashing, as with `CollectAndHashAsync`. The collection's
 `HashCounts` reports new/current digests, busy files, changes, read failures,
 and deferrals. Intentional policy skips do not count as gaps or hash failures.
 Hash-only failures do not erase metadata coverage. Do not infer hash completion
-from `Enumeration.Exhausted` or `ToNonSuccessStatus()`; use `HashCoverageComplete`.
-Neither result authorizes tombstoning. A volume failure, stale scan or exclusion policy mismatch stops
-the walk. Expected snapshot read failures return `PolicyReadFailed`; expected
+from `Enumeration.Exhausted` or `ToTerminalReason()`; use `HashCoverageComplete`.
+Neither result authorizes tombstoning by itself. Only the runner can issue
+completion evidence, and SQLite checks the bound run and progress at commit.
+`GetLatestAsync` returns redacted status and counts; only recover a run whose
+prior owner has stopped. A volume failure, stale scan or exclusion policy mismatch
+stops the walk. Expected snapshot read failures return `PolicyReadFailed`; expected
 scan and per-file eligibility read failures return `ScanContextReadFailed`.
 Only the opt-in repository API sets exclusion rules; configuration, CLI, and
-service startup do not call it.
+service startup do not call it. The runner and recovery are not wired into service startup.
 
 Copy the empty example to `config/indexing.local.json` for private config experiments;
 only lexical validation is implemented. Never commit the local file, DBs, logs, dumps,

@@ -5,6 +5,9 @@ using LocalFileIntelligence.Core.Configuration;
 
 namespace LocalFileIntelligence.Indexer;
 
+internal delegate ValueTask<RootMetadataOutcome> MetadataGapCheckpoint(
+    IReadOnlyDictionary<RootEnumerationGap, long> gaps, CancellationToken cancellationToken);
+
 public sealed class RootTreeEnumerator
 {
     private static readonly TimeSpan PolicyInterval = TimeSpan.FromMilliseconds(250);
@@ -61,23 +64,25 @@ public sealed class RootTreeEnumerator
     }
 
     internal Task<RootEnumerationResult> EnumerateMetadataAsync(
-        long rootId,
+        ScanRun run,
         RootMetadataConsumer consume,
         Func<IndexRoot, CancellationToken, Task<bool>> isContextCurrent,
+        MetadataGapCheckpoint? checkpoint,
         TimeSpan perRootBudget,
         CancellationToken cancellationToken)
-        => EnumerateMetadataCoreAsync(rootId, new(RootEnumerationMode.Metadata,
-            (entry, correlationId, token) => consume(entry.Metadata, correlationId, token), isContextCurrent),
+        => EnumerateMetadataCoreAsync(run.RootId, new(run.CorrelationId, RootEnumerationMode.Metadata,
+            (entry, correlationId, token) => consume(entry.Metadata, correlationId, token), isContextCurrent, checkpoint),
             perRootBudget, cancellationToken);
 
     internal Task<RootEnumerationResult> EnumerateMetadataAndHashAsync(
-        long rootId,
+        ScanRun run,
         RootMetadataHashConsumer consume,
         Func<IndexRoot, CancellationToken, Task<bool>> isContextCurrent,
+        MetadataGapCheckpoint? checkpoint,
         TimeSpan perRootBudget,
         CancellationToken cancellationToken)
-        => EnumerateMetadataCoreAsync(rootId, new(RootEnumerationMode.MetadataAndHash,
-            (entry, correlationId, token) => ConsumeHashAsync(consume, entry, correlationId, token), isContextCurrent),
+        => EnumerateMetadataCoreAsync(run.RootId, new(run.CorrelationId, RootEnumerationMode.MetadataAndHash,
+            (entry, correlationId, token) => ConsumeHashAsync(consume, entry, correlationId, token), isContextCurrent, checkpoint),
             perRootBudget, cancellationToken);
 
     private Task<RootEnumerationResult> EnumerateMetadataCoreAsync(
@@ -87,7 +92,7 @@ public sealed class RootTreeEnumerator
         return EnumerateRootAsync(rootId, perRootBudget, cancellationToken, metadata: walk);
     }
 
-    private static void ValidateBudget(TimeSpan perRootBudget)
+    internal static void ValidateBudget(TimeSpan perRootBudget)
     {
         ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(perRootBudget, TimeSpan.Zero);
         ArgumentOutOfRangeException.ThrowIfGreaterThan(perRootBudget, TimeSpan.FromMilliseconds(uint.MaxValue - 1));
@@ -97,7 +102,7 @@ public sealed class RootTreeEnumerator
         long id, TimeSpan budget, CancellationToken callerToken,
         RootEnumerationConsumer? discovery = null, MetadataWalk? metadata = null)
     {
-        Guid correlationId = Guid.NewGuid();
+        Guid correlationId = metadata?.CorrelationId ?? Guid.NewGuid();
         Dictionary<RootEnumerationGap, long> gaps = [];
         long startedAt = _clock.GetTimestamp();
         using CancellationTokenSource deadline = new(budget, _clock);
@@ -192,7 +197,11 @@ public sealed class RootTreeEnumerator
                     case RootEnumerationRecord.PolicySkip:
                         continue;
                     case RootEnumerationRecord.Gap gap:
-                        gaps[gap.Reason] = gaps.GetValueOrDefault(gap.Reason) + 1;
+                        if (await CountGapAsync(gap.Reason).ConfigureAwait(false) is { } gapFailure)
+                        {
+                            return Result(gapFailure);
+                        }
+
                         continue;
                     case RootEnumerationRecord.Fatal fatal:
                         return Result(fatal.Reason);
@@ -213,13 +222,7 @@ public sealed class RootTreeEnumerator
                     return Result(failure);
                 }
 
-                var (outcome, consumerFailure) = await ConsumeAsync(invoke, policy, stop).ConfigureAwait(false);
-                callerToken.ThrowIfCancellationRequested();
-                if (DeadlineElapsed())
-                {
-                    return Result(RootEnumerationFailure.Deadline);
-                }
-
+                var (outcome, consumerFailure) = await DispatchAsync(invoke).ConfigureAwait(false);
                 if (consumerFailure is not null)
                 {
                     return Result(consumerFailure);
@@ -238,11 +241,14 @@ public sealed class RootTreeEnumerator
                     case RootMetadataOutcome.StopExclusionPolicyMismatch:
                         return Result(RootEnumerationFailure.ExclusionPolicyMismatch);
                     case RootMetadataOutcome.ConflictGap:
-                        const RootEnumerationGap conflict = RootEnumerationGap.NormalizedPathConflict;
-                        gaps[conflict] = gaps.GetValueOrDefault(conflict) + 1;
                         if (record is RootEnumerationRecord.VerifiedEntry { Metadata.EntryType: IndexEntryType.Directory })
                         {
                             cursor.SkipLastDirectory();
+                        }
+
+                        if (await CountGapAsync(RootEnumerationGap.NormalizedPathConflict).ConfigureAwait(false) is { } conflictFailure)
+                        {
+                            return Result(conflictFailure);
                         }
 
                         break;
@@ -270,6 +276,31 @@ public sealed class RootTreeEnumerator
 
             CheckStop();
             return Result(rootFailure, verifiedEnd: gapFree && rootFailure is null);
+
+            async Task<ConsumerResult> DispatchAsync(Func<ValueTask<RootMetadataOutcome>> consumer)
+            {
+                ConsumerResult outcome = await ConsumeAsync(consumer, policy, stop).ConfigureAwait(false);
+                callerToken.ThrowIfCancellationRequested();
+                return DeadlineElapsed() ? new(default, RootEnumerationFailure.Deadline) : outcome;
+            }
+
+            async Task<RootEnumerationFailure?> CountGapAsync(RootEnumerationGap gap)
+            {
+                gaps[gap] = checked(gaps.GetValueOrDefault(gap) + 1);
+                if (metadata?.Checkpoint is not { } checkpoint)
+                {
+                    return null;
+                }
+
+                var (outcome, failure) = await DispatchAsync(() => checkpoint(gaps, token)).ConfigureAwait(false);
+                return failure ?? (outcome switch
+                {
+                    RootMetadataOutcome.Continue => null,
+                    RootMetadataOutcome.StopStale => RootEnumerationFailure.ScanContextStale,
+                    RootMetadataOutcome.StopCheckpointWriteFailed => RootEnumerationFailure.CheckpointWriteFailed,
+                    _ => throw new InvalidOperationException("The gap checkpoint returned an unknown outcome."),
+                });
+            }
         }
         catch (OperationCanceledException) when (callerToken.IsCancellationRequested || DeadlineElapsed())
         {
@@ -378,9 +409,11 @@ public sealed class RootTreeEnumerator
     }
 
     private sealed record MetadataWalk(
+        Guid CorrelationId,
         RootEnumerationMode Mode,
         Func<RootEnumerationRecord.VerifiedEntry, Guid, CancellationToken, ValueTask<RootMetadataOutcome>> Consume,
-        Func<IndexRoot, CancellationToken, Task<bool>> IsContextCurrent);
+        Func<IndexRoot, CancellationToken, Task<bool>> IsContextCurrent,
+        MetadataGapCheckpoint? Checkpoint);
 
     private readonly record struct ConsumerResult(RootMetadataOutcome Outcome, RootEnumerationFailure? Failure);
 
@@ -430,7 +463,12 @@ public sealed class RootTreeEnumerator
                 return failure;
             }
 
-            return current is not null && IsEligible(current)
+            if (current is null)
+            {
+                return RootEnumerationFailure.RootNotFound;
+            }
+
+            return IsEligible(current)
                 && current.PolicyRevision == original.PolicyRevision
                 && string.Equals(current.Path, original.Path, StringComparison.OrdinalIgnoreCase)
                 && string.Equals(current.VolumeIdentity, original.VolumeIdentity, StringComparison.OrdinalIgnoreCase)

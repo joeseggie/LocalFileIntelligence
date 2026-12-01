@@ -82,7 +82,9 @@ public sealed class SqliteIndexRootRepositoryTests
             [root.Id], static (_, _, _) => ValueTask.CompletedTask, TimeSpan.FromSeconds(10)));
 
         Assert.Equal(RootEnumerationFailure.PolicyReadFailed, result.Failure);
-        Assert.Equal(ScanStatus.Incomplete, result.ToNonSuccessStatus());
+        ScanTerminalReason reason = Assert.IsType<ScanTerminalReason>(result.ToTerminalReason());
+        Assert.Equal(ScanStatus.Incomplete, ScanDiagnostics.Describe(reason).Status);
+        Assert.Equal("policy_read_failed", ScanDiagnostics.Describe(reason).Code);
     }
 
     [Fact]
@@ -519,8 +521,10 @@ public sealed class SqliteIndexRootRepositoryTests
         Assert.Equal(2, enabled.IndexRevision);
         Assert.Equal(enabled.UpdatedAt, repeatedState.UpdatedAt);
 
-        IndexRoot scanning = Assert.IsType<IndexRoot>(
-            await repository.UpdateStateAsync(added.Id, enabled: true, IndexRootStatus.Scanning, changedAt.AddHours(3)));
+        SqliteScanRunRepository scans = new(factory);
+        await scans.StartAsync(added.Id, ScanType.Initial, changedAt.AddHours(3));
+        IndexRoot scanning = Assert.IsType<IndexRoot>(await repository.GetByIdAsync(added.Id));
+        Assert.Equal(scanning, await repository.UpdateStateAsync(added.Id, enabled: true, IndexRootStatus.Scanning, changedAt.AddHours(4)));
         IndexRoot readyAgain = Assert.IsType<IndexRoot>(
             await repository.UpdateStateAsync(added.Id, enabled: true, IndexRootStatus.Ready, changedAt.AddHours(3)));
         Assert.Equal(2, scanning.PolicyRevision);

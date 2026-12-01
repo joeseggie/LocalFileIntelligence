@@ -19,7 +19,8 @@ authorize or verify filesystem access.
 | `index_roots` | Integer ID, canonical absolute `path`, unique normalized `path_key`, display name, enabled/status, created/updated/last-scan times, redacted last error |
 | `file_entries` | Integer ID/root FK, relative path/key/name/extension/type, size, filesystem created/modified times, seen/indexed times, SHA-256, extraction/index status, deletion flag/error |
 | `file_contents` | File PK/FK and revision, extracted text, extractor/version, extraction time, content length |
-| `scan_runs` | Root, generation/type/status, start/completion, discovered/processed/failed counts, last relative path, redacted error |
+| `scan_runs` | Root, generation/type/status, start/completion, observation counts, expected policy revision, correlation ID, verified-end marker, redacted reason code |
+| `scan_run_gaps` | Per-run counts by allow-listed coverage gap reason; cascades with the scan run |
 | `index_jobs` | File/root, type/status/priority/attempts, created/started/completed/next-attempt times, dedupe key, expected revisions, lease, redacted error |
 | `excluded_paths` | Per-root normalized relative exclusions and recursive flag |
 | `settings` | Local JSON-valued configuration and update time; never plaintext credentials |
@@ -143,7 +144,7 @@ version gaps, checksum mismatch, unknown schema objects, corruption, and unsuppo
 newer versions fail without resetting the database. Backups are retained; cleanup and
 retention policy are not implemented.
 
-The design snapshot matches the cumulative schema from embedded migrations 0001-0006
+The design snapshot matches the cumulative schema from embedded migrations 0001-0007
 plus the runner-created ledger table. Integration tests compare normalized SQL for
 each object and exercise fresh/repeat/upgrade/rollback/reopen/concurrent-lock cases
 on actual temporary files. In-memory design tests do not prove WAL or production
@@ -151,48 +152,64 @@ migrations. The runner is not wired into service startup.
 
 ## Transaction invariants
 
-**Scan:** persist a new generation/run, stream idempotent batches, and update progress.
-Only a completed scan with no failures, all reported discoveries processed, and a
-root that is enabled and `scanning` may mark unseen eligible entries deleted. The
-unseen-entry sweep leaves rows marked `excluded` alone. Tombstones
-increment the file revision and reset its hash, index timestamp, and processing
-states. Counters are caller-reported, not cross-checked against observed rows.
-`Completed` with default zero counters can tombstone every live entry if none were
-observed in the current generation. LFI-021 reports `Exhausted` only after a gap-free
-walk reaches native end-of-enumeration, the consumer accepts all discoveries, and
-root identity and policy are rechecked. The LFI-022 collector checks the active
-scan generation and expected root policy before opening the tree, at native
-end-of-enumeration even if there were gaps, and in every metadata write transaction.
-A superseded scan reports `ScanContextStale` without discarding accumulated gaps.
-Coverage gaps map to `Incomplete`; caller cancellation maps to `Cancelled`. The
-walker itself writes no rows.
+**Scan:** `StartAsync` binds the run to its root, generation, current policy revision,
+and correlation ID in the transaction that sets `scanning`. State updates may
+leave `scanning` but cannot reenter it; closing or recovering the old run is a
+prerequisite to starting a new generation. Metadata and hash writes check the
+bound running row and current enabled, `scanning` root. The collector also checks
+the context at both bookends. Discovery alone writes no rows.
 
-The collector neither writes progress nor finalizes or tombstones. An `Exhausted`
-result covers only eligible paths at the checked policy revision, and is necessary
-but not sufficient for `ScanStatus.Completed`. In hash mode `Exhausted` still
-describes metadata coverage only. `HashCoverageComplete` also requires no busy
-reads, changed files, failures or deferrals. Intentional skips are not gaps.
-`FinishAsync` does not yet know the walk's policy revision. If a rule is narrowed
-after a walk, previously skipped entries return to `pending` but still look unseen
-to that generation. Do not pass `Completed` based on a collector result until
-LFI-025 verifies durable coverage and progress and compares the walk's policy
-revision to the root's current revision inside the finish transaction. On mismatch,
-finish as incomplete without sweeping unseen entries. A scan must not implicitly
-tombstone or resurrect excluded rows.
+The `files_*` counters include eligible directories but not the root, intentional
+policy skips, or root-wide stops. An accepted first observation counts as discovered
+and processed in the same transaction that inserts the row or advances its
+`last_seen_generation`. Replays grant no credit. Each gap (including a skipped
+subtree or normalized-path conflict) counts once as discovered and failed. The
+runner checkpoints cumulative per-reason counts after every 64 new gaps and
+flushes the tail at finish. The repository applies only increases per reason for
+the bound run, even if the current root policy changed. A hard interruption can
+lose the uncommitted gap tail, but committed counts survive and
+`discovered = processed + failed` for new runs. Gap checkpoints do not bump
+`index_revision`.
 
-LFI-022 uses one short transaction per observation so a directory conflict is known
-before its subtree is read. Under `synchronous=FULL`, even an unchanged entry with
-updated last-seen fields can incur a WAL flush and a root index revision bump.
-A newly stored digest takes a second serialized transaction and root revision bump.
-LFI-025 owns bounded batching and should assess coalescing these revision bumps
-without weakening stale-page checks. A case-only directory rename can invalidate
-hashes and extracted content for unchanged descendants, requiring their bytes to
-be reread in hash mode.
+The collector cannot finalize or sweep. Only `RootScanRunner` issues evidence
+after a gap-free native end with root identity, policy, and context rechecked.
+`CompleteAsync` matches the running binding, enabled `scanning` state, current
+generation and policy, zero failures/gaps, and durable discovered/processed counts
+matching the walk's first credits. Even an empty walk needs verified exhaustion.
+A state or policy race prevents a sweep, including a rule narrowed just after the
+walk. Completion atomically commits the verified-end marker, status, root
+`last_scan_at`, and tombstones only live unseen eligible rows. Both rows marked
+`excluded` and current rule matches are protected. Tombstoning bumps the file
+revision, resets hash/index time and processing state, and invalidates content and
+FTS. Cancellation or rollback cannot partially sweep.
+
+The counters describe observations, not live-row cardinality or a filesystem
+snapshot. Non-scan mutations do not adjust them. Before running incremental
+writers alongside scans, LFI-042/044 must coordinate generations or order writes
+so verified creates/renames after the crawler passes are not swept. Partial
+coverage retains prior rows without asserting that particular descendants are
+accessible. LFI-045 owns stale-row hiding/invalidation; LFI-063/075 must check live
+access and grants before exposure.
+
+Hash-only busy, changed, failed, or deferred attempts do not block metadata
+completion and are not persisted as scan gaps. `HashCoverageComplete` is
+attempt-local; authorized eligible file rows can show a missing digest but cannot
+reconstruct past hash outcomes. A root-wide failure such as volume loss still
+stops the scan.
+
+One short transaction per metadata observation detects directory conflicts before
+descent. Under `synchronous=FULL`, unchanged last-seen updates can still flush the
+WAL and bump the root index revision. First credits piggyback on those writes, and
+digest publication keeps its separate transaction and revision bump. This slice
+does not coalesce query-visible revision changes or hold the writer across a walk
+or hash read. A case-only directory rename can invalidate unchanged descendants'
+digests and content, requiring their bytes to be reread in hash mode.
 
 The default test covers multiple pages with 300 files. On fixed NTFS, the opt-in
 1,000-file fixture reports initial and repeat collection times with an exclusion.
-The separate policy-edit fixture starts with 10,003 synthetic rows with content
-and FTS and measures both sparse and dense replacements:
+The separate 10,003-row fixture measures sparse and dense rule edits and the
+verified unseen sweep with cached content and FTS. It includes a marked exclusion
+and a rule match without a marker:
 
 ```powershell
 $env:LFI_RUN_PERFORMANCE = '1'
@@ -200,26 +217,46 @@ dotnet test tests\LocalFileIntelligence.IntegrationTests --configuration Release
 Remove-Item Env:\LFI_RUN_PERFORMANCE
 ```
 
-Starting a scan advances the root's `index_revision`. Finishing or recovering it
-advances the revision and updates the root's last error only if the root is still
-enabled and `scanning`. For such a root, an incomplete or interrupted run returns it
-to `ready` (or `pending` before any completed scan) without discarding queued work.
-A cancelled run returns it to `pending` even if an earlier scan completed.
-A failed run sets `error`, where only root-level scan/reconcile work remains eligible.
-If the root changed state, that change already advanced its revision; a non-successful
-finish or recovery can record a scan error without copying it to the root.
+On the same fixed NTFS volume and .NET SDK 10.0.404, the 1,000-file fixture took
+23.839 s initial / 35.837 s repeat before LFI-025 and 20.722 s / 20.382 s after.
+The fixture switched to typed cancellation to close its manually started runs
+outside the unchanged collection timing window. The 10,003-row fixture measured
+30.2 ms for sparse rule replacement, 453.4 ms for dense replacement, and 394.7 ms
+for the verified completion transaction sweeping 10,001 eligible rows. These
+single-run synthetic timings are baselines, not performance guarantees.
 
-Finish and recovery reject times before the recorded start. If the clock moves
-backwards, the run remains active and blocks a new scan for that root; scans do not
-expire. Startup recovery (LFI-030) must handle the error per root and retry when UTC
-reaches the recorded start.
+Starting a run advances the root's `index_revision`. Finishing or recovering also
+advances it and updates the root's `last_error` only if still enabled and `scanning`
+at that generation. In the table, `ready/pending` means `ready` after an earlier
+success, otherwise `pending`. Transient failures leave otherwise-current queued
+work eligible; on an `error` root only root-level scan/reconcile work is eligible.
+No non-success result advances `last_scan_at` or triggers the purge associated with
+an explicit disable, offline, or access-denied state.
 
-Completion checks current root state, not its history. Explicitly returning a root
-to enabled `scanning` through `UpdateStateAsync` can let a still-running scan complete
-if its counters qualify. A policy-revision snapshot alone would miss a pause/resume
-with no change to `enabled`. LFI-025 should address this lifecycle gap by restricting
-entry to `scanning` to a new scan or marking the old scan incomplete when the root
-leaves `scanning`.
+| Trigger | Stored reason code | Scan status | Root effect |
+| --- | --- | --- | --- |
+| Verified exhaustion and successful commit | None | `Completed` | `ready` |
+| Registration absent | `root_not_found` (reported, not persisted) | No run | None |
+| Verified folder missing, renamed, or delete-pending | `root_missing` | `Failed` | `error` |
+| Root access, identity, safety, volume, or filesystem failure | `root_access_denied`, `root_replaced`, `root_unsafe`, `volume_unavailable`, `unsupported_file_system` | `Failed` | `error` |
+| Durable counts or gaps disagree with evidence | `progress_mismatch` | `Failed` | `error` |
+| Caller cancellation | `cancelled` | `Cancelled` | `pending` |
+| Ineligible root, stale policy/context, or exclusion mismatch | `root_ineligible`, `policy_changed`, `scan_context_stale`, `exclusion_policy_mismatch` | `Incomplete` | `ready/pending` |
+| Read, protocol, consumer, or deadline failure | `policy_read_failed`, `scan_context_read_failed`, `native_protocol_error`, `native_io_failed`, `consumer_failed`, `deadline` | `Incomplete` | `ready/pending` |
+| Coverage gaps without another failure | `coverage_gaps` | `Incomplete` | `ready/pending` |
+| Checkpoint or finish write failed and cleanup could commit | `write_failed` | `Incomplete` | `ready/pending` |
+| Prior owner stopped without finishing | `interrupted` | `Incomplete` | `ready/pending` |
+| Historical free text | `legacy` (read only) | Preserved | None |
+
+`GetLatestAsync` returns a root-scoped snapshot of committed status, UTC times,
+counts, correlation ID, verified-end marker and reason/gap codes. New runs never
+fill the legacy path or error-message columns. Migration 0007 preserves legacy
+rows and counts without certifying exhaustion; legacy running rows cannot receive
+new observations or completion evidence. Only call `RecoverInterruptedAsync`
+when the previous owner has stopped. It preserves rows, progress and the last
+successful scan time and is safe to retry. Finish and recovery reject times before
+start; a clock rollback leaves the run active. Startup recovery and per-root
+handling of clock rollback remain LFI-030 work.
 
 **Metadata/hash:** verify actual file identity/size/time and root policy. Increment the
 file revision on change, clear stale SHA-256, and invalidate content in the same

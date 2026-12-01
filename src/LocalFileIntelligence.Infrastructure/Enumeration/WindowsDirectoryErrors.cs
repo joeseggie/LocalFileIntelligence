@@ -14,7 +14,7 @@ internal static class WindowsDirectoryErrors
         DirectoryNativeException native => Classify(native) switch
         {
             ErrorKind.AccessDenied => RootEnumerationFailure.RootAccessDenied,
-            ErrorKind.Missing => RootEnumerationFailure.RootNotFound,
+            ErrorKind.Missing => RootEnumerationFailure.RootMissing,
             ErrorKind.NotDirectory => RootEnumerationFailure.RootReplaced,
             ErrorKind.Offline or ErrorKind.Device => RootEnumerationFailure.VolumeUnavailable,
             ErrorKind.Unsupported => RootEnumerationFailure.UnsupportedFileSystem,

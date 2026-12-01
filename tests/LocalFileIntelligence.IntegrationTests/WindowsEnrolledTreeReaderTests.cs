@@ -72,7 +72,7 @@ public sealed partial class WindowsEnrolledTreeReaderTests(ITestOutputHelper out
         RootMetadataCollector collector = new(new(roots, new WindowsEnrolledTreeReader()), entries);
         ScanRun first = await scans.StartAsync(root.Id, ScanType.Initial, Start);
 
-        RootEnumerationResult initial = (await collector.CollectAsync(first, root.PolicyRevision, Budget)).Enumeration;
+        RootEnumerationResult initial = (await collector.CollectAsync(first, Budget)).Enumeration;
 
         Assert.True(initial.Exhausted, initial.Failure?.ToString());
         Dictionary<string, FileEntry> before = new(StringComparer.Ordinal);
@@ -115,7 +115,7 @@ public sealed partial class WindowsEnrolledTreeReaderTests(ITestOutputHelper out
         }
 
         await SqliteFileEntryRepositoryTests.SetCurrentContentAsync(database, before[primary]);
-        await scans.FinishAsync(first.Id, ScanStatus.Incomplete, Start.AddMinutes(1));
+        await scans.FinishAsync(first, ScanTerminalReason.Cancelled, Start.AddMinutes(1));
         using (FileStream stream = File.Open(Path.Combine(Selected, primary), FileMode.Append, FileAccess.Write))
         {
             stream.WriteByte(6);
@@ -129,7 +129,7 @@ public sealed partial class WindowsEnrolledTreeReaderTests(ITestOutputHelper out
         Assert.NotEqual(modified.UtcDateTime, Directory.GetLastWriteTimeUtc(Path.Combine(Selected, directory)));
         ScanRun second = await scans.StartAsync(root.Id, ScanType.Reconciliation, Start.AddMinutes(2));
 
-        RootEnumerationResult repeat = (await collector.CollectAsync(second, root.PolicyRevision, Budget)).Enumeration;
+        RootEnumerationResult repeat = (await collector.CollectAsync(second, Budget)).Enumeration;
 
         Assert.True(repeat.Exhausted, repeat.Failure?.ToString());
         Assert.Equal(paths.Length, await CountEntriesAsync(database, root.Id));
@@ -183,7 +183,7 @@ public sealed partial class WindowsEnrolledTreeReaderTests(ITestOutputHelper out
         {
             ScanRun run = await scans.StartAsync(root.Id, type, started);
             Stopwatch timer = Stopwatch.StartNew();
-            RootEnumerationResult result = (await collector.CollectAsync(run, root.PolicyRevision, budget)).Enumeration;
+            RootEnumerationResult result = (await collector.CollectAsync(run, budget)).Enumeration;
             timer.Stop();
             Assert.True(result.Exhausted, result.Failure?.ToString());
             output.WriteLine($"{type}: {fileCount} entries in {timer.Elapsed.TotalSeconds:F3} s ({fileCount / timer.Elapsed.TotalSeconds:F0} entries/s)");
@@ -192,7 +192,7 @@ public sealed partial class WindowsEnrolledTreeReaderTests(ITestOutputHelper out
                 .. await entries.ListChildrenAsync(root.Id, "", page[^1].RelativePath, fileCount / 2)];
             Assert.Equal(fileCount, await CountEntriesAsync(database, root.Id));
             Assert.All(observed, file => Assert.Equal(run.Generation, file.LastSeenGeneration));
-            await scans.FinishAsync(run.Id, ScanStatus.Incomplete, started.AddMinutes(1));
+            await scans.FinishAsync(run, ScanTerminalReason.Cancelled, started.AddMinutes(1));
             return observed;
         }
 
@@ -271,9 +271,9 @@ public sealed partial class WindowsEnrolledTreeReaderTests(ITestOutputHelper out
         });
         RootMetadataCollector collector = new(new(roots, reader), entries);
 
-        RootEnumerationResult result = (await collector.CollectAsync(run, root.PolicyRevision, Budget)).Enumeration;
+        RootEnumerationResult result = (await collector.CollectAsync(run, Budget)).Enumeration;
 
-        Assert.Equal(ScanStatus.Incomplete, result.ToNonSuccessStatus());
+        Assert.Equal(ScanTerminalReason.CoverageGaps, result.ToTerminalReason());
         Assert.Null(result.Failure);
         Assert.Equal(expected, Assert.Single(result.GapCounts).Key);
         Assert.Equal(safe, Assert.Single(await entries.ListChildrenAsync(root.Id, "", null, 10)).RelativePath);
@@ -319,10 +319,10 @@ public sealed partial class WindowsEnrolledTreeReaderTests(ITestOutputHelper out
         });
         RootMetadataCollector collector = new(new(roots, reader), entries);
 
-        RootEnumerationResult result = (await collector.CollectAsync(run, root.PolicyRevision, Budget)).Enumeration;
+        RootEnumerationResult result = (await collector.CollectAsync(run, Budget)).Enumeration;
 
         Assert.Null(result.Failure);
-        Assert.Equal(ScanStatus.Incomplete, result.ToNonSuccessStatus());
+        Assert.Equal(ScanTerminalReason.CoverageGaps, result.ToTerminalReason());
         Assert.Equal(new KeyValuePair<RootEnumerationGap, long>(expected, 1), Assert.Single(result.GapCounts));
         Assert.True(targetClosedBeforeSibling);
         Assert.Null(await entries.GetByPathAsync(root.Id, target));
@@ -399,7 +399,7 @@ public sealed partial class WindowsEnrolledTreeReaderTests(ITestOutputHelper out
         });
         RootMetadataCollector collector = new(new(roots, reader), entries);
 
-        RootEnumerationResult result = (await collector.CollectAsync(run, root.PolicyRevision, Budget)).Enumeration;
+        RootEnumerationResult result = (await collector.CollectAsync(run, Budget)).Enumeration;
 
         IReadOnlyList<FileEntry> written = await entries.ListChildrenAsync(root.Id, "", null, 10);
         Assert.Equal(failure, result.Failure);
@@ -604,18 +604,24 @@ public sealed partial class WindowsEnrolledTreeReaderTests(ITestOutputHelper out
         Assert.Equal(expected.Order(StringComparer.Ordinal), entries.Select(entry => entry.RelativePath).Order(StringComparer.Ordinal));
         Assert.Equal("nested", Assert.Single(entries, entry => entry.EntryType == IndexEntryType.Directory).RelativePath);
         Assert.All(entries, entry => Assert.Equal(root.Id, entry.RootId));
-        Assert.Null(result.ToNonSuccessStatus());
+        Assert.Null(result.ToTerminalReason());
     }
 
     [WindowsTheory]
-    [InlineData("missing", RootEnumerationFailure.RootNotFound)]
-    [InlineData("replaced", RootEnumerationFailure.RootReplaced)]
-    [InlineData("file", RootEnumerationFailure.RootReplaced)]
-    [InlineData("denied", RootEnumerationFailure.RootAccessDenied)]
-    [InlineData("offline", RootEnumerationFailure.VolumeUnavailable)]
-    public async Task RootIsReverifiedAfterEnrollment(string change, RootEnumerationFailure reason)
+    [InlineData("missing", RootEnumerationFailure.RootMissing, "root_missing")]
+    [InlineData("replaced", RootEnumerationFailure.RootReplaced, "root_replaced")]
+    [InlineData("file", RootEnumerationFailure.RootReplaced, "root_replaced")]
+    [InlineData("denied", RootEnumerationFailure.RootAccessDenied, "root_access_denied")]
+    [InlineData("offline", RootEnumerationFailure.VolumeUnavailable, "volume_unavailable")]
+    public async Task RootIsReverifiedAfterEnrollment(string change, RootEnumerationFailure reason, string code)
     {
-        IndexRoot root = OpenSyntheticRoot();
+        Directory.CreateDirectory(Selected);
+        using SqliteConnectionFactory database = await CreateDatabaseAsync();
+        SqliteIndexRootRepository roots = new(database);
+        SqliteScanRunRepository scans = new(database);
+        SqliteFileEntryRepository entries = new(database);
+        IndexRoot root = await EnrollEnabledAsync(roots);
+        RootScanRunner runner = new(scans, new(new(roots, new WindowsEnrolledTreeReader()), entries));
         Action? restore = null;
         try
         {
@@ -642,10 +648,11 @@ public sealed partial class WindowsEnrolledTreeReaderTests(ITestOutputHelper out
                     throw new ArgumentOutOfRangeException(nameof(change));
             }
 
-            var (result, entries) = await WalkAsync(new TestRootRepository(root), root.Id);
-            Assert.Empty(entries);
-            Assert.Equal(reason, result.Failure);
-            Assert.Equal(ScanStatus.Incomplete, result.ToNonSuccessStatus());
+            RootScanResult result = await runner.RunAsync(root.Id, ScanType.Initial, Budget);
+            Assert.Equal(reason, result.Collection.Enumeration.Failure);
+            Assert.Equal(ScanStatus.Failed, result.Finish.Status);
+            Assert.Equal(code, (await scans.GetLatestAsync(root.Id))?.ReasonCode);
+            Assert.Equal(IndexRootStatus.Error, (await roots.GetByIdAsync(root.Id))?.Status);
         }
         finally
         {
@@ -718,7 +725,7 @@ public sealed partial class WindowsEnrolledTreeReaderTests(ITestOutputHelper out
             Assert.Equal(1, result.GapCounts[RootEnumerationGap.ChildDenied]);
             Assert.Equal(2, result.GapCounts[RootEnumerationGap.UnsupportedName]);
             Assert.Null(result.Failure);
-            Assert.Equal(ScanStatus.Incomplete, result.ToNonSuccessStatus());
+            Assert.Equal(ScanTerminalReason.CoverageGaps, result.ToTerminalReason());
         }
         finally
         {
@@ -957,10 +964,10 @@ public sealed partial class WindowsEnrolledTreeReaderTests(ITestOutputHelper out
     }
 
     [WindowsTheory]
-    [InlineData(false, RootEnumerationFailure.Cancelled, ScanStatus.Cancelled)]
-    [InlineData(true, RootEnumerationFailure.Deadline, ScanStatus.Incomplete)]
+    [InlineData(false, RootEnumerationFailure.Cancelled, ScanTerminalReason.Cancelled)]
+    [InlineData(true, RootEnumerationFailure.Deadline, ScanTerminalReason.Deadline)]
     public async Task StalledWalkAllowsFileSavesAndReleasesDirectoriesOnCancellationOrDeadline(
-        bool deadlineExpires, RootEnumerationFailure expectedFailure, ScanStatus expectedStatus)
+        bool deadlineExpires, RootEnumerationFailure expectedFailure, ScanTerminalReason expectedReason)
     {
         IndexRoot root = OpenSyntheticRoot();
         string nested = Directory.CreateDirectory(Path.Combine(Selected, "nested")).FullName;
@@ -1017,7 +1024,7 @@ public sealed partial class WindowsEnrolledTreeReaderTests(ITestOutputHelper out
         }
 
         Assert.Equal(expectedFailure, result.Failure);
-        Assert.Equal(expectedStatus, result.ToNonSuccessStatus());
+        Assert.Equal(expectedReason, result.ToTerminalReason());
         Directory.Move(nested, nested + "-released");
         Directory.Move(Parent, Parent + "-released");
     }
@@ -1056,12 +1063,18 @@ public sealed partial class WindowsEnrolledTreeReaderTests(ITestOutputHelper out
     }
 
     [WindowsTheory]
-    [InlineData(false, ScanStatus.Incomplete)]
-    [InlineData(true, ScanStatus.Cancelled)]
-    public async Task NonSuccessCanFinishAnExistingScanWithoutDeletingAnUnseenEntry(bool cancel, ScanStatus expectedStatus)
+    [InlineData(false, ScanStatus.Incomplete, "coverage_gaps")]
+    [InlineData(true, ScanStatus.Cancelled, "cancelled")]
+    public async Task NonSuccessCanFinishAnExistingScanWithoutDeletingAnUnseenEntry(bool cancel, ScanStatus expectedStatus, string code)
     {
         Directory.CreateDirectory(Selected);
         string denied = Path.Combine(Selected, "0-denied");
+        if (!cancel)
+        {
+            Directory.CreateDirectory(denied);
+            File.WriteAllText(Path.Combine(denied, "unseen.txt"), "synthetic");
+        }
+
         File.WriteAllText(Path.Combine(Selected, "z-safe.txt"), "synthetic");
         File.WriteAllText(Path.Combine(Selected, "zz-later.txt"), "synthetic");
         using SqliteConnectionFactory database = await CreateDatabaseAsync();
@@ -1070,12 +1083,12 @@ public sealed partial class WindowsEnrolledTreeReaderTests(ITestOutputHelper out
         SqliteScanRunRepository scans = new(database);
         IndexRoot root = await new RootEnrollment(new WindowsRootDirectoryVerifier(), roots).RegisterAsync(Selected);
         await roots.UpdateStateAsync(root.Id, true, IndexRootStatus.Ready, Start);
+        string unseenPath = cancel ? "unseen.txt" : @"0-denied\unseen.txt";
         FileEntry unseen = await entries.UpsertAsync(root.Id,
-            new FileEntryObservation("unseen.txt", IndexEntryType.File, 0, Start, Start, Start));
+            new FileEntryObservation(unseenPath, IndexEntryType.File, 0, Start, Start, Start));
         IndexRoot before = Assert.IsType<IndexRoot>(await roots.GetByIdAsync(root.Id));
-        ScanRun run = await scans.StartAsync(root.Id, ScanType.Reconciliation, Start);
         using CancellationTokenSource caller = new();
-        Action? restoreAcl = cancel ? null : DenyList(Directory.CreateDirectory(denied).FullName);
+        Action? restoreAcl = cancel ? null : DenyList(denied);
         List<string> opened = [];
         WindowsEnrolledTreeReader reader = new(WindowsDirectoryCursor.QueryPage, openFile: (parent, name) =>
         {
@@ -1083,49 +1096,50 @@ public sealed partial class WindowsEnrolledTreeReaderTests(ITestOutputHelper out
             return RootDirectoryHandles.OpenFileForMetadata(parent, name);
         });
         TaskCompletionSource writing = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        TestScanRepository notifying = new(entries.IsScanContextCurrentAsync, (context, observation, token) =>
+        TestScanRepository notifying = new(entries.IsScanContextCurrentAsync, async (context, observation, token) =>
         {
-            Task<ScanObservationResult> pending = entries.UpsertFromScanAsync(context, observation, token);
-            writing.TrySetResult();
-            return pending;
-        });
-        RootMetadataCollector collector = new(new(roots, reader), notifying);
-        try
-        {
-            RootEnumerationResult result;
-            await using (SqliteConnectionLease? heldWriter = cancel ? await database.OpenWriterAsync() : null)
+            if (!cancel)
             {
-                Task<RootMetadataCollectionResult> collecting = collector.CollectAsync(run, before.PolicyRevision, Budget, caller.Token);
-                try
-                {
-                    if (cancel)
-                    {
-                        await writing.Task.WaitAsync(TestTimeout);
-                        await caller.CancelAsync();
-                    }
-
-                    result = (await collecting.WaitAsync(TestTimeout)).Enumeration;
-                }
-                finally
-                {
-                    await caller.CancelAsync();
-                    await collecting.WaitAsync(TestTimeout);
-                }
+                return await entries.UpsertFromScanAsync(context, observation, token);
             }
 
-            ScanStatus status = Assert.IsType<ScanStatus>(result.ToNonSuccessStatus());
-            Assert.Equal(expectedStatus, status);
+            await using SqliteConnectionLease heldWriter = await database.OpenWriterAsync(token);
+            Task<ScanObservationResult> pending = entries.UpsertFromScanAsync(context, observation, token);
+            Assert.False(pending.IsCompleted);
+            writing.TrySetResult();
+            return await pending;
+        });
+        try
+        {
+            RootScanRunner runner = new(scans, new(new(roots, reader), notifying));
+            Task<RootScanResult> collecting = runner.RunAsync(root.Id, ScanType.Reconciliation, Budget, cancellationToken: caller.Token);
+            RootScanResult result;
+            try
+            {
+                if (cancel)
+                {
+                    await writing.Task.WaitAsync(TestTimeout);
+                    await caller.CancelAsync();
+                }
+
+                result = await collecting.WaitAsync(TestTimeout);
+            }
+            finally
+            {
+                await caller.CancelAsync();
+                await collecting.WaitAsync(TestTimeout);
+            }
+
+            ScanRunSnapshot snapshot = Assert.IsType<ScanRunSnapshot>(await scans.GetLatestAsync(root.Id));
+            Assert.Equal(expectedStatus, result.Finish.Status);
+            Assert.Equal(expectedStatus, snapshot.Status);
+            Assert.Equal(code, snapshot.ReasonCode);
+            Assert.Equal(result.Run.CorrelationId, snapshot.CorrelationId);
+            Assert.False(snapshot.VerifiedEnd);
+            Assert.Equal(cancel ? new ScanProgress(0, 0, 0) : new ScanProgress(3, 2, 1), snapshot.Progress);
+            Assert.Equal(cancel ? 0 : 1, snapshot.GapCounts?.GetValueOrDefault(RootEnumerationGap.ChildDenied));
             Assert.Equal(cancel ? ["z-safe.txt"] : new[] { "z-safe.txt", "zz-later.txt" }, opened);
             Assert.Equal(cancel ? 1 : 3, await CountEntriesAsync(database, root.Id));
-            Assert.Equal(before.IndexRevision + (cancel ? 1 : 3), (await roots.GetByIdAsync(root.Id))?.IndexRevision);
-
-            using CancellationTokenSource finish = new(TestTimeout);
-            await scans.FinishAsync(run.Id, status, Start.AddSeconds(1), cancellationToken: finish.Token);
-            await using SqliteConnectionLease lease = await database.OpenReaderAsync(finish.Token);
-            await using var query = lease.Connection.CreateCommand();
-            query.CommandText = "SELECT status FROM scan_runs WHERE id = $id;";
-            query.Parameters.AddWithValue("$id", run.Id);
-            Assert.Equal(expectedStatus.ToString().ToLowerInvariant(), await query.ExecuteScalarAsync(finish.Token));
         }
         finally
         {
@@ -1157,8 +1171,11 @@ public sealed partial class WindowsEnrolledTreeReaderTests(ITestOutputHelper out
     private static Task<RootEnumerationResult> WalkMetadataAsync(
         IndexRoot root, IEnrolledTreeReader reader, RootMetadataConsumer consume) =>
         new RootTreeEnumerator(new TestRootRepository(root), reader)
-            .EnumerateMetadataAsync(root.Id, consume, (_, _) => Task.FromResult(true), Budget, CancellationToken.None)
+            .EnumerateMetadataAsync(CreateSyntheticRun(root), consume, (_, _) => Task.FromResult(true), checkpoint: null, Budget, CancellationToken.None)
             .WaitAsync(TestTimeout);
+
+    private static ScanRun CreateSyntheticRun(IndexRoot root) =>
+        new(1, root.Id, 1, root.PolicyRevision, Guid.NewGuid());
 
     private IndexRoot OpenSyntheticRoot()
     {
