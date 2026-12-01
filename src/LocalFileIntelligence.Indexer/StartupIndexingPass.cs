@@ -1,3 +1,4 @@
+using LocalFileIntelligence.Application.Health;
 using LocalFileIntelligence.Application.Persistence;
 
 namespace LocalFileIntelligence.Indexer;
@@ -6,6 +7,16 @@ public readonly record struct StartupIndexingEvent(string Code, Guid? Correlatio
 
 public readonly record struct StartupIndexingSummary(
     int RecoveredScans, int RecoveredLeases, int ScannedRoots, int DeferredRoots, int OverlappingRoots);
+
+public readonly record struct StartupRootObservation(
+    RootStartupState State, Guid? CorrelationId = null, ScanTerminalReason? Reason = null, bool? HashCoverageComplete = null);
+
+public interface IStartupPassObserver
+{
+    void RecoveryCompleted();
+    void ScanStarted(ScanRun run);
+    void RootObserved(long rootId, StartupRootObservation observation);
+}
 
 public static class StartupIndexingDiagnostics
 {
@@ -26,8 +37,11 @@ public sealed class StartupIndexingPass(
     private static readonly TimeSpan RootBudget = TimeSpan.FromMinutes(10);
     private static readonly TimeSpan HashBudget = TimeSpan.FromSeconds(10);
 
+    public Task<StartupIndexingSummary> RunAsync(Action<StartupIndexingEvent> report, CancellationToken cancellationToken) =>
+        RunAsync(report, observer: null, cancellationToken);
+
     public async Task<StartupIndexingSummary> RunAsync(
-        Action<StartupIndexingEvent> report, CancellationToken cancellationToken)
+        Action<StartupIndexingEvent> report, IStartupPassObserver? observer, CancellationToken cancellationToken)
     {
         IReadOnlyList<IndexRoot> registeredRoots = await roots.ListAsync(cancellationToken).ConfigureAwait(false);
         HashSet<long> deferred = [];
@@ -42,6 +56,8 @@ public sealed class StartupIndexingPass(
         }
 
         int recoveredLeases = await jobs.RecoverExpiredLeasesAsync(recoveredAt, cancellationToken).ConfigureAwait(false);
+        cancellationToken.ThrowIfCancellationRequested();
+        observer?.RecoveryCompleted();
         foreach (IndexRoot listed in registeredRoots.OrderBy(static root => root.Id))
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -53,12 +69,14 @@ public sealed class StartupIndexingPass(
             IndexRoot? root = await roots.GetByIdAsync(listed.Id, cancellationToken).ConfigureAwait(false);
             if (!CanStartScan(root))
             {
+                observer?.RootObserved(listed.Id, new(RootStartupState.Skipped));
                 continue;
             }
 
             if (overlapsStorage(root))
             {
                 overlappingRoots++;
+                observer?.RootObserved(root.Id, new(RootStartupState.StorageOverlap));
                 report(new(StartupIndexingDiagnostics.RootStorageOverlap));
                 continue;
             }
@@ -78,14 +96,19 @@ public sealed class StartupIndexingPass(
                 }
 
                 ScanTerminalReason rejection = current is null ? ScanTerminalReason.RootNotFound : ScanTerminalReason.RootIneligible;
+                observer?.RootObserved(root.Id, new(RootStartupState.Skipped, Reason: rejection));
                 report(new(ScanDiagnostics.Describe(rejection).Code));
                 await RecoverAsync(root.Id, clock.GetUtcNow()).ConfigureAwait(false);
                 continue;
             }
 
+            observer?.ScanStarted(run);
             RootScanResult result = await runner.RunStartedAsync(run, RootBudget, HashBudget, cancellationToken)
                 .ConfigureAwait(false);
             scannedRoots++;
+            observer?.RootObserved(root.Id, new(
+                result.Finish.Status is null ? RootStartupState.FinishUncommitted : RootStartupState.ScanFinished,
+                run.CorrelationId, result.Finish.Reason, result.Collection.HashCoverageComplete));
             string code = result.Finish.Reason is { } reason
                 ? ScanDiagnostics.Describe(reason).Code : StartupIndexingDiagnostics.ScanCompleted;
             report(new(code, run.CorrelationId, result.Collection.HashCoverageComplete));
@@ -110,6 +133,7 @@ public sealed class StartupIndexingPass(
                     break;
                 case ScanRecoveryOutcome.DeferredClockSkew:
                     deferred.Add(rootId);
+                    observer?.RootObserved(rootId, new(RootStartupState.ClockSkewDeferred));
                     report(new(StartupIndexingDiagnostics.ScanRecoveryClockSkew));
                     break;
                 default:

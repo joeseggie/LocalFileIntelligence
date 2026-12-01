@@ -50,6 +50,11 @@ and SHA-256 without Desktop or MCP. It scans only previously enrolled, enabled,
 eligible roots; roots overlapping its data directory in either direction are skipped.
 It does not enroll or enable folders, dispatch jobs, or watch for changes. No service
 is installed. SCM exit status, stop ordering, recovery, and diagnostics remain unverified.
+
+LFI-032 adds service-internal queries for readiness and redacted per-root inventory,
+scan, and job status. Readiness is independent of index degradation. The queries
+do not change worker commands or stdout and are not exposed over IPC.
+
 `McpServer` fails explicitly until Phase 8; Desktop is a boundary-only library until Phase 6.
 
 ## Build and run

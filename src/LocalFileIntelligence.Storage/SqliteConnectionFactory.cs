@@ -8,6 +8,7 @@ namespace LocalFileIntelligence.Storage;
 public sealed class SqliteConnectionFactory : IDisposable
 {
     private const int BusyTimeoutMilliseconds = 5000;
+    private const int HealthBusyTimeoutMilliseconds = 1000;
     private const int WalReopenMaxRetries = 60;
     private const int WalReopenRetryDelayMilliseconds = 50;
     private static readonly TimeSpan WorkerLeaseWait = TimeSpan.FromSeconds(2);
@@ -15,6 +16,7 @@ public sealed class SqliteConnectionFactory : IDisposable
     private readonly string _databasePath;
     private readonly string _connectionString;
     private readonly string _readOnlyConnectionString;
+    private readonly string _healthConnectionString;
     private readonly SemaphoreSlim _writerGate = new(1, 1);
     private readonly SemaphoreSlim _readerGate;
     private readonly SemaphoreSlim _connectionLifecycleGate = new(1, 1);
@@ -34,14 +36,17 @@ public sealed class SqliteConnectionFactory : IDisposable
             DefaultTimeout = BusyTimeoutMilliseconds / 1000,
             Pooling = false,
         }.ToString();
-        _readOnlyConnectionString = new SqliteConnectionStringBuilder
+        _readOnlyConnectionString = ReaderConnectionString(BusyTimeoutMilliseconds);
+        _healthConnectionString = ReaderConnectionString(HealthBusyTimeoutMilliseconds);
+        _readerGate = new SemaphoreSlim(maxReaders, maxReaders);
+
+        string ReaderConnectionString(int busyTimeoutMilliseconds) => new SqliteConnectionStringBuilder
         {
             DataSource = databasePath,
             Mode = SqliteOpenMode.ReadOnly,
-            DefaultTimeout = BusyTimeoutMilliseconds / 1000,
+            DefaultTimeout = busyTimeoutMilliseconds / 1000,
             Pooling = false,
         }.ToString();
-        _readerGate = new SemaphoreSlim(maxReaders, maxReaders);
     }
 
     internal string DatabasePath => _databasePath;
@@ -162,7 +167,7 @@ public sealed class SqliteConnectionFactory : IDisposable
                 await using SqliteConnection connection = new(_connectionString);
                 await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
                 _storageGuard.PinDatabaseFile();
-                await ConfigureConnectionAsync(connection, setWal: true, readOnly: false, cancellationToken)
+                await ConfigureConnectionAsync(connection, setWal: true, readOnly: false, BusyTimeoutMilliseconds, cancellationToken)
                     .ConfigureAwait(false);
                 return;
             }
@@ -181,15 +186,22 @@ public sealed class SqliteConnectionFactory : IDisposable
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
         await _writerGate.WaitAsync(cancellationToken).ConfigureAwait(false);
-        return await OpenConnectionAsync(_connectionString, _writerGate, readOnly: false, cancellationToken)
+        return await OpenConnectionAsync(_connectionString, _writerGate, readOnly: false, BusyTimeoutMilliseconds, cancellationToken)
             .ConfigureAwait(false);
     }
 
-    public async Task<SqliteConnectionLease> OpenReaderAsync(CancellationToken cancellationToken = default)
+    public Task<SqliteConnectionLease> OpenReaderAsync(CancellationToken cancellationToken = default) =>
+        OpenReaderAsync(_readOnlyConnectionString, BusyTimeoutMilliseconds, cancellationToken);
+
+    internal Task<SqliteConnectionLease> OpenHealthReaderAsync(CancellationToken cancellationToken) =>
+        OpenReaderAsync(_healthConnectionString, HealthBusyTimeoutMilliseconds, cancellationToken);
+
+    private async Task<SqliteConnectionLease> OpenReaderAsync(
+        string connectionString, int busyTimeoutMilliseconds, CancellationToken cancellationToken)
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
         await _readerGate.WaitAsync(cancellationToken).ConfigureAwait(false);
-        return await OpenConnectionAsync(_readOnlyConnectionString, _readerGate, readOnly: true, cancellationToken)
+        return await OpenConnectionAsync(connectionString, _readerGate, readOnly: true, busyTimeoutMilliseconds, cancellationToken)
             .ConfigureAwait(false);
     }
 
@@ -197,6 +209,7 @@ public sealed class SqliteConnectionFactory : IDisposable
         string connectionString,
         SemaphoreSlim gate,
         bool readOnly,
+        int busyTimeoutMilliseconds,
         CancellationToken cancellationToken)
     {
         SqliteConnection? connection = null;
@@ -210,7 +223,7 @@ public sealed class SqliteConnectionFactory : IDisposable
             _storageGuard.ValidateBeforeOpen();
             connection = new SqliteConnection(connectionString);
             await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
-            await ConfigureConnectionAsync(connection, setWal: false, readOnly, cancellationToken)
+            await ConfigureConnectionAsync(connection, setWal: false, readOnly, busyTimeoutMilliseconds, cancellationToken)
                 .ConfigureAwait(false);
             return new SqliteConnectionLease(connection, gate, _connectionLifecycleGate);
         }
@@ -243,6 +256,7 @@ public sealed class SqliteConnectionFactory : IDisposable
         SqliteConnection connection,
         bool setWal,
         bool readOnly,
+        int busyTimeoutMilliseconds,
         CancellationToken cancellationToken)
     {
         if (setWal)
@@ -256,7 +270,7 @@ public sealed class SqliteConnectionFactory : IDisposable
         }
 
         await ExecuteNonQueryAsync(connection, "PRAGMA foreign_keys=ON;", cancellationToken).ConfigureAwait(false);
-        await ExecuteNonQueryAsync(connection, $"PRAGMA busy_timeout={BusyTimeoutMilliseconds};", cancellationToken)
+        await ExecuteNonQueryAsync(connection, $"PRAGMA busy_timeout={busyTimeoutMilliseconds};", cancellationToken)
             .ConfigureAwait(false);
         await ExecuteNonQueryAsync(connection, "PRAGMA synchronous=FULL;", cancellationToken).ConfigureAwait(false);
         if (readOnly)
@@ -277,7 +291,7 @@ public sealed class SqliteConnectionFactory : IDisposable
 
         if (!string.Equals(actualJournalMode, "wal", StringComparison.OrdinalIgnoreCase)
             || foreignKeys != 1
-            || busyTimeout != BusyTimeoutMilliseconds
+            || busyTimeout != busyTimeoutMilliseconds
             || synchronous != 2
             || queryOnly != (readOnly ? 1 : 0))
         {

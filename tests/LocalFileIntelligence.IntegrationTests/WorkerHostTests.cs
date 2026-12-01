@@ -6,6 +6,7 @@ using System.Runtime.Versioning;
 using System.Text;
 using LocalFileIntelligence.Application.Enrollment;
 using LocalFileIntelligence.Application.Enumeration;
+using LocalFileIntelligence.Application.Health;
 using LocalFileIntelligence.Application.Persistence;
 using LocalFileIntelligence.Core.Configuration;
 using LocalFileIntelligence.Indexer;
@@ -55,13 +56,16 @@ public sealed partial class WorkerHostTests : IDisposable
     [WindowsFact]
     public async Task UnsupportedIdentityFailsBeforeCreatingStorage()
     {
-        (int exit, string output, string error) = await RunSinglePassAsync(Data, new(GetUserSid: () => "S-1-5-18"));
+        IServiceHealthQueries? health = null;
+        (int exit, string output, string error) = await RunSinglePassAsync(Data,
+            new(GetUserSid: () => "S-1-5-18", CaptureHealthQueries: value => health = value));
 
         Assert.Equal(4, exit);
         Assert.Empty(output);
         Assert.Contains("HOST_IDENTITY_UNSUPPORTED", error);
         AssertRedacted(error);
         Assert.False(Directory.Exists(Data));
+        await AssertHostFailureAsync(health, ServicePhase.Starting, "HOST_IDENTITY_UNSUPPORTED");
     }
 
     [WindowsFact]
@@ -160,17 +164,39 @@ public sealed partial class WorkerHostTests : IDisposable
         }
 
         int visited = 0;
-        (int exit, string output, _) = await RunSinglePassAsync(data, new(DecorateReader: inner =>
-            new ObservedReader(inner, (_, _) => Interlocked.Increment(ref visited))));
+        IServiceHealthQueries? query = null;
+        TaskCompletionSource idle = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        WorkerRunHooks hooks = new(
+            DecorateReader: inner => new ObservedReader(inner, (_, _) => Interlocked.Increment(ref visited)),
+            CaptureHealthQueries: value => query = value);
+        using CancellationTokenSource stop = new(TestTimeout);
+        using StartupOutput output = new(() => idle.TrySetResult());
+        using StringWriter error = new(CultureInfo.InvariantCulture);
+        Task<int> host = WorkerCommand.RunAsync(false, data, output, error, stop.Token, hooks);
+        try
+        {
+            await idle.Task.WaitAsync(TestTimeout);
+            IndexStatusResult.Success status = await ReadHealthAsync(Assert.IsAssignableFrom<IServiceHealthQueries>(query));
+            Assert.Equal(overlaps ? IndexHealth.Degraded : IndexHealth.Healthy, status.Health);
+            RootIndexHealth row = Assert.Single(status.Roots);
+            Assert.Equal(overlaps ? RootStartupState.StorageOverlap : RootStartupState.ScanFinished, row.StartupState);
+            Assert.Equal(overlaps ? ScanCoverage.Unknown : ScanCoverage.Verified, row.MetadataCoverage);
+        }
+        finally
+        {
+            stop.Cancel();
+            await host.WaitAsync(TestTimeout);
+        }
 
-        Assert.Equal(0, exit);
+        Assert.Equal(0, await host);
+        Assert.Empty(error.ToString());
         Assert.Equal(overlaps ? 0 : 1, visited);
-        Assert.Contains(overlaps ? "overlapping_roots=1" : "overlapping_roots=0", output);
+        Assert.Contains(overlaps ? "overlapping_roots=1" : "overlapping_roots=0", output.ToString());
         using SqliteConnectionFactory factory = await SqliteConnectionFactory.CreateAsync(data);
         ScanRunSnapshot? snapshot = await new SqliteScanRunRepository(factory).GetLatestAsync(root.Id);
         if (overlaps)
         {
-            Assert.Contains("ROOT_STORAGE_OVERLAP", output);
+            Assert.Contains("ROOT_STORAGE_OVERLAP", output.ToString());
             Assert.Null(snapshot);
         }
         else
@@ -228,10 +254,12 @@ public sealed partial class WorkerHostTests : IDisposable
             await Assert.ThrowsAsync<InvalidDataException>(() => new SqliteIndexRootRepository(seed).ListAsync());
         }
 
-        (int exit, string output, string error) = await RunSinglePassAsync(Data);
+        IServiceHealthQueries? health = null;
+        (int exit, string output, string error) = await RunSinglePassAsync(Data, new(CaptureHealthQueries: value => health = value));
         Assert.Equal(8, exit);
         Assert.Empty(output);
         Assert.Contains("HOST_WORKER_FAILED", error);
+        await AssertHostFailureAsync(health, ServicePhase.Recovering, "HOST_WORKER_FAILED");
         using SqliteConnectionFactory factory = await SqliteConnectionFactory.CreateAsync(Data);
         Assert.Equal(0L, await ScalarAsync<long>(factory, "SELECT count(*) FROM scan_runs;"));
     }
@@ -291,11 +319,13 @@ public sealed partial class WorkerHostTests : IDisposable
             await ExecuteAsync(seed, "CREATE TABLE synthetic_unmigrated_table(value TEXT);");
         }
 
-        (int exit, string output, string error) = await RunSinglePassAsync(Data);
+        IServiceHealthQueries? health = null;
+        (int exit, string output, string error) = await RunSinglePassAsync(Data, new(CaptureHealthQueries: value => health = value));
         Assert.Equal(7, exit);
         Assert.Contains("MIGRATION_FAILED", error);
         Assert.Empty(output);
         AssertRedacted(error);
+        await AssertHostFailureAsync(health, ServicePhase.Migrating, "MIGRATION_FAILED");
         using WorkerStorageOwner next = await SqliteConnectionFactory.CreateForWorkerAsync(Data);
         Assert.Equal(1L, await ScalarAsync<long>(next.Factory, "SELECT count(*) FROM sqlite_master WHERE name='synthetic_unmigrated_table';"));
     }
@@ -308,17 +338,15 @@ public sealed partial class WorkerHostTests : IDisposable
         const string contents = "synthetic content that is not a SQLite database";
         byte[] bytes = Encoding.UTF8.GetBytes(contents);
         await File.WriteAllBytesAsync(database, bytes);
-        using CancellationTokenSource stop = new(TestTimeout);
-        using StringWriter output = new(CultureInfo.InvariantCulture);
-        using StringWriter error = new(CultureInfo.InvariantCulture);
-
-        int exit = await ConfigurationCommand.RunAsync(["--foreground", "--data-directory", Data], output, error, stop.Token);
+        IServiceHealthQueries? health = null;
+        (int exit, string output, string error) = await RunSinglePassAsync(Data, new(CaptureHealthQueries: value => health = value));
 
         Assert.Equal(3, exit);
-        Assert.Empty(output.ToString());
-        Assert.Contains("DATA_DIRECTORY_UNAVAILABLE", error.ToString());
-        AssertRedacted(error.ToString(), contents: contents);
+        Assert.Empty(output);
+        Assert.Contains("DATA_DIRECTORY_UNAVAILABLE", error);
+        AssertRedacted(error, contents: contents);
         Assert.Equal(bytes, await File.ReadAllBytesAsync(database));
+        await AssertHostFailureAsync(health, ServicePhase.Starting, "DATA_DIRECTORY_UNAVAILABLE");
     }
 
     [WindowsFact]
@@ -329,7 +357,8 @@ public sealed partial class WorkerHostTests : IDisposable
         File.WriteAllText(sentinel, "synthetic sentinel");
         CreateFixtureHardLink(Path.Combine(Data, "index.db.worker.lock"), sentinel);
 
-        (int exit, string output, string error) = await RunSinglePassAsync(Data);
+        IServiceHealthQueries? health = null;
+        (int exit, string output, string error) = await RunSinglePassAsync(Data, new(CaptureHealthQueries: value => health = value));
 
         Assert.Equal(6, exit);
         Assert.Contains("HOST_LEASE_UNAVAILABLE", error);
@@ -337,6 +366,7 @@ public sealed partial class WorkerHostTests : IDisposable
         AssertRedacted(error, "sentinel.txt");
         Assert.False(File.Exists(Path.Combine(Data, "index.db")));
         Assert.Equal("synthetic sentinel", File.ReadAllText(sentinel));
+        await AssertHostFailureAsync(health, ServicePhase.Starting, "HOST_LEASE_UNAVAILABLE");
     }
 
     [WindowsFact]

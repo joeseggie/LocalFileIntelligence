@@ -1,0 +1,362 @@
+using System.Collections.Immutable;
+using LocalFileIntelligence.Application.Health;
+using LocalFileIntelligence.Application.Persistence;
+using LocalFileIntelligence.Core.Configuration;
+using LocalFileIntelligence.Indexer;
+using LocalFileIntelligence.Storage;
+using Microsoft.Data.Sqlite;
+
+namespace LocalFileIntelligence.WindowsService;
+
+internal sealed class WorkerHealthQueries(TimeProvider clock, TimeSpan readBudget) : IServiceHealthQueries, IStartupPassObserver
+{
+    private readonly object _gate = new();
+    private ServiceLifecycle _lifecycle = new(ServicePhase.Starting);
+    private ImmutableDictionary<long, StartupRootObservation> _observations = ImmutableDictionary<long, StartupRootObservation>.Empty;
+    private SqliteIndexStatusReader? _reader;
+    private CancellationToken _hostStopping;
+    private CancellationToken _readStopping;
+    private Task<IndexStatusResult>? _inFlight;
+
+    public ServiceLifecycle GetLifecycle()
+    {
+        lock (_gate)
+        {
+            return CurrentLifecycle();
+        }
+    }
+
+    public Task<IndexStatusResult> GetIndexStatusAsync(CancellationToken cancellationToken = default)
+    {
+        if (cancellationToken.IsCancellationRequested)
+        {
+            return Task.FromCanceled<IndexStatusResult>(cancellationToken);
+        }
+
+        TaskCompletionSource<IndexStatusResult>? reservation = null;
+        Task<IndexStatusResult> shared;
+        lock (_gate)
+        {
+            ServiceLifecycle lifecycle = CurrentLifecycle();
+            if (!lifecycle.IsReady)
+            {
+                return Task.FromResult<IndexStatusResult>(new IndexStatusResult.Failure(lifecycle, IndexStatusErrors.Unavailable, Guid.NewGuid()));
+            }
+
+            if (_inFlight is null)
+            {
+                reservation = new(TaskCreationOptions.RunContinuationsAsynchronously);
+                _inFlight = reservation.Task;
+            }
+
+            shared = _inFlight;
+        }
+
+        if (reservation is not null)
+        {
+            long start = clock.GetTimestamp();
+            // SQLite may finish every await synchronously. Publish the slot before queuing it.
+            _ = Task.Run(() => CompleteReadAsync(reservation, start));
+        }
+
+        return shared.WaitAsync(cancellationToken);
+    }
+
+    internal void AttachHost(CancellationToken hostStopping)
+    {
+        lock (_gate)
+        {
+            _hostStopping = hostStopping;
+        }
+    }
+
+    internal void BeginMigration() => Advance(ServicePhase.Migrating);
+
+    internal void BeginRecovery(SqliteIndexStatusReader reader, CancellationToken readStopping)
+    {
+        lock (_gate)
+        {
+            if (CurrentLifecycle().Phase == ServicePhase.Migrating)
+            {
+                _reader = reader;
+                _readStopping = readStopping;
+                _lifecycle = new(ServicePhase.Recovering);
+            }
+        }
+    }
+
+    public void RecoveryCompleted() => Advance(ServicePhase.Indexing);
+
+    public void ScanStarted(ScanRun run) => RootObserved(run.RootId, new(RootStartupState.ScanStarted, run.CorrelationId));
+
+    public void RootObserved(long rootId, StartupRootObservation observation)
+    {
+        lock (_gate)
+        {
+            if (CurrentLifecycle().Phase is not (ServicePhase.Recovering or ServicePhase.Indexing))
+            {
+                return;
+            }
+
+            if (_observations.Count == IndexingConfiguration.MaximumSelectedFolders && !_observations.ContainsKey(rootId))
+            {
+                throw new InvalidDataException("The startup observations exceed the supported root limit.");
+            }
+
+            _observations = _observations.SetItem(rootId, observation);
+        }
+    }
+
+    internal void PassCompleted() => Advance(ServicePhase.Idle);
+
+    internal void BeginStopping(WorkerFailure? failure = null)
+    {
+        lock (_gate)
+        {
+            if (failure is { } known && (_lifecycle.FatalCode is null || known == WorkerFailure.StopTimeout))
+            {
+                _lifecycle = _lifecycle with
+                {
+                    FatalCode = WorkerCommand.DescribeFailure(known).Code,
+                    FailurePhase = known == WorkerFailure.StopTimeout ? ServicePhase.Stopping : _lifecycle.Phase,
+                };
+            }
+
+            CloseAdmission();
+        }
+    }
+
+    internal Task DrainAsync()
+    {
+        lock (_gate)
+        {
+            return _inFlight ?? Task.CompletedTask;
+        }
+    }
+
+    internal void MarkStopped()
+    {
+        lock (_gate)
+        {
+            _reader = null;
+            _readStopping = default;
+            _observations = ImmutableDictionary<long, StartupRootObservation>.Empty;
+            _lifecycle = _lifecycle with { Phase = ServicePhase.Stopped };
+        }
+    }
+
+    private void Advance(ServicePhase phase)
+    {
+        lock (_gate)
+        {
+            if (CurrentLifecycle().Phase is not (ServicePhase.Stopping or ServicePhase.Stopped))
+            {
+                _lifecycle = new(phase);
+            }
+        }
+    }
+
+    private ServiceLifecycle CurrentLifecycle()
+    {
+        if (_hostStopping.IsCancellationRequested)
+        {
+            CloseAdmission();
+        }
+
+        return _lifecycle;
+    }
+
+    private void CloseAdmission()
+    {
+        if (_lifecycle.Phase is not (ServicePhase.Stopping or ServicePhase.Stopped))
+        {
+            _lifecycle = _lifecycle with { Phase = ServicePhase.Stopping };
+        }
+    }
+
+    private async Task CompleteReadAsync(TaskCompletionSource<IndexStatusResult> completion, long start)
+    {
+        Guid correlationId = Guid.NewGuid();
+        try
+        {
+            IndexStatusResult result = await ReadAsync(start, correlationId).ConfigureAwait(false);
+            lock (_gate)
+            {
+                ServiceLifecycle lifecycle = CurrentLifecycle();
+                if (!lifecycle.IsReady)
+                {
+                    result = new IndexStatusResult.Failure(lifecycle, IndexStatusErrors.Unavailable, correlationId);
+                }
+                else if (clock.GetElapsedTime(start) >= readBudget)
+                {
+                    result = new IndexStatusResult.Failure(lifecycle, IndexStatusErrors.Deadline, correlationId);
+                }
+
+                completion.SetResult(result);
+                _inFlight = null;
+            }
+        }
+        catch (Exception error)
+        {
+            // Preserve unexpected faults for waiters and observe them if every waiter left.
+            lock (_gate)
+            {
+                completion.SetException(error);
+                _ = completion.Task.Exception;
+                _inFlight = null;
+            }
+        }
+    }
+
+    private async Task<IndexStatusResult> ReadAsync(long start, Guid correlationId)
+    {
+        ServiceLifecycle lifecycle;
+        SqliteIndexStatusReader reader;
+        ImmutableDictionary<long, StartupRootObservation> observations;
+        CancellationToken readStopping;
+        lock (_gate)
+        {
+            lifecycle = CurrentLifecycle();
+            if (!lifecycle.IsReady)
+            {
+                return new IndexStatusResult.Failure(lifecycle, IndexStatusErrors.Unavailable, correlationId);
+            }
+
+            reader = _reader ?? throw new InvalidOperationException("The ready worker has no index status reader.");
+            readStopping = _readStopping;
+            observations = _observations;
+        }
+
+        TimeSpan remaining = readBudget - clock.GetElapsedTime(start);
+        if (remaining <= TimeSpan.Zero)
+        {
+            return new IndexStatusResult.Failure(lifecycle, IndexStatusErrors.Deadline, correlationId);
+        }
+
+        using CancellationTokenSource deadline = new(remaining, clock);
+        using CancellationTokenSource linked = CancellationTokenSource.CreateLinkedTokenSource(readStopping, deadline.Token);
+        try
+        {
+            linked.Token.ThrowIfCancellationRequested();
+            DateTimeOffset now = clock.GetUtcNow();
+            ImmutableArray<RootIndexStatus> roots = await reader.ReadAsync(now, linked.Token).ConfigureAwait(false);
+            return Project(lifecycle, now, roots, observations);
+        }
+        catch (OperationCanceledException) when (linked.IsCancellationRequested)
+        {
+            return new IndexStatusResult.Failure(lifecycle,
+                readStopping.IsCancellationRequested ? IndexStatusErrors.Unavailable : IndexStatusErrors.Deadline, correlationId);
+        }
+        catch (SqliteException error) when (IsBusy(error))
+        {
+            return new IndexStatusResult.Failure(lifecycle, IndexStatusErrors.Busy, correlationId);
+        }
+        catch (Exception error) when (error is SqliteException or InvalidDataException or FormatException
+            or IOException or UnauthorizedAccessException or OverflowException)
+        {
+            return new IndexStatusResult.Failure(lifecycle, IndexStatusErrors.ReadFailed, correlationId);
+        }
+    }
+
+    internal static bool IsBusy(SqliteException error) => (error.SqliteErrorCode & 0xFF) is 5 or 6;
+
+    private static IndexStatusResult.Success Project(
+        ServiceLifecycle lifecycle, DateTimeOffset now, ImmutableArray<RootIndexStatus> roots,
+        ImmutableDictionary<long, StartupRootObservation> observations)
+    {
+        ImmutableArray<RootIndexHealth>.Builder rows = ImmutableArray.CreateBuilder<RootIndexHealth>(roots.Length);
+        IndexHealth health = IndexHealth.Healthy;
+        IndexEntryCounts files = default;
+        IndexEntryCounts directories = default;
+        IndexJobCounts jobs = default;
+        int enabled = 0;
+        int paused = 0;
+        int counted = 0;
+        foreach (RootIndexStatus root in roots)
+        {
+            if (root.Enabled)
+            {
+                enabled++;
+                if (root.Status == IndexRootStatus.Paused)
+                {
+                    paused++;
+                }
+            }
+
+            if (root.Inventory is RootInventory.Counted inventory)
+            {
+                counted++;
+                files = files.Add(inventory.Files);
+                directories = directories.Add(inventory.Directories);
+            }
+
+            jobs = jobs.Add(root.Jobs);
+            RootIndexHealth row = ProjectRoot(root, lifecycle.Phase, now, observations.GetValueOrDefault(root.RootId));
+            rows.Add(row);
+            if (row.Health == IndexHealth.Degraded || (health == IndexHealth.Healthy && row.Health == IndexHealth.Unknown))
+            {
+                health = row.Health;
+            }
+        }
+
+        return new(lifecycle, now, health, rows.MoveToImmutable(),
+            new(roots.Length, enabled, roots.Length - enabled, paused, counted, roots.Length - counted, new(files, directories), jobs));
+    }
+
+    private static RootIndexHealth ProjectRoot(
+        RootIndexStatus root, ServicePhase phase, DateTimeOffset now, StartupRootObservation observation)
+    {
+        ScanRunSnapshot? scan = root.LatestScan;
+        bool matches = scan?.CorrelationId is { } id && observation.CorrelationId == id;
+        bool uncommitted = matches && observation.State == RootStartupState.FinishUncommitted;
+        RunningScanState? running = scan is { Status: ScanStatus.Running } ? RunningState(scan) : null;
+        ScanCoverage coverage = scan switch
+        {
+            { VerifiedEnd: true } => ScanCoverage.Verified,
+            null or { Reason: ScanTerminalReason.Legacy } or { Status: ScanStatus.Completed } => ScanCoverage.Unknown,
+            { Status: ScanStatus.Running } => running switch
+            {
+                RunningScanState.Active => ScanCoverage.InProgress,
+                RunningScanState.ClockSkew or RunningScanState.Stranded => ScanCoverage.Incomplete,
+                _ => ScanCoverage.Unknown,
+            },
+            _ => ScanCoverage.Incomplete,
+        };
+        ScanReasonHealth? reason = scan?.Reason is { } terminal ? ScanHealthClassifier.ClassifyReason(terminal) : null;
+        bool degradingGap = false;
+        if (scan?.GapCounts is { } gaps)
+        {
+            foreach (var gap in gaps.Keys)
+            {
+                degradingGap |= ScanHealthClassifier.IsDegradingGap(gap);
+            }
+        }
+
+        bool rootProblem = root.Status is IndexRootStatus.Offline or IndexRootStatus.AccessDenied or IndexRootStatus.Error
+            || scan?.Status == ScanStatus.Failed || reason == ScanReasonHealth.Degraded || degradingGap
+            || observation.State == RootStartupState.StorageOverlap
+            || running is RunningScanState.ClockSkew or RunningScanState.Stranded;
+        bool unknown = observation.State == RootStartupState.NotObserved || reason == ScanReasonHealth.Unknown
+            || scan is { Status: ScanStatus.Completed, VerifiedEnd: false } || running == RunningScanState.Observed;
+        IndexHealth health = root.Jobs.ExpiredRunning > 0 || (root.Enabled && rootProblem)
+            ? IndexHealth.Degraded : root.Enabled && unknown ? IndexHealth.Unknown : IndexHealth.Healthy;
+        return new(root, observation.State, health, coverage, running, matches ? observation.HashCoverageComplete : null,
+            uncommitted && running is not null ? observation.Reason : null);
+
+        RunningScanState RunningState(ScanRunSnapshot current)
+        {
+            if (current.StartedAt > now || observation.State == RootStartupState.ClockSkewDeferred)
+            {
+                return RunningScanState.ClockSkew;
+            }
+
+            if (phase == ServicePhase.Idle || uncommitted)
+            {
+                return RunningScanState.Stranded;
+            }
+
+            return matches && observation.State == RootStartupState.ScanStarted
+                ? RunningScanState.Active : RunningScanState.Observed;
+        }
+    }
+}

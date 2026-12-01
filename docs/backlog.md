@@ -23,12 +23,14 @@ metadata transaction, and gap checkpoints are batched without bumping the root's
 index revision; query-visible writes retain their existing revision semantics.
 Hash outcomes stay per attempt. LFI-030 wires the worker's bounded startup scan and
 interrupted-scan/expired-lease recovery into the Generic Host. LFI-031/034 own
-installed SCM behavior and account validation. LFI-032 should surface stranded or
-clock-skewed runs; future enrollment should reject roots that overlap storage, or a
-later crawler policy must supply a verified storage-subtree exclusion. LFI-042/044 own
-generation coordination with incremental writers, and LFI-045 owns stale-row
-hiding and invalidation. The first product milestone is a working local
-index through Phases 1-6, not the engineering scaffold or an AI demo.
+installed SCM behavior and account validation. LFI-032 reports lifecycle,
+inventory, stranded or clock-skewed runs, storage overlap, and job status through
+service-internal queries only. Future enrollment should reject roots that overlap
+storage, or a later crawler policy must supply a verified storage-subtree
+exclusion. LFI-042/044 own generation coordination with incremental writers,
+and LFI-045 owns stale-row hiding and invalidation. The first product milestone
+is a working local index through Phases 1-6, not the engineering scaffold or an
+AI demo.
 
 | Phase | Deliverable | LFI issues | Done when |
 | --- | --- | --- | --- |

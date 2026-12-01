@@ -144,6 +144,40 @@ and field names are lowercase. `correlation_id` is a hyphenated UUID.
 | `root_not_found correlation_id=<uuid>` or `root_ineligible correlation_id=<uuid>` | Root admission loses a race with removal or loss of eligibility |
 | `SCAN_COMPLETED correlation_id=<uuid> hash_coverage=<coverage>` or `<scan_reason> correlation_id=<uuid> hash_coverage=<coverage>` | An admitted scan returns; `<coverage>` is `complete` or `incomplete`, independently of the metadata outcome |
 
+## Worker health queries
+
+`IServiceHealthQueries` is in-process only; there is no new CLI command, stdout
+line, IPC operation, or UI consumer. `GetLifecycle()` does not read storage.
+`GetIndexStatusAsync()` reports lifecycle separately from index health
+(`Healthy`, `Unknown`, or `Degraded`), so a degraded index can still be ready.
+
+| Phase | Ready | Meaning |
+| --- | --- | --- |
+| `Starting` | No | Checking host identity and opening guarded storage |
+| `Migrating` | No | Verifying and applying migrations |
+| `Recovering` | No | Recovering interrupted scans and expired job leases |
+| `Indexing` | Yes | Running the startup scan; some roots may not have been evaluated |
+| `Idle` | Yes | Startup pass finished; observations are not live filesystem checks |
+| `Stopping` | No | Admission closed; active work and the shared read are unwinding |
+| `Stopped` | No | Worker unwound and storage was released (or was never opened) |
+
+Fatal exits retain the stable host code and phase of failure. Cooperative shutdown
+does not set a fatal code. A stop timeout leaves the worker in `Stopping` with
+`HOST_STOP_TIMEOUT` (exit `9`); it does not forcibly release active storage.
+
+| Status read failure | Meaning |
+| --- | --- |
+| `INDEX_STATUS_UNAVAILABLE` | Not ready, or shutdown overtook the read |
+| `INDEX_STATUS_DEADLINE` | Read exceeded its cooperative budget, including reader admission |
+| `INDEX_STATUS_BUSY` | SQLite reported busy or locked before the deadline |
+| `INDEX_STATUS_READ_FAILED` | Storage could not produce a valid snapshot |
+
+Failures carry lifecycle, a code, and a correlation ID, not partial counts or
+an inferred health grade. Concurrent callers share one off-thread read without a
+cache or pending-read queue. Cancelling one caller cancels only its wait. See
+[index status snapshots](database-design.md#index-status-snapshots) for count
+semantics, health classification, and limits.
+
 ## Initial engineering limits
 
 These are implementation defaults/targets to validate in the owning issues, not
