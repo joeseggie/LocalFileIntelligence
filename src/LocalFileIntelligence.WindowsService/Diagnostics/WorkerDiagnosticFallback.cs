@@ -79,6 +79,15 @@ internal sealed class WorkerDiagnosticFallback(Guid workerId, bool serviceMode, 
         }
     }
 
+    internal void WriteInstallationResult(Guid attempt, InstallationResult result)
+    {
+        RootPreflightReport roots = result.Roots;
+        LocalEvents.Instance.InstallationResult(attempt, result.Code, roots.FirstCode ?? string.Empty, roots.FirstRootId,
+            roots[RootPreflightFinding.Accessible], roots[RootPreflightFinding.Denied], roots[RootPreflightFinding.Unavailable],
+            roots[RootPreflightFinding.Replaced], roots[RootPreflightFinding.Unsafe], roots[RootPreflightFinding.TimedOut],
+            roots[RootPreflightFinding.Overlap], roots[RootPreflightFinding.Skipped]);
+    }
+
     internal int ReportExit(WorkerFailure failure)
     {
         (int exitCode, string code, string message) = WorkerCommand.DescribeFailure(failure);
@@ -131,5 +140,11 @@ internal sealed class WorkerDiagnosticFallback(Guid workerId, bool serviceMode, 
         [Event(3, Level = EventLevel.Error)]
         public void HostFailure(Guid workerId, string code, string category, int hresult, int nativeError, int sqliteExtendedError) =>
             WriteEvent(3, workerId, code, category, hresult, nativeError, sqliteExtendedError);
+
+        [Event(4, Level = EventLevel.Informational)]
+        public void InstallationResult(Guid attemptId, string code, string firstFinding, long rootId, int accessible, int denied,
+            int unavailable, int replaced, int unsafeRoot, int timedOut, int overlap, int skipped) =>
+            WriteEvent(4, attemptId, code, firstFinding, rootId, accessible, denied, unavailable, replaced, unsafeRoot, timedOut,
+                overlap, skipped);
     }
 }

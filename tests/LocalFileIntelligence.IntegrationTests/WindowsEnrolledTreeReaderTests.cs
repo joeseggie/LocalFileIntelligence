@@ -1296,7 +1296,7 @@ public sealed partial class WindowsEnrolledTreeReaderTests(ITestOutputHelper out
         return () => File.SetAttributes(path, existing);
     }
 
-    private static Action DenyList(string path)
+    internal static Action DenyList(string path)
     {
         DirectoryInfo directory = new(path);
         using WindowsIdentity identity = WindowsIdentity.GetCurrent();

@@ -20,17 +20,22 @@ public static class ConfigurationCommand
                 Local File Intelligence
                   --validate-config <UTF-8 JSON file>   Validate syntax without indexing.
                   --foreground --data-directory <absolute-path>   Run the worker outside SCM.
-                  --service --data-directory <absolute-path>      Run only under Windows SCM.
+                  --service --data-directory <absolute-path> --owner-sid <SID>   Run only under Windows SCM.
+                    [--validate-installation <attempt-guid>]     Check a temporary SCM entry without indexing.
                 The worker scans only previously enrolled, enabled roots. No mode installs a service.
                 """);
             return 0;
         }
 
-        if (arguments.Count == 3 && arguments[0] is "--foreground" or "--service"
+        if (arguments.Count > 0 && arguments[0] == "--service")
+        {
+            return await WorkerCommand.RunServiceAsync(arguments, output, error, cancellationToken);
+        }
+
+        if (arguments.Count == 3 && arguments[0] == "--foreground"
             && arguments[1] == "--data-directory" && !string.IsNullOrWhiteSpace(arguments[2]))
         {
-            return await WorkerCommand.RunAsync(arguments[0] == "--service", arguments[2], output, error,
-                cancellationToken);
+            return await WorkerCommand.RunForegroundAsync(arguments[2], output, error, cancellationToken);
         }
 
         if (arguments.Count != 2 || arguments[0] != "--validate-config")

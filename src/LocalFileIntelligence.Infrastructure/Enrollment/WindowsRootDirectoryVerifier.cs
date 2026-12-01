@@ -2,8 +2,10 @@ using System.ComponentModel;
 using System.Runtime.Versioning;
 using System.Security.Principal;
 using LocalFileIntelligence.Application.Enrollment;
+using LocalFileIntelligence.Application.Enumeration;
 using LocalFileIntelligence.Application.Persistence;
 using LocalFileIntelligence.Core.Configuration;
+using LocalFileIntelligence.Infrastructure.Enumeration;
 using Microsoft.Win32.SafeHandles;
 
 namespace LocalFileIntelligence.Infrastructure.Enrollment;
@@ -38,6 +40,19 @@ public sealed class WindowsRootDirectoryVerifier : IRootDirectoryVerifier
         volumeSerial = directory.Identity.VolumeSerial;
         cancellationToken.ThrowIfCancellationRequested();
         return directory.DetachRoot();
+    }
+
+    internal static RootEnumerationFailure? ProbeRegisteredAccess(IndexRoot root, CancellationToken cancellationToken)
+    {
+        try
+        {
+            using SafeFileHandle directory = OpenForScan(root, out _, cancellationToken);
+            return null;
+        }
+        catch (Exception error) when (WindowsDirectoryErrors.IsVerificationFailure(error))
+        {
+            return WindowsDirectoryErrors.ForRoot(error);
+        }
     }
 
     internal static void RecheckForScan(

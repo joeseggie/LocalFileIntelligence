@@ -1,9 +1,11 @@
+using System.ComponentModel;
 using System.Runtime.Versioning;
 using LocalFileIntelligence.Application.Enumeration;
 using LocalFileIntelligence.Application.Health;
 using LocalFileIntelligence.Application.Persistence;
 using LocalFileIntelligence.Indexer;
 using LocalFileIntelligence.Infrastructure.Enumeration;
+using LocalFileIntelligence.Infrastructure.Identity;
 using LocalFileIntelligence.Storage;
 using LocalFileIntelligence.WindowsService.Diagnostics;
 using Microsoft.Data.Sqlite;
@@ -14,20 +16,36 @@ namespace LocalFileIntelligence.WindowsService;
 [SupportedOSPlatform("windows")]
 internal sealed class IndexingWorker(
     string dataDirectory, TextWriter output, IHostApplicationLifetime lifetime, WorkerHealthQueries health,
-    WorkerDiagnosticFallback fallback, WorkerRunHooks? hooks) : BackgroundService
+    WorkerDiagnosticFallback fallback, WorkerRunHooks? hooks, InstalledWorkerOptions? installed, Action<int> setServiceExitCode)
+    : BackgroundService
 {
     internal WorkerFailure? Failure { get; private set; }
     internal bool StorageReleased { get; private set; } = true;
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
+        if (installed?.ValidationAttempt is { } attempt)
+        {
+            await ValidateInstallationAsync(attempt, installed, stoppingToken);
+            return;
+        }
+
         WorkerStorageOwner? storage = null;
         WorkerDiagnostics? diagnostics = null;
         DiagnosticFailure? failureDetail = null;
         using CancellationTokenSource readStop = CancellationTokenSource.CreateLinkedTokenSource(lifetime.ApplicationStopping);
         try
         {
-            storage = await (hooks?.OpenStorage ?? SqliteConnectionFactory.CreateForWorkerAsync)(dataDirectory, stoppingToken);
+            if (installed is null)
+            {
+                storage = await (hooks?.OpenStorage ?? SqliteConnectionFactory.CreateForWorkerAsync)(dataDirectory, stoppingToken);
+            }
+            else
+            {
+                InstalledStorageOwner owner = await VerifyInstalledOwnerAsync(installed, stoppingToken);
+                storage = await SqliteConnectionFactory.CreateForInstalledWorkerAsync(dataDirectory, owner, stoppingToken);
+            }
+
             StorageReleased = false;
             diagnostics = CreateDiagnostics(storage);
             diagnostics.Write(new(DiagnosticCode.Started, Phase: ServicePhase.Starting));
@@ -41,8 +59,9 @@ internal sealed class IndexingWorker(
             {
                 await SqliteMigrationRunner.ApplyAsync(storage.Factory, stoppingToken);
             }
-            catch (Exception error) when (error is SqliteException or IOException or UnauthorizedAccessException
-                or InvalidDataException or InvalidOperationException or FormatException or ArgumentException)
+            catch (Exception error) when (error is not InstalledStorageGuardException
+                && error is SqliteException or IOException or UnauthorizedAccessException
+                    or InvalidDataException or InvalidOperationException or FormatException or ArgumentException)
             {
                 Failure = WorkerFailure.MigrationFailed;
                 failureDetail = DiagnosticFailure.Describe(error);
@@ -56,15 +75,17 @@ internal sealed class IndexingWorker(
         }
         catch (WorkerStorageOpenException error)
         {
-            Failure = error.Failure switch
-            {
-                WorkerStorageFailure.InvalidDirectory => WorkerFailure.InvalidDirectory,
-                WorkerStorageFailure.WorkingDirectory => WorkerFailure.WorkingDirectory,
-                WorkerStorageFailure.DirectoryUnavailable => WorkerFailure.DirectoryUnavailable,
-                WorkerStorageFailure.LeaseBusy => WorkerFailure.LeaseBusy,
-                WorkerStorageFailure.LeaseUnavailable => WorkerFailure.LeaseUnavailable,
-                _ => WorkerFailure.WorkerFailed,
-            };
+            Failure = WorkerCommand.MapStorageFailure(error.Failure);
+            failureDetail = DiagnosticFailure.Describe(error);
+        }
+        catch (InstalledStorageGuardException error)
+        {
+            Failure = WorkerCommand.MapStorageFailure(error.Failure);
+            failureDetail = DiagnosticFailure.Describe(error);
+        }
+        catch (ServiceIdentityException error)
+        {
+            Failure = error.Failure;
             failureDetail = DiagnosticFailure.Describe(error);
         }
         catch (OperationCanceledException error) when (stoppingToken.IsCancellationRequested && error.CancellationToken == stoppingToken)
@@ -121,11 +142,65 @@ internal sealed class IndexingWorker(
 
                     if (Failure is not null)
                     {
+                        if (installed is not null)
+                        {
+                            setServiceExitCode(WorkerCommand.ServiceExitCode(Failure));
+                        }
+
                         health.BeginStopping(Failure);
                         lifetime.StopApplication();
                     }
                 }
             }
+        }
+    }
+
+    private async Task ValidateInstallationAsync(Guid attempt, InstalledWorkerOptions options, CancellationToken stoppingToken)
+    {
+        using CancellationTokenSource stop = CancellationTokenSource.CreateLinkedTokenSource(
+            stoppingToken, lifetime.ApplicationStopping);
+        InstallationResult result = await InstallationPreflight.RunAsync(dataDirectory,
+            token => VerifyInstalledOwnerAsync(options, token), hooks?.Installed, stop.Token);
+        if (stop.IsCancellationRequested)
+        {
+            result = result with { Failure = WorkerFailure.ValidationCancelled };
+        }
+
+        Failure = result.Failure;
+        setServiceExitCode(WorkerCommand.ServiceExitCode(Failure));
+        fallback.WriteInstallationResult(attempt, result);
+        try
+        {
+            await Task.Delay(hooks?.Installed?.ResultHold ?? TimeSpan.FromSeconds(15), stop.Token);
+            if (Failure is null)
+            {
+                Failure = WorkerFailure.ValidationTimeout;
+                setServiceExitCode(WorkerCommand.ServiceExitCode(Failure));
+            }
+        }
+        catch (OperationCanceledException) when (stop.IsCancellationRequested)
+        {
+            // SCM has consumed the result or requested cancellation.
+        }
+        finally
+        {
+            health.BeginStopping(Failure);
+            lifetime.StopApplication();
+        }
+    }
+
+    private async Task<InstalledStorageOwner> VerifyInstalledOwnerAsync(InstalledWorkerOptions options, CancellationToken cancellationToken)
+    {
+        IServiceTokenFactsReader reader = hooks?.Installed?.IdentityReader ?? new WindowsServiceTokenFactsReader();
+        await new ServiceIdentityValidator(reader).ValidateAsync(options.OwnerSid, cancellationToken);
+        try
+        {
+            // In synthetic host tests, filesystem access still runs as the interactive fixture owner.
+            return new(hooks?.Installed?.StorageFixtureSid ?? options.OwnerSid, reader.ReadLocalAppData(cancellationToken));
+        }
+        catch (Exception error) when (error is IOException or Win32Exception or UnauthorizedAccessException)
+        {
+            throw new WorkerStorageOpenException(WorkerStorageFailure.DirectoryUnavailable, error);
         }
     }
 

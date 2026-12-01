@@ -1,0 +1,295 @@
+using System.Globalization;
+using System.Security.AccessControl;
+using LocalFileIntelligence.Application.Persistence;
+using LocalFileIntelligence.Infrastructure.Enrollment;
+using LocalFileIntelligence.Storage;
+using LocalFileIntelligence.WindowsService;
+using static LocalFileIntelligence.IntegrationTests.SqliteConnectionFactoryTests;
+using static LocalFileIntelligence.IntegrationTests.WorkerDiagnosticsTests;
+
+namespace LocalFileIntelligence.IntegrationTests;
+
+public sealed partial class WorkerHostTests
+{
+    [WindowsTheory]
+    [InlineData("missing-sid")]
+    [InlineData("alias")]
+    [InlineData("noncanonical-sid")]
+    [InlineData("relative-path")]
+    [InlineData("empty-guid")]
+    [InlineData("malformed-guid")]
+    [InlineData("noncanonical-guid")]
+    [InlineData("extra-option")]
+    public async Task InstalledModeRejectsMalformedArgumentsBeforeIdentityOrStorage(string scenario)
+    {
+        string sid = ServiceTokenFactsFixture.OwnerSid;
+        string[] args = scenario switch
+        {
+            "missing-sid" => ["--service", "--data-directory", Data],
+            "alias" => ["--service", "--data-directory", Data, "--sid", sid],
+            "noncanonical-sid" => ServiceArguments(Data, "S-1-5-21-01-2-3-1001"),
+            "relative-path" => ServiceArguments("relative-data", sid),
+            "empty-guid" => ServiceArguments(Data, sid, Guid.Empty.ToString("D")),
+            "malformed-guid" => ServiceArguments(Data, sid, "not-a-guid"),
+            "noncanonical-guid" => ServiceArguments(Data, sid, "ABCDEF00-0001-0002-0003-000000000004"),
+            "extra-option" => [.. ServiceArguments(Data, sid), "--owner-sid", sid],
+            _ => throw new ArgumentOutOfRangeException(nameof(scenario)),
+        };
+        ServiceTokenFactsFixture facts = new() { BeforeLocalUser = () => Assert.Fail("Identity must not run.") };
+        using StringWriter output = new(CultureInfo.InvariantCulture);
+        using StringWriter error = new(CultureInfo.InvariantCulture);
+
+        int exit = await WorkerCommand.RunServiceAsync(args, output, error, CancellationToken.None,
+            new(Installed: new(IsServiceContext: () => true, IdentityReader: facts)));
+
+        Assert.Equal(2, exit);
+        Assert.Contains("USAGE_ERROR", error.ToString());
+        Assert.Empty(output.ToString());
+        Assert.False(Directory.Exists(Data));
+    }
+
+    [WindowsFact]
+    public async Task ScmLocalSystemReachesInstalledGateAndPublishesOneRedactedRejection()
+    {
+        ServiceTokenFactsFixture facts = new();
+        facts.Token = facts.Token with { UserSid = "S-1-5-18" };
+
+        var result = await RunInstallationAttemptAsync(Data, ServiceTokenFactsFixture.OwnerSid, new(IdentityReader: facts));
+
+        Assert.Equal(4, result.Exit);
+        Assert.Equal(50, result.ServiceStatus);
+        Assert.Equal("HOST_ACCOUNT_UNSUPPORTED", result.Event[1]);
+        Assert.Contains("HOST_ACCOUNT_UNSUPPORTED", result.Error);
+        Assert.DoesNotContain(ServiceTokenFactsFixture.OwnerSid, result.Error);
+        Assert.DoesNotContain(Data, result.Error);
+        Assert.False(Directory.Exists(Data));
+    }
+
+    [WindowsFact]
+    public async Task PermanentInstalledStartupSetsScmStatusWhenOwnerDoesNotMatch()
+    {
+        int serviceStatus = 0;
+        ServiceTokenFactsFixture facts = new();
+        using StringWriter output = new(CultureInfo.InvariantCulture);
+        using StringWriter error = new(CultureInfo.InvariantCulture);
+
+        int exit = await WorkerCommand.RunServiceAsync(ServiceArguments(Data, ServiceTokenFactsFixture.DomainSid + "-1002"),
+            output, error, CancellationToken.None, new(GetUserSid: UnexpectedForegroundIdentity,
+                Installed: new(IsServiceContext: () => true, IdentityReader: facts, SetServiceExitCode: code => serviceStatus = code)))
+            .WaitAsync(TestTimeout);
+
+        Assert.Equal(4, exit);
+        Assert.Equal(5, serviceStatus);
+        Assert.Empty(output.ToString());
+        Assert.Contains("HOST_OWNER_MISMATCH", error.ToString());
+        Assert.False(Directory.Exists(Data));
+    }
+
+    [WindowsFact]
+    public async Task UnsafeInstalledAclBlocksPreflightWithAccessDeniedStatus()
+    {
+        using InstalledStorageFixture fixture = new();
+        fixture.SetPrivateDirectoryAcl(InheritanceFlags.None);
+
+        var result = await RunInstallationAttemptAsync(fixture.Data, ServiceTokenFactsFixture.OwnerSid, SimulatedOwner(fixture));
+
+        Assert.Equal(3, result.Exit);
+        Assert.Equal(5, result.ServiceStatus);
+        Assert.Equal("DATA_ACL_UNSAFE", result.Event[1]);
+        Assert.Empty(Directory.GetFileSystemEntries(fixture.Data));
+    }
+
+    [WindowsFact]
+    public async Task PreflightWarnsForRootFindingsWithoutScanningOrChangingRegistrations()
+    {
+        using InstalledStorageFixture fixture = new();
+        IndexRoot missing, replaced, unsafeRoot, denied, slow, accessible;
+        IReadOnlyList<IndexRoot> before;
+        using (SqliteConnectionFactory seed = await CreateMigratedAsync(fixture.Data))
+        {
+            SqliteIndexRootRepository roots = new(seed);
+            missing = await EnrollAsync(roots, fixture.CreateFolder("missing"));
+            replaced = await EnrollAsync(roots, fixture.CreateFolder("replaced"));
+            unsafeRoot = await EnrollAsync(roots, fixture.CreateFolder("unsafe"));
+            denied = await EnrollAsync(roots, fixture.CreateFolder("denied"));
+            slow = await EnrollAsync(roots, fixture.CreateFolder("slow"));
+            accessible = await EnrollAsync(roots, fixture.CreateFolder("accessible"));
+            await roots.UpdateStateAsync(accessible.Id, true, IndexRootStatus.AccessDenied, DateTimeOffset.UtcNow);
+            _ = await EnrollAsync(roots, fixture.Data);
+            _ = await EnrollAsync(roots, fixture.CreateFolder("disabled"), enabled: false);
+            IndexRoot paused = await EnrollAsync(roots, fixture.CreateFolder("paused"));
+            await roots.UpdateStateAsync(paused.Id, true, IndexRootStatus.Paused, DateTimeOffset.UtcNow);
+            before = await roots.ListAsync();
+        }
+
+        Directory.Delete(missing.Path);
+        Directory.Move(replaced.Path, replaced.Path + "-old");
+        Directory.CreateDirectory(replaced.Path);
+        Directory.Delete(unsafeRoot.Path);
+        fixture.CreateFolder("junction-target");
+        WindowsEnrolledTreeReaderTests.CreateFixtureJunction(fixture.Profile, "unsafe", "junction-target");
+        Action restore = WindowsEnrolledTreeReaderTests.DenyList(denied.Path);
+        List<long> probed = [];
+        try
+        {
+            var result = await RunInstallationAttemptAsync(fixture.Data, ServiceTokenFactsFixture.OwnerSid,
+                SimulatedOwner(fixture) with
+                {
+                    RootBudget = TimeSpan.FromMilliseconds(500),
+                    ProbeRoot = (root, token) =>
+                    {
+                        probed.Add(root.Id);
+                        if (root.Id == slow.Id)
+                        {
+                            Assert.True(token.WaitHandle.WaitOne(TestTimeout));
+                            token.ThrowIfCancellationRequested();
+                        }
+
+                        return WindowsRootDirectoryVerifier.ProbeRegisteredAccess(root, token);
+                    },
+                },
+                afterResult: async () => Assert.Equal(before, await fixture.ReadSelectionAsync()));
+
+            Assert.Equal(0, result.Exit);
+            Assert.Equal(0, result.ServiceStatus);
+            Assert.Empty(result.Error);
+            Assert.Equal(new object?[]
+            {
+                result.Attempt, "INSTALL_VALIDATION_PASSED_WITH_WARNINGS", "INSTALL_ROOT_UNAVAILABLE", missing.Id,
+                1, 1, 1, 1, 1, 1, 1, 2,
+            }, result.Event);
+            Assert.Equal(new[] { missing.Id, replaced.Id, unsafeRoot.Id, denied.Id, slow.Id, accessible.Id }, probed);
+            Assert.Empty(Directory.GetFiles(fixture.Data, "worker-diagnostics-*.jsonl"));
+
+            using WorkerStorageOwner next = await fixture.OpenWorkerAsync();
+            Assert.Equal(before, await new SqliteIndexRootRepository(next.Factory).ListAsync());
+            Assert.Equal(0L, await ScalarAsync<long>(next.Factory, "SELECT count(*) FROM scan_runs;"));
+            Assert.Equal(0L, await ScalarAsync<long>(next.Factory, "SELECT count(*) FROM file_entries;"));
+        }
+        finally
+        {
+            restore();
+            Directory.Delete(unsafeRoot.Path);
+        }
+    }
+
+    [WindowsFact]
+    public async Task StoppingDuringValidationCannotPublishAPass()
+    {
+        using CancellationTokenSource stop = new();
+        ServiceTokenFactsFixture facts = new() { BeforeLocalUser = stop.Cancel };
+
+        var result = await RunInstallationAttemptAsync(Data, ServiceTokenFactsFixture.OwnerSid, new(IdentityReader: facts), stop.Token);
+
+        Assert.Equal(1223, result.ServiceStatus);
+        Assert.Equal("INSTALL_VALIDATION_CANCELLED", result.Event[1]);
+        Assert.False(Directory.Exists(Data));
+    }
+
+    [WindowsFact]
+    public async Task OverallBudgetWinsOverRootTimeoutAndReleasesLease()
+    {
+        using InstalledStorageFixture fixture = new();
+        using (WorkerStorageOwner seed = await fixture.OpenWorkerAsync())
+        {
+            await SqliteMigrationRunner.ApplyAsync(seed.Factory);
+            _ = await EnrollAsync(new(seed.Factory), fixture.CreateFolder("selected"));
+        }
+
+        var result = await RunInstallationAttemptAsync(fixture.Data, ServiceTokenFactsFixture.OwnerSid,
+            SimulatedOwner(fixture) with
+            {
+                ValidationBudget = TimeSpan.FromMilliseconds(500),
+                RootBudget = TimeSpan.FromSeconds(10),
+                ProbeRoot = (_, token) =>
+                {
+                    Assert.True(token.WaitHandle.WaitOne(TestTimeout));
+                    token.ThrowIfCancellationRequested();
+                    return null;
+                },
+            },
+            afterResult: async () => Assert.Single(await fixture.ReadSelectionAsync()));
+
+        Assert.Equal(1460, result.ServiceStatus);
+        Assert.Equal("INSTALL_VALIDATION_TIMEOUT", result.Event[1]);
+        Assert.Equal(0, result.Event[9]);
+    }
+
+    [WindowsFact]
+    public async Task PassingAttemptWithoutInstallerStopEndsWithTimeoutStatus()
+    {
+        using InstalledStorageFixture fixture = new();
+
+        var result = await RunInstallationAttemptAsync(fixture.Data, ServiceTokenFactsFixture.OwnerSid,
+            SimulatedOwner(fixture) with { ResultHold = TimeSpan.Zero }, requestStop: false);
+
+        Assert.Equal(9, result.Exit);
+        Assert.Equal(1460, result.ServiceStatus);
+        Assert.Equal("INSTALL_VALIDATION_PASSED", result.Event[1]);
+        Assert.False(File.Exists(fixture.InData("index.db")));
+    }
+
+    private static async Task<(int Exit, int ServiceStatus, Guid Attempt, object?[] Event, string Error)> RunInstallationAttemptAsync(
+        string data, string sid, InstalledWorkerHooks hooks, CancellationToken cancellationToken = default,
+        Func<Task>? afterResult = null, bool requestStop = true)
+    {
+        Guid attempt = Guid.NewGuid();
+        TaskCompletionSource published = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        List<object?[]> events = [];
+        List<object?> providerErrors = [];
+        using DiagnosticListener listener = new();
+        listener.EventWritten += (_, message) =>
+        {
+            if (message.EventId == 4 && message.Payload is { } payload && Equals(attempt, payload[0]))
+            {
+                events.Add(payload.ToArray());
+                published.TrySetResult();
+            }
+            else if (message.EventId == 0 && message.Payload is { Count: > 0 } diagnostic)
+            {
+                providerErrors.Add(diagnostic[0]);
+            }
+        };
+        using CancellationTokenSource stop = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        using StringWriter output = new(CultureInfo.InvariantCulture);
+        using StringWriter error = new(CultureInfo.InvariantCulture);
+        int serviceStatus = -1;
+        Task<int> run = WorkerCommand.RunServiceAsync(ServiceArguments(data, sid, attempt.ToString("D")), output, error, stop.Token,
+            new(GetUserSid: UnexpectedForegroundIdentity, BeforeMigration: (_, _) => throw new InvalidOperationException("No migration."),
+                DecorateReader: _ => throw new InvalidOperationException("No scans."),
+                Installed: hooks with { IsServiceContext = () => true, SetServiceExitCode = code => serviceStatus = code }));
+
+        try
+        {
+            await Task.WhenAny(published.Task, run).WaitAsync(TestTimeout);
+            Assert.True(published.Task.IsCompleted, $"Missing installation result. {error} {string.Join("; ", providerErrors)}");
+            if (afterResult is not null)
+            {
+                await afterResult();
+            }
+        }
+        finally
+        {
+            if (requestStop)
+            {
+                stop.Cancel();
+            }
+        }
+
+        int exit = await run.WaitAsync(TestTimeout);
+        Assert.Empty(output.ToString());
+        return (exit, serviceStatus, attempt, Assert.Single(events), error.ToString());
+    }
+
+    private static string[] ServiceArguments(string data, string ownerSid, string? attempt = null)
+    {
+        string[] args = ["--service", "--data-directory", data, "--owner-sid", ownerSid];
+        return attempt is null ? args : [.. args, "--validate-installation", attempt];
+    }
+
+    private static InstalledWorkerHooks SimulatedOwner(InstalledStorageFixture fixture) =>
+        new(IdentityReader: new ServiceTokenFactsFixture { LocalAppData = fixture.Profile }, StorageFixtureSid: fixture.User.Value);
+
+    private static string? UnexpectedForegroundIdentity() =>
+        throw new InvalidOperationException("Installed mode must not check the foreground identity.");
+}

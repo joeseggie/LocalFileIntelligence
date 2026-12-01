@@ -1,5 +1,7 @@
 using System.ComponentModel;
 using System.Globalization;
+using System.Runtime.Versioning;
+using System.Security.Principal;
 using LocalFileIntelligence.Infrastructure.Identity;
 
 namespace LocalFileIntelligence.WindowsService;
@@ -60,7 +62,9 @@ internal sealed class ServiceIdentityValidator(IServiceTokenFactsReader reader)
         }
     }
 
-    internal static bool IsCanonicalAccountSid(string value) => TryReadAccountRid(value, out _);
+    [SupportedOSPlatform("windows")]
+    internal static bool IsCanonicalAccountSid(string value) =>
+        TryReadAccountRid(value, out _) && new SecurityIdentifier(value).Value == value;
 
     private void Validate(string expectedSid, CancellationToken cancellationToken)
     {

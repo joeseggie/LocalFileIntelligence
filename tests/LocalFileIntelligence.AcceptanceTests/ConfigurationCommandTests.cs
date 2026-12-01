@@ -118,7 +118,6 @@ public sealed class ConfigurationCommandTests
     [InlineData("--install-service")]
     [InlineData("--validate-config")]
     [InlineData("--foreground")]
-    [InlineData("--service")]
     public async Task UnsupportedOrIncompleteCommandsCannotStartIndexing(string argument)
     {
         using StringWriter output = new();
@@ -140,6 +139,8 @@ public sealed class ConfigurationCommandTests
 
         Assert.Equal(0, await ConfigurationCommand.RunAsync(explicitHelp ? ["--help"] : [], output, error));
         Assert.Contains("--foreground --data-directory", output.ToString());
+        Assert.Contains("--owner-sid <SID>", output.ToString());
+        Assert.Contains("--validate-installation <attempt-guid>", output.ToString());
         Assert.Contains("No mode installs a service", output.ToString());
         Assert.Empty(error.ToString());
     }
@@ -159,6 +160,23 @@ public sealed class ConfigurationCommandTests
         Assert.DoesNotContain(directory, error.ToString());
         Assert.Empty(output.ToString());
         Assert.False(Directory.Exists(directory));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ServiceArgumentsRequireScmBeforeParsing(bool complete)
+    {
+        using StringWriter output = new();
+        using StringWriter error = new();
+        string[] args = complete
+            ? ["--service", "--data-directory", @"C:\Synthetic", "--owner-sid", "S-1-5-21-1-2-3-1001",
+                "--validate-installation", Guid.NewGuid().ToString("D")]
+            : ["--service"];
+
+        Assert.Equal(2, await ConfigurationCommand.RunAsync(args, output, error));
+        Assert.Contains(OperatingSystem.IsWindows() ? "HOST_MODE_INVALID" : "HOST_PLATFORM_UNSUPPORTED", error.ToString());
+        Assert.Empty(output.ToString());
     }
 
     private sealed class ConfigurationFile : IDisposable

@@ -29,6 +29,12 @@ internal enum WorkerFailure
     AccountUnsupported,
     PrivilegeUnsupported,
     IdentityUnavailable,
+    DataAclUnsafe,
+    DataAccessDenied,
+    SchemaIncompatible,
+    StorageRecoveryRequired,
+    ValidationCancelled,
+    ValidationTimeout,
 }
 
 internal sealed record WorkerRunHooks(
@@ -42,13 +48,22 @@ internal sealed record WorkerRunHooks(
     Func<CancellationToken, ValueTask>? HealthReadCheckpoint = null,
     TimeProvider? HealthClock = null,
     TimeSpan? HealthReadBudget = null,
-    WorkerDiagnosticHooks? Diagnostics = null);
+    WorkerDiagnosticHooks? Diagnostics = null,
+    InstalledWorkerHooks? Installed = null);
 
 internal static class WorkerCommand
 {
-    internal static async Task<int> RunAsync(
-        bool serviceMode, string dataDirectory, TextWriter output, TextWriter error, CancellationToken stopToken,
-        WorkerRunHooks? hooks = null)
+    internal static Task<int> RunForegroundAsync(string dataDirectory, TextWriter output, TextWriter error,
+        CancellationToken stopToken, WorkerRunHooks? hooks = null) =>
+        RunAsync(dataDirectory, arguments: null, output, error, stopToken, hooks);
+
+    internal static Task<int> RunServiceAsync(IReadOnlyList<string> arguments, TextWriter output, TextWriter error,
+        CancellationToken stopToken, WorkerRunHooks? hooks = null) =>
+        RunAsync(dataDirectory: null, arguments, output, error, stopToken, hooks);
+
+    private static async Task<int> RunAsync(
+        string? dataDirectory, IReadOnlyList<string>? arguments, TextWriter output, TextWriter error,
+        CancellationToken stopToken, WorkerRunHooks? hooks)
     {
         if (!OperatingSystem.IsWindows())
         {
@@ -56,18 +71,32 @@ internal static class WorkerCommand
             return 2;
         }
 
-        if (serviceMode != WindowsServiceHelpers.IsWindowsService())
+        bool serviceMode = arguments is not null;
+        if (serviceMode != (hooks?.Installed?.IsServiceContext ?? WindowsServiceHelpers.IsWindowsService)())
         {
             await error.WriteLineAsync("HOST_MODE_INVALID: Use --service only under SCM and --foreground outside SCM.");
             return 2;
         }
 
+        InstalledWorkerOptions? installed = null;
+        if (arguments is not null)
+        {
+            installed = InstalledWorkerOptions.Parse(arguments);
+            if (installed is null)
+            {
+                await error.WriteLineAsync("USAGE_ERROR: Use --help for valid commands.");
+                return 2;
+            }
+
+            dataDirectory = installed.DataDirectory;
+        }
+
+        ArgumentNullException.ThrowIfNull(dataDirectory);
         WorkerDiagnosticFallback fallback = new(Guid.NewGuid(), serviceMode, error);
         hooks?.Diagnostics?.CaptureFallback?.Invoke(fallback);
         WorkerHealthQueries health = new(hooks?.HealthClock ?? TimeProvider.System, hooks?.HealthReadBudget ?? TimeSpan.FromSeconds(3));
         hooks?.CaptureHealthQueries?.Invoke(health);
-        string? userSid = (hooks?.GetUserSid ?? GetCurrentUserSid)();
-        if (!IsOwnerSid(userSid))
+        if (!serviceMode && !IsOwnerSid((hooks?.GetUserSid ?? GetCurrentUserSid)()))
         {
             health.BeginStopping(WorkerFailure.IdentityUnsupported);
             health.MarkStopped();
@@ -75,18 +104,19 @@ internal static class WorkerCommand
             return fallback.ReportExit(WorkerFailure.IdentityUnsupported);
         }
 
-        WorkerFailure? failure = await RunHostAsync(serviceMode, dataDirectory, output, stopToken, health, fallback, hooks);
+        WorkerFailure? failure = await RunHostAsync(installed, dataDirectory, output, stopToken, health, fallback, hooks);
         return failure is { } known ? fallback.ReportExit(known) : 0;
     }
 
     [SupportedOSPlatform("windows")]
     private static async Task<WorkerFailure?> RunHostAsync(
-        bool serviceMode, string dataDirectory, TextWriter output, CancellationToken stopToken, WorkerHealthQueries health,
+        InstalledWorkerOptions? installed, string dataDirectory, TextWriter output, CancellationToken stopToken, WorkerHealthQueries health,
         WorkerDiagnosticFallback fallback, WorkerRunHooks? hooks)
     {
         IHost host;
         IHostApplicationLifetime lifetime;
         IndexingWorker? worker = null;
+        Action<int>? setServiceExitCode = hooks?.Installed?.SetServiceExitCode;
         try
         {
             HostApplicationBuilder builder = Host.CreateEmptyApplicationBuilder(new()
@@ -94,7 +124,7 @@ internal static class WorkerCommand
                 ContentRootPath = AppContext.BaseDirectory,
                 ApplicationName = typeof(WorkerCommand).Assembly.GetName().Name,
             });
-            if (serviceMode)
+            if (installed is not null && hooks?.Installed?.IsServiceContext is null)
             {
                 builder.Services.AddWindowsService();
             }
@@ -105,9 +135,20 @@ internal static class WorkerCommand
                 options => options.ShutdownTimeout = hooks?.ShutdownTimeout ?? TimeSpan.FromSeconds(30));
             builder.Services.AddSingleton<IServiceHealthQueries>(health);
             builder.Services.AddHostedService<IndexingWorker>(services =>
-                worker = new(dataDirectory, output, services.GetRequiredService<IHostApplicationLifetime>(), health, fallback, hooks));
+                worker = new(dataDirectory, output, services.GetRequiredService<IHostApplicationLifetime>(), health, fallback,
+                    hooks, installed, code => setServiceExitCode?.Invoke(code)));
             host = builder.Build();
             lifetime = host.Services.GetRequiredService<IHostApplicationLifetime>();
+            if (installed is not null && hooks?.Installed?.IsServiceContext is null)
+            {
+                if (host.Services.GetRequiredService<IHostLifetime>() is not WindowsServiceLifetime service)
+                {
+                    host.Dispose();
+                    throw new InvalidOperationException("SCM mode requires the Windows service lifetime.");
+                }
+
+                setServiceExitCode = code => service.ExitCode = code;
+            }
         }
         catch (Exception error) when (error is not OutOfMemoryException)
         {
@@ -133,6 +174,7 @@ internal static class WorkerCommand
         {
             fallback.WriteUnrecordedFailure(WorkerFailure.WorkerFailed, DiagnosticFailure.Describe(error));
             failure = WorkerFailure.WorkerFailed;
+            setServiceExitCode?.Invoke(ServiceExitCode(failure));
             health.BeginStopping(failure);
         }
 
@@ -239,6 +281,35 @@ internal static class WorkerCommand
     private static bool ParseSidPart(string value, out uint id) =>
         uint.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out id);
 
+    internal static WorkerFailure MapStorageFailure(WorkerStorageFailure failure) => failure switch
+    {
+        WorkerStorageFailure.InvalidDirectory => WorkerFailure.InvalidDirectory,
+        WorkerStorageFailure.WorkingDirectory => WorkerFailure.WorkingDirectory,
+        WorkerStorageFailure.DirectoryUnavailable => WorkerFailure.DirectoryUnavailable,
+        WorkerStorageFailure.LeaseBusy => WorkerFailure.LeaseBusy,
+        WorkerStorageFailure.LeaseUnavailable => WorkerFailure.LeaseUnavailable,
+        WorkerStorageFailure.UnsafeAcl => WorkerFailure.DataAclUnsafe,
+        WorkerStorageFailure.AccessDenied => WorkerFailure.DataAccessDenied,
+        WorkerStorageFailure.SchemaIncompatible => WorkerFailure.SchemaIncompatible,
+        WorkerStorageFailure.RecoveryRequired => WorkerFailure.StorageRecoveryRequired,
+        _ => WorkerFailure.WorkerFailed,
+    };
+
+    internal static int ServiceExitCode(WorkerFailure? failure) => failure switch
+    {
+        null => 0,
+        WorkerFailure.OwnerMismatch or WorkerFailure.DataAclUnsafe or WorkerFailure.DataAccessDenied => 5,
+        WorkerFailure.SchemaIncompatible or WorkerFailure.MigrationFailed => 13,
+        WorkerFailure.IdentityUnsupported or WorkerFailure.LogonUnsupported or WorkerFailure.AccountUnsupported
+            or WorkerFailure.PrivilegeUnsupported or WorkerFailure.InvalidDirectory or WorkerFailure.WorkingDirectory => 50,
+        WorkerFailure.DirectoryUnavailable or WorkerFailure.LeaseUnavailable => 110,
+        WorkerFailure.LeaseBusy => 170,
+        WorkerFailure.ValidationCancelled => 1223,
+        WorkerFailure.IdentityUnavailable or WorkerFailure.StorageRecoveryRequired => 1237,
+        WorkerFailure.ValidationTimeout or WorkerFailure.StopTimeout => 1460,
+        _ => 1359,
+    };
+
     internal static (int ExitCode, string Code, string Message) DescribeFailure(WorkerFailure failure) => failure switch
     {
         WorkerFailure.IdentityUnsupported => (4, "HOST_IDENTITY_UNSUPPORTED", "Run under the Windows owner account."),
@@ -247,6 +318,12 @@ internal static class WorkerCommand
         WorkerFailure.AccountUnsupported => (4, "HOST_ACCOUNT_UNSUPPORTED", "The installed service requires a supported standard local account."),
         WorkerFailure.PrivilegeUnsupported => (4, "HOST_PRIVILEGE_UNSUPPORTED", "The service account holds unsupported privileges."),
         WorkerFailure.IdentityUnavailable => (4, "HOST_IDENTITY_UNAVAILABLE", "Windows account information is temporarily unavailable."),
+        WorkerFailure.DataAclUnsafe => (3, "DATA_ACL_UNSAFE", "The installed data directory or a worker file has unsafe permissions."),
+        WorkerFailure.DataAccessDenied => (3, "DATA_ACCESS_DENIED", "The enrolled owner cannot use the guarded data directory or files."),
+        WorkerFailure.SchemaIncompatible => (7, "INSTALL_SCHEMA_INCOMPATIBLE", "Could not verify the existing index schema or sidecars."),
+        WorkerFailure.StorageRecoveryRequired => (7, "INSTALL_STORAGE_RECOVERY_REQUIRED", "Could not complete recovery of the existing index."),
+        WorkerFailure.ValidationCancelled => (8, "INSTALL_VALIDATION_CANCELLED", "Installation validation was cancelled."),
+        WorkerFailure.ValidationTimeout => (9, "INSTALL_VALIDATION_TIMEOUT", "Installation validation timed out."),
         WorkerFailure.InvalidDirectory => (3, "DATA_DIRECTORY_INVALID", "Supply an absolute local data directory below LocalAppData."),
         WorkerFailure.WorkingDirectory => (3, "DATA_DIRECTORY_WORKING_DIRECTORY", "Launch from a directory that does not contain the data directory."),
         WorkerFailure.DirectoryUnavailable => (3, "DATA_DIRECTORY_UNAVAILABLE", "Could not open guarded database storage."),
