@@ -15,6 +15,7 @@ using LocalFileIntelligence.Infrastructure.Enrollment;
 using LocalFileIntelligence.Infrastructure.Enumeration;
 using LocalFileIntelligence.Storage;
 using LocalFileIntelligence.WindowsService;
+using LocalFileIntelligence.WindowsService.Diagnostics;
 using Microsoft.Data.Sqlite;
 using static LocalFileIntelligence.IntegrationTests.SqliteConnectionFactoryTests;
 using static LocalFileIntelligence.IntegrationTests.WorkerDiagnosticsTests;
@@ -197,7 +198,7 @@ public sealed partial class WorkerHostTests : IDisposable
         using CancellationTokenSource stop = new(TestTimeout);
         using StartupOutput output = new(() => idle.TrySetResult());
         using StringWriter error = new(CultureInfo.InvariantCulture);
-        Task<int> host = WorkerCommand.RunAsync(false, data, output, error, stop.Token, hooks);
+        Task<int> host = RunForegroundAsync(data, output, error, stop.Token, hooks);
         try
         {
             await idle.Task.WaitAsync(TestTimeout);
@@ -327,7 +328,7 @@ public sealed partial class WorkerHostTests : IDisposable
             return Task.Delay(Timeout.InfiniteTimeSpan, token);
         });
 
-        Task<int> run = WorkerCommand.RunAsync(false, Data, output, error, stop.Token, hooks);
+        Task<int> run = RunForegroundAsync(Data, output, error, stop.Token, hooks);
         await opened.Task.WaitAsync(TestTimeout);
         stop.Cancel();
         Assert.Equal(0, await run.WaitAsync(TestTimeout));
@@ -486,8 +487,21 @@ public sealed partial class WorkerHostTests : IDisposable
         using CancellationTokenSource stop = new(TestTimeout);
         using StartupOutput output = new(stop.Cancel);
         using StringWriter error = new(CultureInfo.InvariantCulture);
-        int result = await WorkerCommand.RunAsync(false, directory, output, error, stop.Token, hooks).WaitAsync(TestTimeout);
+        int result = await RunForegroundAsync(directory, output, error, stop.Token, hooks).WaitAsync(TestTimeout);
         return (result, output.ToString(), error.ToString());
+    }
+
+    private static Task<int> RunForegroundAsync(
+        string directory, TextWriter output, TextWriter error, CancellationToken stopToken, WorkerRunHooks? hooks = null)
+    {
+        WorkerRunHooks settings = hooks ?? new();
+        WorkerDiagnosticHooks diagnostics = settings.Diagnostics ?? new();
+        if (diagnostics is { Clock: null, Budget: null })
+        {
+            diagnostics = diagnostics with { Budget = TimeSpan.FromSeconds(30) };
+        }
+
+        return WorkerCommand.RunAsync(false, directory, output, error, stopToken, settings with { Diagnostics = diagnostics });
     }
 
     private void AssertRedacted(string diagnostic, string? fileName = null, string? contents = null)

@@ -232,6 +232,67 @@ public sealed class WorkerDiagnosticsTests
     }
 
     [Fact]
+    public void RepeatedLossNoticesStayRateLimitedAcrossRecoveries()
+    {
+        using RingFixture fixture = new();
+        using WorkerDiagnostics writer = fixture.Start();
+
+        LoseAndRecover();
+        Assert.Equal(2, ErrorLines(fixture.Error).Length);
+
+        fixture.Clock.Advance(TimeSpan.FromSeconds(30));
+        LoseAndRecover();
+        Assert.Equal(2, ErrorLines(fixture.Error).Length);
+
+        fixture.Clock.Advance(TimeSpan.FromSeconds(30));
+        LoseAndRecover();
+        Assert.Collection(ErrorLines(fixture.Error),
+            line => Assert.StartsWith("DIAGNOSTICS_WRITE_FAILED ", line, StringComparison.Ordinal),
+            line => Assert.StartsWith("DIAGNOSTICS_WRITE_RECOVERED ", line, StringComparison.Ordinal),
+            line => Assert.StartsWith("DIAGNOSTICS_WRITE_FAILED ", line, StringComparison.Ordinal),
+            line => Assert.StartsWith("DIAGNOSTICS_WRITE_RECOVERED ", line, StringComparison.Ordinal));
+        Assert.All(Parse(fixture.Bytes(0)).Skip(1), record => Assert.Equal(1, record.GetProperty("lost_records").GetInt64()));
+
+        void LoseAndRecover()
+        {
+            Assert.False(writer.Write(new(DiagnosticCode.Invalid)));
+            Assert.True(writer.Write(new(DiagnosticCode.Started)));
+        }
+    }
+
+    [Fact]
+    public void UnsafeSlotIsReportedImmediatelyAfterABudgetLoss()
+    {
+        using RingFixture fixture = new();
+        using WorkerDiagnostics writer = fixture.Start();
+        fixture.BeforeOpen = () => fixture.Clock.Advance(WorkerDiagnostics.DefaultBudget);
+        Assert.False(writer.Write(new(DiagnosticCode.Started)));
+
+        fixture.BeforeOpen = () => throw new WorkerDiagnosticSlotException(WorkerDiagnosticSlotFailure.Unsafe);
+        Assert.False(writer.Write(new(DiagnosticCode.MigrationCompleted)));
+
+        Assert.Collection(ErrorLines(fixture.Error),
+            line => Assert.Contains("reason=budget lost_records=1", line, StringComparison.Ordinal),
+            line => Assert.Contains("reason=slot_unsafe lost_records=2", line, StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void RejectedFinalFailureRecordLeavesTheCooldownBypassForStopping()
+    {
+        using RingFixture fixture = new();
+        using WorkerDiagnostics writer = fixture.Start();
+        fixture.BeforeOpen = () => throw new IOException("Synthetic open failure.");
+        Assert.False(writer.Write(new(DiagnosticCode.Started)));
+
+        fixture.BeforeOpen = null;
+        Assert.False(writer.Finish(new(DiagnosticCode.HostFailure, HostFailure: (WorkerFailure)int.MaxValue)));
+
+        JsonElement record = Assert.Single(Parse(fixture.Bytes(0)).Skip(1));
+        Assert.Equal("WORKER_STOPPING", Code(record));
+        Assert.Equal(2, record.GetProperty("lost_records").GetInt64());
+    }
+
+    [Fact]
     public void UnknownEventsAndByteOversizeNeverReachTheFile()
     {
         const string sentinel = @"C:\Synthetic\private-query-secret.dat";

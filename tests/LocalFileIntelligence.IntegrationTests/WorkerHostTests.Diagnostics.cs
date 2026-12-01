@@ -19,7 +19,7 @@ public sealed partial class WorkerHostTests
         using CancellationTokenSource stop = new(TestTimeout);
         using StartupOutput output = new(() => idle.TrySetResult());
         using StringWriter error = new(CultureInfo.InvariantCulture);
-        Task<int> host = WorkerCommand.RunAsync(false, Data, output, error, stop.Token);
+        Task<int> host = RunForegroundAsync(Data, output, error, stop.Token);
         JsonElement first;
         try
         {
@@ -145,7 +145,7 @@ public sealed partial class WorkerHostTests
         using CancellationTokenSource stop = new(TestTimeout);
         using StartupOutput output = new(() => idle.TrySetResult());
         using StringWriter error = new(CultureInfo.InvariantCulture);
-        Task<int> host = WorkerCommand.RunAsync(false, Data, output, error, stop.Token);
+        Task<int> host = RunForegroundAsync(Data, output, error, stop.Token);
         try
         {
             await idle.Task.WaitAsync(TestTimeout);

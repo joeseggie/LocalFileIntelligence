@@ -55,22 +55,25 @@ internal sealed class WorkerDiagnostics(
     private long _lost;
     private DiagnosticLossReason _lastLoss;
     private long? _lastNotice;
+    private DiagnosticLossReason _lastNotifiedReason;
     private long _lastNotifiedCount;
     private bool _closeReported;
     private bool _disposed;
 
-    internal bool Write(WorkerDiagnosticEvent value) => Write(value, clock.GetTimestamp(), bypassCooldown: false);
+    internal bool Write(WorkerDiagnosticEvent value) => Write(value, clock.GetTimestamp(), bypassCooldown: false, out _);
 
     internal bool Finish(WorkerDiagnosticEvent? failure)
     {
         long start = clock.GetTimestamp();
-        bool recordedFailure = failure is { } known && Write(known, start, bypassCooldown: true);
-        Write(new(DiagnosticCode.Stopping), start, bypassCooldown: failure is null);
+        bool attemptedAppend = false;
+        bool recordedFailure = failure is { } known && Write(known, start, bypassCooldown: true, out attemptedAppend);
+        Write(new(DiagnosticCode.Stopping), start, bypassCooldown: !attemptedAppend, out _);
         return recordedFailure;
     }
 
-    private bool Write(WorkerDiagnosticEvent value, long start, bool bypassCooldown)
+    private bool Write(WorkerDiagnosticEvent value, long start, bool bypassCooldown, out bool attemptedAppend)
     {
+        attemptedAppend = false;
         if (_disposed)
         {
             return Lose(DiagnosticLossReason.Close);
@@ -92,6 +95,12 @@ internal sealed class WorkerDiagnostics(
             return Lose(_retryReason);
         }
 
+        if (Expired(start))
+        {
+            return Lose(DiagnosticLossReason.Budget);
+        }
+
+        attemptedAppend = true;
         try
         {
             if (!TryAppend(record.Span, start))
@@ -114,24 +123,18 @@ internal sealed class WorkerDiagnostics(
         }
 
         _retryFrom = null;
-        if (_lost != 0)
+        if (_lastNotifiedCount != 0)
         {
-            fallback.WriteLoss(_lastLoss, _lost, recovered: true);
-            _lost = 0;
-            _lastNotice = null;
-            _lastNotifiedCount = 0;
+            fallback.WriteLoss(_lastNotifiedReason, _lost, recovered: true);
         }
 
+        _lost = 0;
+        _lastNotifiedCount = 0;
         return true;
     }
 
     private bool TryAppend(ReadOnlySpan<byte> record, long start)
     {
-        if (Expired(start))
-        {
-            return false;
-        }
-
         if (_slots is null && !TryOpen(start))
         {
             if (_openBudgetExceeded)
@@ -451,7 +454,8 @@ internal sealed class WorkerDiagnostics(
         }
 
         _lastLoss = reason;
-        if (_lastNotice is not { } last || clock.GetElapsedTime(last) >= Cooldown)
+        if (_lastNotice is not { } last || clock.GetElapsedTime(last) >= Cooldown
+            || (reason == DiagnosticLossReason.SlotUnsafe && _lastNotifiedReason != reason))
         {
             ReportLoss();
         }
@@ -463,6 +467,7 @@ internal sealed class WorkerDiagnostics(
     {
         fallback.WriteLoss(_lastLoss, _lost);
         _lastNotice = clock.GetTimestamp();
+        _lastNotifiedReason = _lastLoss;
         _lastNotifiedCount = _lost;
     }
 

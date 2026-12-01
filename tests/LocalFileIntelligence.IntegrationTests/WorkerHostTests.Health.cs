@@ -65,7 +65,7 @@ public sealed partial class WorkerHostTests
         using CancellationTokenSource stop = new(TestTimeout);
         using StartupOutput output = new(() => idle.TrySetResult());
         using StringWriter error = new(CultureInfo.InvariantCulture);
-        Task<int> host = WorkerCommand.RunAsync(false, Data, output, error, stop.Token, hooks);
+        Task<int> host = RunForegroundAsync(Data, output, error, stop.Token, hooks);
         IServiceHealthQueries health = Assert.IsAssignableFrom<IServiceHealthQueries>(query);
         try
         {
@@ -137,7 +137,7 @@ public sealed partial class WorkerHostTests
         using CancellationTokenSource stop = new(TestTimeout);
         using StartupOutput output = new(() => idle.TrySetResult());
         using StringWriter error = new(CultureInfo.InvariantCulture);
-        Task<int> host = WorkerCommand.RunAsync(false, Data, output, error, stop.Token, hooks);
+        Task<int> host = RunForegroundAsync(Data, output, error, stop.Token, hooks);
         try
         {
             await idle.Task.WaitAsync(TestTimeout);
@@ -179,7 +179,7 @@ public sealed partial class WorkerHostTests
         using CancellationTokenSource caller = new();
         using StartupOutput output = new(() => idle.TrySetResult());
         using StringWriter error = new(CultureInfo.InvariantCulture);
-        Task<int> host = WorkerCommand.RunAsync(false, Data, output, error, stop.Token, hooks);
+        Task<int> host = RunForegroundAsync(Data, output, error, stop.Token, hooks);
         try
         {
             await idle.Task.WaitAsync(TestTimeout);

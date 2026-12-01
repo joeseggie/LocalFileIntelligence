@@ -187,6 +187,9 @@ Foreground sink failure/recovery lines have the format
 `slot_unsafe`, `io`, `budget`, `close`, `invalid_event`, `oversized_record`, and
 `sequence_exhausted`. `lost_records` counts attempted worker events not confirmed
 in the file and is also carried on the next confirmed append after a loss.
+Repeated fallback notices are limited to once a minute, even across recoveries.
+New `slot_unsafe` failures are reported immediately, and outstanding losses can
+be reported again on close. A recovery notice follows only a reported loss.
 Unsafe slots disable the sink for the run. This includes denied open access or an
 unverifiable ACL: the worker fails closed even when access is denied by a read-only
 attribute rather than an unsafe ACL. Transient I/O faults and two consecutive
@@ -197,7 +200,10 @@ appends have a 250 ms soft budget checked between operations, not a hard I/O tim
 A blocked device can still cause the existing stop timeout. `WORKER_STOPPING` does
 not prove storage was released.
 SCM fallback uses the local `LocalFileIntelligence-WorkerDiagnostics` EventSource
-and requires an active ETW listener; installed delivery is not yet verified.
+and requires an active ETW listener. Each `HostFailure` event identifies a
+failure site, not the selected result; more than one can be emitted per worker
+run. The worker's exit code represents the selected failure. Installed SCM
+exit-code propagation and ETW delivery are not yet verified.
 
 ## Worker health queries
 

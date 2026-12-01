@@ -39,7 +39,7 @@ public sealed partial class WorkerHostTests
         using CancellationTokenSource stop = new(TestTimeout);
         using StartupOutput output = new(stop.Cancel);
         using StringWriter error = new(CultureInfo.InvariantCulture);
-        Task<int> run = WorkerCommand.RunAsync(false, Data, output, error, stop.Token, hooks);
+        Task<int> run = RunForegroundAsync(Data, output, error, stop.Token, hooks);
         try
         {
             Task<WorkerStorageOwner> opening = await attempted.Task.WaitAsync(TestTimeout);
@@ -223,7 +223,7 @@ public sealed partial class WorkerHostTests
         using CancellationTokenSource stop = new(TestTimeout);
         using StringWriter output = new(CultureInfo.InvariantCulture);
         using StringWriter error = new(CultureInfo.InvariantCulture);
-        Task<int> host = WorkerCommand.RunAsync(false, Data, output, error, stop.Token, hooks);
+        Task<int> host = RunForegroundAsync(Data, output, error, stop.Token, hooks);
         try
         {
             await hashing.Task.WaitAsync(TestTimeout);
@@ -335,7 +335,7 @@ public sealed partial class WorkerHostTests
         using CancellationTokenSource stop = new(TestTimeout);
         using StartupOutput output = new(() => passFinished.TrySetResult());
         using StringWriter error = new(CultureInfo.InvariantCulture);
-        Task<int> host = WorkerCommand.RunAsync(false, Data, output, error, stop.Token, hooks);
+        Task<int> host = RunForegroundAsync(Data, output, error, stop.Token, hooks);
         try
         {
             SqliteConnectionFactory factory = await opened.Task.WaitAsync(TestTimeout);
@@ -487,7 +487,7 @@ public sealed partial class WorkerHostTests
         using CancellationTokenSource stop = new(TestTimeout);
         using StringWriter output = new(CultureInfo.InvariantCulture);
         using StringWriter error = new(CultureInfo.InvariantCulture);
-        Task<int> run = WorkerCommand.RunAsync(false, Path.Combine(fixture, "data"), output, error, stop.Token, hooks);
+        Task<int> run = RunForegroundAsync(Path.Combine(fixture, "data"), output, error, stop.Token, hooks);
         try
         {
             SqliteConnectionFactory factory = await storage.Task.WaitAsync(TestTimeout);
