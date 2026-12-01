@@ -134,8 +134,13 @@ exhaustion, with routine checks no more often than every 250 ms, including durin
 cooperative consumer waits. An observed revocation stops delivery. Scheduling, a
 repository read or a synchronous native call can delay observation and cancellation; polling
 is not an instantaneous revoke or a hard I/O timeout. Later commit and query checks
-must remain independent of polling. Pause/resume entirely between reads may not be
-observable until LFI-025 supplies scan lifecycle guards.
+must remain independent of polling.
+
+Once a root leaves `scanning`, the existing run can no longer write file entries,
+sweep unseen entries, or update the root on finish, even if the root resumes
+between policy reads. Only a new bound generation can return the root to `scanning`.
+While its bound scan row is still running, the old run can checkpoint its own gap
+counts and close that row with a non-success status and a redacted reason.
 
 Selecting a root does not grant an MCP client access to it. Every client/root pair
 gets a separate grant, metadata first; extracted content is an additional opt-in.
@@ -146,6 +151,14 @@ content or digests simply because indexing used to be allowed. Disabling a root
 or marking it offline or access denied clears cached digests and extracted content.
 Root removal gates queries first, then cancels work and purges dependent records.
 Revocation is not delayed until the next scan.
+
+A non-success scan diagnosis (including `root_access_denied`) does not itself
+purge cached rows or authorize their use. Unseen entries in a partially covered
+subtree stay intact. Revocation still relies on the explicit state and grant
+guards, service identity checks (LFI-034), stale-row hiding and invalidation
+(LFI-045), and live access checks at the query boundaries (LFI-063/075). Scan status
+exposes only stable reasons, counts and a correlation ID, not path or exception
+details. This adds no serving path.
 
 Logical deletion does not guarantee physical erasure from SQLite free pages, WAL,
 backups, storage snapshots, or an SSD. Provide an explicit purge/checkpoint procedure,

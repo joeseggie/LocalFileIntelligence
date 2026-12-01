@@ -51,6 +51,8 @@ public enum RootEnumerationFailure
     ScanContextStale,
     ScanContextReadFailed,
     ExclusionPolicyMismatch,
+    RootMissing,
+    CheckpointWriteFailed,
 }
 
 public sealed record RootEnumerationEntry(
@@ -83,6 +85,7 @@ public enum RootMetadataOutcome
     StopContextReadFailed,
     StopVolumeUnavailable,
     StopExclusionPolicyMismatch,
+    StopCheckpointWriteFailed,
 }
 
 public delegate ValueTask<RootMetadataOutcome> RootMetadataConsumer(
@@ -130,9 +133,8 @@ public sealed record RootEnumerationResult(
 {
     public bool Exhausted => VerifiedEnd && Failure is null && GapCounts.Count == 0;
 
-    public ScanStatus? ToNonSuccessStatus() => Exhausted ? null
-        : Failure == RootEnumerationFailure.Cancelled ? ScanStatus.Cancelled
-        : ScanStatus.Incomplete;
+    public ScanTerminalReason? ToTerminalReason() => Exhausted ? null
+        : Failure is { } failure ? ScanDiagnostics.FromWalkFailure(failure) : ScanTerminalReason.CoverageGaps;
 }
 
 public interface IEnrolledTreeReader

@@ -12,7 +12,59 @@ public sealed class RootTreeEnumeratorTests
     internal static readonly TimeSpan TestTimeout = TimeSpan.FromSeconds(10);
     private static readonly IndexRoot EnabledRoot = new(1, @"C:\Synthetic", @"C:\SYNTHETIC", "Synthetic", true,
         IndexRootStatus.Ready, "volume", "directory", 2, 0, DateTimeOffset.UnixEpoch, DateTimeOffset.UnixEpoch, null, null);
-    private static readonly ScanRun Run = new(4, EnabledRoot.Id, 1);
+    private static readonly ScanRun Run = new(4, EnabledRoot.Id, 1, EnabledRoot.PolicyRevision, Guid.NewGuid());
+
+    [Fact]
+    public void EveryWalkFailureHasAnExplicitRedactedTerminalClassification()
+    {
+        const ScanStatus incomplete = ScanStatus.Incomplete, failed = ScanStatus.Failed;
+        const ScanRootEffect ready = ScanRootEffect.ReadyOrPending, error = ScanRootEffect.Error;
+        (RootEnumerationFailure Failure, ScanTerminalReason Reason, string Code, ScanStatus Status, ScanRootEffect Effect)[] cases =
+        [
+            (RootEnumerationFailure.RootIneligible, ScanTerminalReason.RootIneligible, "root_ineligible", incomplete, ready),
+            (RootEnumerationFailure.RootNotFound, ScanTerminalReason.RootNotFound, "root_not_found", incomplete, ScanRootEffect.None),
+            (RootEnumerationFailure.RootMissing, ScanTerminalReason.RootMissing, "root_missing", failed, error),
+            (RootEnumerationFailure.RootAccessDenied, ScanTerminalReason.RootAccessDenied, "root_access_denied", failed, error),
+            (RootEnumerationFailure.RootReplaced, ScanTerminalReason.RootReplaced, "root_replaced", failed, error),
+            (RootEnumerationFailure.RootUnsafe, ScanTerminalReason.RootUnsafe, "root_unsafe", failed, error),
+            (RootEnumerationFailure.VolumeUnavailable, ScanTerminalReason.VolumeUnavailable, "volume_unavailable", failed, error),
+            (RootEnumerationFailure.UnsupportedFileSystem, ScanTerminalReason.UnsupportedFileSystem, "unsupported_file_system", failed, error),
+            (RootEnumerationFailure.PolicyChanged, ScanTerminalReason.PolicyChanged, "policy_changed", incomplete, ready),
+            (RootEnumerationFailure.PolicyReadFailed, ScanTerminalReason.PolicyReadFailed, "policy_read_failed", incomplete, ready),
+            (RootEnumerationFailure.Deadline, ScanTerminalReason.Deadline, "deadline", incomplete, ready),
+            (RootEnumerationFailure.Cancelled, ScanTerminalReason.Cancelled, "cancelled", ScanStatus.Cancelled, ScanRootEffect.Pending),
+            (RootEnumerationFailure.ConsumerFailed, ScanTerminalReason.ConsumerFailed, "consumer_failed", incomplete, ready),
+            (RootEnumerationFailure.NativeProtocolError, ScanTerminalReason.NativeProtocolError, "native_protocol_error", incomplete, ready),
+            (RootEnumerationFailure.NativeIoFailed, ScanTerminalReason.NativeIoFailed, "native_io_failed", incomplete, ready),
+            (RootEnumerationFailure.ScanContextStale, ScanTerminalReason.ScanContextStale, "scan_context_stale", incomplete, ready),
+            (RootEnumerationFailure.ScanContextReadFailed, ScanTerminalReason.ScanContextReadFailed, "scan_context_read_failed", incomplete, ready),
+            (RootEnumerationFailure.ExclusionPolicyMismatch, ScanTerminalReason.ExclusionPolicyMismatch, "exclusion_policy_mismatch", incomplete, ready),
+            (RootEnumerationFailure.CheckpointWriteFailed, ScanTerminalReason.WriteFailed, "write_failed", incomplete, ready),
+        ];
+        Assert.Equal(Enum.GetValues<RootEnumerationFailure>(), cases.Select(item => item.Failure).Order());
+        foreach (var (failure, reason, code, status, effect) in cases)
+        {
+            RootEnumerationResult result = new(EnabledRoot.Id, Run.CorrelationId,
+                new Dictionary<RootEnumerationGap, long>(), failure, VerifiedEnd: false);
+            Assert.Equal(reason, result.ToTerminalReason());
+            Assert.Equal(new ScanTermination(code, status, effect), ScanDiagnostics.Describe(reason));
+            Assert.Equal(reason, ScanDiagnostics.ParseTerminalCode(code));
+        }
+    }
+
+    [Fact]
+    public void EveryCoverageGapHasAStableCode()
+    {
+        string[] codes =
+        [
+            "depth_limit", "unsupported_name", "unsupported_case_sensitivity", "unsupported_entry_type",
+            "reparse_not_followed", "placeholder_skipped", "child_denied", "child_busy", "child_replaced",
+            "directory_vanished", "file_vanished", "invalid_metadata", "normalized_path_conflict",
+        ];
+        RootEnumerationGap[] gaps = Enum.GetValues<RootEnumerationGap>();
+        Assert.Equal(codes, gaps.Select(ScanDiagnostics.GapCode));
+        Assert.Equal(gaps.Select(gap => (RootEnumerationGap?)gap), codes.Select(ScanDiagnostics.ParseGapCode));
+    }
 
     [Fact]
     public async Task EmptyOrPreCancelledSelectionDoesNotLookUpOrOpenARoot()
@@ -28,7 +80,7 @@ public sealed class RootTreeEnumeratorTests
             [1, 2], Ignore, Budget, cancellation.Token));
 
         Assert.Equal(1, result.RootId);
-        Assert.Equal(ScanStatus.Cancelled, result.ToNonSuccessStatus());
+        Assert.Equal(ScanTerminalReason.Cancelled, result.ToTerminalReason());
         Assert.Equal(0, roots.Reads);
         Assert.Equal(0, reader.Opens);
     }
@@ -44,7 +96,7 @@ public sealed class RootTreeEnumeratorTests
             .EnumerateSelectedAsync([1], Ignore, Budget));
 
         Assert.Equal(reason, result.Failure);
-        Assert.Equal(ScanStatus.Incomplete, result.ToNonSuccessStatus());
+        Assert.Equal(exists ? ScanTerminalReason.RootIneligible : ScanTerminalReason.RootNotFound, result.ToTerminalReason());
         Assert.Equal(0, reader.Opens);
     }
 
@@ -87,7 +139,7 @@ public sealed class RootTreeEnumeratorTests
             (_, _, _) => throw new InvalidOperationException("The scan must not write."));
         RootMetadataCollector collector = new(new(roots, reader), entries);
 
-        RootEnumerationResult result = (await collector.CollectAsync(Run, EnabledRoot.PolicyRevision, Budget)).Enumeration;
+        RootEnumerationResult result = (await collector.CollectAsync(Run, Budget)).Enumeration;
 
         Assert.Equal(reason, result.Failure);
         Assert.Equal(0, reader.Opens);
@@ -122,7 +174,7 @@ public sealed class RootTreeEnumeratorTests
         }, Budget));
 
         Assert.True(result.Exhausted);
-        Assert.Null(result.ToNonSuccessStatus());
+        Assert.Null(result.ToTerminalReason());
         Assert.Equal(1000, consumed);
         Assert.Equal(2, roots.Reads);
         Assert.Equal(1, reader.Rechecks);
@@ -234,7 +286,7 @@ public sealed class RootTreeEnumeratorTests
             clock.Advance(TimeSpan.FromMilliseconds(1));
             RootEnumerationResult result = Assert.Single(await scan.WaitAsync(TestTimeout));
             Assert.Equal(reason, result.Failure);
-            Assert.Equal(ScanStatus.Incomplete, result.ToNonSuccessStatus());
+            Assert.Equal(deadlineExpires ? ScanTerminalReason.Deadline : ScanTerminalReason.PolicyChanged, result.ToTerminalReason());
             Assert.Equal(1, reader.Reads);
             Assert.Equal(0, reader.Rechecks);
             Assert.True(reader.Disposed);
@@ -280,11 +332,12 @@ public sealed class RootTreeEnumeratorTests
             return Task.FromResult(Applied(context, observation));
         });
 
-        RootMetadataCollectionResult result = await Collector(reader, entries).CollectAsync(Run, EnabledRoot.PolicyRevision, Budget);
+        RootMetadataCollectionResult result = await Collector(reader, entries).CollectAsync(Run, Budget);
 
         Assert.Equal(Run, result.Context.Run);
+        Assert.Equal(Run.CorrelationId, result.Enumeration.CorrelationId);
         Assert.Null(result.Enumeration.Failure);
-        Assert.Equal(ScanStatus.Incomplete, result.Enumeration.ToNonSuccessStatus());
+        Assert.Equal(ScanTerminalReason.CoverageGaps, result.Enumeration.ToTerminalReason());
         Assert.Equal(1, result.Enumeration.GapCounts[RootEnumerationGap.NormalizedPathConflict]);
         Assert.Equal(new[] { "parent", @"parent\First", @"parent\first", @"parent\later.txt", "last.txt" }, attempted);
         Assert.Equal(new[] { "parent", @"parent\First", @"parent\later.txt", "last.txt" }, written);
@@ -310,7 +363,7 @@ public sealed class RootTreeEnumeratorTests
         }, (_, _, _) => throw new InvalidOperationException("The empty walk must not write."));
         long expectedRevision = EnabledRoot.PolicyRevision + (scenario == "revision" ? 1 : 0);
 
-        RootEnumerationResult result = (await Collector(reader, entries).CollectAsync(Run, expectedRevision, Budget))
+        RootEnumerationResult result = (await Collector(reader, entries).CollectAsync(Run with { ExpectedPolicyRevision = expectedRevision }, Budget))
             .Enumeration;
 
         Assert.Equal(failure, result.Failure);
@@ -333,7 +386,7 @@ public sealed class RootTreeEnumeratorTests
             (_, _, _) => throw new InvalidOperationException("The walk must not write."));
 
         Exception actual = await Assert.ThrowsAsync(error.GetType(),
-            () => Collector(reader, entries).CollectAsync(Run, EnabledRoot.PolicyRevision, Budget));
+            () => Collector(reader, entries).CollectAsync(Run, Budget));
 
         Assert.Same(error, actual);
         Assert.Equal(0, reader.Opens);
@@ -362,11 +415,12 @@ public sealed class RootTreeEnumeratorTests
             return Task.FromResult(current);
         }, (_, _, _) => throw new InvalidOperationException("The gapped walk must not write."));
 
-        RootEnumerationResult result = (await Collector(reader, entries).CollectAsync(Run, EnabledRoot.PolicyRevision, Budget))
+        RootEnumerationResult result = (await Collector(reader, entries).CollectAsync(Run, Budget))
             .Enumeration;
 
         Assert.Equal(failure, result.Failure);
-        Assert.Equal(ScanStatus.Incomplete, result.ToNonSuccessStatus());
+        Assert.Equal(remainsCurrent ? ScanTerminalReason.CoverageGaps : ScanTerminalReason.ScanContextStale,
+            result.ToTerminalReason());
         Assert.False(result.VerifiedEnd);
         Assert.Equal(1, result.GapCounts[RootEnumerationGap.ChildDenied]);
         Assert.Equal(2, checks);
@@ -393,11 +447,13 @@ public sealed class RootTreeEnumeratorTests
                 : Task.FromResult(new ScanObservationResult(ScanObservationOutcome.Stale));
         });
 
-        RootEnumerationResult result = (await Collector(reader, entries).CollectAsync(Run, EnabledRoot.PolicyRevision, Budget))
+        RootEnumerationResult result = (await Collector(reader, entries).CollectAsync(Run, Budget))
             .Enumeration;
 
         Assert.Equal(failure, result.Failure);
-        Assert.Equal(ScanStatus.Incomplete, result.ToNonSuccessStatus());
+        ScanTerminalReason reason = Assert.IsType<ScanTerminalReason>(result.ToTerminalReason());
+        Assert.Equal(ScanStatus.Incomplete, ScanDiagnostics.Describe(reason).Status);
+        Assert.Equal(storageError ? "consumer_failed" : "scan_context_stale", ScanDiagnostics.Describe(reason).Code);
         Assert.Equal("file-0.txt", Assert.Single(written));
         Assert.Equal(2, reader.Reads);
         Assert.True(reader.Disposed);
@@ -411,7 +467,7 @@ public sealed class RootTreeEnumeratorTests
             (_, _, _) => throw new InvalidOperationException("A discovery record cannot be persisted."));
 
         await Assert.ThrowsAsync<InvalidOperationException>(
-            () => Collector(reader, entries).CollectAsync(Run, EnabledRoot.PolicyRevision, Budget));
+            () => Collector(reader, entries).CollectAsync(Run, Budget));
 
         Assert.Equal(1, reader.Reads);
         Assert.True(reader.Disposed);
@@ -446,8 +502,12 @@ public sealed class RootTreeEnumeratorTests
     }
 
     private static RootEnumerationRecord Verified(string path, IndexEntryType type = IndexEntryType.File) =>
-        new RootEnumerationRecord.VerifiedEntry(new(EnabledRoot.Id, EnabledRoot.PolicyRevision, path, type,
-            type == IndexEntryType.Directory ? 0 : 1, DateTimeOffset.UnixEpoch, DateTimeOffset.UnixEpoch, "synthetic-id"));
+        Verified(EnabledRoot, path, type);
+
+    internal static RootEnumerationRecord.VerifiedEntry Verified(
+        IndexRoot root, string path, IndexEntryType type = IndexEntryType.File, DateTimeOffset? timestamp = null) =>
+        new(new(root.Id, root.PolicyRevision, path, type, type == IndexEntryType.Directory ? 0 : 1,
+            timestamp ?? DateTimeOffset.UnixEpoch, timestamp ?? DateTimeOffset.UnixEpoch, "synthetic-id"));
 
     private static ScanObservationResult Applied(ScanObservationContext context, FileEntryObservation observation) =>
         new(ScanObservationOutcome.Applied, new(1, context.Run.RootId, observation.RelativePath, observation.RelativePath,
@@ -533,7 +593,7 @@ public sealed class RootTreeEnumeratorTests
             ?? throw new InvalidOperationException("Unexpected hash commit.");
     }
 
-    private sealed class TestReader(Func<int, RootEnumerationRecord?> next, int subtreeSize = 0)
+    internal sealed class TestReader(Func<int, RootEnumerationRecord?> next, int subtreeSize = 0)
         : IEnrolledTreeReader, IEnrolledTreeCursor
     {
         private int _position;
@@ -572,13 +632,14 @@ public sealed class RootTreeEnumeratorTests
         public void Dispose() => Disposed = true;
     }
 
-    internal sealed class TestClock : TimeProvider
+    internal sealed class TestClock(DateTimeOffset? utcNow = null) : TimeProvider
     {
         private readonly List<OneShotTimer> _timers = [];
         private long _timestamp;
 
         public override long TimestampFrequency => TimeSpan.TicksPerSecond;
         public override long GetTimestamp() => Volatile.Read(ref _timestamp);
+        public override DateTimeOffset GetUtcNow() => utcNow?.AddTicks(GetTimestamp()) ?? base.GetUtcNow();
 
         public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
         {

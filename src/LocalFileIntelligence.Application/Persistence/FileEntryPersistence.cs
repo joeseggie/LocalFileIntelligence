@@ -60,19 +60,23 @@ public sealed record FileEntryObservation(
 
 public sealed record ScanObservationContext
 {
-    public ScanObservationContext(ScanRun run, long expectedPolicyRevision)
+    public ScanObservationContext(ScanRun run)
     {
         ArgumentNullException.ThrowIfNull(run);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(run.Id, nameof(run));
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(run.RootId, nameof(run));
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(run.Generation, nameof(run));
-        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(expectedPolicyRevision);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(run.ExpectedPolicyRevision, nameof(run));
+        if (run.CorrelationId == Guid.Empty)
+        {
+            throw new ArgumentException("A scan requires a correlation ID.", nameof(run));
+        }
+
         Run = run;
-        ExpectedPolicyRevision = expectedPolicyRevision;
     }
 
     public ScanRun Run { get; }
-    public long ExpectedPolicyRevision { get; }
+    public long ExpectedPolicyRevision => Run.ExpectedPolicyRevision;
 }
 
 public sealed class ScanContextReadException(Exception cause)
@@ -89,7 +93,8 @@ public enum ScanObservationOutcome
     Excluded,
 }
 
-public sealed record ScanObservationResult(ScanObservationOutcome Outcome, FileEntry? Entry = null);
+public sealed record ScanObservationResult(
+    ScanObservationOutcome Outcome, FileEntry? Entry = null, bool FirstObservation = false);
 
 public enum HashEligibility
 {

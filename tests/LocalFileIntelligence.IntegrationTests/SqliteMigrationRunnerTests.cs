@@ -5,6 +5,8 @@ using System.Security.Cryptography;
 using System.Security.Principal;
 using System.Text;
 using System.Text.RegularExpressions;
+using LocalFileIntelligence.Application.Enumeration;
+using LocalFileIntelligence.Application.Persistence;
 using LocalFileIntelligence.Storage;
 using Microsoft.Data.Sqlite;
 using static LocalFileIntelligence.IntegrationTests.FtsAssertions;
@@ -31,9 +33,9 @@ public sealed class SqliteMigrationRunnerTests
         await ExecuteAsync(
             snapshot,
             File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "Fixtures", "schema.sql")));
-        Assert.Equal(6, await ScalarAsync<long>(lease.Connection, "SELECT count(*) FROM schema_migrations;"));
+        Assert.Equal(7, await ScalarAsync<long>(lease.Connection, "SELECT count(*) FROM schema_migrations;"));
         (string Type, string Name, string? Sql)[] migrated = await GetSchemaObjectsAsync(lease.Connection);
-        Assert.Equal(35, migrated.Length);
+        Assert.Equal(36, migrated.Length);
         Assert.Equal(await GetSchemaObjectsAsync(snapshot), migrated);
     }
 
@@ -64,7 +66,7 @@ public sealed class SqliteMigrationRunnerTests
         await SqliteMigrationRunner.ApplyAsync(factory);
 
         await using SqliteConnectionLease lease = await factory.OpenReaderAsync();
-        Assert.Equal(6, await ScalarAsync<long>(lease.Connection, "SELECT count(*) FROM schema_migrations;"));
+        Assert.Equal(7, await ScalarAsync<long>(lease.Connection, "SELECT count(*) FROM schema_migrations;"));
         Assert.Empty(await FtsRowIdsAsync(lease.Connection, "former"));
         Assert.Equal(new[] { 2L }, await FtsRowIdsAsync(lease.Connection, "current"));
         Assert.Equal("pending", await ScalarAsync<string>(lease.Connection, "SELECT extraction_status FROM file_entries WHERE id = 1;"));
@@ -132,6 +134,88 @@ public sealed class SqliteMigrationRunnerTests
         Assert.Equal(1, await ScalarAsync<long>(reader.Connection, "SELECT index_revision FROM index_roots WHERE id = 1;"));
         Assert.Equal(0, await ScalarAsync<long>(reader.Connection, "SELECT index_revision FROM index_roots WHERE id = 2;"));
         Assert.Equal(new[] { 1L }, await FtsRowIdsAsync(reader.Connection, "preserved"));
+    }
+
+    [Fact]
+    public async Task UpgradeKeepsLegacyScanHistoryAndDefersRunningRowsToRecovery()
+    {
+        using TemporaryDirectory directory = new();
+        using SqliteConnectionFactory factory = await SqliteConnectionFactory.CreateAsync(directory.Path);
+        SqliteMigrationRunner.SqliteMigrationDefinition[] legacy =
+            [.. await LoadMigrationsThroughDigestPurgeAsync(), await LoadEmbeddedMigrationAsync(6, "ntfs_change_time")];
+        await SqliteMigrationRunner.ApplyAsync(factory, legacy);
+        DateTimeOffset future = new(2099, 1, 1, 0, 0, 0, TimeSpan.Zero);
+        await using (SqliteConnectionLease writer = await factory.OpenWriterAsync())
+        {
+            await SeedIndexedFileAsync(writer.Connection, 1, status: "scanning");
+            await SeedIndexedFileAsync(writer.Connection, 2);
+            await ExecuteAsync(writer.Connection,
+                """
+                UPDATE index_roots SET scan_generation = 1, last_error = 'Synthetic error: C:\Synthetic\hidden.txt';
+                INSERT INTO scan_runs (id, root_id, generation, scan_type, status, started_at, completed_at,
+                    files_discovered, files_processed, files_failed, last_relative_path, error_message)
+                VALUES
+                    (1, 1, 1, 'initial', 'running', $future, NULL, 7, 3, 2, 'private\notes.txt', 'Synthetic exception and path'),
+                    (2, 2, 1, 'manual', 'completed', $future, $future, 1, 1, 0, 'notes.txt', NULL);
+                """, ("$future", UtcTimestamp.Format(future)));
+        }
+
+        await SqliteMigrationRunner.ApplyAsync(factory);
+        await SqliteMigrationRunner.ApplyAsync(factory);
+
+        SqliteScanRunRepository scans = new(factory);
+        ScanRunSnapshot active = Assert.IsType<ScanRunSnapshot>(await scans.GetLatestAsync(1));
+        Assert.Equal(ScanStatus.Running, active.Status);
+        Assert.Equal(future, active.StartedAt);
+        Assert.Null(active.ExpectedPolicyRevision);
+        Assert.Null(active.CorrelationId);
+        Assert.Null(active.GapCounts);
+        Assert.False(active.VerifiedEnd);
+        Assert.Equal(new ScanProgress(7, 3, 2), active.Progress);
+        Assert.Equal("legacy", active.ReasonCode);
+        Assert.Equal("legacy", (await new SqliteIndexRootRepository(factory).GetByIdAsync(1))?.LastError);
+        ScanRunSnapshot completed = Assert.IsType<ScanRunSnapshot>(await scans.GetLatestAsync(2));
+        Assert.Equal(ScanStatus.Completed, completed.Status);
+        Assert.False(completed.VerifiedEnd);
+        Assert.Null(completed.ReasonCode);
+        Assert.Null(completed.GapCounts);
+
+        ScanRun unbound = new(active.Id, active.RootId, active.Generation, 1, Guid.NewGuid());
+        SqliteFileEntryRepository entries = new(factory);
+        Assert.False(await entries.IsScanContextCurrentAsync(new(unbound)));
+        Assert.Equal(ScanCheckpointOutcome.Stale, await scans.RecordGapsAsync(unbound,
+            new Dictionary<RootEnumerationGap, long> { [RootEnumerationGap.ChildDenied] = 1 }));
+        Assert.Equal(new ScanFinishResult(null, ScanTerminalReason.ScanContextStale),
+            await scans.FinishAsync(unbound, ScanTerminalReason.Cancelled, future));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => scans.StartAsync(1, ScanType.Initial, future));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => scans.RecoverInterruptedAsync(1, future.AddDays(-1)));
+        Assert.True(await scans.RecoverInterruptedAsync(1, future.AddDays(1)));
+        ScanRunSnapshot recovered = Assert.IsType<ScanRunSnapshot>(await scans.GetLatestAsync(1));
+        Assert.Equal("interrupted", recovered.ReasonCode);
+        Assert.Equal(active.Progress, recovered.Progress);
+        Assert.False(Assert.IsType<FileEntry>(await entries.GetByIdAsync(1, 1)).IsDeleted);
+        Assert.Equal(active.Generation + 1, (await scans.StartAsync(1, ScanType.Reconciliation, future.AddDays(2))).Generation);
+    }
+
+    [Theory]
+    [InlineData("incomplete", "unknown_code")]
+    [InlineData("failed", "legacy")]
+    [InlineData("running", "deadline")]
+    [InlineData("completed", "deadline")]
+    public async Task MigrationRejectsUnlistedOrInapplicableTerminalCodes(string status, string code)
+    {
+        using TemporaryDirectory directory = new();
+        using SqliteConnectionFactory factory = await SqliteConnectionFactory.CreateAsync(directory.Path);
+        await SqliteMigrationRunner.ApplyAsync(factory);
+        await using SqliteConnectionLease writer = await factory.OpenWriterAsync();
+        await SeedIndexedFileAsync(writer.Connection, 1);
+        SqliteException error = await Assert.ThrowsAsync<SqliteException>(() => ExecuteAsync(writer.Connection,
+            """
+            INSERT INTO scan_runs (root_id, generation, scan_type, status, started_at, completed_at, reason_code)
+            VALUES (1, 1, 'manual', $status, $time, CASE WHEN $status = 'running' THEN NULL ELSE $time END, $code);
+            """,
+            ("$status", status), ("$time", "2026-01-01T00:00:00.000Z"), ("$code", code)));
+        Assert.Equal(19, error.SqliteErrorCode);
     }
 
     [Fact]

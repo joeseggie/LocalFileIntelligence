@@ -1,6 +1,9 @@
+using LocalFileIntelligence.Application.Enumeration;
 using LocalFileIntelligence.Application.Persistence;
+using LocalFileIntelligence.Indexer;
 using LocalFileIntelligence.Storage;
 using Microsoft.Data.Sqlite;
+using static LocalFileIntelligence.IntegrationTests.RootTreeEnumeratorTests;
 
 namespace LocalFileIntelligence.IntegrationTests;
 
@@ -12,30 +15,166 @@ public sealed class ScanAndJobRepositoryTests
     private const string JobRows = "SELECT * FROM index_jobs ORDER BY id;";
     private const string Worker = "worker";
     private const string InvalidLeaseMessage = "The job does not have a valid lease for this owner.";
+    private const string BlockScanTerminalWrite =
+        """
+        CREATE TRIGGER lfi_test_abort_scan_terminal BEFORE UPDATE OF status ON scan_runs
+        BEGIN
+            SELECT RAISE(ABORT, 'synthetic scan terminal write failure');
+        END;
+        """;
+    private const string UnblockScanTerminalWrite = "DROP TRIGGER lfi_test_abort_scan_terminal;";
     private static readonly DateTimeOffset StartTime = new(2026, 1, 1, 0, 0, 0, TimeSpan.Zero);
     private static readonly TimeSpan JobLease = TimeSpan.FromMinutes(1);
     private static readonly TimeSpan WriterWaitTimeout = TimeSpan.FromSeconds(5);
 
-    [Fact]
-    public async Task IncompleteScanDoesNotTombstoneUnseenEntriesOrDiscardQueuedWork()
+    [Theory]
+    [InlineData(true, RootEnumerationFailure.CheckpointWriteFailed, "write_failed")]
+    [InlineData(false, RootEnumerationFailure.ConsumerFailed, "consumer_failed")]
+    public async Task IncompleteScanDoesNotTombstoneUnseenEntriesOrDiscardQueuedWork(
+        bool checkpoint, RootEnumerationFailure failure, string code)
     {
         await using DatabaseFixture fixture = await DatabaseFixture.CreateAsync();
         SqliteScanRunRepository scans = new(fixture.Factory);
         SqliteIndexJobRepository jobs = new(fixture.Factory);
-
-        ScanRun scan = await scans.StartAsync(1, ScanType.Initial, StartTime);
+        SqliteIndexRootRepository roots = new(fixture.Factory);
+        IndexRoot root = Assert.IsType<IndexRoot>(await roots.GetByIdAsync(1));
+        TestReader reader = new(i => checkpoint && i < 64
+            ? new RootEnumerationRecord.Gap(RootEnumerationGap.ChildDenied)
+            : i == (checkpoint ? 64 : 0) ? Verified(root, "safe.txt") : null);
+        ScanRepositoryProbe probe = new(scans)
+        {
+            Checkpoint = async (run, gaps, token) =>
+            {
+                await fixture.ExecuteAsync(
+                    """
+                    CREATE TRIGGER lfi_test_abort_checkpoint BEFORE INSERT ON scan_run_gaps
+                    BEGIN
+                        SELECT RAISE(ABORT, 'synthetic diagnostic detail');
+                    END;
+                    """);
+                try
+                {
+                    return await scans.RecordGapsAsync(run, gaps, token);
+                }
+                finally
+                {
+                    await fixture.ExecuteAsync("DROP TRIGGER lfi_test_abort_checkpoint;");
+                }
+            },
+        };
+        if (!checkpoint)
+        {
+            await fixture.ExecuteAsync(
+                """
+                CREATE TRIGGER lfi_test_abort_observation BEFORE UPDATE OF files_processed ON scan_runs
+                WHEN NEW.files_processed <> OLD.files_processed
+                BEGIN
+                    SELECT RAISE(ABORT, 'synthetic diagnostic detail');
+                END;
+                """);
+        }
         long jobId = await jobs.EnqueueAsync(FileJobRequest(fileRevision: 1));
-        await scans.RecordProgressAsync(scan.Id, new ScanProgress(2, 1, 1, "folder\\item.txt"));
-        await scans.FinishAsync(scan.Id, ScanStatus.Incomplete, StartTime.AddMinutes(1), "access denied");
+        RootScanResult result = await CreateRunner(fixture.Factory, reader, probe)
+            .RunAsync(1, ScanType.Initial, TestTimeout);
 
+        Assert.Equal(failure, result.Collection.Enumeration.Failure);
+        Assert.Equal(checkpoint ? 64 : 1, reader.Reads);
+        ScanRunSnapshot snapshot = Assert.IsType<ScanRunSnapshot>(await scans.GetLatestAsync(1));
+        Assert.Equal(ScanStatus.Incomplete, snapshot.Status);
+        Assert.Equal(code, snapshot.ReasonCode);
+        Assert.Equal(checkpoint ? new ScanProgress(64, 0, 64) : new ScanProgress(0, 0, 0), snapshot.Progress);
+        Assert.Equal(checkpoint ? 64 : 0, snapshot.GapCounts?.GetValueOrDefault(RootEnumerationGap.ChildDenied));
         Assert.Equal(0, await fixture.ScalarAsync("SELECT is_deleted FROM file_entries WHERE id = 1;"));
+        Assert.Equal(0, await fixture.ScalarAsync("SELECT count(*) FROM file_entries WHERE relative_path = 'safe.txt';"));
         Assert.Equal(2, await fixture.ScalarAsync("SELECT index_revision FROM index_roots WHERE id = 1;"));
         Assert.Equal("pending", await fixture.ScalarTextAsync("SELECT status FROM index_roots WHERE id = 1;"));
-        Assert.Equal("access denied", await fixture.ScalarTextAsync("SELECT last_error FROM index_roots WHERE id = 1;"));
-        Assert.Equal("incomplete", await fixture.ScalarTextAsync("SELECT status FROM scan_runs WHERE id = $id;", scan.Id));
+        Assert.Equal(code, (await roots.GetByIdAsync(1))?.LastError);
+        Assert.Equal(1, await fixture.ScalarAsync(
+            "SELECT count(*) FROM scan_runs WHERE error_message IS NULL AND last_relative_path IS NULL;"));
         IndexJob? job = await jobs.ClaimNextAsync("worker", StartTime.AddMinutes(1), TimeSpan.FromMinutes(1));
         Assert.NotNull(job);
         Assert.Equal(jobId, job.Id);
+    }
+
+    public static TheoryData<ScanTerminalReason> PersistableTerminalReasons()
+    {
+        TheoryData<ScanTerminalReason> cases = new();
+        foreach (ScanTerminalReason reason in Enum.GetValues<ScanTerminalReason>())
+        {
+            if (reason is not (ScanTerminalReason.Legacy or ScanTerminalReason.RootNotFound))
+            {
+                cases.Add(reason);
+            }
+        }
+
+        return cases;
+    }
+
+    [Theory]
+    [MemberData(nameof(PersistableTerminalReasons))]
+    public async Task TerminalReasonsRoundTripAndApplyTheExpectedFileJobGate(ScanTerminalReason reason)
+    {
+        await using DatabaseFixture fixture = await DatabaseFixture.CreateAsync();
+        SqliteScanRunRepository scans = new(fixture.Factory);
+        SqliteIndexRootRepository roots = new(fixture.Factory);
+        SqliteIndexJobRepository jobs = new(fixture.Factory);
+        DateTimeOffset previousSuccess = StartTime.AddDays(-1);
+        DateTimeOffset completedAt = StartTime.AddMinutes(1);
+        await fixture.ExecuteAsync("UPDATE index_roots SET last_scan_at = $previous WHERE id = 1;",
+            ("$previous", UtcTimestamp.Format(previousSuccess)));
+        long jobId = await jobs.EnqueueAsync(FileJobRequest(fileRevision: 1));
+        ScanRun run = await scans.StartAsync(1, ScanType.Reconciliation, StartTime);
+
+        if (reason == ScanTerminalReason.Interrupted)
+        {
+            Assert.True(await scans.RecoverInterruptedAsync(1, completedAt));
+        }
+        else
+        {
+            await scans.FinishAsync(run, reason, completedAt);
+        }
+
+        ScanTermination expected = ScanDiagnostics.Describe(reason);
+        ScanRunSnapshot snapshot = Assert.IsType<ScanRunSnapshot>(await scans.GetLatestAsync(1));
+        Assert.Equal(expected.Status, snapshot.Status);
+        Assert.Equal(expected.Code, snapshot.ReasonCode);
+        IndexRoot root = Assert.IsType<IndexRoot>(await roots.GetByIdAsync(1));
+        Assert.Equal(expected.Status switch
+        {
+            ScanStatus.Failed => IndexRootStatus.Error,
+            ScanStatus.Cancelled => IndexRootStatus.Pending,
+            _ => IndexRootStatus.Ready,
+        }, root.Status);
+        Assert.Equal(expected.Code, root.LastError);
+        Assert.Equal(previousSuccess, root.LastScanAt);
+
+        IndexJob? claimed = await jobs.ClaimNextAsync(Worker, completedAt, JobLease);
+        if (expected.Status == ScanStatus.Failed)
+        {
+            Assert.Null(claimed);
+        }
+        else
+        {
+            Assert.Equal(jobId, Assert.IsType<IndexJob>(claimed).Id);
+        }
+    }
+
+    [Fact]
+    public async Task CheckpointRoundTripsEveryCatalogGapCode()
+    {
+        await using DatabaseFixture fixture = await DatabaseFixture.CreateAsync();
+        SqliteScanRunRepository scans = new(fixture.Factory);
+        ScanRun run = await scans.StartAsync(1, ScanType.Reconciliation, StartTime);
+        Dictionary<RootEnumerationGap, long> gaps = Enum.GetValues<RootEnumerationGap>()
+            .Select((gap, index) => (Gap: gap, Count: index + 1L))
+            .ToDictionary(item => item.Gap, item => item.Count);
+
+        Assert.Equal(ScanCheckpointOutcome.Recorded, await scans.RecordGapsAsync(run, gaps));
+        ScanRunSnapshot snapshot = Assert.IsType<ScanRunSnapshot>(await scans.GetLatestAsync(1));
+        Assert.Equal(ScanStatus.Running, snapshot.Status);
+        Assert.Equal(gaps.OrderBy(pair => pair.Key), snapshot.GapCounts?.OrderBy(pair => pair.Key));
+        long total = gaps.Values.Sum();
+        Assert.Equal(new ScanProgress(total, 0, total), snapshot.Progress);
     }
 
     [Fact]
@@ -43,22 +182,38 @@ public sealed class ScanAndJobRepositoryTests
     {
         await using DatabaseFixture fixture = await DatabaseFixture.CreateAsync();
         SqliteScanRunRepository scans = new(fixture.Factory);
+        SqliteIndexRootRepository roots = new(fixture.Factory);
         SqliteFileEntryRepository entries = new(fixture.Factory);
         await fixture.SeedContentAsync(1, "unseenterm");
         await fixture.SeedContentAsync(2, "otherrootterm");
-        ScanRun scan = await scans.StartAsync(1, ScanType.Reconciliation, StartTime);
-        Assert.Equal(1, await fixture.ScalarAsync("SELECT index_revision FROM index_roots WHERE id = 1;"));
-        FileEntry seen = await entries.UpsertAsync(1, Observation("seen.txt", scan.Generation));
-        await fixture.SeedContentAsync(seen.Id, "seenterm");
-        await scans.RecordProgressAsync(scan.Id, new ScanProgress(1, 1, 0, seen.RelativePath));
-        long revisionBeforeFinish = await fixture.ScalarAsync("SELECT index_revision FROM index_roots WHERE id = 1;");
+        IndexRoot root = Assert.IsType<IndexRoot>(await roots.GetByIdAsync(1));
+        long seenId = 0, revisionBeforeFinish = 0;
+        ScanRepositoryProbe probe = new(scans)
+        {
+            Complete = async (evidence, time, token) =>
+            {
+                FileEntry seen = Assert.IsType<FileEntry>(await entries.GetByPathAsync(1, "seen.txt", token));
+                seenId = seen.Id;
+                await fixture.SeedContentAsync(seen.Id, "seenterm");
+                revisionBeforeFinish = Assert.IsType<IndexRoot>(await roots.GetByIdAsync(1, token)).IndexRevision;
+                return await scans.CompleteAsync(evidence, time, token);
+            },
+        };
         FileEntry? otherRootEntry = await entries.GetByIdAsync(2, 2);
         Assert.NotNull(otherRootEntry);
         Assert.Equal(1, await fixture.FtsMatchesAsync("unseenterm"));
-        Assert.Equal(1, await fixture.FtsMatchesAsync("seenterm"));
 
-        await scans.FinishAsync(scan.Id, ScanStatus.Completed, StartTime.AddMinutes(1));
+        RootScanResult result = await CreateRunner(fixture.Factory, new TestReader(i => i == 0 ? Verified(root, "seen.txt") : null), probe)
+            .RunAsync(1, ScanType.Reconciliation, TestTimeout);
 
+        Assert.Equal(new ScanFinishResult(ScanStatus.Completed, null), result.Finish);
+        ScanRunSnapshot snapshot = Assert.IsType<ScanRunSnapshot>(await scans.GetLatestAsync(1));
+        Assert.Equal(result.Run.CorrelationId, snapshot.CorrelationId);
+        Assert.Equal(root.PolicyRevision, snapshot.ExpectedPolicyRevision);
+        Assert.Equal(new ScanProgress(1, 1, 0), snapshot.Progress);
+        Assert.True(snapshot.VerifiedEnd);
+        Assert.Equal(1, snapshot.Generation);
+        Assert.Equal(StartTime, (await roots.GetByIdAsync(1))?.LastScanAt);
         Assert.Equal(1, await fixture.ScalarAsync("SELECT is_deleted FROM file_entries WHERE id = 1;"));
         Assert.Equal(2, await fixture.ScalarAsync("SELECT revision FROM file_entries WHERE id = 1;"));
         Assert.Equal(1, await fixture.ScalarAsync(
@@ -67,17 +222,16 @@ public sealed class ScanAndJobRepositoryTests
             WHERE id = 1 AND sha256 IS NULL AND last_indexed_at IS NULL AND last_error IS NULL
               AND extraction_status = 'pending' AND indexing_status = 'pending';
             """));
-        Assert.False(Assert.IsType<FileEntry>(await entries.GetByIdAsync(1, seen.Id)).IsDeleted);
+        Assert.False(Assert.IsType<FileEntry>(await entries.GetByIdAsync(1, seenId)).IsDeleted);
         Assert.Equal(otherRootEntry, await entries.GetByIdAsync(2, 2));
         Assert.Equal(0, await fixture.ScalarAsync("SELECT count(*) FROM file_contents WHERE file_id = 1;"));
-        Assert.Equal(1, await fixture.ScalarAsync("SELECT count(*) FROM file_contents WHERE file_id = $id;", seen.Id));
+        Assert.Equal(1, await fixture.ScalarAsync("SELECT count(*) FROM file_contents WHERE file_id = $id;", seenId));
         Assert.Equal(0, await fixture.FtsMatchesAsync("unseenterm"));
         Assert.Equal(1, await fixture.FtsMatchesAsync("seenterm"));
         Assert.Equal(1, await fixture.FtsMatchesAsync("otherrootterm"));
         Assert.Equal(revisionBeforeFinish + 1,
             await fixture.ScalarAsync("SELECT index_revision FROM index_roots WHERE id = 1;"));
         Assert.Equal("ready", await fixture.ScalarTextAsync("SELECT status FROM index_roots WHERE id = 1;"));
-        Assert.Equal(1, await fixture.ScalarAsync("SELECT generation FROM scan_runs WHERE id = $id;", scan.Id));
     }
 
     [Fact]
@@ -85,19 +239,27 @@ public sealed class ScanAndJobRepositoryTests
     {
         await using DatabaseFixture fixture = await DatabaseFixture.CreateAsync();
         SqliteIndexRootRepository roots = new(fixture.Factory);
-        SqliteScanRunRepository scans = new(fixture.Factory);
         SqliteIndexJobRepository jobs = new(fixture.Factory);
+        SqliteFileEntryRepository entries = new(fixture.Factory);
         await fixture.SeedContentAsync(1, "excludedterm");
         IndexRoot root = await roots.ReplaceExclusionsAsync(1, 1, [new("one.txt", false)], StartTime);
+        FileEntry ruleOnly = await entries.UpsertAsync(1, Observation("rule-only.txt", 0));
+        await fixture.SeedContentAsync(ruleOnly.Id, "ruleonlyterm");
+        await SqliteFileEntryRepositoryTests.InsertRawExclusionAsync(fixture.Factory, 1, ruleOnly.RelativePath, recursive: false);
 
         await Assert.ThrowsAsync<InvalidOperationException>(() => jobs.EnqueueAsync(
             FileJobRequest(fileRevision: 1) with { ExpectedPolicyRevision = root.PolicyRevision }));
-        ScanRun scan = await scans.StartAsync(1, ScanType.Reconciliation, StartTime);
-        await scans.FinishAsync(scan.Id, ScanStatus.Completed, StartTime.AddMinutes(1));
+        RootScanResult result = await CreateRunner(fixture.Factory, new TestReader(_ => null))
+            .RunAsync(1, ScanType.Reconciliation, TestTimeout);
 
+        Assert.Equal(ScanStatus.Completed, result.Finish.Status);
         Assert.Equal(1, await fixture.ScalarAsync(
             "SELECT count(*) FROM file_entries WHERE id = 1 AND is_deleted = 0 AND indexing_status = 'excluded';"));
+        Assert.Equal(1, await fixture.ScalarAsync(
+            "SELECT count(*) FROM file_entries WHERE id = $id AND is_deleted = 0 AND indexing_status = 'indexed' AND sha256 IS NOT NULL;",
+            ruleOnly.Id));
         Assert.Equal(0, await fixture.FtsMatchesAsync("excludedterm"));
+        Assert.Equal(1, await fixture.FtsMatchesAsync("ruleonlyterm"));
     }
 
     [Fact]
@@ -126,38 +288,195 @@ public sealed class ScanAndJobRepositoryTests
     {
         await using DatabaseFixture fixture = await DatabaseFixture.CreateAsync();
         SqliteScanRunRepository scans = new(fixture.Factory);
+        SqliteIndexRootRepository roots = new(fixture.Factory);
         await fixture.SeedContentAsync(1, "rollbackterm");
-        ScanRun scan = await scans.StartAsync(1, ScanType.Reconciliation, StartTime);
-        DateTimeOffset completedAt = StartTime.AddMinutes(1);
-        object[][] rootsBefore = await fixture.ReadRowsAsync(RootRows);
-        object[][] entriesBefore = await fixture.ReadRowsAsync(EntryRows);
-        object[][] scansBefore = await fixture.ReadRowsAsync(ScanRows);
-        await fixture.ExecuteAsync(
-            """
-            CREATE TRIGGER lfi_test_abort_scan_finish
-            BEFORE UPDATE OF status ON index_roots
-            WHEN OLD.status = 'scanning' AND NEW.status = 'ready'
-            BEGIN
-                SELECT RAISE(ABORT, 'synthetic scan finalization failure');
-            END;
-            """);
+        ScanRepositoryProbe probe = new(scans)
+        {
+            Complete = async (evidence, time, token) =>
+            {
+                object[][] rootsBefore = await fixture.ReadRowsAsync(RootRows);
+                object[][] entriesBefore = await fixture.ReadRowsAsync(EntryRows);
+                object[][] scansBefore = await fixture.ReadRowsAsync(ScanRows);
+                await fixture.ExecuteAsync(
+                    """
+                    CREATE TRIGGER lfi_test_abort_scan_finish
+                    BEFORE UPDATE OF status ON index_roots
+                    WHEN OLD.status = 'scanning' AND NEW.status = 'ready'
+                    BEGIN
+                        SELECT RAISE(ABORT, 'synthetic scan finalization failure');
+                    END;
+                    """);
+                try
+                {
+                    return await scans.CompleteAsync(evidence, time, token);
+                }
+                catch (ScanRunWriteException error)
+                {
+                    Assert.IsType<SqliteException>(error.InnerException);
+                    Assert.Equal(scansBefore, await fixture.ReadRowsAsync(ScanRows));
+                    Assert.Equal(rootsBefore, await fixture.ReadRowsAsync(RootRows));
+                    Assert.Equal(entriesBefore, await fixture.ReadRowsAsync(EntryRows));
+                    Assert.Equal(1, await fixture.FtsMatchesAsync("rollbackterm"));
+                    throw;
+                }
+            },
+        };
 
-        SqliteException error = await Assert.ThrowsAsync<SqliteException>(
-            () => scans.FinishAsync(scan.Id, ScanStatus.Completed, completedAt));
-
-        Assert.Contains("synthetic scan finalization failure", error.Message);
-        Assert.Equal(scansBefore, await fixture.ReadRowsAsync(ScanRows));
-        Assert.Equal(rootsBefore, await fixture.ReadRowsAsync(RootRows));
-        Assert.Equal(entriesBefore, await fixture.ReadRowsAsync(EntryRows));
-        Assert.Equal("rollbackterm", await fixture.ScalarTextAsync(
-            "SELECT extracted_text FROM file_contents WHERE file_id = 1;"));
+        RootScanResult result = await CreateRunner(fixture.Factory, new TestReader(_ => null), probe)
+            .RunAsync(1, ScanType.Reconciliation, TestTimeout);
+        Assert.Equal(new ScanFinishResult(ScanStatus.Incomplete, ScanTerminalReason.WriteFailed), result.Finish);
+        ScanRunSnapshot snapshot = Assert.IsType<ScanRunSnapshot>(await scans.GetLatestAsync(1));
+        Assert.False(snapshot.VerifiedEnd);
+        Assert.Equal("write_failed", snapshot.ReasonCode);
+        Assert.Null((await roots.GetByIdAsync(1))?.LastScanAt);
         Assert.Equal(1, await fixture.FtsMatchesAsync("rollbackterm"));
         await fixture.ExecuteAsync("DROP TRIGGER lfi_test_abort_scan_finish;");
 
-        await scans.FinishAsync(scan.Id, ScanStatus.Completed, completedAt);
-        Assert.Equal("completed",
-            await fixture.ScalarTextAsync("SELECT status FROM scan_runs WHERE id = $id;", scan.Id));
+        RootScanResult retry = await CreateRunner(fixture.Factory, new TestReader(_ => null))
+            .RunAsync(1, ScanType.Reconciliation, TestTimeout);
+        Assert.Equal(ScanStatus.Completed, retry.Finish.Status);
         Assert.Equal(0, await fixture.FtsMatchesAsync("rollbackterm"));
+    }
+
+    [Theory]
+    [InlineData(false, ScanTerminalReason.RootAccessDenied, "root_access_denied")]
+    [InlineData(true, ScanTerminalReason.ProgressMismatch, "progress_mismatch")]
+    public async Task TerminalWriteRetryPreservesRootErrorAndBlocksFileJobs(
+        bool rejectCompletion, ScanTerminalReason reason, string code)
+    {
+        await using DatabaseFixture fixture = await DatabaseFixture.CreateAsync();
+        SqliteScanRunRepository scans = new(fixture.Factory);
+        SqliteIndexRootRepository roots = new(fixture.Factory);
+        SqliteIndexJobRepository jobs = new(fixture.Factory);
+        long jobId = await jobs.EnqueueAsync(FileJobRequest(fileRevision: 1));
+        int terminalAttempts = 0;
+        ScanRepositoryProbe probe = new(scans)
+        {
+            Complete = async (evidence, time, token) =>
+            {
+                await fixture.ExecuteAsync("UPDATE scan_runs SET files_discovered = 1, files_processed = 1 WHERE id = $id;",
+                    ("$id", evidence.Run.Id));
+                return await FailFirstWriteAsync(() => scans.CompleteAsync(evidence, time, token));
+            },
+            Finish = (run, diagnosis, time, gaps, token) =>
+                FailFirstWriteAsync(() => scans.FinishAsync(run, diagnosis, time, gaps, token)),
+        };
+        TestReader reader = new(_ => rejectCompletion ? null : new RootEnumerationRecord.Fatal(RootEnumerationFailure.RootAccessDenied));
+
+        RootScanResult result = await CreateRunner(fixture.Factory, reader, probe)
+            .RunAsync(1, ScanType.Reconciliation, TestTimeout);
+
+        Assert.Equal(2, terminalAttempts);
+        Assert.Equal(new ScanFinishResult(ScanStatus.Failed, reason), result.Finish);
+        ScanRunSnapshot snapshot = Assert.IsType<ScanRunSnapshot>(await scans.GetLatestAsync(1));
+        Assert.Equal(ScanStatus.Failed, snapshot.Status);
+        Assert.Equal(code, snapshot.ReasonCode);
+        Assert.False(snapshot.VerifiedEnd);
+        IndexRoot root = Assert.IsType<IndexRoot>(await roots.GetByIdAsync(1));
+        Assert.Equal(IndexRootStatus.Error, root.Status);
+        Assert.Equal(code, root.LastError);
+        Assert.Equal(0, await fixture.ScalarAsync("SELECT is_deleted FROM file_entries WHERE id = 1;"));
+        Assert.Null(await jobs.ClaimNextAsync(Worker, StartTime, JobLease));
+        Assert.Equal("cancelled", await fixture.ScalarTextAsync("SELECT status FROM index_jobs WHERE id = $id;", jobId));
+
+        async Task<ScanFinishResult> FailFirstWriteAsync(Func<Task<ScanFinishResult>> write)
+        {
+            if (++terminalAttempts != 1)
+            {
+                return await write();
+            }
+
+            await fixture.ExecuteAsync(BlockScanTerminalWrite);
+            try
+            {
+                return await write();
+            }
+            finally
+            {
+                await fixture.ExecuteAsync(UnblockScanTerminalWrite);
+            }
+        }
+    }
+
+    [Fact]
+    public async Task FailedTerminalWriteAndRetryLeaveCommittedProgressForRecovery()
+    {
+        await using DatabaseFixture fixture = await DatabaseFixture.CreateAsync();
+        SqliteScanRunRepository scans = new(fixture.Factory);
+        SqliteIndexRootRepository roots = new(fixture.Factory);
+        IndexRoot root = Assert.IsType<IndexRoot>(await roots.GetByIdAsync(1));
+        await fixture.SeedContentAsync(1, "preservedterm");
+        await fixture.ExecuteAsync(BlockScanTerminalWrite);
+        TestReader reader = new(i => i switch
+        {
+            0 => Verified(root, "safe.txt"),
+            <= 65 => new RootEnumerationRecord.Gap(RootEnumerationGap.ChildDenied),
+            _ => null,
+        });
+        List<ScanTerminalReason> attempts = [];
+        ScanRepositoryProbe probe = new(scans)
+        {
+            Finish = (run, reason, time, gaps, token) =>
+            {
+                attempts.Add(reason);
+                return scans.FinishAsync(run, reason, time, gaps, token);
+            },
+        };
+        RootScanRunner runner = CreateRunner(fixture.Factory, reader, probe);
+
+        ScanRunWriteException failure = await Assert.ThrowsAsync<ScanRunWriteException>(
+            () => runner.RunAsync(1, ScanType.Reconciliation, TestTimeout));
+
+        Assert.IsType<SqliteException>(failure.InnerException);
+        Assert.Equal(new[] { ScanTerminalReason.CoverageGaps, ScanTerminalReason.WriteFailed }, attempts);
+        ScanRunSnapshot running = Assert.IsType<ScanRunSnapshot>(await scans.GetLatestAsync(1));
+        Assert.Equal(ScanStatus.Running, running.Status);
+        Assert.Null(running.ReasonCode);
+        Assert.Equal(new ScanProgress(65, 1, 64), running.Progress);
+        Assert.Equal(64, running.GapCounts?[RootEnumerationGap.ChildDenied]);
+        Assert.Equal(IndexRootStatus.Scanning, (await roots.GetByIdAsync(1))?.Status);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => scans.StartAsync(1, ScanType.Reconciliation, StartTime));
+        object[][] entriesBeforeRecovery = await fixture.ReadRowsAsync(EntryRows);
+
+        await fixture.ExecuteAsync(UnblockScanTerminalWrite);
+        Assert.True(await scans.RecoverInterruptedAsync(1, StartTime.AddMinutes(1)));
+        ScanRunSnapshot recovered = Assert.IsType<ScanRunSnapshot>(await scans.GetLatestAsync(1));
+        Assert.Equal(running.Id, recovered.Id);
+        Assert.Equal(ScanStatus.Incomplete, recovered.Status);
+        Assert.Equal("interrupted", recovered.ReasonCode);
+        Assert.False(recovered.VerifiedEnd);
+        Assert.Equal(running.Progress, recovered.Progress);
+        Assert.Equal(running.GapCounts?.ToArray(), recovered.GapCounts?.ToArray());
+        Assert.Equal(entriesBeforeRecovery, await fixture.ReadRowsAsync(EntryRows));
+        Assert.Equal(1, await fixture.FtsMatchesAsync("preservedterm"));
+    }
+
+    [Fact]
+    public async Task CancellationWhileWaitingToCompleteAVerifiedWalkDoesNotSweep()
+    {
+        await using DatabaseFixture fixture = await DatabaseFixture.CreateAsync();
+        SqliteScanRunRepository scans = new(fixture.Factory);
+        using CancellationTokenSource cancellation = new();
+        ScanRepositoryProbe probe = new(scans)
+        {
+            Complete = async (evidence, time, token) =>
+            {
+                await using SqliteConnectionLease writer = await fixture.Factory.OpenWriterAsync(token);
+                Task<ScanFinishResult> finishing = scans.CompleteAsync(evidence, time, token);
+                Assert.False(finishing.IsCompleted);
+                await cancellation.CancelAsync();
+                return await finishing.WaitAsync(WriterWaitTimeout);
+            },
+        };
+        RootScanResult result = await CreateRunner(fixture.Factory, new TestReader(_ => null), probe)
+            .RunAsync(1, ScanType.Reconciliation, TestTimeout, cancellationToken: cancellation.Token);
+
+        Assert.True(result.Collection.Enumeration.Exhausted);
+        Assert.Equal(new ScanFinishResult(ScanStatus.Cancelled, ScanTerminalReason.Cancelled), result.Finish);
+        ScanRunSnapshot snapshot = Assert.IsType<ScanRunSnapshot>(await scans.GetLatestAsync(1));
+        Assert.Equal("cancelled", snapshot.ReasonCode);
+        Assert.False(snapshot.VerifiedEnd);
+        Assert.Equal(0, await fixture.ScalarAsync("SELECT is_deleted FROM file_entries WHERE id = 1;"));
     }
 
     [Theory]
@@ -169,36 +488,30 @@ public sealed class ScanAndJobRepositoryTests
         await using DatabaseFixture fixture = await DatabaseFixture.CreateAsync();
         SqliteScanRunRepository scans = new(fixture.Factory);
         SqliteIndexRootRepository roots = new(fixture.Factory);
-        await fixture.ExecuteAsync("UPDATE index_roots SET last_error = 'synthetic root error' WHERE id = 1;");
-        ScanRun scan = await scans.StartAsync(1, ScanType.Reconciliation, StartTime);
-        IndexRoot changed = Assert.IsType<IndexRoot>(
-            await roots.UpdateStateAsync(1, enabled, status, StartTime.AddSeconds(1)));
-        object[][] entriesBefore = await fixture.ReadRowsAsync(EntryRows);
-        object[][] scansBefore = await fixture.ReadRowsAsync(ScanRows);
-        DateTimeOffset completedAt = StartTime.AddMinutes(1);
-
-        InvalidOperationException error = await Assert.ThrowsAsync<InvalidOperationException>(
-            () => scans.FinishAsync(scan.Id, ScanStatus.Completed, completedAt));
-
-        Assert.Equal("The root changed state while the scan was running.", error.Message);
-        Assert.Equal(scansBefore, await fixture.ReadRowsAsync(ScanRows));
-        Assert.Equal(entriesBefore, await fixture.ReadRowsAsync(EntryRows));
-        Assert.Equal(changed, await roots.GetByIdAsync(1));
-
-        Assert.True(await scans.RecoverInterruptedAsync(1, completedAt));
-        Assert.Equal("incomplete",
-            await fixture.ScalarTextAsync("SELECT status FROM scan_runs WHERE id = $id;", scan.Id));
-        Assert.Equal(entriesBefore, await fixture.ReadRowsAsync(EntryRows));
-        Assert.Equal(changed, await roots.GetByIdAsync(1));
+        ScanRepositoryProbe probe = new(scans)
+        {
+            Complete = async (evidence, time, token) =>
+            {
+                IndexRoot changed = Assert.IsType<IndexRoot>(await roots.UpdateStateAsync(1, enabled, status, time, token));
+                object[][] entriesBefore = await fixture.ReadRowsAsync(EntryRows);
+                ScanFinishResult finish = await scans.CompleteAsync(evidence, time, token);
+                Assert.Equal(entriesBefore, await fixture.ReadRowsAsync(EntryRows));
+                Assert.Equal(changed, await roots.GetByIdAsync(1, token));
+                return finish;
+            },
+        };
+        RootScanResult result = await CreateRunner(fixture.Factory, new TestReader(_ => null), probe)
+            .RunAsync(1, ScanType.Reconciliation, TestTimeout);
+        Assert.Equal(new ScanFinishResult(ScanStatus.Incomplete, ScanTerminalReason.ScanContextStale), result.Finish);
+        Assert.Equal(0, await fixture.ScalarAsync("SELECT is_deleted FROM file_entries WHERE id = 1;"));
     }
 
     [Theory]
-    [InlineData(ScanStatus.Completed, null)]
-    [InlineData(ScanStatus.Incomplete, "synthetic incomplete scan")]
-    [InlineData(ScanStatus.Cancelled, null)]
-    [InlineData(ScanStatus.Failed, "synthetic failed scan")]
-    [InlineData(null, null)]
-    public async Task ScanFinishAndRecoveryRejectTimestampsBeforeStart(ScanStatus? finishStatus, string? errorMessage)
+    [InlineData(ScanTerminalReason.CoverageGaps)]
+    [InlineData(ScanTerminalReason.Cancelled)]
+    [InlineData(ScanTerminalReason.RootMissing)]
+    [InlineData(null)]
+    public async Task ScanFinishAndRecoveryRejectTimestampsBeforeStart(ScanTerminalReason? reason)
     {
         await using DatabaseFixture fixture = await DatabaseFixture.CreateAsync();
         SqliteScanRunRepository scans = new(fixture.Factory);
@@ -209,11 +522,11 @@ public sealed class ScanAndJobRepositoryTests
         object[][] scansBefore = await fixture.ReadRowsAsync(ScanRows);
         DateTimeOffset beforeStart = StartTime.AddMilliseconds(-1);
 
-        InvalidOperationException error = await Assert.ThrowsAsync<InvalidOperationException>(() => finishStatus is { } status
-            ? scans.FinishAsync(scan.Id, status, beforeStart, errorMessage)
+        InvalidOperationException error = await Assert.ThrowsAsync<InvalidOperationException>(() => reason is { } failure
+            ? scans.FinishAsync(scan, failure, beforeStart)
             : scans.RecoverInterruptedAsync(1, beforeStart));
 
-        Assert.Equal(finishStatus.HasValue
+        Assert.Equal(reason.HasValue
             ? "The scan completion time precedes its start."
             : "The recovery time precedes the running scan's start.", error.Message);
         Assert.Equal(rootsBefore, await fixture.ReadRowsAsync(RootRows));
@@ -231,76 +544,266 @@ public sealed class ScanAndJobRepositoryTests
     }
 
     [Fact]
-    public async Task SuccessfulFinishUsesReportedProgressAndRetainsEntriesSeenInTheGeneration()
+    public async Task NonScanMutationsDoNotChangeFirstCreditsOrPreventVerifiedCompletion()
     {
         await using DatabaseFixture fixture = await DatabaseFixture.CreateAsync();
         SqliteScanRunRepository scans = new(fixture.Factory);
         SqliteFileEntryRepository entries = new(fixture.Factory);
-        ScanRun scan = await scans.StartAsync(1, ScanType.Reconciliation, StartTime);
-        FileEntry first = await entries.UpsertAsync(1, Observation("first-seen.txt", scan.Generation));
-        FileEntry second = await entries.UpsertAsync(1, Observation("second-seen.txt", scan.Generation));
+        IndexRoot root = Assert.IsType<IndexRoot>(await new SqliteIndexRootRepository(fixture.Factory).GetByIdAsync(1));
+        ScanRepositoryProbe probe = new(scans)
+        {
+            Complete = async (evidence, time, token) =>
+            {
+                await entries.TombstoneAsync(1, "seen.txt", time, token);
+                await entries.UpsertAsync(1, Observation("late1.txt", evidence.Run.Generation), token);
+                await entries.UpsertAsync(1, Observation("late2.txt", evidence.Run.Generation), token);
+                return await scans.CompleteAsync(evidence, time, token);
+            },
+        };
+        RootScanResult result = await CreateRunner(fixture.Factory, new TestReader(i => i == 0 ? Verified(root, "seen.txt") : null), probe)
+            .RunAsync(1, ScanType.Reconciliation, TestTimeout);
 
-        await scans.FinishAsync(scan.Id, ScanStatus.Completed, StartTime.AddMinutes(1));
-
-        Assert.Equal(first, await entries.GetByIdAsync(1, first.Id));
-        Assert.Equal(second, await entries.GetByIdAsync(1, second.Id));
+        Assert.Equal(ScanStatus.Completed, result.Finish.Status);
+        Assert.Equal(new ScanProgress(1, 1, 0), (await scans.GetLatestAsync(1))?.Progress);
+        Assert.True(Assert.IsType<FileEntry>(await entries.GetByPathAsync(1, "seen.txt")).IsDeleted);
+        Assert.Equal(new[] { "late1.txt", "late2.txt" },
+            (await entries.ListChildrenAsync(1, "", null, 10)).Select(entry => entry.RelativePath));
         Assert.True(Assert.IsType<FileEntry>(await entries.GetByIdAsync(1, 1)).IsDeleted);
-        Assert.Equal("completed",
-            await fixture.ScalarTextAsync("SELECT status FROM scan_runs WHERE id = $id;", scan.Id));
     }
 
-    [Fact]
-    public async Task EmptyRootScanCanCompleteWithoutProgress()
-    {
-        await using DatabaseFixture fixture = await DatabaseFixture.CreateAsync();
-        await fixture.ExecuteAsync("DELETE FROM file_entries WHERE root_id = 1;");
-        SqliteScanRunRepository scans = new(fixture.Factory);
-        ScanRun scan = await scans.StartAsync(1, ScanType.Initial, StartTime);
-
-        await scans.FinishAsync(scan.Id, ScanStatus.Completed, StartTime.AddMinutes(1));
-
-        Assert.Equal("completed",
-            await fixture.ScalarTextAsync("SELECT status FROM scan_runs WHERE id = $id;", scan.Id));
-        Assert.Equal("ready", await fixture.ScalarTextAsync("SELECT status FROM index_roots WHERE id = 1;"));
-    }
-
-    [Fact]
-    public async Task ScanProgressIsMonotonicAndAReportedFailureCannotCompleteSuccessfully()
+    [Theory]
+    [InlineData(true, ScanStatus.Completed)]
+    [InlineData(false, ScanStatus.Incomplete)]
+    public async Task ZeroObservationsRequireVerifiedExhaustion(bool exhausted, ScanStatus status)
     {
         await using DatabaseFixture fixture = await DatabaseFixture.CreateAsync();
         SqliteScanRunRepository scans = new(fixture.Factory);
-        ScanRun scan = await scans.StartAsync(1, ScanType.Manual, StartTime);
+        TestReader reader = new(_ => exhausted ? null : new RootEnumerationRecord.Fatal(RootEnumerationFailure.NativeIoFailed));
+        RootScanResult result = await CreateRunner(fixture.Factory, reader).RunAsync(1, ScanType.Initial, TestTimeout);
+        ScanRunSnapshot snapshot = Assert.IsType<ScanRunSnapshot>(await scans.GetLatestAsync(1));
+        Assert.Equal(status, result.Finish.Status);
+        Assert.Equal(status, snapshot.Status);
+        Assert.Equal(new ScanProgress(0, 0, 0), snapshot.Progress);
+        Assert.Equal(exhausted, snapshot.VerifiedEnd);
+        Assert.Equal(exhausted ? 1 : 0, await fixture.ScalarAsync("SELECT is_deleted FROM file_entries WHERE id = 1;"));
+    }
 
-        await scans.RecordProgressAsync(scan.Id, new ScanProgress(2, 1, 0, "one.txt"));
-        await Assert.ThrowsAsync<InvalidOperationException>(
-            () => scans.RecordProgressAsync(scan.Id, new ScanProgress(1, 1, 0, "two.txt")));
-        await Assert.ThrowsAsync<ArgumentException>(
-            () => scans.RecordProgressAsync(scan.Id, new ScanProgress(2, 1, 0, @"..\outside.txt")));
-        await scans.RecordProgressAsync(scan.Id, new ScanProgress(2, 1, 1, "two.txt"));
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task InconsistentDurableCountsOrGapsPreventCompletion(bool persistedGap)
+    {
+        await using DatabaseFixture fixture = await DatabaseFixture.CreateAsync();
+        SqliteScanRunRepository scans = new(fixture.Factory);
+        ScanRepositoryProbe probe = new(scans)
+        {
+            Complete = async (evidence, time, token) =>
+            {
+                await fixture.ExecuteAsync(persistedGap
+                    ? "INSERT INTO scan_run_gaps VALUES ($id, 'child_denied', 1);"
+                    : "UPDATE scan_runs SET files_discovered = 1, files_processed = 1 WHERE id = $id;",
+                    ("$id", evidence.Run.Id));
+                return await scans.CompleteAsync(evidence, time, token);
+            },
+        };
+        RootScanResult result = await CreateRunner(fixture.Factory, new TestReader(_ => null), probe)
+            .RunAsync(1, ScanType.Manual, TestTimeout);
 
-        await Assert.ThrowsAsync<InvalidOperationException>(
-            () => scans.FinishAsync(scan.Id, ScanStatus.Completed, StartTime.AddMinutes(1)));
-        Assert.Equal("running", await fixture.ScalarTextAsync("SELECT status FROM scan_runs WHERE id = $id;", scan.Id));
+        Assert.Equal(new ScanFinishResult(ScanStatus.Failed, ScanTerminalReason.ProgressMismatch), result.Finish);
+        Assert.False(Assert.IsType<ScanRunSnapshot>(await scans.GetLatestAsync(1)).VerifiedEnd);
         Assert.Equal(0, await fixture.ScalarAsync("SELECT is_deleted FROM file_entries WHERE id = 1;"));
+        Assert.Equal("error", await fixture.ScalarTextAsync("SELECT status FROM index_roots WHERE id = 1;"));
     }
 
     [Fact]
-    public async Task SuccessfulCompletionIsRejectedWhileDiscoveredFilesRemainUnprocessed()
+    public async Task CompletionRequiresTheSameBoundRunAndCannotBeReplayed()
     {
         await using DatabaseFixture fixture = await DatabaseFixture.CreateAsync();
         SqliteScanRunRepository scans = new(fixture.Factory);
-        ScanRun scan = await scans.StartAsync(1, ScanType.Manual, StartTime);
-        await scans.RecordProgressAsync(scan.Id, new ScanProgress(2, 1, 0, "one.txt"));
+        ScanRepositoryProbe probe = new(scans)
+        {
+            Complete = async (evidence, time, token) =>
+            {
+                ScanRun run = evidence.Run;
+                await fixture.ExecuteAsync("UPDATE scan_runs SET correlation_id = $correlation WHERE id = $id;",
+                    ("$id", run.Id), ("$correlation", Guid.NewGuid().ToString("D")));
+                ScanFinishResult stale = new(null, ScanTerminalReason.ScanContextStale);
+                Assert.Equal(stale, await scans.CompleteAsync(evidence, time, token));
+                Assert.Equal(ScanCheckpointOutcome.Stale, await scans.RecordGapsAsync(run, GapCounts(), token));
+                Assert.Equal(ScanStatus.Running, (await scans.GetLatestAsync(1, token))?.Status);
+                Assert.Equal(0, await fixture.ScalarAsync("SELECT is_deleted FROM file_entries WHERE id = 1;"));
 
-        await Assert.ThrowsAsync<InvalidOperationException>(
-            () => scans.FinishAsync(scan.Id, ScanStatus.Completed, StartTime.AddMinutes(1)));
+                await fixture.ExecuteAsync("UPDATE scan_runs SET expected_policy_revision = NULL, correlation_id = NULL WHERE id = $id;",
+                    ("$id", run.Id));
+                Assert.Equal(stale, await scans.CompleteAsync(evidence, time, token));
+                Assert.Equal(0, await fixture.ScalarAsync("SELECT is_deleted FROM file_entries WHERE id = 1;"));
 
-        Assert.Equal("running", await fixture.ScalarTextAsync("SELECT status FROM scan_runs WHERE id = $id;", scan.Id));
-        Assert.Equal(0, await fixture.ScalarAsync("SELECT is_deleted FROM file_entries WHERE id = 1;"));
+                await fixture.ExecuteAsync("UPDATE scan_runs SET expected_policy_revision = $policy, correlation_id = $correlation WHERE id = $id;",
+                    ("$id", run.Id), ("$policy", run.ExpectedPolicyRevision), ("$correlation", run.CorrelationId.ToString("D")));
+                ScanFinishResult finish = await scans.CompleteAsync(evidence, time, token);
+                await scans.StartAsync(1, ScanType.Reconciliation, time, token);
+                Assert.Equal(stale, await scans.CompleteAsync(evidence, time, token));
+                Assert.Equal(ScanCheckpointOutcome.Stale, await scans.RecordGapsAsync(run, GapCounts(), token));
+                Assert.Equal(ScanStatus.Running, (await scans.GetLatestAsync(1, token))?.Status);
+                return finish;
+            },
+        };
+        RootScanResult result = await CreateRunner(fixture.Factory, new TestReader(_ => null), probe)
+            .RunAsync(1, ScanType.Manual, TestTimeout);
+        Assert.Equal(ScanStatus.Completed, result.Finish.Status);
     }
 
     [Fact]
-    public async Task ScanCannotStartWhenRootIsDisabledOrAlreadyHasAnActiveRun()
+    public async Task NarrowingAnExclusionAfterTheWalkPreventsSweepingNewlyEligibleEntries()
+    {
+        await using DatabaseFixture fixture = await DatabaseFixture.CreateAsync();
+        SqliteIndexRootRepository roots = new(fixture.Factory);
+        SqliteScanRunRepository scans = new(fixture.Factory);
+        IndexRoot root = await roots.ReplaceExclusionsAsync(1, 1, [new("one.txt", false)], StartTime);
+        ScanRepositoryProbe probe = new(scans)
+        {
+            Complete = async (evidence, time, token) =>
+            {
+                await roots.ReplaceExclusionsAsync(1, root.PolicyRevision, [], time, token);
+                return await scans.CompleteAsync(evidence, time, token);
+            },
+        };
+        RootScanResult result = await CreateRunner(fixture.Factory,
+                new TestReader(i => i == 0 ? new RootEnumerationRecord.PolicySkip() : null), probe)
+            .RunAsync(1, ScanType.Reconciliation, TestTimeout);
+
+        Assert.True(result.Collection.Enumeration.Exhausted);
+        Assert.Equal(new ScanFinishResult(ScanStatus.Incomplete, ScanTerminalReason.PolicyChanged), result.Finish);
+        Assert.Equal(1, await fixture.ScalarAsync(
+            "SELECT count(*) FROM file_entries WHERE id = 1 AND is_deleted = 0 AND indexing_status = 'pending';"));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task GapCheckpointsAreCumulativeAndTheirTailSurvivesATerminalPolicyChange(bool changePolicy)
+    {
+        await using DatabaseFixture fixture = await DatabaseFixture.CreateAsync();
+        SqliteIndexRootRepository roots = new(fixture.Factory);
+        SqliteScanRunRepository scans = new(fixture.Factory);
+        IndexRoot root = Assert.IsType<IndexRoot>(await roots.GetByIdAsync(1));
+        TestClock clock = new(StartTime);
+        TestReader reader = new(i => i switch
+        {
+            0 or 1 => Verified(root, "First.txt"),
+            2 => Verified(root, "first.txt"),
+            3 => new RootEnumerationRecord.Gap(RootEnumerationGap.ReparseNotFollowed),
+            4 => new RootEnumerationRecord.Gap(RootEnumerationGap.PlaceholderSkipped),
+            <= 65 => new RootEnumerationRecord.Gap(RootEnumerationGap.ChildDenied),
+            66 => new RootEnumerationRecord.Gap(RootEnumerationGap.ChildDenied),
+            67 => Verified(root, "safe"),
+            _ => null,
+        });
+        int checkpoints = 0;
+        ScanRepositoryProbe probe = new(scans)
+        {
+            Checkpoint = async (run, gaps, token) =>
+            {
+                checkpoints++;
+                long before = Assert.IsType<IndexRoot>(await roots.GetByIdAsync(1, token)).IndexRevision;
+                Assert.Equal(ScanCheckpointOutcome.Recorded, await scans.RecordGapsAsync(run, gaps, token));
+                Assert.Equal(ScanCheckpointOutcome.Recorded, await scans.RecordGapsAsync(run, gaps, token));
+                Assert.Equal(ScanCheckpointOutcome.Recorded, await scans.RecordGapsAsync(run, GapCounts(), token));
+                ScanRunSnapshot active = Assert.IsType<ScanRunSnapshot>(await scans.GetLatestAsync(1, token));
+                Assert.Equal(ScanStatus.Running, active.Status);
+                Assert.Equal(new ScanProgress(65, 1, 64), active.Progress);
+                Assert.Equal(66, reader.Reads);
+                Assert.Equal(before, (await roots.GetByIdAsync(1, token))?.IndexRevision);
+                return ScanCheckpointOutcome.Recorded;
+            },
+        };
+        SqliteFileEntryRepository entries = new(fixture.Factory);
+        TestScanRepository writer = new(entries.IsScanContextCurrentAsync, async (context, observation, token) =>
+        {
+            ScanObservationResult written = await entries.UpsertFromScanAsync(context, observation, token);
+            if (changePolicy && observation.RelativePath == "safe")
+            {
+                await roots.ReplaceExclusionsAsync(1, root.PolicyRevision, [new("elsewhere", true)], StartTime, token);
+                clock.Advance(TimeSpan.FromSeconds(1));
+            }
+
+            return written;
+        });
+        RootScanRunner runner = new(probe, new(new(roots, reader, clock, RootEnumerationLimits.MaximumDepth), writer, clock), clock);
+        RootScanResult result = await runner.RunAsync(1, ScanType.Reconciliation, TestTimeout);
+        await fixture.ReopenAsync();
+        ScanRunSnapshot snapshot = Assert.IsType<ScanRunSnapshot>(await new SqliteScanRunRepository(fixture.Factory).GetLatestAsync(1));
+
+        Assert.Equal(1, checkpoints);
+        Assert.Equal(new ScanFinishResult(ScanStatus.Incomplete,
+            changePolicy ? ScanTerminalReason.PolicyChanged : ScanTerminalReason.CoverageGaps), result.Finish);
+        Assert.Equal(new ScanProgress(67, 2, 65), snapshot.Progress);
+        Assert.Equal(new Dictionary<RootEnumerationGap, long>
+        {
+            [RootEnumerationGap.NormalizedPathConflict] = 1,
+            [RootEnumerationGap.ReparseNotFollowed] = 1,
+            [RootEnumerationGap.PlaceholderSkipped] = 1,
+            [RootEnumerationGap.ChildDenied] = 62,
+        }.OrderBy(pair => pair.Key), snapshot.GapCounts?.OrderBy(pair => pair.Key));
+        Assert.Equal(new[] { "First.txt", "one.txt", "safe" },
+            (await new SqliteFileEntryRepository(fixture.Factory).ListChildrenAsync(1, "", null, 10)).Select(entry => entry.RelativePath));
+    }
+
+    [Fact]
+    public async Task CheckpointForARemovedRegistrationIsStale()
+    {
+        await using DatabaseFixture fixture = await DatabaseFixture.CreateAsync();
+        SqliteIndexRootRepository roots = new(fixture.Factory);
+        SqliteScanRunRepository scans = new(fixture.Factory);
+        ScanRepositoryProbe probe = new(scans)
+        {
+            Checkpoint = async (run, gaps, token) =>
+            {
+                Assert.True(await roots.RemoveAsync(1, token));
+                return await scans.RecordGapsAsync(run, gaps, token);
+            },
+        };
+        TestReader reader = new(i => i < 64 ? new RootEnumerationRecord.Gap(RootEnumerationGap.ChildDenied) : null);
+        RootScanResult result = await CreateRunner(fixture.Factory, reader, probe)
+            .RunAsync(1, ScanType.Reconciliation, TestTimeout);
+
+        Assert.Equal(RootEnumerationFailure.ScanContextStale, result.Collection.Enumeration.Failure);
+        Assert.Equal(new ScanFinishResult(null, ScanTerminalReason.RootNotFound), result.Finish);
+        Assert.Null(await scans.GetLatestAsync(1));
+        Assert.Equal(0, await fixture.ScalarAsync("SELECT count(*) FROM scan_run_gaps;"));
+    }
+
+    [Theory]
+    [InlineData(RootEnumerationFailure.RootMissing, "root_missing")]
+    [InlineData(RootEnumerationFailure.RootAccessDenied, "root_access_denied")]
+    public async Task RootFailureDoesNotSweepOrPurgePreviouslyIndexedRows(RootEnumerationFailure failure, string code)
+    {
+        await using DatabaseFixture fixture = await DatabaseFixture.CreateAsync();
+        SqliteScanRunRepository scans = new(fixture.Factory);
+        SqliteIndexRootRepository roots = new(fixture.Factory);
+        await fixture.SeedContentAsync(1, "preservedterm");
+        DateTimeOffset previousSuccess = StartTime.AddDays(-1);
+        await fixture.ExecuteAsync("UPDATE index_roots SET last_scan_at = $previous WHERE id = 1;",
+            ("$previous", UtcTimestamp.Format(previousSuccess)));
+        object[][] entriesBefore = await fixture.ReadRowsAsync(EntryRows);
+
+        RootScanResult result = await CreateRunner(fixture.Factory, new TestReader(_ => new RootEnumerationRecord.Fatal(failure)))
+            .RunAsync(1, ScanType.Reconciliation, TestTimeout);
+
+        Assert.Equal(ScanStatus.Failed, result.Finish.Status);
+        ScanRunSnapshot snapshot = Assert.IsType<ScanRunSnapshot>(await scans.GetLatestAsync(1));
+        Assert.Equal(code, snapshot.ReasonCode);
+        Assert.False(snapshot.VerifiedEnd);
+        IndexRoot root = Assert.IsType<IndexRoot>(await roots.GetByIdAsync(1));
+        Assert.Equal(IndexRootStatus.Error, root.Status);
+        Assert.Equal(code, root.LastError);
+        Assert.Equal(previousSuccess, root.LastScanAt);
+        Assert.Equal(entriesBefore, await fixture.ReadRowsAsync(EntryRows));
+        Assert.Equal(1, await fixture.FtsMatchesAsync("preservedterm"));
+    }
+
+    [Fact]
+    public async Task ScanCannotStartWhenRootIsMissingDisabledOrAlreadyHasAnActiveRun()
     {
         await using DatabaseFixture fixture = await DatabaseFixture.CreateAsync();
         SqliteScanRunRepository scans = new(fixture.Factory);
@@ -311,8 +814,10 @@ public sealed class ScanAndJobRepositoryTests
         await fixture.ExecuteAsync("UPDATE index_roots SET enabled = 0 WHERE id = 2;");
         await Assert.ThrowsAsync<InvalidOperationException>(
             () => scans.StartAsync(2, ScanType.Initial, StartTime));
+        await Assert.ThrowsAsync<KeyNotFoundException>(() => scans.StartAsync(3, ScanType.Initial, StartTime));
+        Assert.Null(await scans.GetLatestAsync(3));
 
-        await scans.FinishAsync(active.Id, ScanStatus.Cancelled, StartTime.AddMinutes(1));
+        await scans.FinishAsync(active, ScanTerminalReason.Cancelled, StartTime.AddMinutes(1));
     }
 
     [Fact]
@@ -334,7 +839,7 @@ public sealed class ScanAndJobRepositoryTests
 
         ScanRun restarted = await scans.StartAsync(1, ScanType.Reconciliation, StartTime.AddMinutes(2));
         Assert.Equal(interrupted.Generation + 1, restarted.Generation);
-        await scans.FinishAsync(restarted.Id, ScanStatus.Cancelled, StartTime.AddMinutes(3));
+        await scans.FinishAsync(restarted, ScanTerminalReason.Cancelled, StartTime.AddMinutes(3));
     }
 
     [Fact]
@@ -570,8 +1075,14 @@ public sealed class ScanAndJobRepositoryTests
         await using DatabaseFixture fixture = await DatabaseFixture.CreateAsync();
         SqliteScanRunRepository scans = new(fixture.Factory);
         SqliteIndexJobRepository jobs = new(fixture.Factory);
+        SqliteFileEntryRepository entries = new(fixture.Factory);
+        DateTimeOffset previousSuccess = StartTime.AddDays(-1);
+        await fixture.ExecuteAsync("UPDATE index_roots SET last_scan_at = $previous WHERE id = 1;",
+            ("$previous", UtcTimestamp.Format(previousSuccess)));
         ScanRun scan = await scans.StartAsync(1, ScanType.Initial, StartTime);
-        await scans.RecordProgressAsync(scan.Id, new ScanProgress(3, 1, 0, @"folder\one.txt"));
+        FileEntryObservation observation = Observation(@"folder\one.txt", scan.Generation) with { VolumeFileIdentity = "synthetic-id" };
+        Assert.True((await entries.UpsertFromScanAsync(new(scan), observation)).FirstObservation);
+        Assert.Equal(ScanCheckpointOutcome.Recorded, await scans.RecordGapsAsync(scan, GapCounts(2)));
         long retryId = await jobs.EnqueueAsync(JobRequest("scheduled-retry", 50));
         IndexJob retry = await ClaimJobAsync(jobs, StartTime);
         Assert.Equal(retryId, retry.Id);
@@ -591,12 +1102,25 @@ public sealed class ScanAndJobRepositoryTests
         Assert.Empty(fixture.UpgradeBackups());
         scans = new SqliteScanRunRepository(fixture.Factory);
         jobs = new SqliteIndexJobRepository(fixture.Factory);
+        ScanRunSnapshot running = Assert.IsType<ScanRunSnapshot>(await scans.GetLatestAsync(1));
+        Assert.Equal(ScanStatus.Running, running.Status);
+        Assert.Equal(scan.Id, running.Id);
+        Assert.Equal(scan.CorrelationId, running.CorrelationId);
+        Assert.Equal(StartTime, running.StartedAt);
+        Assert.Null(running.CompletedAt);
+        Assert.Equal(new ScanProgress(3, 1, 2), running.Progress);
+        Assert.Equal(new KeyValuePair<RootEnumerationGap, long>(RootEnumerationGap.ChildDenied, 2),
+            Assert.Single(Assert.IsAssignableFrom<IReadOnlyDictionary<RootEnumerationGap, long>>(running.GapCounts)));
         DateTimeOffset recoveredAt = claimAt + JobLease;
         Assert.True(await scans.RecoverInterruptedAsync(1, recoveredAt));
-        Assert.Equal("incomplete",
-            await fixture.ScalarTextAsync("SELECT status FROM scan_runs WHERE id = $id;", scan.Id));
-        Assert.Equal("interrupted",
-            await fixture.ScalarTextAsync("SELECT error_message FROM scan_runs WHERE id = $id;", scan.Id));
+        Assert.False(await scans.RecoverInterruptedAsync(1, recoveredAt.AddSeconds(1)));
+        ScanRunSnapshot recovered = Assert.IsType<ScanRunSnapshot>(await scans.GetLatestAsync(1));
+        Assert.Equal(ScanStatus.Incomplete, recovered.Status);
+        Assert.Equal("interrupted", recovered.ReasonCode);
+        Assert.Equal(recoveredAt, recovered.CompletedAt);
+        Assert.Equal(running.Progress, recovered.Progress);
+        Assert.Equal(running.GapCounts?.ToArray(), recovered.GapCounts?.ToArray());
+        Assert.Equal(previousSuccess, (await new SqliteIndexRootRepository(fixture.Factory).GetByIdAsync(1))?.LastScanAt);
         Assert.Equal(entriesBefore, await fixture.ReadRowsAsync(EntryRows));
         ScanRun next = await scans.StartAsync(1, ScanType.Reconciliation, recoveredAt);
         Assert.Equal(scan.Generation + 1, next.Generation);
@@ -737,8 +1261,8 @@ public sealed class ScanAndJobRepositoryTests
             Task mutation = operation switch
             {
                 "start-scan" => scans.StartAsync(2, ScanType.Initial, now, token),
-                "record-progress" => scans.RecordProgressAsync(scan.Id, new ScanProgress(1, 1, 0, "one.txt"), token),
-                "finish-scan" => scans.FinishAsync(scan.Id, ScanStatus.Completed, now, cancellationToken: token),
+                "record-progress" => scans.RecordGapsAsync(scan, GapCounts(), token),
+                "finish-scan" => scans.FinishAsync(scan, ScanTerminalReason.Cancelled, now, cancellationToken: token),
                 "recover-scan" => scans.RecoverInterruptedAsync(1, now, token),
                 "enqueue" => jobs.EnqueueAsync(JobRequest("new-job", 50), token),
                 "claim" => jobs.ClaimNextAsync(Worker, now, JobLease, token),
@@ -1006,7 +1530,7 @@ public sealed class ScanAndJobRepositoryTests
         Assert.Equal(scanJobId, scanJob.Id);
 
         ScanRun scan = await scans.StartAsync(1, ScanType.Initial, StartTime);
-        await scans.FinishAsync(scan.Id, ScanStatus.Failed, StartTime.AddSeconds(10), "synthetic failure");
+        await scans.FinishAsync(scan, ScanTerminalReason.RootMissing, StartTime.AddSeconds(10));
         await jobs.RetryAsync(
             scanJob.Id,
             "worker",
@@ -1107,6 +1631,18 @@ public sealed class ScanAndJobRepositoryTests
             relativePath, IndexEntryType.File, 3, StartTime, StartTime, StartTime, LastSeenGeneration: generation);
     }
 
+    private static IReadOnlyDictionary<RootEnumerationGap, long> GapCounts(long count = 1) =>
+        new Dictionary<RootEnumerationGap, long> { [RootEnumerationGap.ChildDenied] = count };
+
+    private static RootScanRunner CreateRunner(
+        SqliteConnectionFactory factory, IEnrolledTreeReader reader, IScanRunRepository? scans = null)
+    {
+        TestClock clock = new(StartTime);
+        return new(scans ?? new SqliteScanRunRepository(factory),
+            new(new(new SqliteIndexRootRepository(factory), reader, clock, RootEnumerationLimits.MaximumDepth),
+                new SqliteFileEntryRepository(factory), clock), clock);
+    }
+
     private static IndexJobRequest JobRequest(string dedupeKey, int priority, long rootId = 1, long policyRevision = 1)
     {
         return new IndexJobRequest(
@@ -1133,6 +1669,37 @@ public sealed class ScanAndJobRepositoryTests
             StartTime,
             fileRevision,
             1);
+    }
+
+    internal sealed class ScanRepositoryProbe(IScanRunRepository inner) : IScanRunRepository
+    {
+        internal Func<ScanCompletionEvidence, DateTimeOffset, CancellationToken, Task<ScanFinishResult>>? Complete { get; init; }
+        internal Func<ScanRun, IReadOnlyDictionary<RootEnumerationGap, long>, CancellationToken, Task<ScanCheckpointOutcome>>? Checkpoint { get; init; }
+        internal Func<ScanRun, ScanTerminalReason, DateTimeOffset, IReadOnlyDictionary<RootEnumerationGap, long>?,
+            CancellationToken, Task<ScanFinishResult>>? Finish
+        { get; init; }
+
+        public Task<ScanRun> StartAsync(long rootId, ScanType scanType, DateTimeOffset startedAt, CancellationToken cancellationToken) =>
+            inner.StartAsync(rootId, scanType, startedAt, cancellationToken);
+
+        public Task<ScanCheckpointOutcome> RecordGapsAsync(
+            ScanRun run, IReadOnlyDictionary<RootEnumerationGap, long> gaps, CancellationToken cancellationToken) =>
+            Checkpoint is null ? inner.RecordGapsAsync(run, gaps, cancellationToken) : Checkpoint(run, gaps, cancellationToken);
+
+        public Task<ScanFinishResult> FinishAsync(
+            ScanRun run, ScanTerminalReason reason, DateTimeOffset completedAt,
+            IReadOnlyDictionary<RootEnumerationGap, long>? gaps, CancellationToken cancellationToken) =>
+            Finish is null ? inner.FinishAsync(run, reason, completedAt, gaps, cancellationToken) : Finish(run, reason, completedAt, gaps, cancellationToken);
+
+        public Task<ScanFinishResult> CompleteAsync(
+            ScanCompletionEvidence evidence, DateTimeOffset completedAt, CancellationToken cancellationToken) =>
+            Complete is null ? inner.CompleteAsync(evidence, completedAt, cancellationToken) : Complete(evidence, completedAt, cancellationToken);
+
+        public Task<ScanRunSnapshot?> GetLatestAsync(long rootId, CancellationToken cancellationToken) =>
+            inner.GetLatestAsync(rootId, cancellationToken);
+
+        public Task<bool> RecoverInterruptedAsync(long rootId, DateTimeOffset recoveredAt, CancellationToken cancellationToken) =>
+            inner.RecoverInterruptedAsync(rootId, recoveredAt, cancellationToken);
     }
 
     private sealed class DatabaseFixture : IAsyncDisposable

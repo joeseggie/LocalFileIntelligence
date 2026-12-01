@@ -207,9 +207,16 @@ public sealed class SqliteFileEntryRepository : IFileEntryRepository, IScanFileE
         FileEntry applied = await WriteObservationAsync(connection, transaction, rootId, existing, normalized, excluded: false,
             cancellationToken)
             .ConfigureAwait(false);
+        bool firstObservation = existing is null || existing.LastSeenGeneration < context.Run.Generation;
+        if (firstObservation)
+        {
+            await SqliteScanRunRepository.AddProgressAsync(connection, transaction, context.Run.Id, processed: 1, failed: 0,
+                cancellationToken).ConfigureAwait(false);
+        }
+
         cancellationToken.ThrowIfCancellationRequested();
         await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
-        return new(ScanObservationOutcome.Applied, applied);
+        return new(ScanObservationOutcome.Applied, applied, firstObservation);
     }
 
     public async Task<HashEligibility> CheckHashEligibilityAsync(
@@ -597,18 +604,15 @@ public sealed class SqliteFileEntryRepository : IFileEntryRepository, IScanFileE
         await using SqliteCommand command = connection.CreateCommand();
         command.Transaction = transaction;
         command.CommandText =
-            """
+            $"""
             SELECT 1
             FROM index_roots AS root
-            JOIN scan_runs AS scan ON scan.root_id = root.id AND scan.generation = root.scan_generation
-            WHERE root.id = $root_id AND root.enabled = 1 AND root.status = 'scanning'
-              AND root.policy_revision = $policy_revision AND root.scan_generation = $generation
-              AND scan.id = $run_id AND scan.status = 'running';
+            JOIN scan_runs AS scan ON scan.root_id = root.id
+            WHERE {SqliteScanRunRepository.BoundRunningRun}
+              AND root.enabled = 1 AND root.status = 'scanning'
+              AND root.policy_revision = scan.expected_policy_revision AND root.scan_generation = scan.generation;
             """;
-        command.Parameters.AddWithValue("$root_id", context.Run.RootId);
-        command.Parameters.AddWithValue("$policy_revision", context.ExpectedPolicyRevision);
-        command.Parameters.AddWithValue("$generation", context.Run.Generation);
-        command.Parameters.AddWithValue("$run_id", context.Run.Id);
+        SqliteScanRunRepository.AddRunParameters(command, context.Run);
         return await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is not null;
     }
 

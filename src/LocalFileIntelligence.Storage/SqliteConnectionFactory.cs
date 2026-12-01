@@ -12,6 +12,7 @@ public sealed class SqliteConnectionFactory : IDisposable
     private readonly string _readOnlyConnectionString;
     private readonly SemaphoreSlim _writerGate = new(1, 1);
     private readonly SemaphoreSlim _readerGate;
+    private readonly SemaphoreSlim _connectionLifecycleGate = new(1, 1);
     private readonly SqliteStorageGuard _storageGuard;
     private readonly int _maxReaders;
     private int _disposed;
@@ -113,15 +114,19 @@ public sealed class SqliteConnectionFactory : IDisposable
         CancellationToken cancellationToken)
     {
         SqliteConnection? connection = null;
+        bool lifecycleHeld = false;
         try
         {
+            // The last connection can delete WAL sidecars during close, racing guard validation.
+            await _connectionLifecycleGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+            lifecycleHeld = true;
             ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
             _storageGuard.ValidateBeforeOpen();
             connection = new SqliteConnection(connectionString);
             await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
             await ConfigureConnectionAsync(connection, setWal: false, readOnly, cancellationToken)
                 .ConfigureAwait(false);
-            return new SqliteConnectionLease(connection, gate);
+            return new SqliteConnectionLease(connection, gate, _connectionLifecycleGate);
         }
         catch
         {
@@ -138,6 +143,13 @@ public sealed class SqliteConnectionFactory : IDisposable
             }
 
             throw;
+        }
+        finally
+        {
+            if (lifecycleHeld)
+            {
+                _connectionLifecycleGate.Release();
+            }
         }
     }
 
