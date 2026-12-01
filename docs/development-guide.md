@@ -14,6 +14,11 @@ dotnet format LocalFileIntelligence.sln --verify-no-changes --no-restore
 dotnet run --project src\LocalFileIntelligence.WindowsService -- --help
 ```
 
+The integration-test assembly sets its process's default owner to the current user SID
+before any test runs, matching the standard service account in ADR-016. Without it, an
+elevated shell or CI runner creates Administrators-owned storage files that installed mode
+rejects. Production code never changes its token.
+
 Desktop is a boundary-only library until LFI-060; McpServer exits with a clear error
 until Phase 8. Follow `docs/backlog.json` for scope and dependencies.
 
