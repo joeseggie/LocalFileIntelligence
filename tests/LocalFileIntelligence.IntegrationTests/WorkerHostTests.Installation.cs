@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using System.Globalization;
 using System.Security;
 using System.Security.AccessControl;
@@ -110,11 +111,23 @@ public sealed partial class WorkerHostTests
         Assert.False(Directory.Exists(Data));
     }
 
-    [WindowsFact]
-    public async Task PermanentInstalledStartupTreatsIdentityCancellationAsCooperativeStop()
+    [WindowsTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task PermanentInstalledStartupTreatsIdentityCancellationAsCooperativeStop(bool duringRetry)
     {
         using CancellationTokenSource stop = new();
-        ServiceTokenFactsFixture facts = new() { BeforeLocalUser = _ => stop.Cancel() };
+        ServiceTokenFactsFixture facts = new()
+        {
+            BeforeLocalUser = _ =>
+            {
+                stop.Cancel();
+                if (duringRetry)
+                {
+                    throw new Win32Exception(1722);
+                }
+            },
+        };
         int serviceStatus = 0;
         using StringWriter output = new(CultureInfo.InvariantCulture);
         using StringWriter error = new(CultureInfo.InvariantCulture);
@@ -127,6 +140,31 @@ public sealed partial class WorkerHostTests
         Assert.Equal(0, exit);
         Assert.Equal(0, serviceStatus);
         Assert.DoesNotContain("HOST_WORKER_FAILED", error.ToString());
+        Assert.False(Directory.Exists(Data));
+    }
+
+    [WindowsTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task PermanentInstalledStartupRejectsUnrequestedIdentityCancellation(bool foreignToken)
+    {
+        ServiceTokenFactsFixture facts = new()
+        {
+            BeforeLocalUser = token => throw new OperationCanceledException(
+                foreignToken ? new CancellationToken(canceled: true) : token),
+        };
+        int serviceStatus = 0;
+        using StringWriter output = new(CultureInfo.InvariantCulture);
+        using StringWriter error = new(CultureInfo.InvariantCulture);
+
+        int exit = await WorkerCommand.RunServiceAsync(ServiceArguments(Data, ServiceTokenFactsFixture.OwnerSid),
+            output, error, CancellationToken.None, new(GetUserSid: UnexpectedForegroundIdentity,
+                Installed: new(IsServiceContext: () => true, IdentityReader: facts, SetServiceExitCode: code => serviceStatus = code)))
+            .WaitAsync(TestTimeout);
+
+        Assert.Equal(8, exit);
+        Assert.Equal(1359, serviceStatus);
+        Assert.Contains("HOST_WORKER_FAILED", error.ToString());
         Assert.False(Directory.Exists(Data));
     }
 
@@ -203,14 +241,26 @@ public sealed partial class WorkerHostTests
             root = await EnrollAsync(new(seed), selected);
         }
 
-        await WithInstalledIdleWorkerAsync(fixture, health =>
+        bool drifted = false;
+        try
         {
-            Assert.Equal(new ServiceLifecycle(ServicePhase.Idle), health.GetLifecycle());
-            return Task.CompletedTask;
-        }, inner => new AclDriftingEnrolledTreeReader(inner, () =>
-            fixture.SetPrivateDirectoryAcl(InheritanceFlags.None)));
+            await WithInstalledIdleWorkerAsync(fixture, health =>
+            {
+                Assert.True(drifted);
+                Assert.Equal(new ServiceLifecycle(ServicePhase.Idle), health.GetLifecycle());
+                return Task.CompletedTask;
+            }, inner => new AclDriftingEnrolledTreeReader(inner, () =>
+            {
+                fixture.AddDirectoryRule(new(new SecurityIdentifier(WellKnownSidType.WorldSid, null),
+                    FileSystemRights.ReadPermissions, AccessControlType.Allow));
+                drifted = true;
+            }));
+        }
+        finally
+        {
+            fixture.SetPrivateDirectoryAcl(InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit);
+        }
 
-        fixture.SetPrivateDirectoryAcl(InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit);
         using SqliteConnectionFactory reopened = await SqliteConnectionFactory.CreateAsync(fixture.Data);
         Assert.Equal(ScanStatus.Running, (await new SqliteScanRunRepository(reopened).GetLatestAsync(root.Id))?.Status);
     }

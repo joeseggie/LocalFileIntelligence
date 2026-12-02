@@ -30,6 +30,9 @@ internal sealed class IndexingWorker(
             return;
         }
 
+        using CancellationTokenSource stop = CancellationTokenSource.CreateLinkedTokenSource(
+            stoppingToken, lifetime.ApplicationStopping);
+        stoppingToken = stop.Token;
         WorkerStorageOwner? storage = null;
         WorkerDiagnostics? diagnostics = null;
         DiagnosticFailure? failureDetail = null;

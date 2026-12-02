@@ -281,6 +281,7 @@ public sealed class InstalledStorageTests
         }
 
         Assert.Equal(root, Assert.Single(await snapshot.ReadSelectionAsync()));
+        Assert.Equal(root, Assert.Single(await snapshot.ReadSelectionAsync()));
         using WorkerStorageOwner reopened = await snapshot.OpenWorkerAsync();
         await SqliteMigrationRunner.ApplyAsync(reopened.Factory);
         Assert.Equal(root, Assert.Single(await new SqliteIndexRootRepository(reopened.Factory).ListAsync()));
