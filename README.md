@@ -62,9 +62,11 @@ ETW session; installed service behavior remains unverified.
 
 LFI-034 gates installed startup on the actual service logon, enrolled owner SID,
 and private storage. A separate [SCM validation mode](docs/technical-specification.md#installed-worker-validation)
-reports selected-root access warnings without scanning. The installer remains
-LFI-031; the proposed account support and live SCM behavior require approval and
-disposable Windows VM verification.
+reports selected-root access warnings without scanning. LFI-031 adds the
+[Windows Service runbook and operator tooling](docs/windows-service.md) for controlled
+installation, startup, recovery and data-preserving uninstall. No service is installed
+by the build or tests; the account matrix and live SCM behavior still require approval
+and disposable Windows VM verification.
 
 `McpServer` fails explicitly until Phase 8; Desktop is a boundary-only library until Phase 6.
 
@@ -107,12 +109,13 @@ failure codes `4`-`9` are listed in the [CLI specification](docs/technical-speci
 | --- | --- |
 | [Technical specification](docs/technical-specification.md) | User-supplied baseline, scope, limits, and working-index acceptance criteria |
 | [Architecture](docs/architecture.md) | Components, project references, identity, IPC, and pipeline |
-| [Architecture decisions](docs/decisions/README.md) | ADR-001 through ADR-016 |
+| [Architecture decisions](docs/decisions/README.md) | ADR-001 through ADR-017 |
 | [Database design](docs/database-design.md) | Initial tables, ISO 8601 timestamps, FTS5, and migration rules |
 | [MCP contracts](docs/mcp-contracts.md) | Nine read-only tools, three resources, three prompts, and privacy boundaries |
 | [Security](docs/security.md) | Least privilege, path/ACL checks, consent, storage, and agent locality |
 | [Backlog](docs/backlog.md) | Phases 0-10 and LFI-001 through LFI-105 |
 | [Development guide](docs/development-guide.md) | Build, tests, Copilot CLI, and issue-to-PR workflow |
+| [Windows Service runbook](docs/windows-service.md) | Gated SCM installation, lifecycle operations, and VM release checks |
 
 The initial bootstrap establishes `main`. Subsequent work follows **issue -> small
 plan -> feature branch -> implementation -> tests -> review -> PR -> merge**.

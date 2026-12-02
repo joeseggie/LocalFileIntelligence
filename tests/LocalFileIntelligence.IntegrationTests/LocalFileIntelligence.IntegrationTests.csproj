@@ -16,5 +16,9 @@
     <ProjectReference Include="..\..\src\LocalFileIntelligence.Storage\LocalFileIntelligence.Storage.csproj" />
     <ProjectReference Include="..\..\src\LocalFileIntelligence.WindowsService\LocalFileIntelligence.WindowsService.csproj" />
     <None Include="..\..\docs\database\schema.sql" Link="Fixtures\schema.sql" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="..\..\docs\windows-service.md" Link="Fixtures\windows-service.md" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="..\..\tools\windows-service\*.ps1" Link="Fixtures\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+    <None Update="Fixtures\ScmScriptAst.ps1" CopyToOutputDirectory="PreserveNewest" />
+    <Compile Include="..\..\tools\LocalFileIntelligence.ServiceAdmin\InstallPolicy.cs" Link="ServiceAdmin\InstallPolicy.cs" />
   </ItemGroup>
 </Project>

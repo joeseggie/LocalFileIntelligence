@@ -72,5 +72,7 @@ broker design needs another ADR and live authorization evidence.
 
 The proposed matrix and LFI-031 installer handoff remain gated on the
 [disposable VM checks](../development-guide.md#installed-worker-validation).
+The consumer of the installed contract is specified by
+[ADR-017](017-windows-service-installation-and-recovery.md).
 Synthetic tests neither establish real service-logon support nor authorize
 service installation.
