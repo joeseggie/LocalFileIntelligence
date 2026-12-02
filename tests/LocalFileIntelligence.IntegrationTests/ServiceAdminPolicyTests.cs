@@ -141,15 +141,54 @@ public sealed class ServiceAdminPolicyTests
     }
 
     [Theory]
-    [InlineData(5, true)]
-    [InlineData(13, true)]
-    [InlineData(50, true)]
-    [InlineData(0, false)]
-    [InlineData(1069, false)]
-    [InlineData(1237, false)]
-    [InlineData(1460, false)]
-    public void RollbackRemovesOnlyDeterministicFailedStart(int stoppedStatus, bool remove) =>
-        Assert.Equal(remove, InstallPolicy.IsDeterministicFailure(stoppedStatus));
+    [InlineData(false, 0, false, "DeleteRegistration")]
+    [InlineData(true, 5, false, "DeleteRegistration")]
+    [InlineData(true, 13, false, "DeleteRegistration")]
+    [InlineData(true, 50, false, "DeleteRegistration")]
+    [InlineData(true, 1069, false, "LeaveDisabled")]
+    [InlineData(true, 1237, false, "LeaveDisabled")]
+    [InlineData(true, 1460, true, "ClearRecovery")]
+    [InlineData(true, 0, true, "ClearRecovery")]
+    public void StartupRollbackUsesConfirmedExitStatusAndPreservesUncertainRegistrations(
+        bool started, int stoppedStatus, bool recoveryTouched, string expected) =>
+        Assert.Equal(expected, ServiceLifecycle.DecideStartupRollback(started, stoppedStatus, recoveryTouched).ToString());
+
+    [Fact]
+    public void CancelledOrLateProbeMustRollBackWithoutRepeatedStop()
+    {
+        using CancellationTokenSource cancellation = new();
+        cancellation.Cancel();
+        Assert.Throws<OperationCanceledException>(() => ServiceLifecycle.RequireProbeActive(false, cancellation.Token));
+        InstallException timeout = Assert.Throws<InstallException>(() => ServiceLifecycle.RequireProbeActive(true, default));
+        Assert.Equal("INSTALL_PROBE_DEADLINE", timeout.Code);
+        Assert.Equal(1460, timeout.Status);
+        Assert.Equal(ProbeRollback.DisableAndStop, ServiceLifecycle.DecideProbeRollback(ProbeStopPhase.NotAttempted));
+        Assert.Equal(ProbeRollback.Disable, ServiceLifecycle.DecideProbeRollback(ProbeStopPhase.Unverified));
+        Assert.Equal(ProbeRollback.NoChange, ServiceLifecycle.DecideProbeRollback(ProbeStopPhase.Confirmed));
+    }
+
+    [Fact]
+    public void StopRequiresScmStoppedAndExitBeforeDeadline()
+    {
+        StopObservation running = new(ServiceLifecycle.Running, ServicePid, ServicePid, Exited: false);
+        Assert.Equal(StopAction.RequestStop, running.Decide(stopRequested: false, deadlineReached: false));
+        Assert.Equal(StopAction.Wait, running.Decide(stopRequested: true, deadlineReached: false));
+        StopObservation changed = running with { ScmPid = ServicePid + 1 };
+        Assert.Equal("INSTALL_SERVICE_PROCESS_CHANGED",
+            Assert.Throws<InstallException>(() => changed.Decide(stopRequested: false, deadlineReached: false)).Code);
+
+        StopObservation stopped = running with { ScmState = ServiceLifecycle.Stopped, ScmPid = 0 };
+        Assert.Equal(StopAction.Wait, stopped.Decide(stopRequested: true, deadlineReached: false));
+        StopObservation exited = stopped with { Exited = true };
+        Assert.Equal(StopAction.Confirmed, exited.Decide(stopRequested: true, deadlineReached: false));
+        InstallException late = Assert.Throws<InstallException>(() => exited.Decide(stopRequested: true, deadlineReached: true));
+        Assert.Equal("INSTALL_STOP_OR_EXIT_UNCONFIRMED", late.Code);
+        Assert.Equal(1460, late.Status);
+
+        StopObservation untracked = stopped with { TrackedPid = null };
+        Assert.Equal("INSTALL_OWNER_WORKER_EXIT_UNVERIFIED",
+            Assert.Throws<InstallException>(() => untracked.Decide(stopRequested: false, deadlineReached: true)).Code);
+    }
 
     [Fact]
     public void NativeRecoveryReadbackRequiresTwoRestartsThenNoneWithNoOtherAction()
@@ -173,11 +212,17 @@ public sealed class ServiceAdminPolicyTests
             RecoveryConfiguration config = Marshal.PtrToStructure<RecoveryConfiguration>(memory);
             RecoveryAction[] actions = Enumerable.Range(0, 3)
                 .Select(index => Marshal.PtrToStructure<RecoveryAction>(config.Actions + index * ActionSize)).ToArray();
-            Assert.True(config.Matches(actions, nonCrash: false));
-            Assert.False(config.Matches(actions.AsSpan(0, 2), nonCrash: false));
-            Assert.False(config.Matches(actions, nonCrash: true));
+            Assert.True(config.Matches(actions, nonCrash: false, enabled: true));
+            Assert.False(config.Matches(actions.AsSpan(0, 2), nonCrash: false, enabled: true));
+            Assert.False(config.Matches(actions, nonCrash: true, enabled: true));
+            Assert.False(config.Matches(actions, nonCrash: false, enabled: false));
             config.Command = memory;
-            Assert.False(config.Matches(actions, nonCrash: false));
+            Assert.False(config.Matches(actions, nonCrash: false, enabled: true));
+
+            config.Command = 0;
+            config.Count = 0;
+            Assert.True(config.Matches([], nonCrash: false, enabled: false));
+            Assert.False(config.Matches([], nonCrash: true, enabled: false));
         }
         finally
         {

@@ -32,6 +32,7 @@ internal static class Program
             }
 
             VerifyOperator(sid);
+            OperatorPrivileges.ReduceCurrentProcess();
             string exe = VerifyStaging();
             Target target = new(user, sid, data, exe, attempt);
             int seconds = 120;

@@ -78,7 +78,11 @@ function Invoke-InstallExecutor {
             try {
                 Invoke-AdminHelper 'check-account'
                 $registration = New-Service -Name $layout.ValidationName -BinaryPathName $layout.ValidationImagePath `
-                    -Credential $pinnedCredential -StartupType Disabled
+                    -Credential $pinnedCredential -StartupType Disabled -Confirm:$false
+                if ($null -eq $registration) {
+                    throw 'INSTALL_REGISTRATION_UNCONFIRMED'
+                }
+
                 $created = $true
                 $registration.Dispose()
                 Invoke-AdminHelper 'probe' -Allowed @(0, 11, 170)
@@ -124,10 +128,20 @@ function Invoke-InstallExecutor {
         Assert-ApprovedOperation $layout.PersistentName 'Observe demand startup and enable Automatic only on confirmation'
         Invoke-AdminHelper 'check-absent'
         Invoke-AdminHelper 'check-account'
-        $registration = New-Service -Name $layout.PersistentName -BinaryPathName $layout.PersistentImagePath `
-            -Credential $pinnedCredential -StartupType Disabled
-        $registration.Dispose()
-        Invoke-AdminHelper 'first-start' -Extra @($StartupSeconds.ToString([Globalization.CultureInfo]::InvariantCulture))
+        try {
+            $registration = New-Service -Name $layout.PersistentName -BinaryPathName $layout.PersistentImagePath `
+                -Credential $pinnedCredential -StartupType Disabled -Confirm:$false
+            if ($null -eq $registration) {
+                throw 'INSTALL_REGISTRATION_UNCONFIRMED'
+            }
+
+            $registration.Dispose()
+            Invoke-AdminHelper 'first-start' -Extra @($StartupSeconds.ToString([Globalization.CultureInfo]::InvariantCulture))
+        }
+        catch {
+            [Console]::Error.WriteLine("INSTALL_FIRST_START_INCOMPLETE attempt=$id. If the exact persistent registration remains, follow the runbook to uninstall it before retrying.")
+            throw
+        }
     }
     catch {
         $failed = $true
@@ -166,7 +180,7 @@ function Invoke-ServiceExecutor {
     }
 
     foreach ($variable in [Environment]::GetEnvironmentVariables().Keys) {
-        if ($variable -match '\A(?:DOTNET_ROOT.*|DOTNET_STARTUP_HOOKS|DOTNET_ADDITIONAL_DEPS|DOTNET_SHARED_STORE|DOTNET_HOST_PATH|DOTNET_Dbg.*|CORECLR_.*|COR_.*)\z') {
+        if ($variable -match '\A(?:DOTNET_ROOT.*|DOTNET_STARTUP_HOOKS|DOTNET_ADDITIONAL_DEPS|DOTNET_SHARED_STORE|DOTNET_HOST_PATH|DOTNET_Dbg.*|DOTNET_ROLL_FORWARD.*|COMPlus_.*|CORECLR_.*|COR_.*)\z') {
             throw 'INSTALL_RUNTIME_OVERRIDES_UNSUPPORTED'
         }
     }
@@ -188,20 +202,25 @@ function Invoke-ServiceExecutor {
 
     $layout = & "$PSScriptRoot\Render-LocalFileIntelligenceInstall.ps1" -OwnerSid $OwnerSid `
         -DataDirectory $DataDirectory -ExePath $worker -AttemptId $id
-    $module = [IO.Path]::Combine([Environment]::SystemDirectory,
-        'WindowsPowerShell\v1.0\Modules\Microsoft.PowerShell.LocalAccounts\Microsoft.PowerShell.LocalAccounts.psd1')
-    Import-Module -Name $module
-    $local = Microsoft.PowerShell.LocalAccounts\Get-LocalUser -Name $OwnerName
-    if ($local.Name -ine $OwnerName -or $local.SID.Value -cne $OwnerSid -or
-        ($Action -in @('Install', 'Start') -and ($local.PrincipalSource -ne 'Local' -or -not $local.Enabled))) {
-        throw 'INSTALL_OWNER_UNSUPPORTED'
+    if ($operator.User.Value -ceq $OwnerSid) {
+        throw 'INSTALL_OWNER_MISMATCH'
     }
 
-    $account = '{0}\{1}' -f [Environment]::MachineName, $local.Name
-    $translated = [Security.Principal.NTAccount]::new($account).Translate([Security.Principal.SecurityIdentifier])
-    if ($translated.Value -cne $OwnerSid -or
-        $operator.User.Value -ceq $OwnerSid) {
-        throw 'INSTALL_OWNER_MISMATCH'
+    if ($Action -in @('Install', 'Start', 'ForgetRevokedRight')) {
+        $module = [IO.Path]::Combine([Environment]::SystemDirectory,
+            'WindowsPowerShell\v1.0\Modules\Microsoft.PowerShell.LocalAccounts\Microsoft.PowerShell.LocalAccounts.psd1')
+        Import-Module -Name $module
+        $local = Microsoft.PowerShell.LocalAccounts\Get-LocalUser -Name $OwnerName
+        if ($local.Name -ine $OwnerName -or $local.SID.Value -cne $OwnerSid -or
+            ($Action -in @('Install', 'Start') -and ($local.PrincipalSource -ne 'Local' -or -not $local.Enabled))) {
+            throw 'INSTALL_OWNER_UNSUPPORTED'
+        }
+
+        $account = '{0}\{1}' -f [Environment]::MachineName, $local.Name
+        $translated = [Security.Principal.NTAccount]::new($account).Translate([Security.Principal.SecurityIdentifier])
+        if ($translated.Value -cne $OwnerSid) {
+            throw 'INSTALL_OWNER_MISMATCH'
+        }
     }
 
     switch ($Action) {
@@ -237,7 +256,7 @@ if ($WhatIfPreference) {
             -DataDirectory $DataDirectory -ExePath $ExePath -AttemptId $AttemptId
     }
     else {
-        "Preview: $Action (requires explicit -Apply; no host checks performed)."
+        "Preview: $Action (requires explicit -Apply and -Confirm; no host checks performed)."
     }
 
     return
@@ -245,6 +264,11 @@ if ($WhatIfPreference) {
 
 if (-not $Apply) {
     [Console]::Error.WriteLine('INSTALL_APPLY_REQUIRED')
+    exit 2
+}
+
+if (-not ($PSBoundParameters.ContainsKey('Confirm') -and $PSBoundParameters['Confirm'])) {
+    [Console]::Error.WriteLine('INSTALL_CONFIRM_REQUIRED')
     exit 2
 }
 

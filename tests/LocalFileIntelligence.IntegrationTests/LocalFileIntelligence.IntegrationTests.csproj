@@ -20,5 +20,8 @@
     <None Include="..\..\tools\windows-service\*.ps1" Link="Fixtures\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
     <None Update="Fixtures\ScmScriptAst.ps1" CopyToOutputDirectory="PreserveNewest" />
     <Compile Include="..\..\tools\LocalFileIntelligence.ServiceAdmin\InstallPolicy.cs" Link="ServiceAdmin\InstallPolicy.cs" />
+    <Compile Include="..\..\tools\LocalFileIntelligence.ServiceAdmin\OperatorPrivileges.cs" Link="ServiceAdmin\OperatorPrivileges.cs" />
+    <Compile Include="..\..\tools\LocalFileIntelligence.ServiceAdmin\ProcessInstance.cs" Link="ServiceAdmin\ProcessInstance.cs" />
+    <Compile Include="..\..\tools\LocalFileIntelligence.ServiceAdmin\ServiceLifecycle.cs" Link="ServiceAdmin\ServiceLifecycle.cs" />
   </ItemGroup>
 </Project>

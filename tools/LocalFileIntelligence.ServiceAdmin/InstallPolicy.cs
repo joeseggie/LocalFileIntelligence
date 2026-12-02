@@ -35,8 +35,6 @@ internal static class InstallPolicy
         uint.TryParse(text, NumberStyles.None, CultureInfo.InvariantCulture, out part)
         && text == part.ToString(CultureInfo.InvariantCulture);
 
-    internal static bool IsDeterministicFailure(int stoppedStatus) => stoppedStatus is 5 or 13 or 50;
-
     internal static bool IsLiteralPath(string path)
     {
         if (path.Length is < 4 or > 259 || !char.IsAsciiLetter(path[0]) || path[1] != ':' || path[2] != '\\'
@@ -78,9 +76,9 @@ internal struct RecoveryConfiguration
     internal uint Count;
     internal nint Actions;
 
-    internal readonly bool Matches(ReadOnlySpan<RecoveryAction> actions, bool nonCrash) =>
-        ResetSeconds == ExpectedReset && RebootMessage == 0 && Command == 0 && !nonCrash
-        && Count == actions.Length && actions.SequenceEqual(RecoveryAction.Expected);
+    internal readonly bool Matches(ReadOnlySpan<RecoveryAction> actions, bool nonCrash, bool enabled) =>
+        RebootMessage == 0 && Command == 0 && !nonCrash && Count == actions.Length
+        && (enabled ? ResetSeconds == ExpectedReset && actions.SequenceEqual(RecoveryAction.Expected) : actions.IsEmpty);
 }
 
 internal readonly record struct ProbeResult(string Code, string Finding, long RootId, int[] Counts)

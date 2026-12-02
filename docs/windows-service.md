@@ -36,10 +36,14 @@ for the contents of both publish outputs and the two scripts from `tools\windows
 Verify the directory, ancestors, and staged files have no reparse points, the owner
 has read/execute only, and only administrators/SYSTEM can modify any component. Verify
 the exact staged inventory and SHA-256 values with `Get-FileHash -Algorithm SHA256`
-against the independently trusted inventory. Do not run any elevated code from a
-checkout, smoke output, or user-writable directory. Use a fresh native Windows
+against the independently trusted inventory. **ACL and hash verification are manual
+preconditions before launching any staged code.** The helper checks its staging
+location, reparse ancestors, and the worker apphost architecture; it does not verify
+the staged inventory, signatures, or permissions. Do not run any elevated code from
+a checkout, smoke output, or user-writable directory. Use a fresh native Windows
 PowerShell 5.1 session (`-NoProfile`), the machine-wide runtime, and no startup-hook,
-runtime path, or profiler overrides. Do not change machine execution policy.
+runtime path, roll-forward, or profiler overrides, including `COMPlus_*` settings.
+Do not change machine execution policy.
 
 ## 1. Provision storage as the owner
 
@@ -113,7 +117,9 @@ process using those verified files. Do not bypass managed policy. For all actual
 operations leave `-ExePath` unset. Set `$name`, `$sid`, and `$data` in the
 administrator session to the private values supplied by the owner. Stop any foreground
 worker and run one operation at a time; don't operate on the registrations in Services
-MMC concurrently. Requests without `-Apply` refuse execution.
+MMC concurrently. Requests without both `-Apply` and `-Confirm` refuse execution.
+A declined operation does not proceed; the already approved registration does not
+prompt a second time.
 
 ```powershell
 & $ps51 -NoProfile -ExecutionPolicy Bypass -File $manage -Action Install -Apply `
@@ -178,6 +184,22 @@ process, delete owner data, or revoke account rights. Rotate a password using
 data-preserving uninstall/reinstall with fresh validation, not a plaintext `sc.exe`
 credential or direct registry edit.
 
+If the owner was renamed or deleted, `Stop`, `Uninstall`, and `CleanupProbe` do not
+look up the live account. Use the exact local username in the verified SCM configuration
+(`SERVICE_START_NAME` without the machine prefix), the enrolled SID, and the original
+data path. For a probe also specify its exact attempt GUID. The helper still requires
+the exact registered account text, full ImagePath, own-process type, and safe SCM DACL.
+If any of these are uncertain, stop and review the registration rather than editing
+it to force a match. This path does not start a worker, change an account, revoke
+rights, or remove data.
+
+The helper removes debug, backup, restore, and take-ownership privileges from its
+own process token before operating. It uses a synchronize-only process handle or,
+on access denied, queries the SCM PID's creation time through local CIM. It does
+not enable privileges to get a handle. If SCM is already stopped and the PID was
+not captured, the fallback checks for a matching worker executable for the enrolled
+SID in Session 0 and fails closed if it cannot verify the snapshot.
+
 | Result | Operator response |
 | --- | --- |
 | `1069` or pre-dispatch `1067` | No worker pass. Correlate System events `7000`/`7038` with this service and time. `1326` indicates credential rejection: check and re-enroll in a new run. `1385` indicates missing/denied or reverted logon rights: investigate policy. Report codes only, not event text. |
@@ -185,13 +207,18 @@ credential or direct registry edit.
 | Missing/malformed/mismatched ETW, loss, `1223`, or `1460` | No pass. Cancel/fail and clean only the verified attempt. `1460` is a timeout, not proof of process exit. Event 3 `HOST_STOP_TIMEOUT` is worker exit `9` and is not SCM `1460` or proof of a clean drain. |
 | Deterministic first-start `5`, `13`, `50` | Disable, then remove the failed registration only after verified exit. Do not undo migrations or other storage changes. |
 | Other first-start error, missing fresh pass, or uncertainty | Keep the entry disabled if this can be verified; no retry or auto-start. Resolve the cause and uninstall before reinstalling. If cleanup is unconfirmed, inspect the exact persistent registration. |
+| `INSTALL_OWNER_WORKER_EXIT_UNVERIFIED` | SCM is stopped, but a Session 0 worker for this owner remains and its relationship to the registration is unknown. Identify and stop only the exact holder before retrying. Do not force deletion or purge. |
 | `1072` on removal | Marked for deletion is not absent. Close remaining handles (for example Services MMC), confirm `1060` before reinstalling. Do not delete registry service keys. |
 
-If abruptly interrupted, use the exact reported attempt GUID, the original owner
-and data arguments, and the same trusted binaries. Confirm the original operator
-has exited. The cleanup command refuses an unverified registration, process, or trace;
-it never searches by prefix. If the registration is absent but a trace remains, the
-helper will not stop an unverified trace: isolate the VM for administrator review.
+Treat Ctrl+C during the probe like any abrupt interruption: Windows PowerShell
+may skip the cleanup helper. Confirm the original executor and helper have exited,
+then use `CleanupProbe` with the reported attempt GUID, the original owner and data
+arguments, and the same trusted binaries. The command refuses an unverified
+registration, process, or trace and never searches by prefix. If the registration
+is absent but a trace remains, the helper will not stop an unverified trace: isolate
+the VM for administrator review. After Ctrl+C during first start, inspect the exact
+persistent registration. If it remains, use `Uninstall` before retrying. Do not
+assume cancellation completed stop, disabled Automatic, or removed the entry.
 
 ```powershell
 & $ps51 -NoProfile -ExecutionPolicy Bypass -File $manage -Action CleanupProbe -Apply `
@@ -239,16 +266,23 @@ secure erase and does not remove copies or backups elsewhere.
 
 ## Approved VM evidence to collect before release
 
-- Exercise real dry run, missing/declined apply and no prompts or state changes. Verify
+- Exercise real dry run, missing apply or confirmation, and declined operations. Verify
+  preview does not prompt and missing switches or preview change no state. A decline
+  must not change state within its scope; separately approved changes can remain. Verify
   staged architecture/hashes, spaced ImagePaths, semantic service DACL, and actual
   owner token, Session 0 and minimum privileges at probe, demand and boot start.
 - Exercise fast result and fast rejection, ETW PID/time/attempt mismatch and loss,
-  cancellation, deadline, stale cleanup, confirmed stop with actual exit (including
-  CIM fallback), busy-lease retry, and right provenance versus a preexisting grant.
+  Ctrl+C during both probe and first start, deadline, persistent rollback and exact
+  stale cleanup. Verify confirmed process exit including a real synchronize-only
+  access denial (`INSTALL_PROCESS_CIM_FALLBACK`); record absence of the removed
+  privileges in the helper even if inherited from the parent. Verify busy-lease retry
+  and right provenance versus a preexisting grant.
 - Reject wrong SID/RID, admin/group, Microsoft-linked/Hello-only accounts, missing
   profile, managed or denied policy, wrong/rotated passwords, unsafe ACLs and cross-user
-  access. Test unavailable/replaced/denied roots and data-preserving reinstall without
-  rebinding. Record which known sync-root variables SCM exposes; absence is not proof.
+  access. Test teardown with a renamed or deleted owner and verify that an unrelated
+  worker does not block the exit check. Test unavailable/replaced/denied roots and
+  data-preserving reinstall without rebinding. Record which known sync-root variables
+  SCM exposes; absence is not proof.
 - Prove Automatic on a full Windows **Restart**, without owner sign-in. Show fresh
   startup and an independently indexed synthetic registration with Desktop/MCP closed.
   Force a process crash: verify at most two restarts before reset, and none on a

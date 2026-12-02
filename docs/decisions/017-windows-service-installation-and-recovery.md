@@ -9,8 +9,11 @@ Extends [ADR-003](003-windows-service.md) and consumes [ADR-016](016-service-own
 - Separate a pure preview from execution. The standard local SAM owner provisions
   private fixed-NTFS LocalAppData storage without elevation. A different administrator
   executes only reviewed, hash-verified native apphosts and scripts in protected Program
-  Files. The installer does not open the owner directory, repair ACLs, or enable
-  backup, restore, or debug privileges. Exclude managed or redirected environments.
+  Files. Hash and ACL verification are manual preconditions before staged code runs,
+  not checks the executable makes on itself. The installer does not open the owner
+  directory or repair ACLs. The helper removes and verifies the absence of debug,
+  backup, restore, and take-ownership privileges in its token before operating.
+  Exclude managed or redirected environments.
 - Enroll the exact local credential through Windows, and use only the selected SID.
   Refuse a denial or unresolved account/policy check. Add the account-wide service logon
   right only with explicit authorization and protected provenance. Never infer that
@@ -29,7 +32,10 @@ Extends [ADR-003](003-windows-service.md) and consumes [ADR-016](016-service-own
   and only `SeChangeNotifyPrivilege`, without a per-service SID or ACL delegation.
 - Disable before uninstall and verify actual process exit and deletion. Keep storage
   and any right unless separately and explicitly removed by the authorized owner
-  or administrator respectively. Uninstall cannot roll back on-disk migrations.
+  or administrator respectively. Stop and teardown verify the exact SCM account
+  text and ImagePath, including the enrolled SID, rather than requiring the account
+  to still resolve in SAM. This does not change the live-account checks for start or
+  installation. Uninstall cannot roll back on-disk migrations.
 
 ## Alternatives and consequences
 

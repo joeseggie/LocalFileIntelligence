@@ -11,10 +11,6 @@ internal sealed unsafe class ServiceControl : IDisposable
     internal const uint Automatic = 2;
     internal const uint Demand = 3;
     internal const uint Disabled = 4;
-    internal const uint Stopped = 1;
-    internal const uint StartPending = 2;
-    internal const uint StopPending = 3;
-    internal const uint Running = 4;
     internal const int Missing = 1060;
     internal const int MarkedForDeletion = 1072;
     private const uint OwnProcess = 0x10;
@@ -233,9 +229,7 @@ internal sealed unsafe class ServiceControl : IDisposable
             config.RebootMessage = 0;
         }
 
-        if (config.Count > 3 || (enabled
-                ? !config.Matches(ReadActions(buffer, config), nonCrash)
-                : config.Count != 0 || nonCrash || config.Command != 0 || config.RebootMessage != 0))
+        if (config.Count > RecoveryAction.Expected.Length || !config.Matches(ReadActions(buffer, config), nonCrash, enabled))
         {
             throw new InstallException("INSTALL_SCM_RECOVERY_MISMATCH");
         }
