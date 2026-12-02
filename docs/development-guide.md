@@ -14,6 +14,11 @@ dotnet format LocalFileIntelligence.sln --verify-no-changes --no-restore
 dotnet run --project src\LocalFileIntelligence.WindowsService -- --help
 ```
 
+The integration-test assembly sets its process's default owner to the current user SID
+before any test runs, matching the standard service account in ADR-016. Without it, an
+elevated shell or CI runner creates Administrators-owned storage files that installed mode
+rejects. Production code never changes its token.
+
 Desktop is a boundary-only library until LFI-060; McpServer exits with a clear error
 until Phase 8. Follow `docs/backlog.json` for scope and dependencies.
 
@@ -40,8 +45,56 @@ For a foreground diagnostics smoke check, read the `worker-diagnostics-*.jsonl` 
 in the disposable data directory while the empty worker idles, stop it cooperatively,
 then restart in the same fixture. Match the `WORKER_STARTUP_PASS` correlation against
 stdout and look for `WORKER_STOPPING`. See [read sharing and fallback](technical-specification.md#worker-diagnostics).
-Installed SCM exit status, stop ordering, recovery, and ETW delivery remain unverified;
-installation and account checks require an approved disposable Windows VM in LFI-031/LFI-034.
+
+## Installed worker validation
+
+LFI-034 supplies the worker side of the
+[SCM validation contract](technical-specification.md#installed-worker-validation).
+LFI-031 must enroll the owner through the secure OS credential path and provision
+an unsynchronized fixed-NTFS directory below that owner's LocalAppData. Assign
+the owner's exact SID and inheritable private ACLs. If elevated provisioning
+requires `SeRestorePrivilege` to assign that SID, use it only in the installer
+for that operation and restore its previous state immediately. Never give it
+to the worker or use it to bypass denied files.
+
+Stop the persistent worker before validation. Use a separate demand-start,
+own-process SCM entry with the same binary, configured owner, storage, and
+privileges, no per-service SID, and no restart actions. Subscribe to local ETW
+before starting it. Match `InstallationResult` (event ID 4) against the attempt,
+time window, and ETW header PID from `QueryServiceStatusEx`. A faulted preflight
+can also emit `HostFailure` (event ID 3), keyed by worker ID; it is supplementary,
+not the attempt result. Display root findings before accepting a completed
+pass-with-warnings. Do not remove or rebind registrations. Wait for
+installer-requested STOPPED with status zero
+before accepting any pass; enforce a hard wait independently of the worker's
+cooperative budget. `HOST_LEASE_BUSY` means release the existing lease and
+retry. Clean up the temporary entry, then restart or roll back the persistent
+service as appropriate. Do not temporarily change the persistent `ImagePath`
+or install LocalSystem as a fallback.
+
+The account matrix in [ADR-016](decisions/016-service-owner-validation.md) requires
+owner approval. Only in an explicitly approved disposable Windows 11 VM, with
+synthetic accounts and fixtures, verify:
+
+- The primary token, LUID/session data, local LSA/SAM queries and LocalAppData
+  resolution from a real standard-user service at demand and automatic boot
+  start, with the same minimum privileges in both entries.
+- Wrong SID, built-in/administrator, linked or Hello-only, and missing/denied
+  service-logon failures; correct ACL provisioning and cross-user denial;
+  unsafe/write-denied storage and a list-denied root without rebinding or indexing.
+- Fast pass and fast rejection ETW/PID matching, cancellation, timeout, SCM
+  status and stop ordering, and absence of restart loops on configuration
+  failure. Verify held-lease retry, interrupted-service recovery, and reinstall
+  with unavailable roots and preserved data.
+- For an installed worker drain timeout, check ETW event 3 for
+  `HOST_STOP_TIMEOUT`. The drain timeout is not reported through SCM; do not
+  expect status `1460` or treat `STOPPED` as proof that storage drained.
+- Which known sync-root variables are available under SCM. The owner must
+  select a nonsynchronized location; absence of those variables is not proof.
+
+These are release gates, not ordinary CI checks. The integration suite uses
+synthetic permissions and a simulated service context; it does not install SCM
+entries or establish live account support.
 
 ## Dependencies and network
 

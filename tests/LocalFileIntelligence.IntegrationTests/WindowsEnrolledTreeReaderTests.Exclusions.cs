@@ -625,12 +625,15 @@ public sealed partial class WindowsEnrolledTreeReaderTests
         Assert.Equal("safe.txt", Assert.Single(entries).RelativePath);
     }
 
-    private void CreateFixtureJunction(string relativeLink, string relativeTarget)
+    private void CreateFixtureJunction(string relativeLink, string relativeTarget) =>
+        CreateFixtureJunction(Parent, relativeLink, relativeTarget);
+
+    internal static void CreateFixtureJunction(string directory, string relativeLink, string relativeTarget)
     {
         ProcessStartInfo start = new(Path.Combine(Environment.SystemDirectory, "cmd.exe"),
             $"/d /c mklink /J \"{relativeLink}\" \"{relativeTarget}\"")
         {
-            WorkingDirectory = Parent,
+            WorkingDirectory = directory,
             UseShellExecute = false,
             RedirectStandardOutput = true,
         };

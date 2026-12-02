@@ -113,8 +113,12 @@ Malformed UTF-8/Unicode is rejected rather than replaced silently.
 
 - `WindowsService --foreground --data-directory <absolute-path>` starts the worker
   under the current owner outside SCM, including with redirected output.
-- `WindowsService --service --data-directory <absolute-path>` requires SCM context.
-  It does not register/install a service. Installed exit status and recovery are unverified.
+- `WindowsService --service --data-directory <absolute-path> --owner-sid <SID>`
+  requires Windows SCM context. It validates the actual service identity and
+  private storage before the normal startup pass. No command installs a service.
+- Append `--validate-installation <attempt-guid>` to the SCM command for one-shot
+  validation in a separate service entry. The expected SID and nonempty GUID
+  must be canonical (`S-1-5-21-a-b-c-rid` and lowercase UUID `D` format).
 
 The worker uses only enrolled, enabled roots and one guarded owner database. It
 migrates and recovers at startup, scans serially with a ten-minute per-root budget
@@ -144,6 +148,68 @@ and field names are lowercase. `correlation_id` is a hyphenated UUID.
 | `root_not_found correlation_id=<uuid>` or `root_ineligible correlation_id=<uuid>` | Root admission loses a race with removal or loss of eligibility |
 | `SCAN_COMPLETED correlation_id=<uuid> hash_coverage=<coverage>` or `<scan_reason> correlation_id=<uuid> hash_coverage=<coverage>` | An admitted scan returns; `<coverage>` is `complete` or `incomplete`, independently of the metadata outcome |
 
+## Installed worker validation
+
+The one-shot mode uses the primary service token and holds the normal worker
+lease while reading up to 32 registrations and their migration ledger in a
+deferred snapshot. It accepts known older schema prefixes, not an unknown schema
+or orphan sidecars. It does not create an index, run integrity checks/migrations,
+recover application jobs, or enumerate roots. SQLite may update reserved artifacts
+or recover an existing journal without writes by application code.
+
+Disabled and paused roots are skipped. Storage overlap is reported without
+opening the root. All other enabled registrations use a fresh, physical
+list/traverse and identity check. Root findings are warnings; they never grant
+access, rebind a registration, or change its state. The total check has a 30-second
+cooperative budget and a 5-second cooperative cap for each root.
+
+After releasing its handles, the probe sets the SCM exit code and emits one
+`InstallationResult` (event ID 4) on the local
+`LocalFileIntelligence-WorkerDiagnostics` ETW provider. The payload is `attemptId`,
+`code`, `firstFinding` (empty if none), `rootId` (0 if none), and counts for
+`accessible`, `denied`, `unavailable`, `replaced`, `unsafeRoot`, `timedOut`,
+`overlap`, and `skipped`. Counts cannot exceed the registered set. No paths,
+identity names or SIDs, credentials, or raw exception messages are included.
+
+| SCM Win32 exit after STOPPED | Result codes |
+| --- | --- |
+| `0` | `INSTALL_VALIDATION_PASSED`, `INSTALL_VALIDATION_PASSED_WITH_WARNINGS` and installer-requested stop |
+| `5` | `HOST_OWNER_MISMATCH`, `DATA_ACL_UNSAFE`, `DATA_ACCESS_DENIED` |
+| `13` | `INSTALL_SCHEMA_INCOMPATIBLE`; `MIGRATION_FAILED` at normal startup |
+| `50` | `HOST_LOGON_UNSUPPORTED`, `HOST_ACCOUNT_UNSUPPORTED`, `HOST_PRIVILEGE_UNSUPPORTED`, `DATA_DIRECTORY_INVALID`, `DATA_DIRECTORY_WORKING_DIRECTORY` |
+| `110` | `DATA_DIRECTORY_UNAVAILABLE`, `HOST_LEASE_UNAVAILABLE` |
+| `170` | `HOST_LEASE_BUSY` |
+| `1223` | `INSTALL_VALIDATION_CANCELLED` |
+| `1237` | `HOST_IDENTITY_UNAVAILABLE`, `INSTALL_STORAGE_RECOVERY_REQUIRED` |
+| `1359` | `HOST_WORKER_FAILED` |
+| `1460` | `INSTALL_VALIDATION_TIMEOUT` or no installer stop after a pass |
+
+`firstFinding` is one of `INSTALL_ROOT_ACCESS_DENIED`, `INSTALL_ROOT_UNAVAILABLE`,
+`INSTALL_ROOT_REPLACED`, `INSTALL_ROOT_UNSAFE`, `INSTALL_ROOT_TIMEOUT`, or
+`INSTALL_ROOT_STORAGE_OVERLAP`. Overall expiry or SCM cancellation during
+validation is a failure, even if some roots were checked. Neither replaces an
+already determined failure. A root-local security error is an unsafe-root
+warning; an unclassified validation fault is `HOST_WORKER_FAILED`, not a pass.
+The probe waits up to 15 seconds after any result for SCM stop unless already
+stopping. A pass without
+installer-requested stop becomes a timeout. The installer must match the attempt
+GUID, ETW header PID and time window to the temporary service's SCM status, then
+require a successful installer-requested stop. Missing or unmatched ETW,
+failure before host startup, and zero SCM status alone cannot pass.
+
+Normal installed startup also sets SCM failure status for identity and storage
+rejections. Installed database connections recheck guarded storage before and
+after each open. After startup, an ACL or access rejection on an open is an
+operation failure (a scan failure or `INDEX_STATUS_READ_FAILED` for health
+reads), not a fatal worker failure or SCM status change. The checks do not
+monitor ACLs in the background or revoke already-open handles.
+
+An installed worker drain timeout is detected after host stop and does not
+update SCM status. Use ETW `HOST_STOP_TIMEOUT` (the process reports exit `9`);
+`STOPPED` alone does not establish that the worker drained. Service
+installation, propagation of live SCM status, and ETW delivery require the
+[approved-VM checks](development-guide.md#installed-worker-validation).
+
 ## Worker diagnostics
 
 The worker writes UTF-8 JSON Lines to up to four reserved `worker-diagnostics-<slot>.jsonl`
@@ -169,6 +235,8 @@ exception messages. Repeated failures are distinct records, including across wor
 | `info` / `warning` / `error` | Lowercase [scan reasons](database-design.md#transaction-invariants): cancelled / incomplete / failed, excluding `legacy` | JSONL and existing stdout |
 | `error` | `MIGRATION_FAILED`, `HOST_WORKER_FAILED` | JSONL if recorded under the lease; existing stderr for the selected failure; SCM ETW if not recorded |
 | `error` | `HOST_IDENTITY_UNSUPPORTED`, `DATA_DIRECTORY_INVALID`, `DATA_DIRECTORY_WORKING_DIRECTORY`, `DATA_DIRECTORY_UNAVAILABLE`, `HOST_LEASE_BUSY`, `HOST_LEASE_UNAVAILABLE`, `HOST_STOP_TIMEOUT` | Existing stderr and SCM ETW; not JSONL |
+| `error` | `HOST_OWNER_MISMATCH`, `HOST_LOGON_UNSUPPORTED`, `HOST_ACCOUNT_UNSUPPORTED`, `HOST_PRIVILEGE_UNSUPPORTED`, `HOST_IDENTITY_UNAVAILABLE`, `DATA_ACL_UNSAFE`, `DATA_ACCESS_DENIED` | Normal SCM startup fallback before JSONL; stderr also reports the selected failure |
+| `info` | `InstallationResult`, with the [preflight result and finding codes](#installed-worker-validation) | SCM ETW only; no JSONL |
 | `warning` / `info` | `DIAGNOSTICS_WRITE_FAILED` / `DIAGNOSTICS_WRITE_RECOVERED` | Foreground stderr or SCM ETW; JSONL only carries the pending loss count |
 
 Slots hold at most 1 MiB each, with 1 KiB per encoded record including LF. Use the
@@ -190,20 +258,23 @@ in the file and is also carried on the next confirmed append after a loss.
 Repeated fallback notices are limited to once a minute, even across recoveries.
 New `slot_unsafe` failures are reported immediately, and outstanding losses can
 be reported again on close. A recovery notice follows only a reported loss.
-Unsafe slots disable the sink for the run. This includes denied open access or an
-unverifiable ACL: the worker fails closed even when access is denied by a read-only
-attribute rather than an unsafe ACL. Transient I/O faults and two consecutive
-over-budget slot initializations start a one-minute cooldown. A single over-budget
+Installed startup rejects unsafe or inaccessible existing slots. If a slot becomes
+unsafe during a run, the sink disables itself. This includes an unverifiable
+ACL or denied access, even if a read-only attribute caused the denial.
+Transient I/O faults and two consecutive over-budget slot initializations start
+a one-minute cooldown. A single over-budget
 attempt does not throttle later appends. Retries occur on later events, with one
 final stop attempt; there is no queue or retry timer. Synchronous write-through
 appends have a 250 ms soft budget checked between operations, not a hard I/O timeout.
 A blocked device can still cause the existing stop timeout. `WORKER_STOPPING` does
 not prove storage was released.
 SCM fallback uses the local `LocalFileIntelligence-WorkerDiagnostics` EventSource
-and requires an active ETW listener. Each `HostFailure` event identifies a
-failure site, not the selected result; more than one can be emitted per worker
-run. The worker's exit code represents the selected failure. Installed SCM
-exit-code propagation and ETW delivery are not yet verified.
+and requires an active ETW listener. `HostFailure` (event ID 3) is keyed by
+worker ID and identifies a failure site; more than one can be emitted per
+normal run. A faulted preflight can also emit it. Use the SCM exit code for
+normal startup failure. For preflight, only the correlated `InstallationResult`
+(event ID 4) is the result; a pass also requires a clean installer-requested
+stop. Neither a `HostFailure` nor a process exit number substitutes for it.
 
 ## Worker health queries
 

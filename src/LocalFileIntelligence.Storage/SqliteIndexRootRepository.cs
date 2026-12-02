@@ -202,7 +202,14 @@ public sealed class SqliteIndexRootRepository : IIndexRootRepository
     {
         await using SqliteConnectionLease lease = await _connectionFactory.OpenReaderAsync(cancellationToken)
             .ConfigureAwait(false);
-        await using SqliteCommand command = lease.Connection.CreateCommand();
+        return await ReadRootsAsync(lease.Connection, transaction: null, cancellationToken).ConfigureAwait(false);
+    }
+
+    internal static async Task<IReadOnlyList<IndexRoot>> ReadRootsAsync(
+        SqliteConnection connection, SqliteTransaction? transaction, CancellationToken cancellationToken)
+    {
+        await using SqliteCommand command = connection.CreateCommand();
+        command.Transaction = transaction;
         command.CommandText = $"SELECT {SelectColumns} FROM index_roots ORDER BY id LIMIT $limit;";
         command.Parameters.AddWithValue("$limit", IndexingConfiguration.MaximumSelectedFolders + 1);
         await using SqliteDataReader reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);

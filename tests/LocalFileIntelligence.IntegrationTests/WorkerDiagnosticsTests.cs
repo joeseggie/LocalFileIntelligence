@@ -410,7 +410,7 @@ public sealed class WorkerDiagnosticsTests
     private static byte[] Header(long segment) => new WorkerDiagnosticEvent(DiagnosticCode.Segment, Sequence: segment)
         .Encode(Guid.NewGuid(), DateTimeOffset.UnixEpoch).ToArray();
 
-    private sealed class DiagnosticListener : EventListener
+    internal sealed class DiagnosticListener : EventListener
     {
         protected override void OnEventSourceCreated(EventSource eventSource)
         {

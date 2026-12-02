@@ -1351,7 +1351,7 @@ public sealed class SqliteMigrationRunnerTests
     private static async Task<SqliteMigrationRunner.SqliteMigrationDefinition[]> LoadMigrationsThroughDigestPurgeAsync() =>
         [.. await LoadPhaseOneMigrationsAsync(), await LoadEmbeddedMigrationAsync(5, "root_digest_invalidation")];
 
-    private static async Task<SqliteMigrationRunner.SqliteMigrationDefinition> LoadEmbeddedMigrationAsync(int version, string name)
+    internal static async Task<SqliteMigrationRunner.SqliteMigrationDefinition> LoadEmbeddedMigrationAsync(int version, string name)
     {
         using Stream stream = OpenEmbeddedMigration(version, name);
         using StreamReader reader = new(stream, new UTF8Encoding(false, true), detectEncodingFromByteOrderMarks: false);

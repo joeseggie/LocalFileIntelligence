@@ -501,7 +501,7 @@ public sealed partial class WorkerHostTests : IDisposable
             diagnostics = diagnostics with { Budget = TimeSpan.FromSeconds(30) };
         }
 
-        return WorkerCommand.RunAsync(false, directory, output, error, stopToken, settings with { Diagnostics = diagnostics });
+        return WorkerCommand.RunForegroundAsync(directory, output, error, stopToken, settings with { Diagnostics = diagnostics });
     }
 
     private void AssertRedacted(string diagnostic, string? fileName = null, string? contents = null)

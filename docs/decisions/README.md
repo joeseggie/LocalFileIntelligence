@@ -21,6 +21,7 @@ requirements have been implemented or verified.
 | [ADR-013](013-read-only-mcp.md) | Read-only MCP first release |
 | [ADR-014](014-communitytoolkit-mvvm.md) | CommunityToolkit.Mvvm |
 | [ADR-015](015-defer-semantics.md) | Defer chunks, embeddings, and vector search |
+| [ADR-016](016-service-owner-validation.md) | Validate the enrolled owner in the installed worker |
 
 New decisions should describe context, alternatives, consequences, compatibility,
 and required validation. Never overwrite a shipped migration or silently widen a

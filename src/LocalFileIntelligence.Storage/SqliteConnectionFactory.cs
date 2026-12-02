@@ -5,7 +5,7 @@ using Microsoft.Data.Sqlite;
 
 namespace LocalFileIntelligence.Storage;
 
-public sealed class SqliteConnectionFactory : IDisposable
+public sealed partial class SqliteConnectionFactory : IDisposable
 {
     private const int BusyTimeoutMilliseconds = 5000;
     private const int HealthBusyTimeoutMilliseconds = 1000;
@@ -75,21 +75,47 @@ public sealed class SqliteConnectionFactory : IDisposable
         CreateForWorkerAsync(dataDirectory, TimeProvider.System, cancellationToken);
 
     [SupportedOSPlatform("windows")]
-    internal static async Task<WorkerStorageOwner> CreateForWorkerAsync(
-        string dataDirectory, TimeProvider clock, CancellationToken cancellationToken)
+    internal static Task<WorkerStorageOwner> CreateForWorkerAsync(
+        string dataDirectory, TimeProvider clock, CancellationToken cancellationToken) =>
+        OpenWorkerStorageAsync(dataDirectory, installed: null, initialize: true, clock, cancellationToken);
+
+    [SupportedOSPlatform("windows")]
+    internal static Task<WorkerStorageOwner> CreateForInstalledWorkerAsync(
+        string dataDirectory, InstalledStorageOwner installed, CancellationToken cancellationToken) =>
+        OpenWorkerStorageAsync(dataDirectory, installed, initialize: true, TimeProvider.System, cancellationToken);
+
+    [SupportedOSPlatform("windows")]
+    internal static Task<WorkerStorageOwner> OpenInstallationStorageAsync(
+        string dataDirectory, InstalledStorageOwner installed, CancellationToken cancellationToken) =>
+        OpenWorkerStorageAsync(dataDirectory, installed, initialize: false, TimeProvider.System, cancellationToken);
+
+    [SupportedOSPlatform("windows")]
+    private static async Task<WorkerStorageOwner> OpenWorkerStorageAsync(
+        string dataDirectory, InstalledStorageOwner? installed, bool initialize, TimeProvider clock,
+        CancellationToken cancellationToken)
     {
         SqliteConnectionFactory? factory = null;
         FileStream? workerLock = null;
         bool transferred = false;
         try
         {
-            factory = CreateUnopened(dataDirectory, maxReaders: 4, forWorker: true, cancellationToken);
+            factory = CreateUnopened(dataDirectory, maxReaders: 4, forWorker: true, cancellationToken, installed);
             string volumePath = factory._storageGuard.GetCanonicalVolumePath();
-            workerLock = await AcquireWorkerLockAsync(volumePath, clock, cancellationToken).ConfigureAwait(false);
-            await factory.InitializeAsync(cancellationToken).ConfigureAwait(false);
-            WorkerStorageOwner owner = new(factory, volumePath, workerLock);
+            workerLock = await AcquireWorkerLockAsync(volumePath, installed?.Sid, clock, cancellationToken)
+                .ConfigureAwait(false);
+            factory._storageGuard.ValidateInstalledDiagnosticSlots(cancellationToken);
+            if (initialize)
+            {
+                await factory.InitializeAsync(cancellationToken).ConfigureAwait(false);
+            }
+
+            WorkerStorageOwner owner = new(factory, volumePath, workerLock, installed?.Sid);
             transferred = true;
             return owner;
+        }
+        catch (InstalledStorageGuardException error)
+        {
+            throw new WorkerStorageOpenException(error.Failure, error);
         }
         catch (Exception error) when (error is ArgumentException or FormatException or NotSupportedException)
         {
@@ -111,7 +137,7 @@ public sealed class SqliteConnectionFactory : IDisposable
 
     [SupportedOSPlatform("windows")]
     private static async Task<FileStream> AcquireWorkerLockAsync(
-        string volumePath, TimeProvider clock, CancellationToken cancellationToken)
+        string volumePath, string? installedSid, TimeProvider clock, CancellationToken cancellationToken)
     {
         long start = clock.GetTimestamp();
         while (true)
@@ -119,7 +145,7 @@ public sealed class SqliteConnectionFactory : IDisposable
             cancellationToken.ThrowIfCancellationRequested();
             try
             {
-                return SqliteStorageGuard.OpenWorkerLock(volumePath);
+                return SqliteStorageGuard.OpenWorkerLock(volumePath, installedSid);
             }
             catch (Win32Exception error) when (error.NativeErrorCode == 32)
             {
@@ -132,7 +158,8 @@ public sealed class SqliteConnectionFactory : IDisposable
                 await Task.Delay(remaining < WorkerLeaseRetryDelay ? remaining : WorkerLeaseRetryDelay,
                     clock, cancellationToken).ConfigureAwait(false);
             }
-            catch (Exception error) when (error is Win32Exception or IOException or UnauthorizedAccessException)
+            catch (Exception error) when (error is not InstalledStorageGuardException
+                && error is Win32Exception or IOException or UnauthorizedAccessException)
             {
                 throw new WorkerStorageOpenException(WorkerStorageFailure.LeaseUnavailable, error);
             }
@@ -140,7 +167,8 @@ public sealed class SqliteConnectionFactory : IDisposable
     }
 
     private static SqliteConnectionFactory CreateUnopened(
-        string dataDirectory, int maxReaders, bool forWorker, CancellationToken cancellationToken)
+        string dataDirectory, int maxReaders, bool forWorker, CancellationToken cancellationToken,
+        InstalledStorageOwner? installed = null)
     {
         if (maxReaders < 1)
         {
@@ -148,12 +176,16 @@ public sealed class SqliteConnectionFactory : IDisposable
         }
 
         cancellationToken.ThrowIfCancellationRequested();
-        string fullPath = ValidateDataDirectory(dataDirectory, forWorker);
-        Directory.CreateDirectory(fullPath);
-        ValidatePathComponents(fullPath);
+        string fullPath = ValidateDataDirectory(dataDirectory, forWorker, installed);
+        if (installed is null)
+        {
+            Directory.CreateDirectory(fullPath);
+            ValidatePathComponents(fullPath);
+        }
 
         string databasePath = Path.Combine(fullPath, "index.db");
-        return new SqliteConnectionFactory(databasePath, maxReaders, SqliteStorageGuard.Create(fullPath, databasePath));
+        return new SqliteConnectionFactory(databasePath, maxReaders,
+            SqliteStorageGuard.Create(fullPath, databasePath, installed?.Sid, cancellationToken));
     }
 
     private async Task InitializeAsync(CancellationToken cancellationToken)
@@ -163,12 +195,16 @@ public sealed class SqliteConnectionFactory : IDisposable
             cancellationToken.ThrowIfCancellationRequested();
             try
             {
-                _storageGuard.ValidateBeforeOpen();
-                await using SqliteConnection connection = new(_connectionString);
-                await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
-                _storageGuard.PinDatabaseFile();
-                await ConfigureConnectionAsync(connection, setWal: true, readOnly: false, BusyTimeoutMilliseconds, cancellationToken)
-                    .ConfigureAwait(false);
+                _storageGuard.ValidateBeforeOpen(cancellationToken);
+                await using (SqliteConnection connection = new(_connectionString))
+                {
+                    await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
+                    _storageGuard.PinDatabaseFile();
+                    await ConfigureConnectionAsync(connection, setWal: true, readOnly: false, BusyTimeoutMilliseconds, cancellationToken)
+                        .ConfigureAwait(false);
+                }
+
+                _storageGuard.ValidateAfterOpen(cancellationToken);
                 return;
             }
             catch (SqliteException exception) when (
@@ -230,11 +266,12 @@ public sealed class SqliteConnectionFactory : IDisposable
             await _connectionLifecycleGate.WaitAsync(cancellationToken).ConfigureAwait(false);
             lifecycleHeld = true;
             ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
-            _storageGuard.ValidateBeforeOpen();
+            _storageGuard.ValidateBeforeOpen(cancellationToken);
             connection = new SqliteConnection(connectionString);
             await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
             await ConfigureConnectionAsync(connection, setWal: false, readOnly, busyTimeoutMilliseconds, cancellationToken)
                 .ConfigureAwait(false);
+            _storageGuard.ValidateAfterOpen(cancellationToken);
             return new SqliteConnectionLease(connection, gate, _connectionLifecycleGate);
         }
         catch
@@ -333,7 +370,7 @@ public sealed class SqliteConnectionFactory : IDisposable
         await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
     }
 
-    private static string ValidateDataDirectory(string dataDirectory, bool forWorker)
+    private static string ValidateDataDirectory(string dataDirectory, bool forWorker, InstalledStorageOwner? installed)
     {
         if (string.IsNullOrWhiteSpace(dataDirectory) || !Path.IsPathFullyQualified(dataDirectory))
         {
@@ -370,25 +407,37 @@ public sealed class SqliteConnectionFactory : IDisposable
                 nameof(dataDirectory));
         }
 
-        if (OperatingSystem.IsWindows() && new DriveInfo(pathRoot).DriveType == DriveType.Network)
+        if (OperatingSystem.IsWindows())
         {
-            throw new ArgumentException("The data directory must be on a local drive.", nameof(dataDirectory));
+            DriveInfo drive = new(pathRoot);
+            if (drive.DriveType == DriveType.Network
+                || (installed is not null && (drive.DriveType != DriveType.Fixed
+                    || !string.Equals(drive.DriveFormat, "NTFS", StringComparison.OrdinalIgnoreCase)
+                    || fullPath.Count(static character => character == '\\') > 256)))
+            {
+                throw new ArgumentException("The data directory must be on a supported local drive.", nameof(dataDirectory));
+            }
         }
 
-        ValidateStorageLocation(fullPath);
-        ValidatePathComponents(fullPath);
+        ValidateStorageLocation(fullPath, installed?.LocalAppData);
+        if (installed is null)
+        {
+            ValidatePathComponents(fullPath);
+        }
+
         return fullPath;
     }
 
-    private static void ValidateStorageLocation(string fullPath)
+    private static void ValidateStorageLocation(string fullPath, string? installedLocalAppData)
     {
         if (!OperatingSystem.IsWindows())
         {
             return;
         }
 
-        string localApplicationData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        string localApplicationData = installedLocalAppData ?? Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
         if (string.IsNullOrWhiteSpace(localApplicationData)
+            || (installedLocalAppData is not null && !Path.IsPathFullyQualified(localApplicationData))
             || !IsStrictlyWithin(fullPath, Path.GetFullPath(localApplicationData)))
         {
             throw new ArgumentException(

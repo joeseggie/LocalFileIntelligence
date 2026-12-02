@@ -66,7 +66,7 @@ public static class SqliteMigrationRunner
             await ValidateLedgerSchemaAsync(connection, transaction, cancellationToken).ConfigureAwait(false);
         }
 
-        List<AppliedMigration> applied = await ReadAppliedMigrationsAsync(connection, transaction, cancellationToken)
+        List<AppliedMigration> applied = await ReadAppliedMigrationsAsync(connection, transaction, migrations.Count, cancellationToken)
             .ConfigureAwait(false);
         ValidateAppliedMigrations(applied, migrations);
         if (applied.Count == 0
@@ -117,6 +117,33 @@ public static class SqliteMigrationRunner
         }
 
         await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    internal static async Task<bool> HasCompatibleInstalledSchemaAsync(
+        SqliteConnection connection, SqliteTransaction transaction, CancellationToken cancellationToken)
+    {
+        if (!await LedgerExistsAsync(connection, transaction, cancellationToken).ConfigureAwait(false))
+        {
+            if (await GetUserObjectCountAsync(connection, transaction, cancellationToken).ConfigureAwait(false) != 0)
+            {
+                throw new InvalidDataException("The stored index has schema objects without a migration ledger.");
+            }
+
+            return false;
+        }
+
+        IReadOnlyList<SqliteMigrationDefinition> migrations = LoadMigrations();
+        await ValidateLedgerSchemaAsync(connection, transaction, cancellationToken).ConfigureAwait(false);
+        List<AppliedMigration> applied = await ReadAppliedMigrationsAsync(connection, transaction, migrations.Count, cancellationToken)
+            .ConfigureAwait(false);
+        ValidateAppliedMigrations(applied, migrations);
+        if (applied.Count == 0
+            && await GetUnmigratedObjectCountAsync(connection, transaction, cancellationToken).ConfigureAwait(false) != 0)
+        {
+            throw new InvalidDataException("The stored index has schema objects without applied migrations.");
+        }
+
+        return applied.Count != 0;
     }
 
     private static MigrationLease AcquireMigrationLease(
@@ -286,11 +313,13 @@ public static class SqliteMigrationRunner
     private static async Task<List<AppliedMigration>> ReadAppliedMigrationsAsync(
         SqliteConnection connection,
         SqliteTransaction transaction,
+        int maximumSupportedMigrations,
         CancellationToken cancellationToken)
     {
         await using SqliteCommand command = connection.CreateCommand();
         command.Transaction = transaction;
-        command.CommandText = "SELECT version, name, sha256 FROM schema_migrations ORDER BY version;";
+        command.CommandText = "SELECT version, name, sha256 FROM schema_migrations ORDER BY version LIMIT $limit;";
+        command.Parameters.AddWithValue("$limit", maximumSupportedMigrations + 1);
         await using SqliteDataReader reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
         List<AppliedMigration> migrations = [];
         while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))

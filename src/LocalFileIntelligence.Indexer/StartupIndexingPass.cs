@@ -35,7 +35,8 @@ public sealed class StartupIndexingPass(
     IIndexJobRepository jobs,
     RootScanRunner runner,
     TimeProvider clock,
-    Func<IndexRoot, bool> overlapsStorage)
+    Func<IndexRoot, bool> overlapsStorage,
+    Func<Exception, bool>? isRecoverableScanFailure = null)
 {
     private static readonly TimeSpan RootBudget = TimeSpan.FromMinutes(10);
     private static readonly TimeSpan HashBudget = TimeSpan.FromSeconds(10);
@@ -107,8 +108,18 @@ public sealed class StartupIndexingPass(
             }
 
             observer?.ScanStarted(run);
-            RootScanResult result = await runner.RunStartedAsync(run, RootBudget, HashBudget, cancellationToken)
-                .ConfigureAwait(false);
+            RootScanResult result;
+            try
+            {
+                result = await runner.RunStartedAsync(run, RootBudget, HashBudget, cancellationToken)
+                    .ConfigureAwait(false);
+            }
+            catch (Exception error) when (isRecoverableScanFailure?.Invoke(error) == true)
+            {
+                observer?.RootObserved(root.Id, new(RootStartupState.FinishUncommitted, run.CorrelationId));
+                break;
+            }
+
             scannedRoots++;
             StartupRootObservation finished = new(
                 result.Finish.Status is null ? RootStartupState.FinishUncommitted : RootStartupState.ScanFinished,

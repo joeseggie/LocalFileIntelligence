@@ -50,6 +50,8 @@ internal readonly record struct DiagnosticFailure(
     internal static DiagnosticFailure Describe(Exception error) => error switch
     {
         WorkerStorageOpenException { InnerException: { } inner } => Describe(inner),
+        InstalledStorageGuardException { InnerException: { } inner } => Describe(inner),
+        ServiceIdentityException { InnerException: { } inner } => Describe(inner),
         SqliteException sqlite => new(FailureCategory.Sqlite, SqliteExtendedError: sqlite.SqliteExtendedErrorCode),
         Win32Exception native => new(FailureCategory.Win32, NativeError: native.NativeErrorCode),
         UnauthorizedAccessException or SecurityException => new(FailureCategory.Access, error.HResult),

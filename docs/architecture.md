@@ -56,13 +56,16 @@ redacted fallback if the sink fails. The files are not a health or authorization
 Desktop and MCP must not open them; a future consumer needs an authorized IPC operation.
 
 The service is bound to one explicitly enrolled Windows owner account. It does not run
-as LocalSystem or interact with the desktop from Session 0. Installation validates
-service-logon support, the configured data directory, and access to selected roots.
-Unsupported accounts fail installation clearly; foreground developer execution is
-allowed, but privilege escalation is never a fallback.
+as LocalSystem or interact with the desktop from Session 0. LFI-034 verifies the
+installed process's token and service logon against the enrolled SID before opening
+storage. Normal installed startup and one-shot preflight use the same private
+storage guard and lease. Preflight reads the persisted root set and verifies live
+access without authorizing or starting a scan. LFI-031 owns SCM registration
+and must verify this contract on an approved Windows VM. Foreground developer
+execution is allowed, but privilege escalation is never a fallback.
 
 The security boundary is the Windows owner, not a claim to isolate malicious code
-already running as that owner. See `security.md` and ADR-003.
+already running as that owner. See `security.md` and ADR-003/016.
 
 ## Pipeline and consistency
 
