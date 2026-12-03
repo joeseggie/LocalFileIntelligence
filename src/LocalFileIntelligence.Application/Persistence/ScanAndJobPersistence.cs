@@ -204,3 +204,18 @@ public interface IIndexJobRepository
         DateTimeOffset cancelledAt,
         CancellationToken cancellationToken = default);
 }
+
+public enum ReconcileEnqueueOutcome
+{
+    NotAdmitted,
+    Queued,
+    AlreadyRunning,
+}
+
+public interface IRootReconciliationScheduler
+{
+    const string DedupeKey = "root-reconcile";
+
+    Task<ReconcileEnqueueOutcome> TryEnqueueAsync(
+        long rootId, long expectedPolicyRevision, DateTimeOffset requestedAt, CancellationToken cancellationToken);
+}

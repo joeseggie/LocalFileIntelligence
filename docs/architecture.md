@@ -80,13 +80,18 @@ already running as that owner. See `security.md` and ADR-003/016.
 4. Supported content is extracted locally, in an isolated bounded process, then
    committed to `file_contents` only if the revision and consent are still current.
 5. FTS5 insert/update/delete triggers maintain the external-content index.
-6. FileSystemWatcher events are normalized, debounced, and persisted as jobs.
-   Startup, periodic, and overflow-triggered reconciliation repair missed events.
+6. After the startup pass, Windows notifications on verified root handles signal
+   overflow and other known coverage gaps. LFI-040 queues deduplicated reconciliation
+   requests. Event normalization and debouncing, dispatch, and periodic and
+   overflow-triggered scans are later Phase 4 work.
 
 Watchers are hints, never the source of truth. Only a complete successful scan may
 tombstone unseen entries. Inaccessible subtrees, offline roots, cancellation, and
 partial enumeration must not become false mass deletion. Directory metadata is indexed
 as well as files, enabling `list_directory` and bounded trees.
+
+See [ADR-018](decisions/018-verified-windows-root-watches.md) for watcher admission,
+revocation timing, and native handle ownership.
 
 ## Identity, consent, and query boundary
 

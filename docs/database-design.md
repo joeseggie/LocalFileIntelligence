@@ -355,6 +355,22 @@ ordered timestamp, so clock skew does not prevent revocation.
 Startup recovers leases expired at the captured recovery time. Unexpired leases
 remain in place until another start or a future dispatcher's claim-time recovery.
 
+The watcher scheduler submits a due-now root-level `reconcile` with dedupe key
+`root-reconcile`, no file ID/revision, and the expected current policy revision.
+It is the only enqueue path that also admits an enabled `error` root; generic
+enqueue continues to reject new work there. Existing claim and retention rules
+can keep current, previously admitted root-level `scan` and `reconcile` work on
+`error` roots. An admitted request retires conflicting stale active work in the
+same transaction. If the root no longer qualifies or the revision is stale, the
+transaction rolls back retirement instead of cancelling current work.
+
+A new or deduplicated queued row acknowledges the captured loss. A running row
+does not: the watcher keeps an in-memory loss bit and retries no sooner than
+30 seconds. LFI-042/044 own a durable successor for loss during running work
+across restart. A completed startup scan does not retire an older queued request
+in this slice; future retirement requires verified same-policy coverage and no
+newer loss.
+
 **Scoped revisions:** increment each affected index_roots.index_revision in the same
 transaction as query-visible changes. API indexRevision is the sum for the requested,
 authorized root set, bound to its grant fingerprint. Do not expose a global activity
@@ -420,7 +436,7 @@ persisted lease, not active execution. Its lease is expired at or before the cap
 UTC time at stored millisecond precision. Expired running leases degrade health;
 historical terminal jobs do not. Failed rows distinguish `lease_expired` from
 other failures without returning error text. Reporting does not change any row.
-The worker does not produce or dispatch jobs, so these buckets are normally empty.
+The worker can queue root reconciliation but does not dispatch jobs.
 Root `index_revision` is for later scoped metadata aggregation, not job or
 lease-time freshness.
 

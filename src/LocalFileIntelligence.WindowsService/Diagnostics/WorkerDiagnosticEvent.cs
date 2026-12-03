@@ -4,6 +4,7 @@ using System.Security;
 using System.Text.Json;
 using LocalFileIntelligence.Application.Health;
 using LocalFileIntelligence.Application.Persistence;
+using LocalFileIntelligence.Application.Watching;
 using LocalFileIntelligence.Indexer;
 using LocalFileIntelligence.Storage;
 using Microsoft.Data.Sqlite;
@@ -25,6 +26,11 @@ internal enum DiagnosticCode
     HostFailure,
     Segment,
     Rotated,
+    RootWatchSuspended,
+    RootWatchResumed,
+    RootWatchOverflow,
+    RootReconcileScheduleFailed,
+    WatchRootSnapshotFailed,
 }
 
 internal enum DiagnosticLevel
@@ -75,7 +81,8 @@ internal readonly record struct DiagnosticFailure(
 internal readonly record struct WorkerDiagnosticEvent(
     DiagnosticCode Code, Guid? PassId = null, Guid? ScanId = null, long? RootId = null,
     bool? HashCoverageComplete = null, StartupIndexingSummary? Summary = null, ScanTerminalReason? ScanReason = null,
-    WorkerFailure? HostFailure = null, DiagnosticFailure? Failure = null, ServicePhase? Phase = null, long? Sequence = null)
+    WorkerFailure? HostFailure = null, DiagnosticFailure? Failure = null, ServicePhase? Phase = null, long? Sequence = null,
+    RootWatchFailureReason? WatchFailure = null, int SuppressedCount = 0)
 {
     internal const int Version = 1;
     internal const string SegmentCode = "DIAGNOSTICS_SEGMENT";
@@ -93,6 +100,18 @@ internal readonly record struct WorkerDiagnosticEvent(
         }, passId, observation.CorrelationId, observation.RootId, observation.HashCoverageComplete, ScanReason: reason);
     }
 
+    internal static WorkerDiagnosticEvent FromWatch(RootWatchObservation observation) =>
+        new(observation.Event switch
+        {
+            RootWatchEvent.Suspended => DiagnosticCode.RootWatchSuspended,
+            RootWatchEvent.Resumed => DiagnosticCode.RootWatchResumed,
+            RootWatchEvent.Overflow => DiagnosticCode.RootWatchOverflow,
+            RootWatchEvent.ScheduleFailed => DiagnosticCode.RootReconcileScheduleFailed,
+            RootWatchEvent.SnapshotFailed => DiagnosticCode.WatchRootSnapshotFailed,
+            _ => DiagnosticCode.Invalid,
+        }, RootId: observation.RootId, WatchFailure: observation.Failure?.Reason, SuppressedCount: observation.SuppressedCount,
+            Failure: observation.Failure?.NativeError is int code ? new(FailureCategory.Win32, NativeError: code) : null);
+
     internal (string? Code, DiagnosticLevel Level) Describe() => Code switch
     {
         DiagnosticCode.Started => ("WORKER_STARTED", DiagnosticLevel.Info),
@@ -109,6 +128,11 @@ internal readonly record struct WorkerDiagnosticEvent(
             => (WorkerCommand.DescribeFailure(HostFailure.Value).Code, DiagnosticLevel.Error),
         DiagnosticCode.Segment => (SegmentCode, DiagnosticLevel.Info),
         DiagnosticCode.Rotated => ("DIAGNOSTICS_ROTATED", DiagnosticLevel.Info),
+        DiagnosticCode.RootWatchSuspended => ("ROOT_WATCH_SUSPENDED", DiagnosticLevel.Warning),
+        DiagnosticCode.RootWatchResumed => ("ROOT_WATCH_RESUMED", DiagnosticLevel.Info),
+        DiagnosticCode.RootWatchOverflow => ("ROOT_WATCH_OVERFLOW", DiagnosticLevel.Warning),
+        DiagnosticCode.RootReconcileScheduleFailed => ("ROOT_RECONCILE_SCHEDULE_FAILED", DiagnosticLevel.Warning),
+        DiagnosticCode.WatchRootSnapshotFailed => ("WATCH_ROOT_SNAPSHOT_FAILED", DiagnosticLevel.Warning),
         _ => (null, default),
     };
 
@@ -187,6 +211,28 @@ internal readonly record struct WorkerDiagnosticEvent(
             if (Sequence is { } sequence)
             {
                 json.WriteNumber("segment", sequence);
+            }
+
+            string? watchReason = WatchFailure switch
+            {
+                RootWatchFailureReason.Missing => "missing",
+                RootWatchFailureReason.Replaced => "replaced",
+                RootWatchFailureReason.Unsafe => "unsafe",
+                RootWatchFailureReason.AccessDenied => "access_denied",
+                RootWatchFailureReason.Unavailable => "unavailable",
+                RootWatchFailureReason.SharingViolation => "sharing_violation",
+                RootWatchFailureReason.NativeFailure => "native_failure",
+                RootWatchFailureReason.Deadline => "deadline",
+                _ => null,
+            };
+            if (watchReason is not null)
+            {
+                json.WriteString("watch_reason", watchReason);
+            }
+
+            if (SuppressedCount > 0)
+            {
+                json.WriteNumber("suppressed_count", SuppressedCount);
             }
 
             if (lostRecords != 0)

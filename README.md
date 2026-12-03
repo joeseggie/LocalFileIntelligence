@@ -7,7 +7,7 @@ Only explicitly selected folders are indexed; application processing stays local
 ## Current state: persistence, root registration, and a foreground indexing worker
 
 The engineering foundation contains the nine source projects, three test projects,
-central package management, CI, agent instructions, 15 ADRs, an executable initial
+central package management, CI, agent instructions, architecture decisions, an executable initial
 database design, MCP contracts, and the LFI implementation backlog. LFI-010 adds a
 Storage-owned SQLite connection factory with one serialized writer, bounded read-only
 readers, cancellable leases, and verified connection settings. On Windows, it validates
@@ -48,8 +48,8 @@ LFI-030 adds a Generic Host that migrates one service-owned database, recovers
 interrupted scans and expired job leases, and runs a serial startup pass for metadata
 and SHA-256 without Desktop or MCP. It scans only previously enrolled, enabled,
 eligible roots; roots overlapping its data directory in either direction are skipped.
-It does not enroll or enable folders, dispatch jobs, or watch for changes. No service
-is installed. SCM exit status, stop ordering, and recovery remain unverified.
+It does not enroll or enable folders or dispatch jobs. No service is installed.
+SCM exit status, stop ordering, and recovery remain unverified.
 
 LFI-032 adds service-internal queries for readiness and redacted per-root inventory,
 scan, and job status. Readiness is independent of index degradation. The queries
@@ -67,6 +67,14 @@ reports selected-root access warnings without scanning. LFI-031 adds the
 installation, startup, recovery and data-preserving uninstall. No service is installed
 by the build or tests; the account matrix and live SCM behavior still require approval
 and disposable Windows VM verification.
+
+LFI-040 [watches eligible roots](docs/technical-specification.md#selected-root-watching)
+through verified Windows directory handles after the serial startup pass. Disable,
+removal, or loss of the verified binding suspends the watch. Overflow and known
+coverage gaps queue root reconciliation without changing inventory. The first roots
+can have roughly five hours between scan completion and watch attachment at the
+32-root limit. File-event processing, job dispatch, and reconciliation after attachment
+are not implemented; the Phase 4 convergence gate remains open.
 
 `McpServer` fails explicitly until Phase 8; Desktop is a boundary-only library until Phase 6.
 
@@ -109,7 +117,7 @@ failure codes `4`-`9` are listed in the [CLI specification](docs/technical-speci
 | --- | --- |
 | [Technical specification](docs/technical-specification.md) | User-supplied baseline, scope, limits, and working-index acceptance criteria |
 | [Architecture](docs/architecture.md) | Components, project references, identity, IPC, and pipeline |
-| [Architecture decisions](docs/decisions/README.md) | ADR-001 through ADR-017 |
+| [Architecture decisions](docs/decisions/README.md) | ADR-001 through ADR-018 |
 | [Database design](docs/database-design.md) | Initial tables, ISO 8601 timestamps, FTS5, and migration rules |
 | [MCP contracts](docs/mcp-contracts.md) | Nine read-only tools, three resources, three prompts, and privacy boundaries |
 | [Security](docs/security.md) | Least privilege, path/ACL checks, consent, storage, and agent locality |

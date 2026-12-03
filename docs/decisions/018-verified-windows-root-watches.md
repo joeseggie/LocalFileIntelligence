@@ -1,0 +1,55 @@
+# ADR-018: Verified Windows root watches
+
+Status: Implemented in LFI-040 ([#26](https://github.com/joeseggie/LocalFileIntelligence/issues/26)).
+Extends [ADR-009](009-selected-folders.md) and [ADR-011](011-reconciliation.md).
+
+## Context and decision
+
+Verification must bind to the directory that supplies notifications. Checking a
+path and then starting `System.IO.FileSystemWatcher` would reopen that path,
+leaving a race with replacement or a reparse point. Instead use
+`ReadDirectoryChangesW` on the actual overlapped handle opened relative to the
+verified parent chain. Keep existing enrollment and scan share modes. The watch
+leaf shares delete and is rechecked for live path, identity, attributes, and
+delete-pending state. Release ancestor pins after binding. Use a fresh verified
+open to confirm current list access before scheduling and periodically while
+healthy.
+
+A single worker coordinator owns up to 32 slots, including drains, and checks
+persisted enabled state and storage overlap. Only bounded action flags and
+failure signals cross the adapter boundary. Never normalize, open, or persist
+notification names. On revocation or interruption, invalidate the old signal
+generation, request native cancellation, and wait for completion before
+reusing the slot. Normal shutdown drains before releasing the database lease.
+
+Overflow and known attachment or rearm gaps can add a due-now root `reconcile`
+request to the existing leased job table. Transactional eligibility and policy
+checks do not depend on watcher refresh timing. An enabled `error` root can
+receive this typed root-only request without changing general job admission.
+The dedupe transaction acknowledges only queued work, retains the loss on a
+running match, and rolls back stale-job retirement when admission fails.
+
+## Consequences and compatibility
+
+Delete sharing avoids pinning the leaf against ordinary moves and deletes, but
+does not guarantee ancestor renames or orderly eject. Revalidation and bounded
+retries detect loss cooperatively; a blocked driver may delay stop and cause
+`HOST_STOP_TIMEOUT`. The worker retains native resources until completion or
+process exit, rather than detaching probes or freeing active buffers. Temporary
+SQLite contention gates arms and writes without immediately interrupting healthy
+watches; an unsafe or persistently unavailable snapshot suspends them.
+
+No schema, migration, configuration, CLI, IPC, or MCP contract changes. The worker
+adds redacted, rate-limited JSONL observations and may persist queued work. Inventory
+still comes from verified scans. The serial startup pass can leave a scan-to-watch
+gap, dispatch is deferred, and loss after a job is already running is not yet a
+durable successor. LFI-041/042/044 own event processing, dispatch and reconciliation.
+
+## Validation
+
+Use synthetic Windows NTFS fixtures for verified binding, nested notifications,
+disable/removal, replacement/deletion, and cooperative stop. Inject overflow,
+disconnect and storage faults to test coalescing, isolation, revocation and drain
+ownership without flooding a native buffer or touching owner data. Physical
+device loss, installed-service identity and shutdown remain separate approved
+Windows VM checks; CI does not prove them or Phase 4 convergence.

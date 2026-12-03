@@ -4,8 +4,12 @@ using System.Security;
 using System.Security.Principal;
 using LocalFileIntelligence.Application.Enumeration;
 using LocalFileIntelligence.Application.Health;
+using LocalFileIntelligence.Application.Persistence;
+using LocalFileIntelligence.Application.Watching;
+using LocalFileIntelligence.Indexer;
 using LocalFileIntelligence.Storage;
 using LocalFileIntelligence.WindowsService.Diagnostics;
+using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Hosting.WindowsServices;
@@ -49,7 +53,15 @@ internal sealed record WorkerRunHooks(
     TimeProvider? HealthClock = null,
     TimeSpan? HealthReadBudget = null,
     WorkerDiagnosticHooks? Diagnostics = null,
-    InstalledWorkerHooks? Installed = null);
+    InstalledWorkerHooks? Installed = null,
+    WorkerWatchHooks? Watching = null);
+
+internal sealed record WorkerWatchHooks(
+    Func<IRootWatcherFactory, IRootWatcherFactory>? DecorateFactory = null,
+    Func<IRootReconciliationScheduler, IRootReconciliationScheduler>? DecorateScheduler = null,
+    TimeProvider? Clock = null,
+    Action<Action>? CaptureRefresh = null,
+    Action<RootWatchObservation>? Observe = null);
 
 internal static class WorkerCommand
 {
@@ -60,6 +72,20 @@ internal static class WorkerCommand
     internal static Task<int> RunServiceAsync(IReadOnlyList<string> arguments, TextWriter output, TextWriter error,
         CancellationToken stopToken, WorkerRunHooks? hooks = null) =>
         RunAsync(dataDirectory: null, arguments, output, error, stopToken, hooks);
+
+    internal static WatchStorageFailure ClassifyWatchStorageFailure(Exception error, bool installedMode)
+    {
+        Exception cause = error is IndexRootReadException { InnerException: { } inner } ? inner : error;
+        return cause switch
+        {
+            InstalledStorageGuardException => installedMode ? WatchStorageFailure.Unavailable : WatchStorageFailure.Unexpected,
+            SqliteException sqlite => (sqlite.SqliteErrorCode & 0xFF) is 5 or 6 or 15
+                ? WatchStorageFailure.Contention : WatchStorageFailure.Unavailable,
+            IOException or UnauthorizedAccessException or InvalidDataException or FormatException or OverflowException
+                => WatchStorageFailure.Unavailable,
+            _ => WatchStorageFailure.Unexpected,
+        };
+    }
 
     private static async Task<int> RunAsync(
         string? dataDirectory, IReadOnlyList<string>? arguments, TextWriter output, TextWriter error,

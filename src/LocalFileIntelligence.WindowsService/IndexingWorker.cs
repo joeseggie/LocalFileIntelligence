@@ -3,9 +3,11 @@ using System.Runtime.Versioning;
 using LocalFileIntelligence.Application.Enumeration;
 using LocalFileIntelligence.Application.Health;
 using LocalFileIntelligence.Application.Persistence;
+using LocalFileIntelligence.Application.Watching;
 using LocalFileIntelligence.Indexer;
 using LocalFileIntelligence.Infrastructure.Enumeration;
 using LocalFileIntelligence.Infrastructure.Identity;
+using LocalFileIntelligence.Infrastructure.Watching;
 using LocalFileIntelligence.Storage;
 using LocalFileIntelligence.WindowsService.Diagnostics;
 using Microsoft.Data.Sqlite;
@@ -73,8 +75,7 @@ internal sealed class IndexingWorker(
 
             diagnostics.Write(new(DiagnosticCode.MigrationCompleted, Phase: ServicePhase.Migrating));
             health.BeginRecovery(new(storage.Factory, hooks?.HealthReadCheckpoint), readStop.Token);
-            await RunStartupPassAsync(storage, diagnostics, stoppingToken);
-            await Task.Delay(Timeout.InfiniteTimeSpan, stoppingToken);
+            await RunIndexingAsync(storage, diagnostics, stoppingToken);
         }
         catch (WorkerStorageOpenException error)
         {
@@ -242,7 +243,7 @@ internal sealed class IndexingWorker(
         }
     }
 
-    private async Task RunStartupPassAsync(WorkerStorageOwner storage, WorkerDiagnostics diagnostics, CancellationToken stoppingToken)
+    private async Task RunIndexingAsync(WorkerStorageOwner storage, WorkerDiagnostics diagnostics, CancellationToken stoppingToken)
     {
         SqliteIndexRootRepository roots = new(storage.Factory);
         SqliteScanRunRepository scans = new(storage.Factory);
@@ -258,13 +259,24 @@ internal sealed class IndexingWorker(
         StartupIndexingPass pass = new(roots, scans, jobs, runner, TimeProvider.System, storage.Overlaps,
             error => installed is not null && error is InstalledStorageGuardException);
         Guid correlationId = Guid.NewGuid();
+        StartupObserver startup = new(health, diagnostics, correlationId);
         StartupIndexingSummary summary = await pass.RunAsync(
-            observation => ReportStartupObservation(observation, correlationId, diagnostics, output),
-            new StartupObserver(health, diagnostics, correlationId), stoppingToken);
+            observation => ReportStartupObservation(observation, correlationId, diagnostics, output), startup, stoppingToken);
         health.PassCompleted();
         diagnostics.Write(new(DiagnosticCode.StartupPass, PassId: correlationId, Summary: summary));
         await output.WriteLineAsync(FormattableString.Invariant(
             $"{StartupIndexingDiagnostics.PassSummary} correlation_id={correlationId:D} recovered_scans={summary.RecoveredScans} recovered_leases={summary.RecoveredLeases} scanned_roots={summary.ScannedRoots} deferred_roots={summary.DeferredRoots} overlapping_roots={summary.OverlappingRoots}"));
+
+        stoppingToken.ThrowIfCancellationRequested();
+        WorkerWatchHooks? watchHooks = hooks?.Watching;
+        IRootWatcherFactory factory = new WindowsRootWatcherFactory();
+        RootWatchCoordinator coordinator = new(roots, watchHooks?.DecorateScheduler?.Invoke(jobs) ?? jobs,
+            watchHooks?.DecorateFactory?.Invoke(factory) ?? factory, storage.Overlaps,
+            error => WorkerCommand.ClassifyWatchStorageFailure(error, installed is not null),
+            startup.CompletedPolicies, startup.DeferredRoots, new WatchObserver(diagnostics, watchHooks?.Observe),
+            watchHooks?.Clock ?? TimeProvider.System);
+        watchHooks?.CaptureRefresh?.Invoke(coordinator.RequestRefresh);
+        await coordinator.RunAsync(stoppingToken);
     }
 
     internal static void ReportStartupObservation(
@@ -282,13 +294,45 @@ internal sealed class IndexingWorker(
 
     private sealed class StartupObserver(WorkerHealthQueries health, WorkerDiagnostics diagnostics, Guid passId) : IStartupPassObserver
     {
+        private ScanRun? _lastStarted;
+        internal Dictionary<long, long> CompletedPolicies { get; } = [];
+        internal HashSet<long> DeferredRoots { get; } = [];
+
         public void RecoveryCompleted()
         {
             health.RecoveryCompleted();
             diagnostics.Write(new(DiagnosticCode.RecoveryCompleted, PassId: passId));
         }
 
-        public void ScanStarted(ScanRun run) => health.ScanStarted(run);
-        public void RootObserved(long rootId, StartupRootObservation observation) => health.RootObserved(rootId, observation);
+        public void ScanStarted(ScanRun run)
+        {
+            _lastStarted = run;
+            health.ScanStarted(run);
+        }
+
+        public void RootObserved(long rootId, StartupRootObservation observation)
+        {
+            if (observation.State == RootStartupState.ClockSkewDeferred)
+            {
+                DeferredRoots.Add(rootId);
+            }
+            else if (observation is { State: RootStartupState.ScanFinished, Reason: null }
+                && _lastStarted is { } run && run.RootId == rootId && run.CorrelationId == observation.CorrelationId)
+            {
+                CompletedPolicies.Add(rootId, run.ExpectedPolicyRevision);
+            }
+
+            health.RootObserved(rootId, observation);
+        }
+    }
+
+    private sealed class WatchObserver(
+        WorkerDiagnostics diagnostics, Action<RootWatchObservation>? observe) : IRootWatchObserver
+    {
+        public void Observe(RootWatchObservation observation)
+        {
+            diagnostics.Write(WorkerDiagnosticEvent.FromWatch(observation));
+            observe?.Invoke(observation);
+        }
     }
 }

@@ -42,6 +42,15 @@ public sealed class WindowsRootDirectoryVerifier : IRootDirectoryVerifier
         return directory.DetachRoot();
     }
 
+    internal static SafeFileHandle OpenForWatch(IndexRoot root, out ulong volumeSerial, CancellationToken cancellationToken)
+    {
+        using VerifiedDirectory directory = OpenVerified(root.Path, forScan: true, cancellationToken, forWatch: true);
+        RequireMatchingRegistration(root, directory.Path, directory.VolumeIdentity, directory.Identity);
+        volumeSerial = directory.Identity.VolumeSerial;
+        cancellationToken.ThrowIfCancellationRequested();
+        return directory.DetachRoot();
+    }
+
     internal static RootEnumerationFailure? ProbeRegisteredAccess(IndexRoot root, CancellationToken cancellationToken)
     {
         try
@@ -87,7 +96,24 @@ public sealed class WindowsRootDirectoryVerifier : IRootDirectoryVerifier
     private static DirectoryVerificationException ReplacedRoot() =>
         new(DirectoryVerificationIssue.Replaced, "The opened directory does not match the registered root identity.");
 
-    private static VerifiedDirectory OpenVerified(string selectedPath, bool forScan, CancellationToken cancellationToken)
+    internal static void RecheckForWatch(
+        IndexRoot root, SafeFileHandle handle, ulong volumeSerial, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        CheckWatchDirectory(handle);
+        RecheckForScan(root, handle, volumeSerial, cancellationToken);
+    }
+
+    private static void CheckWatchDirectory(SafeFileHandle handle)
+    {
+        if (RootDirectoryHandles.GetStandardInfo(handle).DeletePending != 0)
+        {
+            throw new DirectoryNativeException(303); // ERROR_DELETE_PENDING
+        }
+    }
+
+    private static VerifiedDirectory OpenVerified(
+        string selectedPath, bool forScan, CancellationToken cancellationToken, bool forWatch = false)
     {
         cancellationToken.ThrowIfCancellationRequested();
         string path = SelectedFolderPath.Normalize(selectedPath);
@@ -118,10 +144,17 @@ public sealed class WindowsRootDirectoryVerifier : IRootDirectoryVerifier
             for (int i = 0; i < components.Length; i++)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                current = RootDirectoryHandles.OpenDirectory(components[i], current, list: i == components.Length - 1, forScan);
+                bool leaf = i == components.Length - 1;
+                current = leaf && forWatch
+                    ? RootDirectoryHandles.OpenDirectoryForWatch(components[i], current)
+                    : RootDirectoryHandles.OpenDirectory(components[i], current, list: leaf, forScan);
                 handles.Add(current);
                 cancellationToken.ThrowIfCancellationRequested();
                 RootDirectoryHandles.CheckDirectory(current);
+                if (leaf && forWatch)
+                {
+                    CheckWatchDirectory(current);
+                }
             }
 
             cancellationToken.ThrowIfCancellationRequested();

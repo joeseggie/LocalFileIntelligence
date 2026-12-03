@@ -162,6 +162,22 @@ between policy reads. Only a new bound generation can return the root to `scanni
 While its bound scan row is still running, the old run can checkpoint its own gap
 counts and close that row with a non-success status and a redacted reason.
 
+LFI-040 binds recursive notifications to the actual verified root handle, with
+no link traversal, recall, or backup intent. The leaf shares delete; the watcher
+does not pin the ancestor chain after binding. Refresh checks the live handle and
+periodically verifies the current name and list access with a new relative open.
+Notifications may originate in excluded subtrees, but neither notification names
+nor child paths are delivered, logged, or opened. No notification authorizes an
+inventory change.
+
+Disable/removal and access drift stop observation on detection, not instantaneously.
+Future root controls should signal a post-commit refresh; the enqueue transaction
+independently rejects revoked state or stale policy even before a watch drains.
+Fresh verification before enqueue is a point-in-time check. An ineligible,
+replaced, or disconnected binding is not re-enrolled, and watcher failure does not
+purge cached rows or grant access to them. See
+[ADR-018](decisions/018-verified-windows-root-watches.md).
+
 Selecting a root does not grant an MCP client access to it. Every client/root pair
 gets a separate grant, metadata first; extracted content is an additional opt-in.
 
@@ -215,8 +231,8 @@ under SCM. Provisioning needs explicit selection of a nonsynchronized location.
 
 Worker ownership is per database, using an exclusive, verified lock file under the
 guarded data directory. It does not isolate a malicious process already running as
-the owner. Before scanning, compare storage's pinned canonical volume path with
-registered roots at component boundaries. The same directory, ancestors and
+the owner. Before scanning or watching, compare storage's pinned canonical volume
+path with registered roots at component boundaries. The same directory, ancestors and
 descendants are skipped, including storage reached through a short-name alias.
 
 Diagnostic slots are service-owned and size-bounded. Only allowlisted codes, correlation,

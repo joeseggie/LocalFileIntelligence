@@ -4,7 +4,7 @@ using Microsoft.Data.Sqlite;
 
 namespace LocalFileIntelligence.Storage;
 
-public sealed class SqliteIndexJobRepository : IIndexJobRepository
+public sealed class SqliteIndexJobRepository : IIndexJobRepository, IRootReconciliationScheduler
 {
     public const int MaximumAttempts = 3;
     internal const string LeaseExpiredError = "lease_expired";
@@ -24,6 +24,27 @@ public sealed class SqliteIndexJobRepository : IIndexJobRepository
     public async Task<long> EnqueueAsync(
         IndexJobRequest request,
         CancellationToken cancellationToken = default)
+    {
+        EnqueuedJob? job = await EnqueueCoreAsync(request, forRootReconciliation: false, cancellationToken)
+            .ConfigureAwait(false);
+        return job?.Id ?? throw new InvalidOperationException("The root or file is unavailable or its revision has changed.");
+    }
+
+    public async Task<ReconcileEnqueueOutcome> TryEnqueueAsync(
+        long rootId, long expectedPolicyRevision, DateTimeOffset requestedAt, CancellationToken cancellationToken)
+    {
+        IndexJobRequest request = new(rootId, null, IndexJobType.Reconcile, IRootReconciliationScheduler.DedupeKey,
+            50, requestedAt, requestedAt, null, expectedPolicyRevision);
+        EnqueuedJob? job = await EnqueueCoreAsync(request, forRootReconciliation: true, cancellationToken)
+            .ConfigureAwait(false);
+        return job is null ? ReconcileEnqueueOutcome.NotAdmitted
+            : job.Value.IsRunning ? ReconcileEnqueueOutcome.AlreadyRunning : ReconcileEnqueueOutcome.Queued;
+    }
+
+    private readonly record struct EnqueuedJob(long Id, bool IsRunning);
+
+    private async Task<EnqueuedJob?> EnqueueCoreAsync(
+        IndexJobRequest request, bool forRootReconciliation, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(request);
         ValidateRequest(request);
@@ -64,7 +85,8 @@ public sealed class SqliteIndexJobRepository : IIndexJobRepository
             FROM index_roots AS r
             WHERE r.id = $root_id
               AND r.enabled = 1
-              AND r.status IN ('pending', 'scanning', 'ready')
+              AND (r.status IN ('pending', 'scanning', 'ready')
+                   OR ($root_reconciliation AND r.status = 'error' AND $job_type = 'reconcile' AND $file_id IS NULL))
               AND r.policy_revision = $policy_revision
               AND (
                   $file_id IS NULL
@@ -78,19 +100,31 @@ public sealed class SqliteIndexJobRepository : IIndexJobRepository
               )
             ON CONFLICT(root_id, job_type, dedupe_key) WHERE status IN ('queued', 'running')
             DO UPDATE SET priority = MAX(index_jobs.priority, excluded.priority)
-            RETURNING id;
+            RETURNING id, status;
             """;
         AddRequestParameters(command, request, createdAt);
+        command.Parameters.AddWithValue("$root_reconciliation", forRootReconciliation ? 1 : 0);
         command.Parameters.AddWithValue("$priority", request.Priority);
         command.Parameters.AddWithValue("$next_attempt_at", nextAttemptAt);
-        object? value = await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
-        if (value is null)
+        EnqueuedJob result;
+        await using (SqliteDataReader reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false))
         {
-            throw new InvalidOperationException("The root or file is unavailable or its revision has changed.");
+            if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            {
+                // Disposing without commit also rolls back the stale-job retirement.
+                return null;
+            }
+
+            result = new(reader.GetInt64(0), reader.GetString(1) switch
+            {
+                "queued" => false,
+                "running" => true,
+                _ => throw new InvalidDataException("Enqueue returned an invalid active job state."),
+            });
         }
 
         await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
-        return Convert.ToInt64(value, CultureInfo.InvariantCulture);
+        return result;
     }
 
     public async Task<IndexJob?> ClaimNextAsync(

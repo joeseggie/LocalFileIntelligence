@@ -158,6 +158,6 @@ public sealed class StartupIndexingPass(
         }
     }
 
-    private static bool CanStartScan([System.Diagnostics.CodeAnalysis.NotNullWhen(true)] IndexRoot? root) =>
+    internal static bool CanStartScan([System.Diagnostics.CodeAnalysis.NotNullWhen(true)] IndexRoot? root) =>
         root is { Enabled: true, Status: IndexRootStatus.Pending or IndexRootStatus.Ready or IndexRootStatus.Scanning or IndexRootStatus.Error };
 }
