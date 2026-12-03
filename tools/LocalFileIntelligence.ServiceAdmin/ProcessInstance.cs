@@ -13,6 +13,7 @@ namespace LocalFileIntelligence.ServiceAdmin;
 internal sealed class ProcessInstance(uint pid, SafeWaitHandle? handle, long? creationTime) : IDisposable
 {
     private const uint WaitTimeout = 258;
+    private const uint WtsTypeProcessInfoLevel1 = 1;
     private const int MaximumResponseChars = 128;
     internal uint Pid { get; } = pid;
 
@@ -153,7 +154,7 @@ internal sealed class ProcessInstance(uint pid, SafeWaitHandle? handle, long? cr
         throw new InstallException("INSTALL_PROCESS_UNVERIFIED");
     }
 
-    internal static bool HasOwnerServiceWorker(string ownerSid)
+    internal static bool HasOwnerServiceWorker(string ownerSid, Action<Exception> reportCleanup)
     {
         uint level = 1;
         const uint serviceSession = 0;
@@ -162,7 +163,29 @@ internal sealed class ProcessInstance(uint pid, SafeWaitHandle? handle, long? cr
             throw new InstallException("INSTALL_PROCESS_ENUMERATION_FAILED", Marshal.GetLastPInvokeError());
         }
 
+        bool inspected = false;
+        bool matched;
+        InstallException? freeFailure = null;
         try
+        {
+            matched = FindMatch();
+            inspected = true;
+        }
+        finally
+        {
+            if (buffer != 0 && FreeProcesses(WtsTypeProcessInfoLevel1, buffer, count) == 0)
+            {
+                freeFailure = new InstallException("INSTALL_PROCESS_ENUMERATION_FREE_FAILED", Marshal.GetLastPInvokeError());
+                if (!inspected)
+                {
+                    reportCleanup(freeFailure);
+                }
+            }
+        }
+
+        return freeFailure is null ? matched : throw freeFailure;
+
+        bool FindMatch()
         {
             if (level != 1 || count > 32768 || (buffer == 0 && count != 0))
             {
@@ -192,13 +215,6 @@ internal sealed class ProcessInstance(uint pid, SafeWaitHandle? handle, long? cr
             }
 
             return false;
-        }
-        finally
-        {
-            if (buffer != 0 && FreeProcesses(level, buffer, count) == 0)
-            {
-                throw new InstallException("INSTALL_PROCESS_ENUMERATION_FREE_FAILED", Marshal.GetLastPInvokeError());
-            }
         }
     }
 

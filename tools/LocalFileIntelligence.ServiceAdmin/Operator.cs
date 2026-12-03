@@ -46,7 +46,6 @@ internal static class Operator
                 using (ServiceHandle probe = scm.Open(target.ProbeName)!)
                 {
                     RequireNewRegistration(probe, target.ProbeImage, target.Account);
-                    Prepare(probe, target.ProbeImage, target.Account);
                     ProbeResult result = await ProbeAsync(scm, probe, target, cancellation);
                     Console.WriteLine(FormattableString.Invariant(
                         $"{result.Code} attempt={target.Attempt:D} first_finding={result.Finding} root_id={result.RootId} accessible={result.Counts[0]} denied={result.Counts[1]} unavailable={result.Counts[2]} replaced={result.Counts[3]} unsafe={result.Counts[4]} timed_out={result.Counts[5]} overlap={result.Counts[6]} skipped={result.Counts[7]}"));
@@ -86,7 +85,7 @@ internal static class Operator
                 using (ServiceHandle service = scm.Open(InstallPolicy.WorkerName)!)
                 {
                     _ = VerifyIdentity(service, target.WorkerImage, target.Account);
-                    (ServiceStatus stopped, _) = await StopAsync(service, target.Sid, null);
+                    (ServiceStatus stopped, _) = await StopAsync(service, target, null);
                     if (stopped.ExitStatus != 0)
                     {
                         throw new InstallException("INSTALL_SCM_STOP_STATUS", stopped.ExitStatus);
@@ -128,97 +127,77 @@ internal static class Operator
 
     private static async Task<ProbeResult> ProbeAsync(ServiceControl scm, ServiceHandle service, Target target, CancellationToken cancellation)
     {
-        Guid attempt = target.Attempt;
-        ProbeTrace trace = new(attempt);
         ProcessInstance? process = null;
-        ProbeStopPhase stopPhase = ProbeStopPhase.NotAttempted;
-        bool failed = false;
+        long deadline = 0;
+        using CancellationTokenSource probeDeadline = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
         try
         {
-            cancellation.ThrowIfCancellationRequested();
-            trace.RequireLive();
-            long start = Stopwatch.GetTimestamp();
-            long deadline = start + (long)(ProbeBudget.TotalSeconds * Stopwatch.Frequency);
-            ProbeEvidence evidence = new(attempt, start, deadline);
-            using CancellationTokenSource probeDeadline = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
-            probeDeadline.CancelAfter(ProbeBudget);
-            Start(service);
-            while (evidence.Result is null)
-            {
-                RequireProbeActive(Stopwatch.GetTimestamp() >= deadline, cancellation);
-                trace.RequireLive();
-                ServiceStatus status = Status(service);
-                if (status.State == Stopped)
-                {
-                    throw new InstallException("INSTALL_PROBE_STOPPED_WITHOUT_RESULT", status.ExitStatus);
-                }
-
-                if (status.State == Running)
-                {
-                    process ??= await ProcessInstance.CaptureAsync(status.Pid, probeDeadline.Token);
-                    if (status.Pid != process.Pid || process.HasExitedWithoutCim())
-                    {
-                        throw new InstallException("INSTALL_PROBE_PROCESS_CHANGED");
-                    }
-
-                    RequireProbeActive(Stopwatch.GetTimestamp() >= deadline, cancellation);
-                    trace.Deliver(evidence, process.Pid);
-                }
-
-                if (evidence.Result is null)
-                {
-                    await Task.Delay(50, probeDeadline.Token);
-                }
-            }
-
-            cancellation.ThrowIfCancellationRequested();
-            stopPhase = ProbeStopPhase.Unverified;
-            (ServiceStatus final, bool requested) = await StopAsync(service, target.Sid, process);
-            stopPhase = ProbeStopPhase.Confirmed;
-            trace.Finish();
-            trace.Deliver(evidence, process!.Pid);
-            Disable(service, target.ProbeImage, target.Account);
-            await DeleteStoppedAsync(scm, service, target.ProbeName);
-            return evidence.Complete(requested, exited: true, final.ExitStatus, cancellation.IsCancellationRequested);
-        }
-        catch (Exception error) when (Program.IsOperationalFailure(error))
-        {
-            failed = true;
-            ProbeRollback rollback = DecideProbeRollback(stopPhase);
-            if (rollback != ProbeRollback.NoChange)
-            {
-                try
-                {
-                    Disable(service, target.ProbeImage, target.Account);
-                    if (rollback == ProbeRollback.DisableAndStop)
-                    {
-                        _ = await StopAsync(service, target.Sid, process);
-                    }
-                }
-                catch (Exception cleanup) when (Program.IsOperationalFailure(cleanup))
-                {
-                    Program.WriteFailure(cleanup, attempt, cleanup: true);
-                }
-            }
-
-            if (error is OperationCanceledException && !cancellation.IsCancellationRequested)
-            {
-                throw ProbeDeadline();
-            }
-
-            throw;
+            return await RunProbeAsync(
+                openTrace: () => new ProbeTrace(target.Attempt),
+                prepare: PrepareProbe,
+                start: () => Start(service),
+                observe: ObserveProbeAsync,
+                finish: FinishProbe,
+                CleanupFor(scm, service, target, isProbe: true, () => process),
+                cancellation);
         }
         finally
         {
             process?.Dispose();
+        }
+
+        ProbeEvidence PrepareProbe(ProbeTrace trace)
+        {
+            Prepare(service, target.ProbeImage, target.Account);
+            trace.RequireLive();
+            long start = Stopwatch.GetTimestamp();
+            deadline = start + (long)(ProbeBudget.TotalSeconds * Stopwatch.Frequency);
+            probeDeadline.CancelAfter(ProbeBudget);
+            return new(target.Attempt, start, deadline);
+        }
+
+        async Task ObserveProbeAsync(ProbeTrace trace, ProbeEvidence evidence)
+        {
             try
             {
-                trace.Dispose();
+                while (evidence.Result is null)
+                {
+                    RequireProbeActive(Stopwatch.GetTimestamp() >= deadline, cancellation);
+                    trace.RequireLive();
+                    ServiceStatus status = Status(service);
+                    if (status.State == Stopped)
+                    {
+                        throw new InstallException("INSTALL_PROBE_STOPPED_WITHOUT_RESULT", status.ExitStatus);
+                    }
+
+                    if (status.State == Running)
+                    {
+                        process ??= await ProcessInstance.CaptureAsync(status.Pid, probeDeadline.Token);
+                        if (status.Pid != process.Pid || process.HasExitedWithoutCim())
+                        {
+                            throw new InstallException("INSTALL_PROBE_PROCESS_CHANGED");
+                        }
+
+                        RequireProbeActive(Stopwatch.GetTimestamp() >= deadline, cancellation);
+                        trace.Deliver(evidence, process.Pid);
+                    }
+
+                    if (evidence.Result is null)
+                    {
+                        await Task.Delay(50, probeDeadline.Token);
+                    }
+                }
             }
-            catch (Exception cleanup) when (failed && Program.IsOperationalFailure(cleanup))
+            catch (OperationCanceledException) when (probeDeadline.IsCancellationRequested && !cancellation.IsCancellationRequested)
             {
-                Program.WriteFailure(cleanup, attempt, cleanup: true);
+                throw ProbeDeadline();
             }
+        }
+
+        void FinishProbe(ProbeTrace trace, ProbeEvidence evidence)
+        {
+            trace.Finish();
+            trace.Deliver(evidence, process?.Pid ?? throw new InstallException("INSTALL_PROCESS_ID_UNAVAILABLE"));
         }
     }
 
@@ -226,10 +205,28 @@ internal static class Operator
     {
         using ServiceHandle service = scm.Open(InstallPolicy.WorkerName)!;
         RequireNewRegistration(service, target.WorkerImage, target.Account);
-        bool startAttempted = false;
-        bool recoveryTouched = false;
         ProcessInstance? process = null;
+        long start = 0;
+        DateTimeOffset startedUtc = default;
         try
+        {
+            await RunFirstStartAsync(
+                prepare: PrepareStartup,
+                start: StartForObservation,
+                confirm: ConfirmStartupAsync,
+                setRecovery: () => SetRecovery(service),
+                activate: EnableAutomaticAsync,
+                clearRecovery: () => ClearRecovery(service),
+                CleanupFor(scm, service, target, isProbe: false, () => process),
+                ReportRollback,
+                cancellation);
+        }
+        finally
+        {
+            process?.Dispose();
+        }
+
+        void PrepareStartup()
         {
             if (Console.IsInputRedirected)
             {
@@ -237,11 +234,17 @@ internal static class Operator
             }
 
             Prepare(service, target.WorkerImage, target.Account);
-            cancellation.ThrowIfCancellationRequested();
-            long start = Stopwatch.GetTimestamp();
-            DateTimeOffset startedUtc = DateTimeOffset.UtcNow;
-            startAttempted = true;
+        }
+
+        void StartForObservation()
+        {
+            start = Stopwatch.GetTimestamp();
+            startedUtc = DateTimeOffset.UtcNow;
             Start(service);
+        }
+
+        async Task ConfirmStartupAsync()
+        {
             ServiceStatus running = await WaitRunningAsync(service, start, budget, cancellation);
             process = await ProcessInstance.CaptureAsync(running.Pid, cancellation);
             DiscardPendingInput();
@@ -277,9 +280,12 @@ internal static class Operator
             await VerifyRunningInstanceAsync(service, process, cancellation);
             cancellation.ThrowIfCancellationRequested();
             RequireStartupTime(start, budget);
-            recoveryTouched = true;
-            SetRecovery(service);
-            RequireSameRunningProcess(service, process);
+        }
+
+        async Task EnableAutomaticAsync()
+        {
+            ProcessInstance confirmed = process ?? throw new InstallException("INSTALL_PROCESS_ID_UNAVAILABLE");
+            RequireSameRunningProcess(service, confirmed);
             cancellation.ThrowIfCancellationRequested();
             RequireStartupTime(start, budget);
             SetStartType(service, Automatic);
@@ -289,42 +295,36 @@ internal static class Operator
             }
 
             RequireNotDelayed(service);
-            await VerifyRunningInstanceAsync(service, process, cancellation);
+            await VerifyRunningInstanceAsync(service, confirmed, cancellation);
             Console.WriteLine($"INSTALL_AUTOMATIC_ENABLED attempt={target.Attempt:D}");
         }
-        catch (Exception error) when (Program.IsOperationalFailure(error))
-        {
-            try
-            {
-                Disable(service, target.WorkerImage, target.Account);
-                (ServiceStatus stopped, _) = await StopAsync(service, target.Sid, process);
-                StartupRollback rollback = DecideStartupRollback(startAttempted, stopped.ExitStatus, recoveryTouched);
-                if (rollback == StartupRollback.DeleteRegistration)
-                {
-                    await DeleteStoppedAsync(scm, service, InstallPolicy.WorkerName);
-                    Console.WriteLine($"INSTALL_PERSISTENT_REGISTRATION_ROLLED_BACK attempt={target.Attempt:D}");
-                }
-                else
-                {
-                    if (rollback == StartupRollback.ClearRecovery)
-                    {
-                        ClearRecovery(service);
-                    }
 
-                    Console.Error.WriteLine($"INSTALL_PERSISTENT_DISABLED attempt={target.Attempt:D}");
-                }
-            }
-            catch (Exception cleanup) when (Program.IsOperationalFailure(cleanup))
-            {
-                Program.WriteFailure(cleanup, target.Attempt, cleanup: true);
-            }
-
-            throw;
-        }
-        finally
+        void ReportRollback(StartupRollback rollback)
         {
-            process?.Dispose();
+            if (rollback == StartupRollback.DeleteRegistration)
+            {
+                Console.WriteLine($"INSTALL_PERSISTENT_REGISTRATION_ROLLED_BACK attempt={target.Attempt:D}");
+            }
+            else
+            {
+                Console.Error.WriteLine($"INSTALL_PERSISTENT_DISABLED attempt={target.Attempt:D}");
+            }
         }
+    }
+
+    private static ServiceCleanup CleanupFor(ServiceControl scm, ServiceHandle service, Target target, bool isProbe, Func<ProcessInstance?> known)
+    {
+        string image = isProbe ? target.ProbeImage : target.WorkerImage;
+        string name = isProbe ? target.ProbeName : InstallPolicy.WorkerName;
+        return new(
+            () => Disable(service, image, target.Account),
+            async () =>
+            {
+                (ServiceStatus stopped, bool requested) = await StopAsync(service, target, known());
+                return (stopped.ExitStatus, requested);
+            },
+            () => DeleteStoppedAsync(scm, service, name),
+            error => Program.WriteFailure(error, target.Attempt, cleanup: true));
     }
 
     private static void DiscardPendingInput()
@@ -390,7 +390,7 @@ internal static class Operator
         throw new InstallException("INSTALL_SCM_START_TIMEOUT", 1460);
     }
 
-    private static async Task<(ServiceStatus Status, bool Requested)> StopAsync(ServiceHandle service, string sid, ProcessInstance? known)
+    private static async Task<(ServiceStatus Status, bool Requested)> StopAsync(ServiceHandle service, Target target, ProcessInstance? known)
     {
         long start = Stopwatch.GetTimestamp();
         using CancellationTokenSource deadline = new(StopBudget);
@@ -405,7 +405,9 @@ internal static class Operator
                 bool exited = false;
                 if (status.State == Stopped)
                 {
-                    exited = instance is null ? !ProcessInstance.HasOwnerServiceWorker(sid) : await instance.HasExitedAsync(deadline.Token);
+                    exited = instance is null
+                        ? !ProcessInstance.HasOwnerServiceWorker(target.Sid, ReportCleanup)
+                        : await instance.HasExitedAsync(deadline.Token);
                 }
                 else if (status.State is not (StopPending or StartPending))
                 {
@@ -439,6 +441,8 @@ internal static class Operator
                 instance?.Dispose();
             }
         }
+
+        void ReportCleanup(Exception error) => Program.WriteFailure(error, target.Attempt, cleanup: true);
     }
 
     private static void Disable(ServiceHandle service, string image, string account)
@@ -467,7 +471,7 @@ internal static class Operator
             }
 
             Disable(service, isProbe ? target.ProbeImage : target.WorkerImage, target.Account);
-            _ = await StopAsync(service, target.Sid, null);
+            _ = await StopAsync(service, target, null);
             if (isProbe)
             {
                 ProbeTrace.ClearStale(target.Attempt);

@@ -141,30 +141,183 @@ public sealed class ServiceAdminPolicyTests
     }
 
     [Theory]
-    [InlineData(false, 0, false, "DeleteRegistration")]
-    [InlineData(true, 5, false, "DeleteRegistration")]
-    [InlineData(true, 13, false, "DeleteRegistration")]
-    [InlineData(true, 50, false, "DeleteRegistration")]
-    [InlineData(true, 1069, false, "LeaveDisabled")]
-    [InlineData(true, 1237, false, "LeaveDisabled")]
-    [InlineData(true, 1460, true, "ClearRecovery")]
-    [InlineData(true, 0, true, "ClearRecovery")]
-    public void StartupRollbackUsesConfirmedExitStatusAndPreservesUncertainRegistrations(
-        bool started, int stoppedStatus, bool recoveryTouched, string expected) =>
-        Assert.Equal(expected, ServiceLifecycle.DecideStartupRollback(started, stoppedStatus, recoveryTouched).ToString());
-
-    [Fact]
-    public void CancelledOrLateProbeMustRollBackWithoutRepeatedStop()
+    [InlineData("Open", "INSTALL_ETW_SESSION_FAILED", "Open,Disable")]
+    [InlineData("Prepare", "INSTALL_SCM_START_TYPE_MISMATCH", "Open,Prepare,Disable,Close")]
+    [InlineData("Deadline", "INSTALL_PROBE_DEADLINE", "Open,Prepare,Start,Observe,Disable,Stop,Close,Delete")]
+    [InlineData("Cancel", null, "Open,Prepare,Start,Observe,Disable,Stop,Close,Delete")]
+    [InlineData("Stop", "INSTALL_STOP_OR_EXIT_UNCONFIRMED", "Open,Prepare,Start,Observe,Stop,Disable,Close")]
+    [InlineData("Loss", "INSTALL_ETW_EVENT_LOSS", "Open,Prepare,Start,Observe,Stop,Finish,Disable,Close,Delete")]
+    [InlineData("LossAndClose", "INSTALL_ETW_EVENT_LOSS", "Open,Prepare,Start,Observe,Stop,Finish,Disable,Close,Report")]
+    [InlineData("Delete", "INSTALL_SCM_DELETE_UNCONFIRMED", "Open,Prepare,Start,Observe,Stop,Finish,Disable,Delete,Close")]
+    public async Task ProbeFailureRollsBackOnlyTheStepsThatCanBeVerified(string fault, string? code, string expected)
     {
         using CancellationTokenSource cancellation = new();
-        cancellation.Cancel();
-        Assert.Throws<OperationCanceledException>(() => ServiceLifecycle.RequireProbeActive(false, cancellation.Token));
-        InstallException timeout = Assert.Throws<InstallException>(() => ServiceLifecycle.RequireProbeActive(true, default));
-        Assert.Equal("INSTALL_PROBE_DEADLINE", timeout.Code);
-        Assert.Equal(1460, timeout.Status);
-        Assert.Equal(ProbeRollback.DisableAndStop, ServiceLifecycle.DecideProbeRollback(ProbeStopPhase.NotAttempted));
-        Assert.Equal(ProbeRollback.Disable, ServiceLifecycle.DecideProbeRollback(ProbeStopPhase.Unverified));
-        Assert.Equal(ProbeRollback.NoChange, ServiceLifecycle.DecideProbeRollback(ProbeStopPhase.Confirmed));
+        List<string> steps = [];
+        ProbeBuffer buffer = new();
+        ServiceCleanup cleanup = new(
+            () => Step("Disable"),
+            () =>
+            {
+                Step("Stop");
+                return Task.FromResult((0, true));
+            },
+            () =>
+            {
+                Step("Delete");
+                return Task.CompletedTask;
+            },
+            error =>
+            {
+                Assert.Equal("INSTALL_ETW_STOP_FAILED", Assert.IsType<InstallException>(error).Code);
+                Step("Report");
+            });
+
+        Exception? failure = await Record.ExceptionAsync(() => ServiceLifecycle.RunProbeAsync(
+            openTrace: () =>
+            {
+                Step("Open");
+                return new TraceFixture(() =>
+                {
+                    Step("Close");
+                    if (fault == "LossAndClose")
+                    {
+                        throw new InstallException("INSTALL_ETW_STOP_FAILED");
+                    }
+                });
+            },
+            prepare: _ =>
+            {
+                Step("Prepare");
+                return NewEvidence();
+            },
+            start: () => Step("Start"),
+            observe: (_, evidence) =>
+            {
+                Step("Observe");
+                if (fault == "Cancel")
+                {
+                    cancellation.Cancel();
+                    return Task.CompletedTask;
+                }
+
+                ServiceLifecycle.RequireProbeActive(fault == "Deadline", cancellation.Token);
+                buffer.Record(ServicePid, 25, ProbeProtocol.InstallationResult, 0, Result(Attempt));
+                buffer.Deliver(evidence, ServicePid);
+                return Task.CompletedTask;
+            },
+            finish: (_, evidence) =>
+            {
+                Step("Finish");
+                if (fault is "Loss" or "LossAndClose")
+                {
+                    buffer.NoteLoss();
+                }
+
+                buffer.Deliver(evidence, ServicePid);
+            },
+            cleanup,
+            cancellation.Token));
+
+        if (code is null)
+        {
+            Assert.IsAssignableFrom<OperationCanceledException>(failure);
+        }
+        else
+        {
+            InstallException rejected = Assert.IsType<InstallException>(failure);
+            Assert.Equal(code, rejected.Code);
+            if (fault == "Deadline")
+            {
+                Assert.Equal(1460, rejected.Status);
+            }
+        }
+
+        Assert.Equal(expected.Split(','), steps);
+
+        void Step(string name)
+        {
+            steps.Add(name);
+            if (name == fault)
+            {
+                throw new InstallException(code ?? throw new InvalidOperationException("Missing fixture error."));
+            }
+        }
+    }
+
+    [Theory]
+    [InlineData("Prepare", 0, true, "Prepare,Disable,Stop", "Delete,DeleteRegistration")]
+    [InlineData("Confirm", 0, true, "Prepare,Start,Confirm,Disable,Stop", "LeaveDisabled")]
+    [InlineData("Confirm", 1069, true, "Prepare,Start,Confirm,Disable,Stop", "LeaveDisabled")]
+    [InlineData("Recovery", 0, true, "Prepare,Start,Confirm,Recovery,Disable,Stop", "Clear,ClearRecovery")]
+    [InlineData("Automatic", 0, true, "Prepare,Start,Confirm,Recovery,Automatic,Disable,Stop", "Clear,ClearRecovery")]
+    [InlineData("Confirm", 5, true, "Prepare,Start,Confirm,Disable,Stop", "Delete,DeleteRegistration")]
+    [InlineData("Confirm", 13, true, "Prepare,Start,Confirm,Disable,Stop", "Delete,DeleteRegistration")]
+    [InlineData("Confirm", 50, true, "Prepare,Start,Confirm,Disable,Stop", "Delete,DeleteRegistration")]
+    [InlineData("Confirm", 5, false, "Prepare,Start,Confirm,Disable,Stop", "Report")]
+    public async Task FirstStartRollbackDisablesBeforeStopAndAwaitsExitBeforeFurtherChanges(
+        string fault, int status, bool exitConfirmed, string beforeExit, string afterExit)
+    {
+        List<string> steps = [];
+        InstallException failure = fault == "Confirm"
+            ? new("INSTALL_STARTUP_NOT_CONFIRMED", 1223) : new("INSTALL_OPERATION_FAILED");
+        InstallException stopFailure = new("INSTALL_STOP_OR_EXIT_UNCONFIRMED", 1460);
+        TaskCompletionSource<(int, bool)> stop = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        ServiceCleanup cleanup = new(
+            () => Step("Disable"),
+            () =>
+            {
+                Step("Stop");
+                return stop.Task;
+            },
+            () =>
+            {
+                Step("Delete");
+                return Task.CompletedTask;
+            },
+            error =>
+            {
+                Assert.Same(stopFailure, error);
+                Step("Report");
+            });
+
+        Task startup = ServiceLifecycle.RunFirstStartAsync(
+            prepare: () => Step("Prepare"),
+            start: () => Step("Start"),
+            confirm: () => FinishStep("Confirm"),
+            setRecovery: () => Step("Recovery"),
+            activate: () => FinishStep("Automatic"),
+            clearRecovery: () => Step("Clear"),
+            cleanup,
+            reportRollback: rollback => Step(rollback.ToString()),
+            cancellation: default);
+
+        Assert.Equal(beforeExit.Split(','), steps);
+        if (exitConfirmed)
+        {
+            stop.SetResult((status, true));
+        }
+        else
+        {
+            stop.SetException(stopFailure);
+        }
+
+        Assert.Same(failure, await Assert.ThrowsAsync<InstallException>(() => startup));
+        Assert.Equal((beforeExit + "," + afterExit).Split(','), steps);
+
+        void Step(string name)
+        {
+            steps.Add(name);
+            if (name == fault)
+            {
+                throw failure;
+            }
+        }
+
+        Task FinishStep(string name)
+        {
+            Step(name);
+            return Task.CompletedTask;
+        }
     }
 
     [Fact]
@@ -253,5 +406,10 @@ public sealed class ServiceAdminPolicyTests
         writer.Write(Encoding.Unicode.GetBytes(code + '\0' + detail + '\0'));
         suffix(writer);
         return stream.ToArray();
+    }
+
+    private sealed class TraceFixture(Action close) : IDisposable
+    {
+        public void Dispose() => close();
     }
 }

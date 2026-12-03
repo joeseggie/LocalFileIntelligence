@@ -3,7 +3,6 @@ using System.Globalization;
 using System.Reflection.PortableExecutable;
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
-using System.Security;
 using System.Security.Principal;
 
 [assembly: DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
@@ -75,17 +74,12 @@ internal static class Program
             Console.Error.WriteLine($"INSTALL_CANCELLED attempt={attempt:D}");
             return 1223;
         }
-        catch (Exception error) when (IsOperationalFailure(error))
+        catch (Exception error) when (InstallException.IsOperationalFailure(error))
         {
             WriteFailure(error, attempt);
             return 1;
         }
     }
-
-    internal static bool IsOperationalFailure(Exception error) =>
-        error is InstallException or OperationCanceledException or IOException or UnauthorizedAccessException
-            or SecurityException or IdentityNotMappedException or BadImageFormatException or DllNotFoundException
-            or EntryPointNotFoundException or InvalidOperationException or ArgumentException or Win32Exception;
 
     internal static void WriteFailure(Exception error, Guid attempt, bool cleanup = false)
     {

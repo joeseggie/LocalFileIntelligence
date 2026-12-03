@@ -1,6 +1,9 @@
 using System.Buffers.Binary;
+using System.ComponentModel;
 using System.Globalization;
 using System.Runtime.InteropServices;
+using System.Security;
+using System.Security.Principal;
 using System.Text;
 
 namespace LocalFileIntelligence.ServiceAdmin;
@@ -9,6 +12,11 @@ internal sealed class InstallException(string code, int status = 0) : Exception(
 {
     internal string Code { get; } = code;
     internal int Status { get; } = status;
+
+    internal static bool IsOperationalFailure(Exception error) =>
+        error is InstallException or OperationCanceledException or IOException or UnauthorizedAccessException
+            or SecurityException or IdentityNotMappedException or BadImageFormatException or DllNotFoundException
+            or EntryPointNotFoundException or InvalidOperationException or ArgumentException or Win32Exception;
 }
 
 internal static class InstallPolicy

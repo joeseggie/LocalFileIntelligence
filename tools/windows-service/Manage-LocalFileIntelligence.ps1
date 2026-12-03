@@ -180,7 +180,7 @@ function Invoke-ServiceExecutor {
     }
 
     foreach ($variable in [Environment]::GetEnvironmentVariables().Keys) {
-        if ($variable -match '\A(?:DOTNET_ROOT.*|DOTNET_STARTUP_HOOKS|DOTNET_ADDITIONAL_DEPS|DOTNET_SHARED_STORE|DOTNET_HOST_PATH|DOTNET_Dbg.*|DOTNET_ROLL_FORWARD.*|COMPlus_.*|CORECLR_.*|COR_.*)\z') {
+        if ($variable -match '\A(?:DOTNET_(?!(?:CLI_HOME|CLI_TELEMETRY_OPTOUT|NOLOGO)\z)|COMPlus_|CORECLR_|COR_)') {
             throw 'INSTALL_RUNTIME_OVERRIDES_UNSUPPORTED'
         }
     }

@@ -13,7 +13,8 @@ Extends [ADR-003](003-windows-service.md) and consumes [ADR-016](016-service-own
   not checks the executable makes on itself. The installer does not open the owner
   directory or repair ACLs. The helper removes and verifies the absence of debug,
   backup, restore, and take-ownership privileges in its token before operating.
-  Exclude managed or redirected environments.
+  The executor rejects inherited .NET runtime overrides, allowing only the
+  documented CLI-only exceptions. Exclude managed or redirected environments.
 - Enroll the exact local credential through Windows, and use only the selected SID.
   Refuse a denial or unresolved account/policy check. Add the account-wide service logon
   right only with explicit authorization and protected provenance. Never infer that
@@ -23,7 +24,8 @@ Extends [ADR-003](003-windows-service.md) and consumes [ADR-016](016-service-own
   to the SCM process instance and attempt, check for loss, and confirm explicit stop,
   SCM status and process exit before accepting. A bounded local listener needs no ETL
   export or runtime manifest discovery. Remove only the verified temporary registration
-  and its trace, never a service selected by name prefix.
+  and its trace, never a service selected by name prefix. On failure, disable the probe
+  and require both confirmed process exit and trace closure before deleting it.
 - Create the persistent service disabled, observe one demand-start run with recovery
   off, and wait for owner confirmation of fresh readiness. Configure and read back
   ordinary Automatic and crash-only recovery: two restarts (10 then 30 seconds),

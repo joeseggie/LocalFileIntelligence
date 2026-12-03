@@ -42,8 +42,10 @@ location, reparse ancestors, and the worker apphost architecture; it does not ve
 the staged inventory, signatures, or permissions. Do not run any elevated code from
 a checkout, smoke output, or user-writable directory. Use a fresh native Windows
 PowerShell 5.1 session (`-NoProfile`), the machine-wide runtime, and no startup-hook,
-runtime path, roll-forward, or profiler overrides, including `COMPlus_*` settings.
-Do not change machine execution policy.
+runtime path, roll-forward, profiler, or diagnostics overrides. The executor refuses
+`COMPlus_*`, `CORECLR_*`, `COR_*`, and `DOTNET_*` environment variables except
+`DOTNET_CLI_HOME`, `DOTNET_CLI_TELEMETRY_OPTOUT`, and `DOTNET_NOLOGO`. Do not change
+machine execution policy.
 
 ## 1. Provision storage as the owner
 
@@ -144,6 +146,12 @@ exit, checks for ETW loss and confirms the temporary entry is gone. Passing requ
 SCM status zero; the worker's cooperative budget is 30 seconds and the result hold is
 15 seconds. The helper bounds the result wait and subsequent stop wait independently.
 Warnings require explicit acceptance and never remove, enroll, enable or rebind roots.
+
+If setup fails for a verified probe, the helper tries to restore Disabled without
+requesting stop. After a start attempt, rollback disables the probe and removes
+it only after verifying process exit and closing its trace. If stop already failed,
+the helper does not repeat it within the same probe call. The executor checks any
+retained registration with exact-attempt cleanup.
 
 The new persistent entry is first started at demand, with the same verified settings
 and no recovery. Arrange for the owner to check their own diagnostics promptly (for

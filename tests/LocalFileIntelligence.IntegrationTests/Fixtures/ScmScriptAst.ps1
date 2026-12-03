@@ -121,7 +121,11 @@ if ($screen.Count -ne 1 -or (Get-FunctionScope $screen[0]) -ne 'Invoke-ServiceEx
 $pattern = $screen[0].Right.Value
 foreach ($key in @('COMPlus_DbgEnableMiniDump', 'complus_DbgMiniDumpName', 'DOTNET_ROLL_FORWARD',
     'DOTNET_ROLL_FORWARD_TO_PRERELEASE', 'DOTNET_DbgMiniDumpName', 'DOTNET_ROOT_ARM64', 'DOTNET_STARTUP_HOOKS',
+    'DOTNET_DiagnosticPorts', 'DOTNET_DefaultDiagnosticPortSuspend', 'DOTNET_EnableDiagnostics_IPC',
+    'DOTNET_EnableEventPipe', 'DOTNET_EventPipeOutputPath', 'DOTNET_CLI_HOME_EXTRA', 'DOTNET_UNKNOWN',
     'CORECLR_ENABLE_PROFILING', 'COR_PROFILER')) {
     if ($key -notmatch $pattern) { throw "Runtime override not rejected: $key" }
 }
-if ('PATH' -match $pattern -or 'DOTNET_CLI_HOME' -match $pattern) { throw 'Unrelated environment variable rejected.' }
+foreach ($key in @('PATH', 'DOTNET_CLI_HOME', 'dotnet_cli_telemetry_optout', 'DOTNET_NOLOGO')) {
+    if ($key -match $pattern) { throw "Unrelated environment variable rejected: $key" }
+}

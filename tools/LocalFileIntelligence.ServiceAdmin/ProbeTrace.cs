@@ -57,13 +57,13 @@ internal sealed unsafe class ProbeTrace : IDisposable
             Guid provider = ProbeProtocol.Provider;
             Check(EnableTraceEx2(_session, in provider, 1, 4, 0, 0, 5000, 0), "INSTALL_ETW_PROVIDER_FAILED");
         }
-        catch (Exception error) when (Program.IsOperationalFailure(error))
+        catch (Exception error) when (InstallException.IsOperationalFailure(error))
         {
             try
             {
                 Dispose();
             }
-            catch (Exception cleanup) when (Program.IsOperationalFailure(cleanup))
+            catch (Exception cleanup) when (InstallException.IsOperationalFailure(cleanup))
             {
                 Program.WriteFailure(cleanup, attempt, cleanup: true);
             }
