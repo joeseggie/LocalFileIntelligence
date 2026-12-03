@@ -170,9 +170,9 @@ public sealed class WindowsRootWatcherFactory : IRootWatcherFactory
         {
             const int ioPending = 997;
             const uint filters = 0x1 | 0x2 | 0x4 | 0x8 | 0x10; // Names, attributes, size, last write.
+            int? error = hooks?.RejectSubmission?.Invoke();
             _operation = bound.UnsafeAllocateNativeOverlapped(Completed, this, null);
-            int? testError = hooks?.RejectSubmission?.Invoke();
-            if (testError is null)
+            if (error is null)
             {
                 fixed (byte* bytes = _buffer)
                 {
@@ -181,17 +181,17 @@ public sealed class WindowsRootWatcherFactory : IRootWatcherFactory
                         return null;
                     }
 
-                    testError = Marshal.GetLastPInvokeError();
+                    error = Marshal.GetLastPInvokeError();
+                }
+
+                if (error == ioPending)
+                {
+                    return null;
                 }
             }
 
-            if (testError == ioPending)
-            {
-                return null;
-            }
-
             ReleaseOperation();
-            return new(RootWatchFailureReason.NativeFailure, testError);
+            return new(RootWatchFailureReason.NativeFailure, error);
         }
 
         private unsafe void CancelPending()
@@ -206,7 +206,7 @@ public sealed class WindowsRootWatcherFactory : IRootWatcherFactory
                 int error = Marshal.GetLastPInvokeError();
                 if (error != notFound)
                 {
-                    CancellationFailure = new(RootWatchFailureReason.NativeFailure, error);
+                    CancellationFailure = new(RootWatchFailureReason.CancellationFailed, error);
                 }
             }
         }

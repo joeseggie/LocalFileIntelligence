@@ -33,10 +33,12 @@ service-internal queries only. Future enrollment should reject roots that overla
 storage, or a later crawler policy must supply a verified storage-subtree
 exclusion. LFI-033 adds bounded, redacted worker diagnostics and makes loss and
 rotation visible without changing scan or health semantics. LFI-064/093 own
-diagnostic views and support workflows. LFI-042/044 own generation coordination
-with incremental writers, and LFI-045 owns stale-row hiding and invalidation. The first product milestone
-is a working local index through Phases 1-6, not the engineering scaffold or an
-AI demo.
+diagnostic views and support workflows. LFI-040 watches eligible roots after
+the startup pass and only queues root-level reconciliation on overflow or coverage
+gaps. LFI-041/042/044 still own event normalization, job processing, and
+reconciliation scans, including generation coordination with incremental writers.
+LFI-045 owns stale-row hiding and invalidation. The first product milestone is a
+working local index through Phases 1-6, not the engineering scaffold or an AI demo.
 
 Before adding an IPC or polling consumer for index status (including LFI-061),
 bound read costs as job and scan histories grow. Define bounded history retention

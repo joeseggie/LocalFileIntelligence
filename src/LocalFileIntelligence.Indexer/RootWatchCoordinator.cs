@@ -6,12 +6,15 @@ using LocalFileIntelligence.Core.Configuration;
 
 namespace LocalFileIntelligence.Indexer;
 
-public enum WatchStorageFailure { Unexpected, Contention, Unavailable }
+public enum WatchStorageFailureReason { Unexpected, Contention, Unavailable }
+
+public readonly record struct WatchStorageFailure(WatchStorageFailureReason Reason, int? SqliteExtendedError = null);
 
 public enum RootWatchEvent { Suspended, Resumed, Overflow, ScheduleFailed, SnapshotFailed }
 
 public readonly record struct RootWatchObservation(
-    RootWatchEvent Event, long? RootId, RootWatchFailure? Failure, int SuppressedCount);
+    RootWatchEvent Event, long? RootId, RootWatchFailure? Failure, int SuppressedCount,
+    WatchStorageFailure? StorageFailure = null);
 
 public interface IRootWatchObserver
 {
@@ -114,11 +117,11 @@ public sealed class RootWatchCoordinator(
                 throw new InvalidDataException("The root watch snapshot exceeds the registration limit.");
             }
         }
-        catch (Exception error) when (classifyStorageFailure(error) is var failure && failure != WatchStorageFailure.Unexpected)
+        catch (Exception error) when (classifyStorageFailure(error) is var failure && failure.Reason != WatchStorageFailureReason.Unexpected)
         {
             _snapshotRetry.Fail(Now);
-            Report(null, RootWatchEvent.SnapshotFailed);
-            if (failure != WatchStorageFailure.Contention || _snapshotRetry.Exhausted)
+            Report(null, RootWatchEvent.SnapshotFailed, storageFailure: failure);
+            if (failure.Reason != WatchStorageFailureReason.Contention || _snapshotRetry.Exhausted)
             {
                 foreach (Slot slot in _slots.Values)
                 {
@@ -169,6 +172,7 @@ public sealed class RootWatchCoordinator(
 
         if (root is not null)
         {
+            slot.Loss |= slot.Root.PolicyRevision != root.PolicyRevision;
             slot.Root = root;
         }
     }
@@ -182,19 +186,24 @@ public sealed class RootWatchCoordinator(
     {
         using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(5), clock);
         using CancellationTokenSource operation = CancellationTokenSource.CreateLinkedTokenSource(passToken, deadline.Token);
+        bool wasArmed = slot.Watch is not null;
         try
         {
-            await CheckAndScheduleAsync(slot, refresh, operation.Token).ConfigureAwait(false);
+            await CheckAndScheduleAsync(slot, refresh, operation.Token, passToken).ConfigureAwait(false);
         }
         catch (OperationCanceledException error) when (IsOwnedCancellation(error, operation.Token))
         {
             stoppingToken.ThrowIfCancellationRequested();
-            FailProbe(slot, new(RootWatchFailureReason.Deadline));
+            if (!passToken.IsCancellationRequested || (!wasArmed && slot.Watch is not null))
+            {
+                FailProbe(slot, new(RootWatchFailureReason.Deadline));
+            }
+
             passToken.ThrowIfCancellationRequested();
         }
     }
 
-    private async Task CheckAndScheduleAsync(Slot slot, bool refresh, CancellationToken token)
+    private async Task CheckAndScheduleAsync(Slot slot, bool refresh, CancellationToken token, CancellationToken passToken)
     {
         TimeSpan now = Now;
         bool mayAdmit = !_snapshotRetry.Pending && now >= slot.StoreRetry.Due && now >= slot.ProbeRetry.Due;
@@ -219,7 +228,7 @@ public sealed class RootWatchCoordinator(
 
         if (slot.Watch is null)
         {
-            if (!await ReadAdmissionAsync(slot, token).ConfigureAwait(false))
+            if (!await ReadAdmissionAsync(slot, token, passToken).ConfigureAwait(false))
             {
                 return;
             }
@@ -254,7 +263,7 @@ public sealed class RootWatchCoordinator(
             }
         }
 
-        if (schedule && !await ReadAdmissionAsync(slot, token).ConfigureAwait(false))
+        if (schedule && !await ReadAdmissionAsync(slot, token, passToken).ConfigureAwait(false))
         {
             return;
         }
@@ -283,7 +292,7 @@ public sealed class RootWatchCoordinator(
 
         if (schedule && !ReadSignal(slot))
         {
-            await ScheduleAsync(slot, token).ConfigureAwait(false);
+            await ScheduleAsync(slot, token, passToken).ConfigureAwait(false);
         }
         else if (!slot.Loss)
         {
@@ -291,64 +300,59 @@ public sealed class RootWatchCoordinator(
         }
     }
 
-    private async Task<bool> ReadAdmissionAsync(Slot slot, CancellationToken token)
+    private async Task<bool> ReadAdmissionAsync(Slot slot, CancellationToken token, CancellationToken passToken)
     {
         IndexRoot? current;
         try
         {
             current = await roots.GetByIdAsync(slot.Id, token).ConfigureAwait(false);
+            token.ThrowIfCancellationRequested();
         }
-        catch (Exception error) when (classifyStorageFailure(error) is var failure && failure != WatchStorageFailure.Unexpected)
+        catch (Exception error) when (ClassifySlotStorageFailure(error, token, passToken) is var failure
+            && failure.Reason != WatchStorageFailureReason.Unexpected)
         {
             FailStorage(slot, failure);
             return false;
         }
 
-        token.ThrowIfCancellationRequested();
         ApplyRegistration(slot, current);
         return slot.Eligible;
     }
 
-    private async Task ScheduleAsync(Slot slot, CancellationToken token)
+    private async Task ScheduleAsync(Slot slot, CancellationToken token, CancellationToken passToken)
     {
-        token.ThrowIfCancellationRequested();
         long revision = slot.Root.PolicyRevision;
-        slot.Loss = false;
         ReconcileEnqueueOutcome result;
         try
         {
+            token.ThrowIfCancellationRequested();
             result = await scheduler.TryEnqueueAsync(slot.Id, revision, clock.GetUtcNow(), token).ConfigureAwait(false);
         }
-        catch (Exception error) when (classifyStorageFailure(error) is var failure && failure != WatchStorageFailure.Unexpected)
+        catch (Exception error) when (ClassifySlotStorageFailure(error, token, passToken) is var failure
+            && failure.Reason != WatchStorageFailureReason.Unexpected)
         {
-            slot.Loss = true;
             FailStorage(slot, failure);
             return;
-        }
-        catch (OperationCanceledException) when (token.IsCancellationRequested)
-        {
-            slot.Loss = true;
-            throw;
         }
 
         switch (result)
         {
             case ReconcileEnqueueOutcome.Queued:
+                // New loss during the write remains in the subscription inbox.
+                slot.Loss = false;
                 slot.StoreRetry = default;
                 slot.ScheduleDue = Now + RefreshInterval;
                 break;
             case ReconcileEnqueueOutcome.AlreadyRunning:
                 slot.StoreRetry = default;
-                slot.Loss = true;
                 slot.ScheduleDue = Now + FreshProbeInterval;
                 break;
             case ReconcileEnqueueOutcome.NotAdmitted:
-                slot.Loss = true;
-                if (await ReadAdmissionAsync(slot, token).ConfigureAwait(false))
+                if (await ReadAdmissionAsync(slot, token, passToken).ConfigureAwait(false))
                 {
                     if (slot.Root.PolicyRevision == revision)
                     {
-                        FailStorage(slot, WatchStorageFailure.Contention);
+                        FailStorage(slot, new(WatchStorageFailureReason.Contention));
                     }
                     else
                     {
@@ -363,11 +367,16 @@ public sealed class RootWatchCoordinator(
         }
     }
 
+    private WatchStorageFailure ClassifySlotStorageFailure(Exception error, CancellationToken token, CancellationToken passToken) =>
+        error is OperationCanceledException cancelled && IsOwnedCancellation(cancelled, token) && !passToken.IsCancellationRequested
+            ? new(WatchStorageFailureReason.Contention)
+            : classifyStorageFailure(error);
+
     private void FailStorage(Slot slot, WatchStorageFailure failure)
     {
         slot.StoreRetry.Fail(Now);
-        Report(slot, RootWatchEvent.ScheduleFailed);
-        if (failure != WatchStorageFailure.Contention || slot.StoreRetry.Exhausted)
+        Report(slot, RootWatchEvent.ScheduleFailed, storageFailure: failure);
+        if (failure.Reason != WatchStorageFailureReason.Contention || slot.StoreRetry.Exhausted)
         {
             Suspend(slot);
         }
@@ -389,9 +398,10 @@ public sealed class RootWatchCoordinator(
             slot.Watch = null;
             slot.Interrupted = true;
             slot.Drain = DrainAsync(watch);
-            if (report)
+            RootWatchFailure? cancellationFailure = watch.CancellationFailure;
+            if (report || cancellationFailure is not null)
             {
-                Report(slot, RootWatchEvent.Suspended, failure);
+                Report(slot, RootWatchEvent.Suspended, cancellationFailure ?? failure);
             }
         }
         else if (report && failure is not null)
@@ -400,12 +410,11 @@ public sealed class RootWatchCoordinator(
         }
     }
 
-    private async Task<RootWatchFailure?> DrainAsync(IRootWatchSubscription watch)
+    private async Task DrainAsync(IRootWatchSubscription watch)
     {
         try
         {
             await watch.DisposeAsync().ConfigureAwait(false);
-            return watch.CancellationFailure;
         }
         finally
         {
@@ -421,10 +430,7 @@ public sealed class RootWatchCoordinator(
             if (slot.Drain is { IsCompleted: true } drain)
             {
                 slot.Drain = null;
-                if (drain.GetAwaiter().GetResult() is { } failure)
-                {
-                    Report(slot, RootWatchEvent.Suspended, failure);
-                }
+                drain.GetAwaiter().GetResult();
             }
 
             if (!slot.Present && slot.Drain is null)
@@ -521,13 +527,20 @@ public sealed class RootWatchCoordinator(
     private static TimeSpan EarlierFuture(TimeSpan current, TimeSpan candidate, TimeSpan now) =>
         candidate > now && candidate < current ? candidate : current;
 
-    private void Report(Slot? slot, RootWatchEvent kind, RootWatchFailure? failure = null)
+    private void Report(Slot? slot, RootWatchEvent kind, RootWatchFailure? failure = null, WatchStorageFailure? storageFailure = null)
     {
         ref Notice notice = ref (slot is null ? ref _snapshotNotice : ref slot.Notices[(int)kind]);
         TimeSpan now = Now;
-        if (now >= notice.Due)
+        RootWatchEvent? transition = kind is RootWatchEvent.Suspended or RootWatchEvent.Resumed ? kind : null;
+        if (now >= notice.Due || (transition.HasValue && slot?.LastTransition != transition)
+            || failure?.Reason == RootWatchFailureReason.CancellationFailed)
         {
-            observer.Observe(new(kind, slot?.Id, failure, notice.Suppressed));
+            observer.Observe(new(kind, slot?.Id, failure, notice.Suppressed, storageFailure));
+            if (slot is not null && transition.HasValue)
+            {
+                slot.LastTransition = transition;
+            }
+
             notice = new() { Due = now + DiagnosticInterval };
         }
         else if (notice.Suppressed < int.MaxValue)
@@ -566,11 +579,12 @@ public sealed class RootWatchCoordinator(
         internal bool Loss;
         internal Inbox? Signals;
         internal IRootWatchSubscription? Watch;
-        internal Task<RootWatchFailure?>? Drain;
+        internal Task? Drain;
         internal Retry StoreRetry;
         internal Retry ProbeRetry;
         internal TimeSpan FreshProbeDue;
         internal TimeSpan ScheduleDue;
+        internal RootWatchEvent? LastTransition;
         internal readonly Notice[] Notices = new Notice[(int)RootWatchEvent.SnapshotFailed];
     }
 

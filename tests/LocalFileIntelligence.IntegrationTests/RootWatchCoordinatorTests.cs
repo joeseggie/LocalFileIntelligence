@@ -199,6 +199,147 @@ public sealed class RootWatchCoordinatorTests
     }
 
     [Fact]
+    public async Task PolicyChangeAfterQueuedLossSchedulesAgainWithoutRearming()
+    {
+        TestRoots roots = new(Root(1));
+        TestWatcher watcher = new();
+        Scheduler jobs = new();
+        TestClock clock = new(Start);
+        RootWatchCoordinator coordinator = Create(roots, jobs, watcher, clock);
+        try
+        {
+            await coordinator.RefreshAsync(CancellationToken.None);
+            FakeWatch watch = Assert.Single(watcher.Armed);
+            watch.Emit(RootWatchSignal.Loss);
+            await coordinator.RefreshAsync(CancellationToken.None);
+            Assert.Equal((1L, 1L), Assert.Single(jobs.Requests));
+
+            roots.Registered[1] = Root(1, revision: 2);
+            clock.Advance(TimeSpan.FromSeconds(5));
+            await coordinator.RefreshAsync(CancellationToken.None);
+            Assert.Equal(new[] { (1L, 1L), (1L, 2L) }, jobs.Requests);
+            Assert.Same(watch, Assert.Single(watcher.Armed));
+            Assert.False(watch.Disposed);
+        }
+        finally
+        {
+            await coordinator.StopAsync();
+        }
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ReconcileRejectionSuspendsARootRemovedOrDisabledDuringAdmission(bool removed)
+    {
+        TestRoots roots = new(Root(1));
+        TestWatcher watcher = new();
+        Scheduler jobs = new();
+        TestClock clock = new(Start);
+        Observer observer = new();
+        RootWatchCoordinator coordinator = Create(roots, jobs, watcher, clock, observer);
+        try
+        {
+            await coordinator.RefreshAsync(CancellationToken.None);
+            FakeWatch watch = Assert.Single(watcher.Armed);
+            watch.Emit(RootWatchSignal.Loss);
+            jobs.Enqueue = (id, _, _) =>
+            {
+                if (removed)
+                {
+                    roots.Registered.Remove(id);
+                }
+                else
+                {
+                    roots.Registered[id] = Root(id, revision: 2, enabled: false);
+                }
+
+                return Task.FromResult(ReconcileEnqueueOutcome.NotAdmitted);
+            };
+            await coordinator.RefreshAsync(CancellationToken.None);
+
+            Assert.True(watch.Disposed);
+            Assert.Contains(observer.Records, record => record.Event == RootWatchEvent.Suspended && record.RootId == 1);
+            Assert.DoesNotContain(observer.Records, record => record.Event == RootWatchEvent.ScheduleFailed);
+            clock.Advance(TimeSpan.FromMinutes(1));
+            await coordinator.RefreshAsync(CancellationToken.None);
+            Assert.Equal((1L, 1L), Assert.Single(jobs.Requests));
+            Assert.Single(watcher.Armed);
+        }
+        finally
+        {
+            await coordinator.StopAsync();
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ReconcileRejectionOrOwnedStorageDeadlineBacksOffBeforeSuspension(bool deadline)
+    {
+        TestRoots roots = new(Root(1));
+        TestWatcher watcher = new();
+        Scheduler jobs = new();
+        TestClock clock = new(Start);
+        Observer observer = new();
+        RootWatchCoordinator coordinator = Create(roots, jobs, watcher, clock, observer);
+        try
+        {
+            await coordinator.RefreshAsync(CancellationToken.None);
+            FakeWatch watch = Assert.Single(watcher.Armed);
+            watch.Emit(RootWatchSignal.Loss);
+
+            int[] retryDelays = [1, 5, 30, 60, 60];
+            for (int attempt = 0; attempt < retryDelays.Length; attempt++)
+            {
+                TaskCompletionSource entered = new(TaskCreationOptions.RunContinuationsAsynchronously);
+                jobs.Enqueue = async (_, _, token) =>
+                {
+                    if (deadline)
+                    {
+                        entered.SetResult();
+                        await Task.Delay(Wait, token);
+                        throw new InvalidOperationException("The scheduler should have been cancelled.");
+                    }
+
+                    return ReconcileEnqueueOutcome.NotAdmitted;
+                };
+                Task refresh = coordinator.RefreshAsync(CancellationToken.None);
+                if (deadline)
+                {
+                    await entered.Task.WaitAsync(Wait);
+                    clock.Advance(TimeSpan.FromSeconds(5));
+                }
+
+                await refresh.WaitAsync(Wait);
+                Assert.Equal(attempt + 1, jobs.Requests.Count);
+                Assert.Equal(attempt >= 3, watch.Disposed);
+                if (attempt < 3)
+                {
+                    Assert.DoesNotContain(observer.Records, record => record.Event == RootWatchEvent.Suspended);
+                }
+
+                clock.Advance(TimeSpan.FromSeconds(retryDelays[attempt]) - TimeSpan.FromMilliseconds(1));
+                await coordinator.RefreshAsync(CancellationToken.None);
+                Assert.Equal(attempt + 1, jobs.Requests.Count);
+                clock.Advance(TimeSpan.FromMilliseconds(1));
+            }
+
+            RootWatchObservation failure = Assert.Single(observer.Records, record => record.Event == RootWatchEvent.ScheduleFailed);
+            Assert.Equal(WatchStorageFailureReason.Contention, failure.StorageFailure?.Reason);
+            Assert.True(watcher.Armed[1].Disposed);
+            jobs.Enqueue = null;
+            await coordinator.RefreshAsync(CancellationToken.None);
+            Assert.Equal(6, jobs.Requests.Count);
+            Assert.False(watcher.Armed[^1].Disposed);
+        }
+        finally
+        {
+            await coordinator.StopAsync();
+        }
+    }
+
+    [Fact]
     public async Task ReconcileRechecksSharingThenDisconnectSuspendsAndIgnoresOldGenerations()
     {
         TestRoots roots = new(Root(1), Root(2));
@@ -335,9 +476,57 @@ public sealed class RootWatchCoordinatorTests
     }
 
     [Fact]
-    public async Task RepeatedSnapshotFailuresAreSuppressedAndEncodedWithOnlyWorkerCorrelation()
+    public async Task SweepDeadlineRetainsPreviouslyVerifiedWatchesAndDefersRemainingChecks()
     {
-        TestRoots roots = new() { ListFailure = new InvalidDataException(@"C:\fixture\private.txt") };
+        TestRoots roots = new(Enumerable.Range(1, 9).Select(id => Root(id)).ToArray());
+        TestWatcher watcher = new();
+        Scheduler jobs = new();
+        TestClock clock = new(Start);
+        Observer observer = new();
+        RootWatchCoordinator coordinator = Create(roots, jobs, watcher, clock, observer);
+        try
+        {
+            await coordinator.RefreshAsync(CancellationToken.None);
+            List<long> checkedRoots = [];
+            foreach (FakeWatch watch in watcher.Armed)
+            {
+                watch.Check = token =>
+                {
+                    checkedRoots.Add(watch.RootId);
+                    clock.Advance(TimeSpan.FromSeconds(4));
+                    token.ThrowIfCancellationRequested();
+                };
+            }
+
+            coordinator.RequestRefresh();
+            await coordinator.RefreshAsync(CancellationToken.None);
+            Assert.Equal(Enumerable.Range(1, 8).Select(id => (long)id), checkedRoots);
+            Assert.All(watcher.Armed, watch => Assert.False(watch.Disposed));
+            Assert.Empty(observer.Records);
+            Assert.Empty(jobs.Requests);
+
+            checkedRoots.Clear();
+            coordinator.RequestRefresh();
+            await coordinator.RefreshAsync(CancellationToken.None);
+            Assert.Equal(9L, checkedRoots[0]);
+        }
+        finally
+        {
+            await coordinator.StopAsync();
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task SnapshotFailureDiagnosticsCarryRedactedStorageReasonWithWorkerCorrelation(bool contention)
+    {
+        const string privateText = @"C:\fixture\private.txt";
+        const int extendedBusy = 261;
+        TestRoots roots = new()
+        {
+            ListFailure = contention ? new SqliteException(privateText, 5, extendedBusy) : new InvalidDataException(privateText),
+        };
         TestClock clock = new(Start);
         Observer observer = new();
         RootWatchCoordinator coordinator = Create(roots, new(), new(), clock, observer);
@@ -363,6 +552,13 @@ public sealed class RootWatchCoordinatorTests
             Assert.Equal("warning", record.GetProperty("level").GetString());
             Assert.Equal(workerId, record.GetProperty("correlation_id").GetGuid());
             Assert.Equal(3, record.GetProperty("suppressed_count").GetInt32());
+            Assert.Equal(contention ? "contention" : "unavailable", record.GetProperty("storage_reason").GetString());
+            Assert.Equal(contention, record.TryGetProperty("sqlite_extended_error", out JsonElement sqliteError));
+            if (contention)
+            {
+                Assert.Equal(extendedBusy, sqliteError.GetInt32());
+            }
+
             Assert.False(record.TryGetProperty("root_id", out _));
             Assert.False(record.TryGetProperty("lost_records", out _));
             Assert.DoesNotContain("private.txt", record.GetRawText(), StringComparison.Ordinal);
@@ -370,6 +566,74 @@ public sealed class RootWatchCoordinatorTests
         finally
         {
             await coordinator.StopAsync();
+        }
+    }
+
+    [Fact]
+    public async Task ChangedWatchTransitionsAreReportedWithinTheRepeatSuppressionWindow()
+    {
+        TestRoots roots = new(Root(1));
+        TestWatcher watcher = new();
+        TestClock clock = new(Start);
+        Observer observer = new();
+        RootWatchCoordinator coordinator = Create(roots, new(), watcher, clock, observer);
+        try
+        {
+            await coordinator.RefreshAsync(CancellationToken.None);
+            RootWatchFailure failure = new(RootWatchFailureReason.Unavailable);
+            watcher.Armed[0].Emit(RootWatchSignal.None, failure);
+            watcher.ArmFailure = failure;
+            await coordinator.RefreshAsync(CancellationToken.None);
+            clock.Advance(TimeSpan.FromSeconds(1));
+            await coordinator.RefreshAsync(CancellationToken.None);
+            Assert.Equal(RootWatchEvent.Suspended, Assert.Single(observer.Records).Event);
+
+            watcher.ArmFailure = null;
+            clock.Advance(TimeSpan.FromSeconds(5));
+            await coordinator.RefreshAsync(CancellationToken.None);
+            roots.Registered[1] = Root(1, revision: 2, enabled: false);
+            coordinator.RequestRefresh();
+            await coordinator.RefreshAsync(CancellationToken.None);
+
+            Assert.Equal(new[] { RootWatchEvent.Suspended, RootWatchEvent.Resumed, RootWatchEvent.Suspended },
+                observer.Records.Select(record => record.Event));
+            Assert.Equal(1, observer.Records[^1].SuppressedCount);
+            Assert.True(watcher.Armed[^1].Disposed);
+        }
+        finally
+        {
+            await coordinator.StopAsync();
+        }
+    }
+
+    [Fact]
+    public async Task NativeCancellationFailureIsReportedBeforeBlockedDrainCompletes()
+    {
+        TestRoots roots = new(Root(1));
+        TestWatcher watcher = new();
+        Observer observer = new();
+        RootWatchCoordinator coordinator = Create(roots, new(), watcher, new(Start), observer);
+        TaskCompletionSource drained = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        Task? stopping = null;
+        try
+        {
+            await coordinator.RefreshAsync(CancellationToken.None);
+            FakeWatch watch = Assert.Single(watcher.Armed);
+            watch.DrainCompletion = drained.Task;
+            RootWatchFailure failure = new(RootWatchFailureReason.CancellationFailed, 5);
+            watch.DisposeFailure = failure;
+
+            stopping = coordinator.StopAsync();
+            Assert.False(stopping.IsCompleted);
+            RootWatchObservation observation = Assert.Single(observer.Records);
+            Assert.Equal(RootWatchEvent.Suspended, observation.Event);
+            Assert.Equal(watch.RootId, observation.RootId);
+            Assert.Equal(failure, observation.Failure);
+        }
+        finally
+        {
+            drained.TrySetResult();
+            await (stopping ?? coordinator.StopAsync()).WaitAsync(Wait);
         }
     }
 
@@ -472,13 +736,21 @@ public sealed class RootWatchCoordinatorTests
     {
         internal long RootId { get; } = rootId;
         internal bool Disposed { get; private set; }
-        public RootWatchFailure? CancellationFailure => null;
-        public RootWatchFailure? Recheck(IndexRoot root, CancellationToken cancellationToken) => null;
+        internal Action<CancellationToken>? Check { get; set; }
+        internal Task? DrainCompletion { get; set; }
+        internal RootWatchFailure? DisposeFailure { get; set; }
+        public RootWatchFailure? CancellationFailure => Disposed ? DisposeFailure : null;
+        public RootWatchFailure? Recheck(IndexRoot root, CancellationToken cancellationToken)
+        {
+            Check?.Invoke(cancellationToken);
+            return null;
+        }
+
         internal void Emit(RootWatchSignal signal, RootWatchFailure? failure = null) => report(signal, failure);
         public ValueTask DisposeAsync()
         {
             Disposed = true;
-            return ValueTask.CompletedTask;
+            return DrainCompletion is { } task ? new(task) : ValueTask.CompletedTask;
         }
     }
 

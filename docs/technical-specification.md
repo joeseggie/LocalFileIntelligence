@@ -168,13 +168,18 @@ reconciliation. Disable/removal, loss of eligibility, replacement, access loss, 
 disconnect suspend the watch when observed. State stays unchanged in storage.
 Sharing contention during a fresh probe retains an otherwise matching watch but
 blocks scheduling and retries. A stale snapshot never authorizes a new watch or
-write: brief SQLite contention retains existing watches, but an unsafe snapshot or
-exhausted contention suspends them. Retries back off at 1, 5 and 30 seconds, then
-60 seconds. Probe budgets (five seconds per root, 30 per sweep) are cooperative.
+write. SQLite contention, including a root-local storage wait reaching its deadline,
+retains existing watches until retries are exhausted. An unsafe snapshot suspends
+all watches; an unsafe root-local admission suspends only that root. Retries back
+off at 1, 5 and 30 seconds, then 60 seconds. The five-second root and 30-second
+sweep budgets are cooperative. A root-local probe deadline suspends the affected
+watch. A sweep deadline defers remaining checks and drains late attachments without
+suspending previously armed watches.
 
 Ordinary notifications do not schedule file work. Overflow, rearm after a known
-interruption, and first arm without a verified complete startup scan under the
-current policy mark a coverage gap, independently of hash coverage. The service
+interruption, a policy revision change, and first arm without a verified complete
+startup scan under the current policy mark a coverage gap, independently of hash
+coverage. A policy change alone does not reopen the same enrollment. The service
 queues a deduplicated, root-level `reconcile` request that independently checks
 current eligibility and policy in SQLite. An already-running row does not
 acknowledge a new loss. Notification loss is not evidence that any file should be
@@ -292,10 +297,14 @@ records, including across worker starts.
 
 Watcher records use the worker correlation ID. Snapshot failures omit `root_id`;
 other watcher records may carry an opaque root ID and allowlisted `watch_reason`
-and numeric Win32 error. While tracked, each root/code (or the global snapshot
-code) emits at most once per five minutes. The next permitted record can carry
-a bounded `suppressed_count`, distinct from sink `lost_records`. A healthy empty
-snapshot emits nothing.
+and numeric Win32 error. Snapshot and scheduling failures carry `storage_reason`
+(`contention` or `unavailable`) and `sqlite_extended_error` when available. Repeats
+of each root/code (or the global snapshot code) are limited to once per five minutes
+while tracked. Changed suspension/resumption transitions and native cancellation
+failures bypass that limit. A `cancellation_failed` reason is reported before the
+drain completes and does not imply the handle was released. The next permitted
+record can carry a bounded `suppressed_count`, distinct from sink `lost_records`.
+A healthy empty snapshot emits nothing.
 
 Slots hold at most 1 MiB each, with 1 KiB per encoded record including LF. Use the
 `DIAGNOSTICS_SEGMENT` header's `segment` sequence to order files, not their slot number

@@ -27,7 +27,9 @@ request to the existing leased job table. Transactional eligibility and policy
 checks do not depend on watcher refresh timing. An enabled `error` root can
 receive this typed root-only request without changing general job admission.
 The dedupe transaction acknowledges only queued work, retains the loss on a
-running match, and rolls back stale-job retirement when admission fails.
+running match, and rolls back stale-job retirement when admission fails. An
+observed policy revision change marks a new coverage gap without reopening the
+same verified enrollment.
 
 ## Consequences and compatibility
 
@@ -36,12 +38,16 @@ does not guarantee ancestor renames or orderly eject. Revalidation and bounded
 retries detect loss cooperatively; a blocked driver may delay stop and cause
 `HOST_STOP_TIMEOUT`. The worker retains native resources until completion or
 process exit, rather than detaching probes or freeing active buffers. Temporary
-SQLite contention gates arms and writes without immediately interrupting healthy
-watches; an unsafe or persistently unavailable snapshot suspends them.
+SQLite contention, including a root-local storage wait reaching its deadline,
+gates arms and writes without immediately interrupting healthy watches. An unsafe
+or persistently unavailable snapshot suspends them. A sweep deadline defers the
+remaining checks without invalidating previously armed watches.
 
 No schema, migration, configuration, CLI, IPC, or MCP contract changes. The worker
-adds redacted, rate-limited JSONL observations and may persist queued work. Inventory
-still comes from verified scans. The serial startup pass can leave a scan-to-watch
+adds redacted JSONL observations and may persist queued work. Repeated notices are
+rate-limited, but changed watch transitions and native cancellation failures are
+reported immediately. Inventory still comes from verified scans. The serial
+startup pass can leave a scan-to-watch
 gap, dispatch is deferred, and loss after a job is already running is not yet a
 durable successor. LFI-041/042/044 own event processing, dispatch and reconciliation.
 

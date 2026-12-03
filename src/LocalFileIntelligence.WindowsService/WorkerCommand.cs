@@ -78,12 +78,12 @@ internal static class WorkerCommand
         Exception cause = error is IndexRootReadException { InnerException: { } inner } ? inner : error;
         return cause switch
         {
-            InstalledStorageGuardException => installedMode ? WatchStorageFailure.Unavailable : WatchStorageFailure.Unexpected,
-            SqliteException sqlite => (sqlite.SqliteErrorCode & 0xFF) is 5 or 6 or 15
-                ? WatchStorageFailure.Contention : WatchStorageFailure.Unavailable,
+            InstalledStorageGuardException => new(installedMode ? WatchStorageFailureReason.Unavailable : WatchStorageFailureReason.Unexpected),
+            SqliteException sqlite => new((sqlite.SqliteErrorCode & 0xFF) is 5 or 6 or 15
+                ? WatchStorageFailureReason.Contention : WatchStorageFailureReason.Unavailable, sqlite.SqliteExtendedErrorCode),
             IOException or UnauthorizedAccessException or InvalidDataException or FormatException or OverflowException
-                => WatchStorageFailure.Unavailable,
-            _ => WatchStorageFailure.Unexpected,
+                => new(WatchStorageFailureReason.Unavailable),
+            _ => new(WatchStorageFailureReason.Unexpected),
         };
     }
 

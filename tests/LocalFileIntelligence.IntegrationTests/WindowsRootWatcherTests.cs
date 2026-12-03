@@ -46,40 +46,63 @@ public sealed class WindowsRootWatcherTests
         Assert.Equal(RootWatchSignal.Loss, WindowsRootWatcherFactory.ParseNotifications(buffer, transferred));
     }
 
-    [WindowsFact]
-    public async Task RejectedSubmissionFreesExactlyOneOperationWithoutACompletion()
+    [WindowsTheory]
+    [InlineData(1450)]
+    [InlineData(997)]
+    public async Task RejectedSubmissionFreesExactlyOneOperationWithoutACompletion(int injectedError)
     {
         using InstalledStorageFixture fixture = new();
         using SqliteConnectionFactory storage = await SqliteConnectionFactory.CreateAsync(fixture.Data);
         await SqliteMigrationRunner.ApplyAsync(storage);
         IndexRoot root = await RegisterAsync(fixture.CreateFolder("selected"), storage);
         int completions = 0, releases = 0;
-        WindowsRootWatcherFactory watcher = new(new(RejectSubmission: () => 1450,
+        WindowsRootWatcherFactory watcher = new(new(RejectSubmission: () => injectedError,
             BeforeCompletion: () => Interlocked.Increment(ref completions),
             OperationReleased: () => Interlocked.Increment(ref releases)));
 
         RootWatchArmResult.Rejected rejection = Assert.IsType<RootWatchArmResult.Rejected>(
             watcher.Arm(root, (_, _) => { }, CancellationToken.None));
 
-        Assert.Equal(1450, rejection.Failure.NativeError);
+        Assert.Equal(injectedError, rejection.Failure.NativeError);
         Assert.Equal(0, completions);
         Assert.Equal(1, releases);
         Directory.Delete(root.Path); // Neither the failed native open nor the overlapped retains the leaf.
     }
 
+    [WindowsTheory]
+    [InlineData(0u)]
+    [InlineData(6u)]
+    public void UnknownActionInvalidatesOtherwiseValidBatch(uint action)
+    {
+        byte[] buffer = new byte[32];
+        WriteHeader(buffer, 16, 1, 2);
+        WriteHeader(buffer.AsSpan(16), 0, action, 2);
+
+        Assert.Equal(RootWatchSignal.Loss, WindowsRootWatcherFactory.ParseNotifications(buffer, 32));
+    }
+
     [WindowsFact]
-    public async Task SuccessfulNativeReadCompletesOnceAndFreesItsRejectedRearm()
+    public async Task NativeReadAndBufferedRearmEachCompleteOnce()
     {
         using InstalledStorageFixture fixture = new();
         using SqliteConnectionFactory storage = await SqliteConnectionFactory.CreateAsync(fixture.Data);
         await SqliteMigrationRunner.ApplyAsync(storage);
         IndexRoot root = await RegisterAsync(fixture.CreateFolder("selected"), storage);
+        TaskCompletionSource firstCompletion = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        using ManualResetEventSlim release = new();
         TaskCompletionSource<RootWatchFailure> failed = new(TaskCreationOptions.RunContinuationsAsynchronously);
         RootWatchSignal delivered = RootWatchSignal.None;
         int submissions = 0, completions = 0, releases = 0;
         WindowsRootWatcherFactory watcher = new(new(
-            RejectSubmission: () => Interlocked.Increment(ref submissions) == 1 ? null : 1450,
-            BeforeCompletion: () => Interlocked.Increment(ref completions),
+            RejectSubmission: () => Interlocked.Increment(ref submissions) <= 2 ? null : 1450,
+            BeforeCompletion: () =>
+            {
+                if (Interlocked.Increment(ref completions) == 1)
+                {
+                    firstCompletion.TrySetResult();
+                    release.Wait(Timeout);
+                }
+            },
             OperationReleased: () => Interlocked.Increment(ref releases)));
         IRootWatchSubscription subscription = Assert.IsType<RootWatchArmResult.Armed>(
             watcher.Arm(root, (signal, error) =>
@@ -92,18 +115,23 @@ public sealed class WindowsRootWatcherTests
             }, CancellationToken.None)).Subscription;
         try
         {
-            await File.WriteAllTextAsync(Path.Combine(root.Path, "synthetic.txt"), "test");
+            string child = Directory.CreateDirectory(Path.Combine(root.Path, "synthetic")).FullName;
+            await firstCompletion.Task.WaitAsync(Timeout);
+            Directory.Move(child, Path.Combine(root.Path, "renamed"));
+            release.Set();
             Assert.Equal(new(RootWatchFailureReason.NativeFailure, 1450), await failed.Task.WaitAsync(Timeout));
         }
         finally
         {
+            release.Set();
             await subscription.DisposeAsync().AsTask().WaitAsync(Timeout);
         }
 
         Assert.True(delivered.HasFlag(RootWatchSignal.Created));
-        Assert.Equal(2, submissions);
-        Assert.Equal(1, completions);
-        Assert.Equal(2, releases);
+        Assert.True(delivered.HasFlag(RootWatchSignal.Renamed));
+        Assert.Equal(3, submissions);
+        Assert.Equal(2, completions);
+        Assert.Equal(3, releases);
     }
 
     [WindowsFact]

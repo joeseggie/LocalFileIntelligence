@@ -23,6 +23,7 @@ public enum RootWatchFailureReason
     SharingViolation,
     NativeFailure,
     Deadline,
+    CancellationFailed,
 }
 
 public sealed record RootWatchFailure(RootWatchFailureReason Reason, int? NativeError = null);
@@ -39,7 +40,7 @@ public interface IRootWatchSubscription : IAsyncDisposable
 {
     RootWatchFailure? Recheck(IndexRoot root, CancellationToken cancellationToken);
 
-    // Available once disposal has drained all native access to the subscription.
+    // Set synchronously by the first DisposeAsync call, before native completion drains.
     RootWatchFailure? CancellationFailure { get; }
 }
 

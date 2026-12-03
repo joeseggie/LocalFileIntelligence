@@ -2,12 +2,14 @@ using System.Collections.Concurrent;
 using System.Globalization;
 using System.Text.Json;
 using System.Threading.Channels;
+using LocalFileIntelligence.Application.Enumeration;
 using LocalFileIntelligence.Application.Persistence;
 using LocalFileIntelligence.Application.Watching;
 using LocalFileIntelligence.Indexer;
 using LocalFileIntelligence.Infrastructure.Watching;
 using LocalFileIntelligence.Storage;
 using LocalFileIntelligence.WindowsService;
+using static LocalFileIntelligence.IntegrationTests.RootTreeEnumeratorTests;
 using static LocalFileIntelligence.IntegrationTests.SqliteConnectionFactoryTests;
 using static LocalFileIntelligence.IntegrationTests.WorkerDiagnosticsTests;
 
@@ -86,6 +88,41 @@ public sealed partial class WorkerHostTests
     }
 
     [WindowsFact]
+    public async Task FirstArmAfterIncompleteStartupCoverageQueuesReconciliation()
+    {
+        IndexRoot root;
+        using (SqliteConnectionFactory seed = await CreateMigratedAsync(Data))
+        {
+            root = await EnrollAsync(new(seed), CreateDirectory("selected"));
+        }
+
+        TaskCompletionSource<ReconcileEnqueueOutcome> scheduled = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        using CancellationTokenSource stop = new(TestTimeout);
+        using StartupOutput output = new();
+        using StringWriter error = new(CultureInfo.InvariantCulture);
+        Task<int> run = RunForegroundAsync(Data, output, error, stop.Token, new(
+            DecorateReader: _ => new TestReader(i => i == 0 ? new RootEnumerationRecord.Gap(RootEnumerationGap.ChildDenied) : null),
+            Watching: new(DecorateScheduler: inner => ObserveScheduling(inner, scheduled))));
+        try
+        {
+            Assert.Equal(ReconcileEnqueueOutcome.Queued, await scheduled.Task.WaitAsync(TestTimeout));
+        }
+        finally
+        {
+            stop.Cancel();
+            await run.WaitAsync(TestTimeout);
+        }
+
+        Assert.Equal(0, await run);
+        Assert.Empty(error.ToString());
+        using SqliteConnectionFactory reopened = await SqliteConnectionFactory.CreateAsync(Data);
+        ScanRunSnapshot scan = Assert.IsType<ScanRunSnapshot>(await new SqliteScanRunRepository(reopened).GetLatestAsync(root.Id));
+        Assert.Equal(ScanStatus.Incomplete, scan.Status);
+        Assert.Equal(ScanTerminalReason.CoverageGaps, scan.Reason);
+        await AssertSingleQueuedReconciliationAsync(reopened, root.Id);
+    }
+
+    [WindowsFact]
     public async Task OverflowQueuesDurableReconciliationWithoutChangingScanOrInventory()
     {
         string selected = CreateDirectory("selected");
@@ -103,12 +140,7 @@ public sealed partial class WorkerHostTests
         using StartupOutput output = new();
         using StringWriter error = new(CultureInfo.InvariantCulture);
         Task<int> run = RunForegroundAsync(Data, output, error, stop.Token, new(Watching: new(
-            DecorateFactory: probe.Decorate, DecorateScheduler: inner => new WatchScheduler(async (id, policy, now, token) =>
-            {
-                ReconcileEnqueueOutcome result = await inner.TryEnqueueAsync(id, policy, now, token);
-                scheduled.TrySetResult(result);
-                return result;
-            }))));
+            DecorateFactory: probe.Decorate, DecorateScheduler: inner => ObserveScheduling(inner, scheduled))));
         try
         {
             ObservedWatch watch = await probe.GetWatchAsync(root.Id);
@@ -130,19 +162,33 @@ public sealed partial class WorkerHostTests
         Assert.Equal(0, await run);
         Assert.Empty(error.ToString());
         using SqliteConnectionFactory reopened = await SqliteConnectionFactory.CreateAsync(Data);
+        await AssertSingleQueuedReconciliationAsync(reopened, root.Id);
+        Assert.Equal(1L, await ScalarAsync<long>(reopened, "SELECT COUNT(*) FROM scan_runs;"));
+        Assert.Equal(1L, await ScalarAsync<long>(reopened, "SELECT COUNT(*) FROM file_entries WHERE is_deleted = 0;"));
+        JsonElement overflow = Assert.Single(ReadDiagnostics(Data), record => Code(record) == "ROOT_WATCH_OVERFLOW");
+        Assert.Equal(root.Id, overflow.GetProperty("root_id").GetInt64());
+        AssertRedacted(overflow.GetRawText(), Path.GetFileName(file), "synthetic contents");
+    }
+
+    private static WatchScheduler ObserveScheduling(
+        IRootReconciliationScheduler inner, TaskCompletionSource<ReconcileEnqueueOutcome> scheduled) =>
+        new(async (id, policy, now, token) =>
+        {
+            ReconcileEnqueueOutcome result = await inner.TryEnqueueAsync(id, policy, now, token);
+            scheduled.TrySetResult(result);
+            return result;
+        });
+
+    private static async Task AssertSingleQueuedReconciliationAsync(SqliteConnectionFactory reopened, long rootId)
+    {
         Assert.Equal(1L, await ScalarAsync<long>(reopened,
             """
             SELECT COUNT(*) FROM index_jobs
             WHERE root_id = $id AND job_type = 'reconcile' AND dedupe_key = 'root-reconcile'
               AND status = 'queued' AND file_id IS NULL AND expected_file_revision IS NULL
               AND expected_policy_revision = (SELECT policy_revision FROM index_roots WHERE id = $id);
-            """, root.Id));
+            """, rootId));
         Assert.Equal(1L, await ScalarAsync<long>(reopened, "SELECT COUNT(*) FROM index_jobs;"));
-        Assert.Equal(1L, await ScalarAsync<long>(reopened, "SELECT COUNT(*) FROM scan_runs;"));
-        Assert.Equal(1L, await ScalarAsync<long>(reopened, "SELECT COUNT(*) FROM file_entries WHERE is_deleted = 0;"));
-        JsonElement overflow = Assert.Single(ReadDiagnostics(Data), record => Code(record) == "ROOT_WATCH_OVERFLOW");
-        Assert.Equal(root.Id, overflow.GetProperty("root_id").GetInt64());
-        AssertRedacted(overflow.GetRawText(), Path.GetFileName(file), "synthetic contents");
     }
 
     [WindowsTheory]

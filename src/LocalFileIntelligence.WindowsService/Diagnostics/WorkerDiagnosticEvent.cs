@@ -82,7 +82,7 @@ internal readonly record struct WorkerDiagnosticEvent(
     DiagnosticCode Code, Guid? PassId = null, Guid? ScanId = null, long? RootId = null,
     bool? HashCoverageComplete = null, StartupIndexingSummary? Summary = null, ScanTerminalReason? ScanReason = null,
     WorkerFailure? HostFailure = null, DiagnosticFailure? Failure = null, ServicePhase? Phase = null, long? Sequence = null,
-    RootWatchFailureReason? WatchFailure = null, int SuppressedCount = 0)
+    RootWatchFailureReason? WatchFailure = null, int SuppressedCount = 0, WatchStorageFailureReason? StorageFailure = null)
 {
     internal const int Version = 1;
     internal const string SegmentCode = "DIAGNOSTICS_SEGMENT";
@@ -110,7 +110,10 @@ internal readonly record struct WorkerDiagnosticEvent(
             RootWatchEvent.SnapshotFailed => DiagnosticCode.WatchRootSnapshotFailed,
             _ => DiagnosticCode.Invalid,
         }, RootId: observation.RootId, WatchFailure: observation.Failure?.Reason, SuppressedCount: observation.SuppressedCount,
-            Failure: observation.Failure?.NativeError is int code ? new(FailureCategory.Win32, NativeError: code) : null);
+            StorageFailure: observation.StorageFailure?.Reason,
+            Failure: observation.StorageFailure?.SqliteExtendedError is int sqliteCode
+                ? new(FailureCategory.Sqlite, SqliteExtendedError: sqliteCode)
+                : observation.Failure?.NativeError is int win32Code ? new(FailureCategory.Win32, NativeError: win32Code) : null);
 
     internal (string? Code, DiagnosticLevel Level) Describe() => Code switch
     {
@@ -223,11 +226,23 @@ internal readonly record struct WorkerDiagnosticEvent(
                 RootWatchFailureReason.SharingViolation => "sharing_violation",
                 RootWatchFailureReason.NativeFailure => "native_failure",
                 RootWatchFailureReason.Deadline => "deadline",
+                RootWatchFailureReason.CancellationFailed => "cancellation_failed",
                 _ => null,
             };
             if (watchReason is not null)
             {
                 json.WriteString("watch_reason", watchReason);
+            }
+
+            string? storageReason = StorageFailure switch
+            {
+                WatchStorageFailureReason.Contention => "contention",
+                WatchStorageFailureReason.Unavailable => "unavailable",
+                _ => null,
+            };
+            if (storageReason is not null)
+            {
+                json.WriteString("storage_reason", storageReason);
             }
 
             if (SuppressedCount > 0)
