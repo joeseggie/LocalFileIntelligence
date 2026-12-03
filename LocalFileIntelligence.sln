@@ -31,6 +31,10 @@ Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "LocalFileIntelligence.Integ
 EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "LocalFileIntelligence.UnitTests", "tests\LocalFileIntelligence.UnitTests\LocalFileIntelligence.UnitTests.csproj", "{B9996140-7E62-447B-9B04-D63AAE93A3EA}"
 EndProject
+Project("{2150E333-8FDC-42A3-9474-1A3956D46DE8}") = "tools", "tools", "{07C2787E-EAC7-C090-1BA3-A61EC2A24D84}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "LocalFileIntelligence.ServiceAdmin", "tools\LocalFileIntelligence.ServiceAdmin\LocalFileIntelligence.ServiceAdmin.csproj", "{E0102266-BD99-4914-A790-E3D9CEE819EA}"
+EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
 		Debug|Any CPU = Debug|Any CPU
@@ -185,6 +189,18 @@ Global
 		{B9996140-7E62-447B-9B04-D63AAE93A3EA}.Release|x64.Build.0 = Release|Any CPU
 		{B9996140-7E62-447B-9B04-D63AAE93A3EA}.Release|x86.ActiveCfg = Release|Any CPU
 		{B9996140-7E62-447B-9B04-D63AAE93A3EA}.Release|x86.Build.0 = Release|Any CPU
+		{E0102266-BD99-4914-A790-E3D9CEE819EA}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{E0102266-BD99-4914-A790-E3D9CEE819EA}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{E0102266-BD99-4914-A790-E3D9CEE819EA}.Debug|x64.ActiveCfg = Debug|Any CPU
+		{E0102266-BD99-4914-A790-E3D9CEE819EA}.Debug|x64.Build.0 = Debug|Any CPU
+		{E0102266-BD99-4914-A790-E3D9CEE819EA}.Debug|x86.ActiveCfg = Debug|Any CPU
+		{E0102266-BD99-4914-A790-E3D9CEE819EA}.Debug|x86.Build.0 = Debug|Any CPU
+		{E0102266-BD99-4914-A790-E3D9CEE819EA}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{E0102266-BD99-4914-A790-E3D9CEE819EA}.Release|Any CPU.Build.0 = Release|Any CPU
+		{E0102266-BD99-4914-A790-E3D9CEE819EA}.Release|x64.ActiveCfg = Release|Any CPU
+		{E0102266-BD99-4914-A790-E3D9CEE819EA}.Release|x64.Build.0 = Release|Any CPU
+		{E0102266-BD99-4914-A790-E3D9CEE819EA}.Release|x86.ActiveCfg = Release|Any CPU
+		{E0102266-BD99-4914-A790-E3D9CEE819EA}.Release|x86.Build.0 = Release|Any CPU
 	EndGlobalSection
 	GlobalSection(SolutionProperties) = preSolution
 		HideSolutionNode = FALSE
@@ -202,5 +218,6 @@ Global
 		{619001F7-2AF0-4E9D-ACBE-5A320D963011} = {0AB3BF05-4346-4AA6-1389-037BE0695223}
 		{33CFFAFC-D975-4D22-A24E-3A0B94892748} = {0AB3BF05-4346-4AA6-1389-037BE0695223}
 		{B9996140-7E62-447B-9B04-D63AAE93A3EA} = {0AB3BF05-4346-4AA6-1389-037BE0695223}
+		{E0102266-BD99-4914-A790-E3D9CEE819EA} = {07C2787E-EAC7-C090-1BA3-A61EC2A24D84}
 	EndGlobalSection
 EndGlobal

@@ -50,12 +50,10 @@ stdout and look for `WORKER_STOPPING`. See [read sharing and fallback](technical
 
 LFI-034 supplies the worker side of the
 [SCM validation contract](technical-specification.md#installed-worker-validation).
-LFI-031 must enroll the owner through the secure OS credential path and provision
-an unsynchronized fixed-NTFS directory below that owner's LocalAppData. Assign
-the owner's exact SID and inheritable private ACLs. If elevated provisioning
-requires `SeRestorePrivilege` to assign that SID, use it only in the installer
-for that operation and restore its previous state immediately. Never give it
-to the worker or use it to bypass denied files.
+Use the [LFI-031 operator runbook](windows-service.md) for secure service enrollment.
+The non-elevated owner provisions an unsynchronized fixed-NTFS LocalAppData
+directory with private ACLs. A separate administrator configures the service
+without opening the owner's storage or enabling privileges to bypass access.
 
 Stop the persistent worker before validation. Use a separate demand-start,
 own-process SCM entry with the same binary, configured owner, storage, and
@@ -73,8 +71,9 @@ service as appropriate. Do not temporarily change the persistent `ImagePath`
 or install LocalSystem as a fallback.
 
 The account matrix in [ADR-016](decisions/016-service-owner-validation.md) requires
-owner approval. Only in an explicitly approved disposable Windows 11 VM, with
-synthetic accounts and fixtures, verify:
+owner approval. See the [complete VM matrix](windows-service.md#approved-vm-evidence-to-collect-before-release).
+Only in an explicitly approved disposable Windows 11 VM, with synthetic accounts
+and fixtures, verify:
 
 - The primary token, LUID/session data, local LSA/SAM queries and LocalAppData
   resolution from a real standard-user service at demand and automatic boot

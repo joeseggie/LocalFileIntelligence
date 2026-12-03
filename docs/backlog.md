@@ -24,8 +24,10 @@ index revision; query-visible writes retain their existing revision semantics.
 Hash outcomes stay per attempt. LFI-030 wires the worker's bounded startup scan and
 interrupted-scan/expired-lease recovery into the Generic Host. LFI-034 adds installed
 identity and permission checks and a non-indexing preflight. The proposed account
-matrix and actual SCM behavior still require approval and VM evidence. LFI-031
-owns installation and preflight orchestration. LFI-032 reports lifecycle,
+matrix and actual SCM behavior still require approval and VM evidence. LFI-031 adds
+[installation and preflight orchestration](windows-service.md); automatic boot,
+crash recovery, and independent installed indexing remain unverified release gates.
+LFI-032 reports lifecycle,
 inventory, stranded or clock-skewed runs, storage overlap, and job status through
 service-internal queries only. Future enrollment should reject roots that overlap
 storage, or a later crawler policy must supply a verified storage-subtree

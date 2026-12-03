@@ -32,14 +32,26 @@ Configuration validation is lexical. It never grants access or configures the wo
 
 Run a single-owner service under the explicitly enrolled owner account with the
 minimum Windows service-logon rights. Never index as LocalSystem or add backup
-privileges to bypass file access. The installer requires elevation only for SCM
-configuration and data-directory ACL provisioning.
+privileges to bypass file access. A separate administrator operates the
+[installer](windows-service.md) from verified, administrator-controlled Program Files.
+The non-elevated owner provisions, observes and optionally purges data; the elevated
+operator never opens the owner directory or repairs its ACLs.
 
 Credential handling must use the operating system's secure service-enrollment path;
 do not store passwords in source, JSON, process arguments, logs, or application DB.
 Windows Hello-only and other accounts without supported service logon must fail
 installation clearly. Keep foreground execution under the owner as a developer mode,
 not a hidden privilege-elevation fallback.
+
+SCM stores the password as an OS-managed LSA secret accessible to administrators
+and SYSTEM. Use a unique owner password; rotate by re-enrolling through Windows.
+SCM configuration and System event `7045` can expose the owner SID/account,
+absolute profile/data path and temporary attempt GUID to local readers with access.
+Do not publish that output. Service start/stop, configuration and deletion remain
+administrator/SYSTEM-only; delegating control needs a new ADR. `SeServiceLogonRight`
+is account-wide, not scoped to this service. A grant needs explicit consent and
+protected provenance. Uninstall retains both storage and the grant by default;
+uncertain or preexisting rights must not be revoked by this tool.
 
 This model must be verified on the supported account types before Phase 3 is release-ready.
 Changing to a broker/impersonation design requires a new ADR and security review.
