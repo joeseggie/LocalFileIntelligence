@@ -2,12 +2,14 @@ using System.Buffers.Binary;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using LocalFileIntelligence.ServiceAdmin;
-using Microsoft.Win32.SafeHandles;
 
 namespace LocalFileIntelligence.IntegrationTests;
 
 public sealed class ServiceAdminProcessTests
 {
+    // The test checks CIM results, not how long a hosted runner takes to launch PowerShell.
+    private static readonly TimeSpan FixtureBudget = TimeSpan.FromSeconds(30);
+
     [Fact]
     public async Task CimReturnsCurrentProcessCreationTimeWithoutHostStreamNoise()
     {
@@ -17,7 +19,7 @@ public sealed class ServiceAdminProcessTests
         }
 
         Assert.NotEqual(0, GetProcessTimes(new nint(-1), out long created, out _, out _, out _));
-        long observed = Assert.IsType<long>(await ProcessInstance.GetCreationTimeAsync((uint)Environment.ProcessId));
+        long observed = Assert.IsType<long>(await ProcessInstance.GetCreationTimeAsync((uint)Environment.ProcessId, FixtureBudget));
         Assert.Equal(created / 10, observed / 10); // CIM timestamps have microsecond precision.
     }
 
@@ -29,25 +31,28 @@ public sealed class ServiceAdminProcessTests
             return;
         }
 
-        ProcessStartInfo start = new(Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe"))
+        ProcessStartInfo start = new(Path.Combine(Environment.SystemDirectory, "cmd.exe"), "/d /c exit 0")
         {
             UseShellExecute = false,
             CreateNoWindow = true,
         };
-        foreach (string argument in new[] { "-NoProfile", "-NonInteractive", "-Command", "exit 0" })
-        {
-            start.ArgumentList.Add(argument);
-        }
-
         using Process child = Process.Start(start) ?? throw new InvalidOperationException("Could not launch the process fixture.");
-        uint wait = WaitForSingleObject(child.SafeHandle, 5000);
-        if (wait == 258)
+        using CancellationTokenSource deadline = new(FixtureBudget);
+        try
         {
-            child.Kill();
+            await child.WaitForExitAsync(deadline.Token);
+        }
+        finally
+        {
+            if (!child.HasExited)
+            {
+                child.Kill();
+                await child.WaitForExitAsync().WaitAsync(FixtureBudget);
+            }
         }
 
-        Assert.Equal(0u, wait);
-        Assert.Null(await ProcessInstance.GetCreationTimeAsync((uint)child.Id));
+        Assert.Equal(0, child.ExitCode);
+        Assert.Null(await ProcessInstance.GetCreationTimeAsync((uint)child.Id, FixtureBudget));
     }
 
     [Fact]
@@ -68,8 +73,4 @@ public sealed class ServiceAdminProcessTests
     [DllImport("kernel32.dll", ExactSpelling = true)]
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     private static extern int GetProcessTimes(nint handle, out long creation, out long exit, out long kernel, out long user);
-
-    [DllImport("kernel32.dll", ExactSpelling = true)]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    private static extern uint WaitForSingleObject(SafeProcessHandle process, uint milliseconds);
 }

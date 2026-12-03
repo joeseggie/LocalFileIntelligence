@@ -62,7 +62,10 @@ internal sealed class ProcessInstance(uint pid, SafeWaitHandle? handle, long? cr
             ? await GetCreationTimeAsync(Pid, cancellation) != creationTime
             : HasExitedWithoutCim();
 
-    internal static async Task<long?> GetCreationTimeAsync(uint pid, CancellationToken cancellation = default)
+    internal static Task<long?> GetCreationTimeAsync(uint pid, CancellationToken cancellation = default) =>
+        GetCreationTimeAsync(pid, TimeSpan.FromSeconds(5), cancellation);
+
+    internal static async Task<long?> GetCreationTimeAsync(uint pid, TimeSpan budget, CancellationToken cancellation = default)
     {
         string script = FormattableString.Invariant($$"""
             $ErrorActionPreference = 'Stop'
@@ -93,7 +96,7 @@ internal sealed class ProcessInstance(uint pid, SafeWaitHandle? handle, long? cr
         }
 
         using CancellationTokenSource deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
-        deadline.CancelAfter(TimeSpan.FromSeconds(5));
+        deadline.CancelAfter(budget);
         try
         {
             cancellation.ThrowIfCancellationRequested();
