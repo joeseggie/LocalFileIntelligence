@@ -298,8 +298,8 @@ public sealed class RootWatchCoordinatorTests
                     if (deadline)
                     {
                         entered.SetResult();
-                        await Task.Delay(Wait, token);
-                        throw new InvalidOperationException("The scheduler should have been cancelled.");
+                        await Task.Delay(Wait, token).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+                        return await CancelledSqliteCommandAsync<ReconcileEnqueueOutcome>(token);
                     }
 
                     return ReconcileEnqueueOutcome.NotAdmitted;
@@ -637,6 +637,35 @@ public sealed class RootWatchCoordinatorTests
         }
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task WatchSnapshotCancellationUsesTheWorkerTokenOnlyWhenRequested(bool requestStop)
+    {
+        using CancellationTokenSource stop = new();
+        CancellationToken genericCancellation = new(canceled: true);
+        TestRoots roots = new()
+        {
+            Listing = token =>
+            {
+                if (requestStop)
+                {
+                    stop.Cancel();
+                }
+
+                return CancelledSqliteCommandAsync<IReadOnlyList<IndexRoot>>(requestStop ? token : genericCancellation);
+            },
+        };
+        Observer observer = new();
+        RootWatchCoordinator coordinator = Create(roots, new(), new(), new(Start), observer);
+
+        OperationCanceledException cancelled = await Assert.ThrowsAnyAsync<OperationCanceledException>(
+            () => coordinator.RunAsync(stop.Token).WaitAsync(Wait));
+
+        Assert.Equal(requestStop ? stop.Token : genericCancellation, cancelled.CancellationToken);
+        Assert.Empty(observer.Records);
+    }
+
     [Fact]
     public async Task DisposedRepositoryIsNotTreatedAsALossOrAdmissionRace()
     {
@@ -657,6 +686,13 @@ public sealed class RootWatchCoordinatorTests
         }
     }
 
+    private static async Task<T> CancelledSqliteCommandAsync<T>(CancellationToken token)
+    {
+        using SqliteCommand command = new();
+        await command.ExecuteScalarAsync(token);
+        throw new InvalidOperationException("The SQLite command should have been cancelled.");
+    }
+
     private static IndexRoot Root(long id, long revision = 1, IndexRootStatus status = IndexRootStatus.Ready, bool enabled = true)
     {
         string path = $@"C:\fixture\root-{id}";
@@ -673,10 +709,12 @@ public sealed class RootWatchCoordinatorTests
     {
         internal Dictionary<long, IndexRoot> Registered { get; } = root.ToDictionary(static root => root.Id);
         internal Exception? ListFailure { get; set; }
+        internal Func<CancellationToken, Task<IReadOnlyList<IndexRoot>>>? Listing { get; init; }
         internal Func<long, Exception?>? ReadFailure { get; set; }
 
         public Task<IReadOnlyList<IndexRoot>> ListAsync(CancellationToken cancellationToken) =>
-            ListFailure is { } failure ? Task.FromException<IReadOnlyList<IndexRoot>>(failure)
+            Listing is { } list ? list(cancellationToken)
+                : ListFailure is { } failure ? Task.FromException<IReadOnlyList<IndexRoot>>(failure)
                 : Task.FromResult<IReadOnlyList<IndexRoot>>(Registered.Values.ToArray());
 
         public Task<IndexRoot?> GetByIdAsync(long id, CancellationToken cancellationToken) =>

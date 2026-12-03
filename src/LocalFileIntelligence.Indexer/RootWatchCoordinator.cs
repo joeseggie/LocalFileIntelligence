@@ -111,7 +111,7 @@ public sealed class RootWatchCoordinator(
         IReadOnlyList<IndexRoot> snapshot;
         try
         {
-            snapshot = await roots.ListAsync(token).ConfigureAwait(false);
+            snapshot = await AwaitStorageAsync(roots.ListAsync(token), token).ConfigureAwait(false);
             if (snapshot.Count > IndexingConfiguration.MaximumSelectedFolders)
             {
                 throw new InvalidDataException("The root watch snapshot exceeds the registration limit.");
@@ -305,7 +305,7 @@ public sealed class RootWatchCoordinator(
         IndexRoot? current;
         try
         {
-            current = await roots.GetByIdAsync(slot.Id, token).ConfigureAwait(false);
+            current = await AwaitStorageAsync(roots.GetByIdAsync(slot.Id, token), token).ConfigureAwait(false);
             token.ThrowIfCancellationRequested();
         }
         catch (Exception error) when (ClassifySlotStorageFailure(error, token, passToken) is var failure
@@ -326,7 +326,8 @@ public sealed class RootWatchCoordinator(
         try
         {
             token.ThrowIfCancellationRequested();
-            result = await scheduler.TryEnqueueAsync(slot.Id, revision, clock.GetUtcNow(), token).ConfigureAwait(false);
+            result = await AwaitStorageAsync(scheduler.TryEnqueueAsync(slot.Id, revision, clock.GetUtcNow(), token), token)
+                .ConfigureAwait(false);
         }
         catch (Exception error) when (ClassifySlotStorageFailure(error, token, passToken) is var failure
             && failure.Reason != WatchStorageFailureReason.Unexpected)
@@ -364,6 +365,19 @@ public sealed class RootWatchCoordinator(
                 break;
             default:
                 throw new InvalidOperationException("The scheduler returned an invalid reconciliation outcome.");
+        }
+    }
+
+    private static async Task<T> AwaitStorageAsync<T>(Task<T> operation, CancellationToken token)
+    {
+        try
+        {
+            return await operation.ConfigureAwait(false);
+        }
+        catch (TaskCanceledException error) when (token.IsCancellationRequested && error.CancellationToken == new CancellationToken(canceled: true))
+        {
+            // ADO.NET can return a task canceled with its generic token instead of the supplied token.
+            throw new OperationCanceledException(error.Message, error, token);
         }
     }
 
