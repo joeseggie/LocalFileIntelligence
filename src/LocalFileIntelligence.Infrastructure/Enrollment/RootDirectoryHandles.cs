@@ -63,6 +63,10 @@ internal static class RootDirectoryHandles
             share, options, requireSuccess: forScan);
     }
 
+    internal static SafeFileHandle OpenDirectoryForWatch(string name, SafeFileHandle parent) =>
+        OpenHandle(name, parent, ReadAttributes | ListDirectory, FileShare.Read | FileShare.Write | FileShare.Delete,
+            FileOpenReparsePoint | FileOpenNoRecall, requireSuccess: true);
+
     internal static SafeFileHandle OpenFileForMetadata(SafeFileHandle parent, string leaf) =>
         OpenHandle(leaf, parent, Synchronize | ReadAttributes, FileShare.Read | FileShare.Write | FileShare.Delete,
             FileNonDirectoryFile | SynchronousIoNonAlert | FileOpenReparsePoint | FileOpenNoRecall, requireSuccess: true);

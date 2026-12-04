@@ -122,7 +122,8 @@ Malformed UTF-8/Unicode is rejected rather than replaced silently.
 
 The worker uses only enrolled, enabled roots and one guarded owner database. It
 migrates and recovers at startup, scans serially with a ten-minute per-root budget
-and a ten-second per-file hash budget, then idles. The budgets are cooperative.
+and a ten-second per-file hash budget, then watches eligible roots. The budgets are
+cooperative.
 
 | CLI/foreground exit | Meaning |
 | --- | --- |
@@ -147,6 +148,57 @@ and field names are lowercase. `correlation_id` is a hyphenated UUID.
 | `SCAN_RECOVERY_CLOCK_SKEW correlation_id=<uuid>` | A running scan starts after the recovery time and is left unchanged |
 | `root_not_found correlation_id=<uuid>` or `root_ineligible correlation_id=<uuid>` | Root admission loses a race with removal or loss of eligibility |
 | `SCAN_COMPLETED correlation_id=<uuid> hash_coverage=<coverage>` or `<scan_reason> correlation_id=<uuid> hash_coverage=<coverage>` | An admitted scan returns; `<coverage>` is `complete` or `incomplete`, independently of the metadata outcome |
+
+## Selected-root watching
+
+LFI-040 watches only enabled registrations in `pending`, `scanning`, `ready`, or
+`error` state, excluding storage overlaps and this boot's clock-skew deferrals.
+Configuration validation and installation preflight never attach watches. Each
+watch holds an overlapped list handle to the verified fixed-NTFS directory, not
+a second open by textual path. A single recursive read per watch uses a 64 KiB
+buffer; at most 32 watches including drains own buffers (2 MiB total). Notification
+names remain in the native read buffer; the adapter emits only action flags, loss,
+or a redacted failure. It does not open any child or apply exclusion rules to hints.
+
+The worker refreshes registrations immediately after startup, then normally every
+five seconds. Future in-process writes can request a coalesced post-commit refresh.
+The worker checks the live binding during refresh and verifies current path identity
+and list access with a fresh relative open about every 30 seconds and before queueing
+reconciliation. Disable/removal, loss of eligibility, replacement, access loss, and
+disconnect suspend the watch when observed. State stays unchanged in storage.
+Sharing contention during a fresh probe retains an otherwise matching watch but
+blocks scheduling and retries. A stale snapshot never authorizes a new watch or
+write. SQLite contention, including a root-local storage wait reaching its deadline,
+retains existing watches until retries are exhausted. An unsafe snapshot suspends
+all watches; an unsafe root-local admission suspends only that root. Retries back
+off at 1, 5 and 30 seconds, then 60 seconds. The five-second root and 30-second
+sweep budgets are cooperative. A root-local probe deadline suspends the affected
+watch. A sweep deadline defers remaining checks and drains late attachments without
+suspending previously armed watches.
+
+Ordinary notifications do not schedule file work. Overflow, rearm after a known
+interruption, a policy revision change, and first arm without a verified complete
+startup scan under the current policy mark a coverage gap, independently of hash
+coverage. A policy change alone does not reopen the same enrollment. The service
+queues a deduplicated, root-level `reconcile` request that independently checks
+current eligibility and policy in SQLite. An already-running row does not
+acknowledge a new loss. Notification loss is not evidence that any file should be
+removed. This slice does not execute requests, normalize per-file events, or scan
+periodically; only a verified complete scan may sweep unseen inventory.
+
+Watch attachment follows the entire serial startup pass. Earlier roots can have
+roughly five hours between scan completion and attachment at the 32-root limit,
+and the scan does not prove coverage of that window. LFI-044 owns authoritative
+reconciliation after attachment. Live watch suspension is visible in diagnostics,
+not the health query or IPC. Future status consumers such as LFI-061 must not
+infer watch coverage from worker readiness.
+
+The leaf shares delete; NTFS can still block an ancestor rename and an open handle
+can veto orderly device removal. Surprise disconnect or path loss is detected on
+native completion or revalidation; this is not eject coordination. Stop closes
+admission, cancels and drains notifications, and waits for the current probe before
+releasing storage. A blocked driver can exceed the existing stop budget (exit `9`);
+it does not authorize freeing active native resources.
 
 ## Installed worker validation
 
@@ -200,9 +252,10 @@ failure before host startup, and zero SCM status alone cannot pass.
 Normal installed startup also sets SCM failure status for identity and storage
 rejections. Installed database connections recheck guarded storage before and
 after each open. After startup, an ACL or access rejection on an open is an
-operation failure (a scan failure or `INDEX_STATUS_READ_FAILED` for health
-reads), not a fatal worker failure or SCM status change. The checks do not
-monitor ACLs in the background or revoke already-open handles.
+operation failure (a scan failure, `INDEX_STATUS_READ_FAILED` for health reads,
+or a watcher snapshot or scheduling failure), not a fatal worker failure or SCM
+status change. The storage guards do not continuously monitor ACLs or revoke
+already-open handles.
 
 An installed worker drain timeout is detected after host stop and does not
 update SCM status. Use ETW `HOST_STOP_TIMEOUT` (the process reports exit `9`);
@@ -225,19 +278,33 @@ match the persisted scan run. Root events carry only an opaque numeric `root_id`
 Other fields are allowlisted counts, phases, hash coverage, or a fixed failure category
 with numeric Win32, HRESULT, or SQLite extended codes when available. The typed event
 shape accepts no paths, contents, raw queries, credentials, protocol payloads, or
-exception messages. Repeated failures are distinct records, including across worker starts.
+exception messages. Outside the watcher rate limit, repeated failures are distinct
+records, including across worker starts.
 
 | Level | Codes | Sinks |
 | --- | --- | --- |
 | `info` | `WORKER_STARTED`, `WORKER_MIGRATION_COMPLETED`, `WORKER_RECOVERY_COMPLETED`, `WORKER_STOPPING`, `DIAGNOSTICS_SEGMENT`, `DIAGNOSTICS_ROTATED` | JSONL |
 | `info` | `WORKER_STARTUP_PASS`, `SCAN_COMPLETED` | JSONL and existing stdout |
 | `warning` | `ROOT_STORAGE_OVERLAP`, `SCAN_RECOVERY_CLOCK_SKEW` | JSONL and existing stdout |
+| `info` | `ROOT_WATCH_RESUMED` | JSONL |
+| `warning` | `ROOT_WATCH_SUSPENDED`, `ROOT_WATCH_OVERFLOW`, `ROOT_RECONCILE_SCHEDULE_FAILED`, `WATCH_ROOT_SNAPSHOT_FAILED` | JSONL |
 | `info` / `warning` / `error` | Lowercase [scan reasons](database-design.md#transaction-invariants): cancelled / incomplete / failed, excluding `legacy` | JSONL and existing stdout |
 | `error` | `MIGRATION_FAILED`, `HOST_WORKER_FAILED` | JSONL if recorded under the lease; existing stderr for the selected failure; SCM ETW if not recorded |
 | `error` | `HOST_IDENTITY_UNSUPPORTED`, `DATA_DIRECTORY_INVALID`, `DATA_DIRECTORY_WORKING_DIRECTORY`, `DATA_DIRECTORY_UNAVAILABLE`, `HOST_LEASE_BUSY`, `HOST_LEASE_UNAVAILABLE`, `HOST_STOP_TIMEOUT` | Existing stderr and SCM ETW; not JSONL |
 | `error` | `HOST_OWNER_MISMATCH`, `HOST_LOGON_UNSUPPORTED`, `HOST_ACCOUNT_UNSUPPORTED`, `HOST_PRIVILEGE_UNSUPPORTED`, `HOST_IDENTITY_UNAVAILABLE`, `DATA_ACL_UNSAFE`, `DATA_ACCESS_DENIED` | Normal SCM startup fallback before JSONL; stderr also reports the selected failure |
 | `info` | `InstallationResult`, with the [preflight result and finding codes](#installed-worker-validation) | SCM ETW only; no JSONL |
 | `warning` / `info` | `DIAGNOSTICS_WRITE_FAILED` / `DIAGNOSTICS_WRITE_RECOVERED` | Foreground stderr or SCM ETW; JSONL only carries the pending loss count |
+
+Watcher records use the worker correlation ID. Snapshot failures omit `root_id`;
+other watcher records may carry an opaque root ID and allowlisted `watch_reason`
+and numeric Win32 error. Snapshot and scheduling failures carry `storage_reason`
+(`contention` or `unavailable`) and `sqlite_extended_error` when available. Repeats
+of each root/code (or the global snapshot code) are limited to once per five minutes
+while tracked. Changed suspension/resumption transitions and native cancellation
+failures bypass that limit. A `cancellation_failed` reason is reported before the
+drain completes and does not imply the handle was released. The next permitted
+record can carry a bounded `suppressed_count`, distinct from sink `lost_records`.
+A healthy empty snapshot emits nothing.
 
 Slots hold at most 1 MiB each, with 1 KiB per encoded record including LF. Use the
 `DIAGNOSTICS_SEGMENT` header's `segment` sequence to order files, not their slot number
@@ -289,7 +356,7 @@ line, IPC operation, or UI consumer. `GetLifecycle()` does not read storage.
 | `Migrating` | No | Verifying and applying migrations |
 | `Recovering` | No | Recovering interrupted scans and expired job leases |
 | `Indexing` | Yes | Running the startup scan; some roots may not have been evaluated |
-| `Idle` | Yes | Startup pass finished; observations are not live filesystem checks |
+| `Idle` | Yes | Startup pass finished; watching can be active, but health does not report it |
 | `Stopping` | No | Admission closed; active work and the shared read are unwinding |
 | `Stopped` | No | Worker unwound and storage was released (or was never opened) |
 

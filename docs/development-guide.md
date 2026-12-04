@@ -32,10 +32,18 @@ NTFS integration tests seed synthetic registrations via the enrollment and root-
 repositories before starting the worker. There is no enrollment CLI.
 
 The worker migrates, recovers, scans at most one eligible root at a time, and then
-idles. Roots containing or contained by the data directory are skipped. The pass
-reports overlaps and future-dated interrupted runs; the latter wait for a later start
-after clock correction. Roots already marked offline/access denied are not retried.
-Unexpired job leases wait for expiry and another start, or the future job dispatcher.
+watches eligible persisted roots. Roots containing or contained by the data directory
+are skipped. The pass reports overlaps and future-dated interrupted runs; the latter
+wait for a later start after clock correction. Roots marked offline or access denied
+are not watched until their persisted state is eligible. A verified watch can queue
+reconciliation, but it does not dispatch jobs. Unexpired job leases wait for expiry
+and another start, or the future job dispatcher.
+
+The Windows watcher tests use synthetic roots and exercise real notifications,
+disable/removal, and move/delete, with injected loss and storage failures for
+determinism. See [selected-root watching](technical-specification.md#selected-root-watching)
+for the startup gap, rename/eject limitations, and diagnostics. Do not use personal
+folders, a physical device disconnect, or a live SCM registration for routine tests.
 
 Ctrl+C is a cooperative stop (`0`); window close and OS shutdown can cut off managed
 cleanup. The worker process-kill test exercises recovery from abrupt exit, not Windows

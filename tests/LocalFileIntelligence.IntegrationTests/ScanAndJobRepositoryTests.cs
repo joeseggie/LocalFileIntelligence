@@ -28,6 +28,97 @@ public sealed class ScanAndJobRepositoryTests
     private static readonly TimeSpan WriterWaitTimeout = TimeSpan.FromSeconds(5);
 
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task StaleReconcileAdmissionDoesNotRetireTheCurrentQueuedOrRunningJob(bool running)
+    {
+        await using DatabaseFixture fixture = await DatabaseFixture.CreateAsync();
+        SqliteIndexRootRepository roots = new(fixture.Factory);
+        SqliteIndexJobRepository jobs = new(fixture.Factory);
+        IndexRoot updated = await roots.ReplaceExclusionsAsync(1, 1, [new("excluded", true)], StartTime);
+        Assert.Equal(ReconcileEnqueueOutcome.Queued,
+            await jobs.TryEnqueueAsync(1, updated.PolicyRevision, StartTime, CancellationToken.None));
+        if (running)
+        {
+            Assert.NotNull(await jobs.ClaimNextAsync(Worker, StartTime, JobLease));
+        }
+
+        object[] original = Assert.Single(await fixture.ReadRowsAsync(JobRows));
+        Assert.Equal(ReconcileEnqueueOutcome.NotAdmitted,
+            await jobs.TryEnqueueAsync(1, 1, StartTime.AddSeconds(1), CancellationToken.None));
+        Assert.Equal(original, Assert.Single(await fixture.ReadRowsAsync(JobRows)));
+        Assert.Equal(running ? ReconcileEnqueueOutcome.AlreadyRunning : ReconcileEnqueueOutcome.Queued,
+            await jobs.TryEnqueueAsync(1, updated.PolicyRevision, StartTime.AddSeconds(1), CancellationToken.None));
+        Assert.Equal(original, Assert.Single(await fixture.ReadRowsAsync(JobRows)));
+    }
+
+    [Fact]
+    public async Task OnlyTypedReconciliationCanEnqueueOnErrorAndRetirePriorPolicyWork()
+    {
+        await using DatabaseFixture fixture = await DatabaseFixture.CreateAsync();
+        SqliteIndexRootRepository roots = new(fixture.Factory);
+        SqliteIndexJobRepository jobs = new(fixture.Factory);
+        await jobs.TryEnqueueAsync(1, 1, StartTime, CancellationToken.None);
+        IndexJob previous = Assert.IsType<IndexJob>(await jobs.ClaimNextAsync(Worker, StartTime, JobLease));
+        IndexRoot updated = await roots.ReplaceExclusionsAsync(1, 1, [new("excluded", true)], StartTime);
+        await roots.UpdateStateAsync(1, true, IndexRootStatus.Error, StartTime);
+        IndexJobRequest legacy = JobRequest(IRootReconciliationScheduler.DedupeKey, 50, policyRevision: updated.PolicyRevision);
+        foreach (IndexJobType type in new[] { IndexJobType.Scan, IndexJobType.Reconcile, IndexJobType.Purge })
+        {
+            await Assert.ThrowsAsync<InvalidOperationException>(() => jobs.EnqueueAsync(legacy with { JobType = type }));
+        }
+
+        foreach (IndexJobType type in new[] { IndexJobType.Hash, IndexJobType.Extract })
+        {
+            await Assert.ThrowsAsync<InvalidOperationException>(() => jobs.EnqueueAsync(
+                FileJobRequest(1) with { JobType = type, ExpectedPolicyRevision = updated.PolicyRevision }));
+        }
+
+        Assert.Equal("running", await fixture.ScalarTextAsync("SELECT status FROM index_jobs WHERE id = $id;", previous.Id));
+        Assert.Equal(ReconcileEnqueueOutcome.Queued,
+            await jobs.TryEnqueueAsync(1, updated.PolicyRevision, StartTime.AddSeconds(1), CancellationToken.None));
+        Assert.Equal("cancelled", await fixture.ScalarTextAsync("SELECT status FROM index_jobs WHERE id = $id;", previous.Id));
+        IndexJob current = Assert.IsType<IndexJob>(await jobs.ClaimNextAsync(Worker, StartTime.AddSeconds(1), JobLease));
+        Assert.Equal(updated.PolicyRevision, current.ExpectedPolicyRevision);
+        Assert.Equal(IndexJobType.Reconcile, current.JobType);
+        Assert.Null(current.FileId);
+        Assert.Null(current.ExpectedFileRevision);
+    }
+
+    [Theory]
+    [InlineData(true, IndexRootStatus.Paused)]
+    [InlineData(true, IndexRootStatus.Offline)]
+    [InlineData(true, IndexRootStatus.AccessDenied)]
+    [InlineData(false, IndexRootStatus.Ready)]
+    [InlineData(false, null)]
+    public async Task ReconcileAdmissionDoesNotChangeJobsForIneligibleOrRemovedRoots(bool enabled, IndexRootStatus? status)
+    {
+        await using DatabaseFixture fixture = await DatabaseFixture.CreateAsync();
+        SqliteIndexRootRepository roots = new(fixture.Factory);
+        SqliteIndexJobRepository jobs = new(fixture.Factory);
+        await jobs.TryEnqueueAsync(1, 1, StartTime, CancellationToken.None);
+        await jobs.TryEnqueueAsync(2, 1, StartTime, CancellationToken.None);
+        long revision = 1;
+        if (status.HasValue)
+        {
+            revision = (await roots.UpdateStateAsync(1, enabled, status.Value, StartTime))!.PolicyRevision;
+        }
+        else
+        {
+            Assert.True(await roots.RemoveAsync(1));
+        }
+
+        object[][] before = await fixture.ReadRowsAsync(JobRows);
+        Assert.Equal(ReconcileEnqueueOutcome.NotAdmitted, await jobs.TryEnqueueAsync(1, revision, StartTime, CancellationToken.None));
+        object[][] after = await fixture.ReadRowsAsync(JobRows);
+        Assert.Equal(before.Length, after.Length);
+        for (int i = 0; i < before.Length; i++)
+        {
+            Assert.Equal(before[i], after[i]);
+        }
+    }
+
+    [Theory]
     [InlineData(true, RootEnumerationFailure.CheckpointWriteFailed, "write_failed")]
     [InlineData(false, RootEnumerationFailure.ConsumerFailed, "consumer_failed")]
     public async Task IncompleteScanDoesNotTombstoneUnseenEntriesOrDiscardQueuedWork(

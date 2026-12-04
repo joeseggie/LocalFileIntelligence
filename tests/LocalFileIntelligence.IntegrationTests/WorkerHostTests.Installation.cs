@@ -7,6 +7,7 @@ using System.Text.Json;
 using LocalFileIntelligence.Application.Enumeration;
 using LocalFileIntelligence.Application.Health;
 using LocalFileIntelligence.Application.Persistence;
+using LocalFileIntelligence.Indexer;
 using LocalFileIntelligence.Infrastructure.Enrollment;
 using LocalFileIntelligence.Storage;
 using LocalFileIntelligence.WindowsService;
@@ -180,7 +181,7 @@ public sealed partial class WorkerHostTests
             root = await EnrollAsync(new(seed), selected);
         }
 
-        await WithInstalledIdleWorkerAsync(fixture, async health =>
+        await WithInstalledIdleWorkerAsync(fixture, async (health, _, _) =>
         {
             JsonElement startup = Assert.Single(ReadDiagnostics(fixture.Data), record => Code(record) == "WORKER_STARTUP_PASS");
             Assert.Equal(1, startup.GetProperty("scanned_roots").GetInt32());
@@ -209,7 +210,7 @@ public sealed partial class WorkerHostTests
         Assert.Equal("INSTALL_VALIDATION_PASSED", preflight.Event[1]);
         Assert.False(File.Exists(fixture.InData("index.db")));
 
-        await WithInstalledIdleWorkerAsync(fixture, async health =>
+        await WithInstalledIdleWorkerAsync(fixture, async (health, refresh, failed) =>
         {
             await ReadHealthAsync(health);
             try
@@ -220,6 +221,9 @@ public sealed partial class WorkerHostTests
                     await health.GetIndexStatusAsync().WaitAsync(TestTimeout));
                 Assert.Equal(IndexStatusErrors.ReadFailed, denied.Code);
                 Assert.Equal(new ServiceLifecycle(ServicePhase.Idle), denied.Lifecycle);
+                refresh();
+                RootWatchObservation snapshotFailure = await failed.WaitAsync(TestTimeout);
+                Assert.Null(snapshotFailure.RootId);
             }
             finally
             {
@@ -244,11 +248,12 @@ public sealed partial class WorkerHostTests
         bool drifted = false;
         try
         {
-            await WithInstalledIdleWorkerAsync(fixture, health =>
+            await WithInstalledIdleWorkerAsync(fixture, async (health, refresh, failed) =>
             {
                 Assert.True(drifted);
                 Assert.Equal(new ServiceLifecycle(ServicePhase.Idle), health.GetLifecycle());
-                return Task.CompletedTask;
+                refresh();
+                Assert.Null((await failed.WaitAsync(TestTimeout)).RootId);
             }, inner => new AclDriftingEnrolledTreeReader(inner, () =>
             {
                 fixture.AddDirectoryRule(new(new SecurityIdentifier(WellKnownSidType.WorldSid, null),
@@ -491,10 +496,12 @@ public sealed partial class WorkerHostTests
 
     private static async Task WithInstalledIdleWorkerAsync(
         InstalledStorageFixture fixture,
-        Func<IServiceHealthQueries, Task> inspect,
+        Func<IServiceHealthQueries, Action, Task<RootWatchObservation>, Task> inspect,
         Func<IEnrolledTreeReader, IEnrolledTreeReader>? decorateReader = null)
     {
         TaskCompletionSource idle = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource<Action> refresh = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource<RootWatchObservation> failed = new(TaskCreationOptions.RunContinuationsAsynchronously);
         IServiceHealthQueries? queries = null;
         List<int> serviceStatuses = [];
         using CancellationTokenSource stop = new(TestTimeout);
@@ -503,7 +510,13 @@ public sealed partial class WorkerHostTests
         Task<int> host = WorkerCommand.RunServiceAsync(ServiceArguments(fixture.Data, ServiceTokenFactsFixture.OwnerSid),
             output, error, stop.Token, new(GetUserSid: UnexpectedForegroundIdentity, CaptureHealthQueries: value => queries = value,
                 DecorateReader: decorateReader,
-                Diagnostics: new(Budget: TestTimeout), Installed: SimulatedOwner(fixture) with
+                Diagnostics: new(Budget: TestTimeout), Watching: new(CaptureRefresh: refresh.SetResult, Observe: observation =>
+                {
+                    if (observation.Event == RootWatchEvent.SnapshotFailed)
+                    {
+                        failed.TrySetResult(observation);
+                    }
+                }), Installed: SimulatedOwner(fixture) with
                 {
                     IsServiceContext = () => true,
                     SetServiceExitCode = serviceStatuses.Add,
@@ -515,7 +528,7 @@ public sealed partial class WorkerHostTests
             await Task.WhenAny(idle.Task, host).WaitAsync(TestTimeout);
             Assert.True(idle.Task.IsCompleted, $"Missing startup pass. {error}");
             health = Assert.IsAssignableFrom<IServiceHealthQueries>(queries);
-            await inspect(health);
+            await inspect(health, await refresh.Task.WaitAsync(TestTimeout), failed.Task);
             Assert.False(host.IsCompleted);
         }
         finally
