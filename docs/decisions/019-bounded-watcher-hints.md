@@ -49,6 +49,8 @@ Native overflow is still coverage loss even if excluded-subtree churn fills
 the native buffer. Managed saturation is a separate, rate-limited
 informational event. The worker still counts malformed names, without
 allocating keys, while a gap or missing policy prevents admission.
+An emitted notice includes extra occurrences from its own batch and
+previously suppressed repeats in `suppressed_count`.
 
 ## Consequences and compatibility
 

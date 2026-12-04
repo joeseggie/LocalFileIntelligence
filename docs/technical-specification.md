@@ -313,8 +313,10 @@ and numeric Win32 error. Snapshot and scheduling failures carry `storage_reason`
 of each root/code (or the global snapshot code) are limited to once per five minutes
 while tracked. Changed suspension/resumption transitions and native cancellation
 failures bypass that limit. A `cancellation_failed` reason is reported before the
-drain completes and does not imply the handle was released. The next permitted
-record can carry a bounded `suppressed_count`, distinct from sink `lost_records`.
+drain completes and does not imply the handle was released. A record's bounded
+`suppressed_count` combines repeats since the previous record with extra
+occurrences in the current batch. It is omitted when zero and is distinct from
+sink `lost_records`.
 A rejected name does not imply native loss. Managed hint saturation is separate
 from `ROOT_WATCH_OVERFLOW`, which means native loss or an unusable completion.
 A healthy empty snapshot emits nothing.

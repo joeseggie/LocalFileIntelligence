@@ -282,15 +282,34 @@ public sealed partial class RootWatchCoordinatorTests
             watch.Emit([new(RootWatchAction.Created, "first"), .. Enumerable.Repeat(invalid, 3000),
                 new(RootWatchAction.Changed, "last")]);
             await coordinator.RefreshAsync(CancellationToken.None);
-            Assert.Equal(RootWatchEvent.HintRejected, Assert.Single(observer.Records).Event);
+            AssertRejectedNotice(Assert.Single(observer.Records), 2999);
             Assert.Empty(jobs.Requests);
-            clock.Advance(TimeSpan.FromMilliseconds(500));
+
+            TimeSpan quietPeriod = TimeSpan.FromMilliseconds(500);
+            clock.Advance(quietPeriod);
+            watch.Emit(invalid, invalid, invalid);
             await coordinator.RefreshAsync(CancellationToken.None);
             Assert.Equal((1L, 1L), Assert.Single(jobs.Requests));
+            Assert.Single(observer.Records);
+
+            clock.Advance(TimeSpan.FromMinutes(5) - quietPeriod);
+            watch.Emit(invalid, invalid);
+            await coordinator.RefreshAsync(CancellationToken.None);
+            Assert.Equal(2, observer.Records.Count);
+            AssertRejectedNotice(observer.Records[1], 4);
+            Assert.Single(jobs.Requests);
         }
         finally
         {
             await coordinator.StopAsync();
+        }
+
+        static void AssertRejectedNotice(RootWatchObservation observation, int suppressedCount)
+        {
+            Assert.Equal(RootWatchEvent.HintRejected, observation.Event);
+            Assert.Equal(suppressedCount, observation.SuppressedCount);
+            using JsonDocument document = JsonDocument.Parse(WorkerDiagnosticEvent.FromWatch(observation).Encode(Guid.NewGuid(), Start));
+            Assert.Equal(suppressedCount, document.RootElement.GetProperty("suppressed_count").GetInt32());
         }
     }
 

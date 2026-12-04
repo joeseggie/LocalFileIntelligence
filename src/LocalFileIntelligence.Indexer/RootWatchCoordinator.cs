@@ -649,13 +649,13 @@ public sealed class RootWatchCoordinator(
         if (now >= notice.Due || (transition.HasValue && slot?.LastTransition != transition)
             || failure?.Reason == RootWatchFailureReason.CancellationFailed)
         {
-            observer.Observe(new(kind, slot?.Id, failure, notice.Suppressed, storageFailure));
+            observer.Observe(new(kind, slot?.Id, failure, AddCount(notice.Suppressed, count - 1), storageFailure));
             if (slot is not null && transition.HasValue)
             {
                 slot.LastTransition = transition;
             }
 
-            notice = new() { Due = now + DiagnosticInterval, Suppressed = count - 1 };
+            notice = new() { Due = now + DiagnosticInterval };
         }
         else
         {
