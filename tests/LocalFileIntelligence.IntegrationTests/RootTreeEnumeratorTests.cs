@@ -637,6 +637,8 @@ public sealed class RootTreeEnumeratorTests
         private readonly List<OneShotTimer> _timers = [];
         private long _timestamp;
 
+        internal Action<TimeSpan>? TimerCreated { get; init; }
+
         public override long TimestampFrequency => TimeSpan.TicksPerSecond;
         public override long GetTimestamp() => Volatile.Read(ref _timestamp);
         public override DateTimeOffset GetUtcNow() => utcNow?.AddTicks(GetTimestamp()) ?? base.GetUtcNow();
@@ -645,6 +647,7 @@ public sealed class RootTreeEnumeratorTests
         {
             OneShotTimer timer = new(this, callback, state);
             timer.Change(dueTime, period);
+            TimerCreated?.Invoke(dueTime);
             return timer;
         }
 

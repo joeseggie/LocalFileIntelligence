@@ -166,9 +166,11 @@ LFI-040 binds recursive notifications to the actual verified root handle, with
 no link traversal, recall, or backup intent. The leaf shares delete; the watcher
 does not pin the ancestor chain after binding. Refresh checks the live handle and
 periodically verifies the current name and list access with a new relative open.
-Notifications may originate in excluded subtrees, but neither notification names
-nor child paths are delivered, logged, or opened. No notification authorizes an
-inventory change.
+LFI-041 delivers notification names only for bounded, in-process lexical checks and
+debounce against the current exclusion revision. Names and keys are never logged or
+persisted. An alias-shaped hint or a named stream recheck does not grant access
+to any entry; no child or stream is opened. Rejected paths cannot become path
+work. No notification authorizes inventory changes.
 
 Disable/removal and access drift stop observation on detection, not instantaneously.
 Future root controls should signal a post-commit refresh; the enqueue transaction
@@ -176,7 +178,8 @@ independently rejects revoked state or stale policy even before a watch drains.
 Fresh verification before enqueue is a point-in-time check. An ineligible,
 replaced, or disconnected binding is not re-enrolled, and watcher failure does not
 purge cached rows or grant access to them. See
-[ADR-018](decisions/018-verified-windows-root-watches.md).
+[ADR-018](decisions/018-verified-windows-root-watches.md) and
+[ADR-019](decisions/019-bounded-watcher-hints.md).
 
 Selecting a root does not grant an MCP client access to it. Every client/root pair
 gets a separate grant, metadata first; extracted content is an additional opt-in.

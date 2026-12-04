@@ -70,11 +70,12 @@ and disposable Windows VM verification.
 
 LFI-040 [watches eligible roots](docs/technical-specification.md#selected-root-watching)
 through verified Windows directory handles after the serial startup pass. Disable,
-removal, or loss of the verified binding suspends the watch. Overflow and known
-coverage gaps queue root reconciliation without changing inventory. The first roots
-can have roughly five hours between scan completion and watch attachment at the
-32-root limit. File-event processing, job dispatch, and reconciliation after attachment
-are not implemented; the Phase 4 convergence gate remains open.
+removal, or loss of the verified binding suspends the watch. LFI-041 validates and
+debounces hints in memory; eligible batches and coverage gaps queue root
+reconciliation without changing inventory. The first roots can have roughly
+five hours between scan completion and watch attachment at the 32-root limit.
+File-level incremental indexing, job dispatch, and reconciliation scans after
+attachment are not implemented; the Phase 4 convergence gate remains open.
 
 `McpServer` fails explicitly until Phase 8; Desktop is a boundary-only library until Phase 6.
 
@@ -117,7 +118,7 @@ failure codes `4`-`9` are listed in the [CLI specification](docs/technical-speci
 | --- | --- |
 | [Technical specification](docs/technical-specification.md) | User-supplied baseline, scope, limits, and working-index acceptance criteria |
 | [Architecture](docs/architecture.md) | Components, project references, identity, IPC, and pipeline |
-| [Architecture decisions](docs/decisions/README.md) | ADR-001 through ADR-018 |
+| [Architecture decisions](docs/decisions/README.md) | ADR-001 through ADR-019 |
 | [Database design](docs/database-design.md) | Initial tables, ISO 8601 timestamps, FTS5, and migration rules |
 | [MCP contracts](docs/mcp-contracts.md) | Nine read-only tools, three resources, three prompts, and privacy boundaries |
 | [Security](docs/security.md) | Least privilege, path/ACL checks, consent, storage, and agent locality |

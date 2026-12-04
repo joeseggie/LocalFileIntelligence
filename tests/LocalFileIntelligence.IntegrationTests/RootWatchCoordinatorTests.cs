@@ -11,7 +11,7 @@ using static LocalFileIntelligence.IntegrationTests.RootTreeEnumeratorTests;
 
 namespace LocalFileIntelligence.IntegrationTests;
 
-public sealed class RootWatchCoordinatorTests
+public sealed partial class RootWatchCoordinatorTests
 {
     private static readonly DateTimeOffset Start = new(2026, 1, 1, 0, 0, 0, TimeSpan.Zero);
     private static readonly TimeSpan Wait = TimeSpan.FromSeconds(10);
@@ -71,7 +71,7 @@ public sealed class RootWatchCoordinatorTests
             roots.ListFailure = new SqliteException("synthetic busy", 5 | 0x100);
             coordinator.RequestRefresh();
             await coordinator.RefreshAsync(CancellationToken.None);
-            watcher.Armed[0].Emit(RootWatchSignal.Loss);
+            watcher.Armed[0].Emit(RootWatchNotification.Loss);
             roots.Registered.Add(3, Root(3));
             foreach (int delay in new[] { 1, 5 })
             {
@@ -116,7 +116,7 @@ public sealed class RootWatchCoordinatorTests
             await coordinator.RefreshAsync(CancellationToken.None);
             roots.ReadFailure = (id) => id == 1
                 ? new IndexRootReadException(new InstalledStorageGuardException(WorkerStorageFailure.UnsafeAcl)) : null;
-            watcher.Armed[0].Emit(RootWatchSignal.Loss);
+            watcher.Armed[0].Emit(RootWatchNotification.Loss);
             await coordinator.RefreshAsync(CancellationToken.None);
             Assert.True(watcher.Armed[0].Disposed);
             Assert.False(watcher.Armed[1].Disposed);
@@ -154,7 +154,7 @@ public sealed class RootWatchCoordinatorTests
         {
             await coordinator.RefreshAsync(CancellationToken.None);
             FakeWatch watch = Assert.Single(watcher.Armed);
-            watch.Emit(RootWatchSignal.Loss);
+            watch.Emit(RootWatchNotification.Loss);
             jobs.Enqueue = (root, revision, token) =>
             {
                 if (revision == 1)
@@ -170,7 +170,7 @@ public sealed class RootWatchCoordinatorTests
 
                 if (jobs.Requests.Count == 3)
                 {
-                    watch.Emit(RootWatchSignal.Loss);
+                    watch.Emit(RootWatchNotification.Loss);
                 }
 
                 return Task.FromResult(ReconcileEnqueueOutcome.Queued);
@@ -210,7 +210,7 @@ public sealed class RootWatchCoordinatorTests
         {
             await coordinator.RefreshAsync(CancellationToken.None);
             FakeWatch watch = Assert.Single(watcher.Armed);
-            watch.Emit(RootWatchSignal.Loss);
+            watch.Emit(RootWatchNotification.Loss);
             await coordinator.RefreshAsync(CancellationToken.None);
             Assert.Equal((1L, 1L), Assert.Single(jobs.Requests));
 
@@ -242,7 +242,7 @@ public sealed class RootWatchCoordinatorTests
         {
             await coordinator.RefreshAsync(CancellationToken.None);
             FakeWatch watch = Assert.Single(watcher.Armed);
-            watch.Emit(RootWatchSignal.Loss);
+            watch.Emit(RootWatchNotification.Loss);
             jobs.Enqueue = (id, _, _) =>
             {
                 if (removed)
@@ -287,7 +287,15 @@ public sealed class RootWatchCoordinatorTests
         {
             await coordinator.RefreshAsync(CancellationToken.None);
             FakeWatch watch = Assert.Single(watcher.Armed);
-            watch.Emit(RootWatchSignal.Loss);
+            if (deadline)
+            {
+                watch.Emit(new RootWatchRecord(RootWatchAction.Changed, "synthetic.txt"));
+                clock.Advance(TimeSpan.FromMilliseconds(500));
+            }
+            else
+            {
+                watch.Emit(RootWatchNotification.Loss);
+            }
 
             int[] retryDelays = [1, 5, 30, 60, 60];
             for (int attempt = 0; attempt < retryDelays.Length; attempt++)
@@ -352,17 +360,17 @@ public sealed class RootWatchCoordinatorTests
             await coordinator.RefreshAsync(CancellationToken.None);
             FakeWatch old = watcher.Armed[0], healthy = watcher.Armed[1];
             watcher.ProbeFailure = new(RootWatchFailureReason.SharingViolation, 32);
-            old.Emit(RootWatchSignal.Loss);
+            old.Emit(RootWatchNotification.Loss);
             await coordinator.RefreshAsync(CancellationToken.None);
             Assert.False(old.Disposed);
             Assert.Empty(jobs.Requests);
 
-            old.Emit(RootWatchSignal.None, new(RootWatchFailureReason.Unavailable));
+            old.Emit(RootWatchNotification.Failed(new(RootWatchFailureReason.Unavailable)));
             watcher.ArmFailure = new(RootWatchFailureReason.Replaced);
             await coordinator.RefreshAsync(CancellationToken.None);
             Assert.True(old.Disposed);
             Assert.False(healthy.Disposed);
-            old.Emit(RootWatchSignal.Loss);
+            old.Emit(RootWatchNotification.Loss);
             clock.Advance(TimeSpan.FromSeconds(5));
             await coordinator.RefreshAsync(CancellationToken.None);
             Assert.Equal(2, watcher.Armed.Count);
@@ -374,7 +382,7 @@ public sealed class RootWatchCoordinatorTests
             Assert.False(healthy.Disposed);
             Assert.Equal((1L, 1L), Assert.Single(jobs.Requests));
 
-            old.Emit(RootWatchSignal.Loss);
+            old.Emit(RootWatchNotification.Loss);
             clock.Advance(TimeSpan.FromSeconds(5));
             await coordinator.RefreshAsync(CancellationToken.None);
             Assert.Single(jobs.Requests);
@@ -409,7 +417,7 @@ public sealed class RootWatchCoordinatorTests
 
                 return null;
             };
-            watcher.Armed[0].Emit(RootWatchSignal.Loss);
+            watcher.Armed[0].Emit(RootWatchNotification.Loss);
             Task refresh = coordinator.RefreshAsync(CancellationToken.None);
             await entered.Task.WaitAsync(Wait);
             clock.Advance(TimeSpan.FromSeconds(5));
@@ -581,7 +589,7 @@ public sealed class RootWatchCoordinatorTests
         {
             await coordinator.RefreshAsync(CancellationToken.None);
             RootWatchFailure failure = new(RootWatchFailureReason.Unavailable);
-            watcher.Armed[0].Emit(RootWatchSignal.None, failure);
+            watcher.Armed[0].Emit(RootWatchNotification.Failed(failure));
             watcher.ArmFailure = failure;
             await coordinator.RefreshAsync(CancellationToken.None);
             clock.Advance(TimeSpan.FromSeconds(1));
@@ -676,7 +684,7 @@ public sealed class RootWatchCoordinatorTests
         try
         {
             await coordinator.RefreshAsync(CancellationToken.None);
-            watcher.Armed[0].Emit(RootWatchSignal.Loss);
+            watcher.Armed[0].Emit(RootWatchNotification.Loss);
             jobs.Enqueue = (_, _, _) => throw new ObjectDisposedException("fixture");
             await Assert.ThrowsAsync<ObjectDisposedException>(() => coordinator.RefreshAsync(CancellationToken.None));
         }
@@ -711,6 +719,8 @@ public sealed class RootWatchCoordinatorTests
         internal Exception? ListFailure { get; set; }
         internal Func<CancellationToken, Task<IReadOnlyList<IndexRoot>>>? Listing { get; init; }
         internal Func<long, Exception?>? ReadFailure { get; set; }
+        internal Func<long, CancellationToken, Task<IndexRoot?>>? Reading { get; set; }
+        internal Func<long, long, CancellationToken, Task<RootExclusionSnapshot?>>? ReadingPolicy { get; set; }
 
         public Task<IReadOnlyList<IndexRoot>> ListAsync(CancellationToken cancellationToken) =>
             Listing is { } list ? list(cancellationToken)
@@ -718,11 +728,15 @@ public sealed class RootWatchCoordinatorTests
                 : Task.FromResult<IReadOnlyList<IndexRoot>>(Registered.Values.ToArray());
 
         public Task<IndexRoot?> GetByIdAsync(long id, CancellationToken cancellationToken) =>
-            ReadFailure?.Invoke(id) is { } failure ? Task.FromException<IndexRoot?>(failure)
+            Reading is { } read ? read(id, cancellationToken)
+                : ReadFailure?.Invoke(id) is { } failure ? Task.FromException<IndexRoot?>(failure)
                 : Task.FromResult(Registered.GetValueOrDefault(id));
 
         public Task<IndexRoot> AddAsync(IndexRootRegistration registration, CancellationToken cancellationToken) => throw new NotSupportedException();
-        public Task<RootExclusionSnapshot?> GetExclusionsAsync(long id, long expectedPolicyRevision, CancellationToken cancellationToken) => throw new NotSupportedException();
+        public Task<RootExclusionSnapshot?> GetExclusionsAsync(long id, long expectedPolicyRevision, CancellationToken cancellationToken) =>
+            ReadingPolicy is { } read ? read(id, expectedPolicyRevision, cancellationToken)
+                : Task.FromResult(Registered.GetValueOrDefault(id)?.PolicyRevision == expectedPolicyRevision
+                    ? new RootExclusionSnapshot(id, expectedPolicyRevision, new([])) : null);
         public Task<IndexRoot> ReplaceExclusionsAsync(long id, long expectedPolicyRevision, IReadOnlyList<IndexPathExclusion> exclusions,
             DateTimeOffset updatedAt, CancellationToken cancellationToken) => throw new NotSupportedException();
         public Task<IndexRoot?> UpdateDetailsAsync(long id, string displayName, DateTimeOffset updatedAt, CancellationToken cancellationToken) => throw new NotSupportedException();
@@ -751,11 +765,12 @@ public sealed class RootWatchCoordinatorTests
         internal RootWatchFailure? ArmFailure { get; set; }
         internal Func<IndexRoot, CancellationToken, RootWatchFailure?>? Probing { get; set; }
         internal Action<IndexRoot>? BeforeArm { get; init; }
+        internal Action<FakeWatch>? AfterArm { get; init; }
 
         public RootWatchFailure? Probe(IndexRoot root, CancellationToken cancellationToken) =>
             Probing is { } probe ? probe(root, cancellationToken) : ProbeFailure;
 
-        public RootWatchArmResult Arm(IndexRoot root, Action<RootWatchSignal, RootWatchFailure?> report,
+        public RootWatchArmResult Arm(IndexRoot root, Action<RootWatchNotification> report,
             CancellationToken cancellationToken)
         {
             BeforeArm?.Invoke(root);
@@ -766,25 +781,28 @@ public sealed class RootWatchCoordinatorTests
 
             FakeWatch watch = new(root.Id, report);
             Armed.Add(watch);
+            AfterArm?.Invoke(watch);
             return new RootWatchArmResult.Armed(watch);
         }
     }
 
-    private sealed class FakeWatch(long rootId, Action<RootWatchSignal, RootWatchFailure?> report) : IRootWatchSubscription
+    private sealed class FakeWatch(long rootId, Action<RootWatchNotification> report) : IRootWatchSubscription
     {
         internal long RootId { get; } = rootId;
         internal bool Disposed { get; private set; }
         internal Action<CancellationToken>? Check { get; set; }
+        internal RootWatchFailure? RecheckFailure { get; set; }
         internal Task? DrainCompletion { get; set; }
         internal RootWatchFailure? DisposeFailure { get; set; }
         public RootWatchFailure? CancellationFailure => Disposed ? DisposeFailure : null;
         public RootWatchFailure? Recheck(IndexRoot root, CancellationToken cancellationToken)
         {
             Check?.Invoke(cancellationToken);
-            return null;
+            return RecheckFailure;
         }
 
-        internal void Emit(RootWatchSignal signal, RootWatchFailure? failure = null) => report(signal, failure);
+        internal void Emit(RootWatchNotification notification) => report(notification);
+        internal void Emit(params RootWatchRecord[] records) => Emit(RootWatchNotification.ForRecords(records));
         public ValueTask DisposeAsync()
         {
             Disposed = true;
