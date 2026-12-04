@@ -1,4 +1,5 @@
 using System.Buffers;
+using System.Diagnostics.CodeAnalysis;
 using System.Text;
 
 namespace LocalFileIntelligence.Core.Configuration;
@@ -13,43 +14,73 @@ public static class IndexEntryPath
     public static string Normalize(string relativePath)
     {
         ArgumentNullException.ThrowIfNull(relativePath);
-        if (string.IsNullOrWhiteSpace(relativePath) || relativePath.Length > 32767)
+        if (ValidationError(relativePath) is { } error)
         {
-            throw new FormatException("An entry path must contain 1-32767 characters.");
+            throw new FormatException(error);
         }
 
-        ReadOnlySpan<char> remaining = relativePath.AsSpan();
+        return relativePath.Replace('/', '\\');
+    }
+
+    public static bool IsValid(ReadOnlySpan<char> relativePath) => ValidationError(relativePath) is null;
+
+    public static bool TryNormalize(ReadOnlySpan<char> relativePath, [NotNullWhen(true)] out string? normalized)
+    {
+        normalized = IsValid(relativePath) ? relativePath.ToString().Replace('/', '\\') : null;
+        return normalized is not null;
+    }
+
+    public static bool TryNormalizeKey(ReadOnlySpan<char> relativePath, [NotNullWhen(true)] out string? key)
+    {
+        key = TryNormalize(relativePath, out string? normalized) ? normalized.ToUpperInvariant() : null;
+        return key is not null;
+    }
+
+    private static string? ValidationError(ReadOnlySpan<char> path)
+    {
+        if (path.Length is 0 or > 32767 || path.IsWhiteSpace())
+        {
+            return "An entry path must contain 1-32767 characters.";
+        }
+
+        ReadOnlySpan<char> remaining = path;
         while (!remaining.IsEmpty)
         {
             if (Rune.DecodeFromUtf16(remaining, out _, out int charactersConsumed) != OperationStatus.Done)
             {
-                throw new FormatException("An entry path must contain valid Unicode.");
+                return "An entry path must contain valid Unicode.";
             }
 
             remaining = remaining[charactersConsumed..];
         }
 
-        string normalized = relativePath.Replace('/', '\\');
-        if (normalized[0] == '\\' || (normalized.Length >= 2 && normalized[1] == ':'))
+        if (path[0] is '\\' or '/' || (path.Length >= 2 && path[1] == ':'))
         {
-            throw new FormatException("An entry path must be relative to its selected root.");
+            return "An entry path must be relative to its selected root.";
         }
 
-        foreach (string component in normalized.Split('\\'))
+        foreach (Range range in path.SplitAny("\\/"))
         {
+            ReadOnlySpan<char> component = path[range];
             if (component.Length is 0 or > 255
                 || component is "." or ".."
-                || component.EndsWith(' ')
-                || component.EndsWith('.')
-                || component.Any(static character =>
-                    char.IsControl(character) || "\"<>|:?*".Contains(character))
+                || component[^1] is ' ' or '.'
+                || component.ContainsAny("\"<>|:?*")
                 || IsReserved(component))
             {
-                throw new FormatException("An entry path contains an unsupported Windows path component.");
+                return "An entry path contains an unsupported Windows path component.";
+            }
+
+            foreach (char character in component)
+            {
+                if (char.IsControl(character))
+                {
+                    return "An entry path contains an unsupported Windows path component.";
+                }
             }
         }
 
-        return normalized;
+        return null;
     }
 
     public static string NormalizeParent(string relativePath)
@@ -68,10 +99,11 @@ public static class IndexEntryPath
         return NormalizeParent(relativePath).ToUpperInvariant();
     }
 
-    private static bool IsReserved(string component)
+    private static bool IsReserved(ReadOnlySpan<char> component)
     {
-        string stem = component.Split('.')[0].TrimEnd(' ');
-        if (ReservedNames.Contains(stem))
+        int dot = component.IndexOf('.');
+        ReadOnlySpan<char> stem = (dot < 0 ? component : component[..dot]).TrimEnd(' ');
+        if (ReservedNames.GetAlternateLookup<ReadOnlySpan<char>>().Contains(stem))
         {
             return true;
         }

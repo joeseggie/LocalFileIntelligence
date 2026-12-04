@@ -23,7 +23,7 @@ WindowsService, Desktop, and McpServer. Their responsibilities/dependencies and 
 pipeline are defined in `architecture.md`. Desktop/McpServer use authenticated Named
 Pipes, never SQLite directly. Each agent launches a separate stdio process.
 
-The 15 architecture decisions are indexed in `decisions/README.md`. They cover native
+The architecture decisions are indexed in `decisions/README.md`. They cover native
 UI, runtime, service identity, SQLite/FTS5, IPC, MCP stdio/process isolation, selected
 roots, local processing, reconciliation, SHA-256, read-only tools, MVVM, and deferred
 semantics.
@@ -157,8 +157,8 @@ Configuration validation and installation preflight never attach watches. Each
 watch holds an overlapped list handle to the verified fixed-NTFS directory, not
 a second open by textual path. A single recursive read per watch uses a 64 KiB
 buffer; at most 32 watches including drains own buffers (2 MiB total). Notification
-names remain in the native read buffer; the adapter emits only action flags, loss,
-or a redacted failure. It does not open any child or apply exclusion rules to hints.
+names from a valid native completion are copied before rearm for synchronous
+in-process normalization only. The adapter does not open descendants.
 
 The worker refreshes registrations immediately after startup, then normally every
 five seconds. Future in-process writes can request a coalesced post-commit refresh.
@@ -176,15 +176,26 @@ sweep budgets are cooperative. A root-local probe deadline suspends the affected
 watch. A sweep deadline defers remaining checks and drains late attachments without
 suspending previously armed watches.
 
-Ordinary notifications do not schedule file work. Overflow, rearm after a known
-interruption, a policy revision change, and first arm without a verified complete
-startup scan under the current policy mark a coverage gap, independently of hash
-coverage. A policy change alone does not reopen the same enrollment. The service
-queues a deduplicated, root-level `reconcile` request that independently checks
-current eligibility and policy in SQLite. An already-running row does not
-acknowledge a new loss. Notification loss is not evidence that any file should be
-removed. This slice does not execute requests, normalize per-file events, or scan
-periodically; only a verified complete scan may sweep unseen inventory.
+LFI-041 requires a current exclusion snapshot before arming and admitting hints.
+It rejects invalid paths and filters recursive exclusions before buffering.
+Eligible create/change/delete and rename endpoints coalesce by normalized
+root-relative key, with at most 32 keys and 32,768 UTF-16 units per slot.
+Ordinary work is due after 500 ms of quiet or two seconds from the first hint,
+subject to admission and pacing. Exact-excluded changes are skipped; topology
+hints on exact exclusions can still request root work for descendants.
+
+Native loss, saturation, rearm after interruption, a policy revision change,
+and first attachment without current startup coverage or after a policy delay
+mark gaps, independently of hash coverage. Gaps supersede partial work without
+waiting for debounce. A policy
+change clears old hints but does not itself reopen the enrollment. Eligible
+batches and gaps queue one deduplicated root-level `reconcile` request under
+transactional eligibility and policy checks. An already-running row does not
+acknowledge new work. Shutdown discards unsent hints and drains the watches.
+Events never establish that a file should be removed. This slice does not
+dispatch requests, index individual changes, or scan periodically; only a
+verified complete scan may sweep unseen inventory. See
+[ADR-019](decisions/019-bounded-watcher-hints.md) for limitations.
 
 Watch attachment follows the entire serial startup pass. Earlier roots can have
 roughly five hours between scan completion and attachment at the 32-root limit,
@@ -286,8 +297,8 @@ records, including across worker starts.
 | `info` | `WORKER_STARTED`, `WORKER_MIGRATION_COMPLETED`, `WORKER_RECOVERY_COMPLETED`, `WORKER_STOPPING`, `DIAGNOSTICS_SEGMENT`, `DIAGNOSTICS_ROTATED` | JSONL |
 | `info` | `WORKER_STARTUP_PASS`, `SCAN_COMPLETED` | JSONL and existing stdout |
 | `warning` | `ROOT_STORAGE_OVERLAP`, `SCAN_RECOVERY_CLOCK_SKEW` | JSONL and existing stdout |
-| `info` | `ROOT_WATCH_RESUMED` | JSONL |
-| `warning` | `ROOT_WATCH_SUSPENDED`, `ROOT_WATCH_OVERFLOW`, `ROOT_RECONCILE_SCHEDULE_FAILED`, `WATCH_ROOT_SNAPSHOT_FAILED` | JSONL |
+| `info` | `ROOT_WATCH_RESUMED`, `ROOT_WATCH_HINT_SATURATED` | JSONL |
+| `warning` | `ROOT_WATCH_SUSPENDED`, `ROOT_WATCH_OVERFLOW`, `ROOT_WATCH_HINT_REJECTED`, `ROOT_RECONCILE_SCHEDULE_FAILED`, `WATCH_ROOT_SNAPSHOT_FAILED` | JSONL |
 | `info` / `warning` / `error` | Lowercase [scan reasons](database-design.md#transaction-invariants): cancelled / incomplete / failed, excluding `legacy` | JSONL and existing stdout |
 | `error` | `MIGRATION_FAILED`, `HOST_WORKER_FAILED` | JSONL if recorded under the lease; existing stderr for the selected failure; SCM ETW if not recorded |
 | `error` | `HOST_IDENTITY_UNSUPPORTED`, `DATA_DIRECTORY_INVALID`, `DATA_DIRECTORY_WORKING_DIRECTORY`, `DATA_DIRECTORY_UNAVAILABLE`, `HOST_LEASE_BUSY`, `HOST_LEASE_UNAVAILABLE`, `HOST_STOP_TIMEOUT` | Existing stderr and SCM ETW; not JSONL |
@@ -302,8 +313,12 @@ and numeric Win32 error. Snapshot and scheduling failures carry `storage_reason`
 of each root/code (or the global snapshot code) are limited to once per five minutes
 while tracked. Changed suspension/resumption transitions and native cancellation
 failures bypass that limit. A `cancellation_failed` reason is reported before the
-drain completes and does not imply the handle was released. The next permitted
-record can carry a bounded `suppressed_count`, distinct from sink `lost_records`.
+drain completes and does not imply the handle was released. A record's bounded
+`suppressed_count` combines repeats since the previous record with extra
+occurrences in the current batch. It is omitted when zero and is distinct from
+sink `lost_records`.
+A rejected name does not imply native loss. Managed hint saturation is separate
+from `ROOT_WATCH_OVERFLOW`, which means native loss or an unusable completion.
 A healthy empty snapshot emits nothing.
 
 Slots hold at most 1 MiB each, with 1 KiB per encoded record including LF. Use the

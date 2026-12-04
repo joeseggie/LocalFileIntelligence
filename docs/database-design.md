@@ -355,8 +355,10 @@ ordered timestamp, so clock skew does not prevent revocation.
 Startup recovers leases expired at the captured recovery time. Unexpired leases
 remain in place until another start or a future dispatcher's claim-time recovery.
 
-The watcher scheduler submits a due-now root-level `reconcile` with dedupe key
-`root-reconcile`, no file ID/revision, and the expected current policy revision.
+When a debounced hint batch or coverage gap is due, the watcher scheduler submits
+a root-level `reconcile` with dedupe key `root-reconcile`, no file ID/revision or
+path payload, and the expected current policy revision. It accepts eligible
+`pending`, `scanning`, `ready`, and `error` roots.
 It is the only enqueue path that also admits an enabled `error` root; generic
 enqueue continues to reject new work there. Existing claim and retention rules
 can keep current, previously admitted root-level `scan` and `reconcile` work on
@@ -364,12 +366,13 @@ can keep current, previously admitted root-level `scan` and `reconcile` work on
 same transaction. If the root no longer qualifies or the revision is stale, the
 transaction rolls back retirement instead of cancelling current work.
 
-A new or deduplicated queued row acknowledges the captured loss. A running row
-does not: the watcher keeps an in-memory loss bit and retries no sooner than
-30 seconds. LFI-042/044 own a durable successor for loss during running work
+A new or deduplicated queued row acknowledges the captured batch or gap, not
+hints received during the write. A running row does not acknowledge it: the
+watcher keeps a path-free scheduling intent and retries no sooner than 30
+seconds. LFI-042/044 own a durable successor for new work during a running job
 across restart. A completed startup scan does not retire an older queued request
 in this slice; future retirement requires verified same-policy coverage and no
-newer loss.
+newer work.
 
 **Scoped revisions:** increment each affected index_roots.index_revision in the same
 transaction as query-visible changes. API indexRevision is the sum for the requested,
@@ -436,7 +439,8 @@ persisted lease, not active execution. Its lease is expired at or before the cap
 UTC time at stored millisecond precision. Expired running leases degrade health;
 historical terminal jobs do not. Failed rows distinguish `lease_expired` from
 other failures without returning error text. Reporting does not change any row.
-The worker can queue root reconciliation but does not dispatch jobs.
+The worker can queue root reconciliation for debounced hints or coverage gaps
+but does not dispatch jobs.
 Root `index_revision` is for later scoped metadata aggregation, not job or
 lease-time freshness.
 

@@ -437,23 +437,8 @@ public sealed class WindowsEnrolledTreeReader : IEnrolledTreeReader
             return (attributes & FileAttributes.Device) != 0 ? RootEnumerationGap.UnsupportedEntryType : null;
         }
 
-        private static bool IsSupportedComponent(string name)
-        {
-            if (name.AsSpan().ContainsAny('\\', '/'))
-            {
-                return false;
-            }
-
-            try
-            {
-                _ = IndexEntryPath.Normalize(name);
-                return true;
-            }
-            catch (FormatException)
-            {
-                return false;
-            }
-        }
+        private static bool IsSupportedComponent(string name) =>
+            !name.AsSpan().ContainsAny('\\', '/') && IndexEntryPath.IsValid(name);
 
         private readonly record struct FileSnapshot(
             RootDirectoryHandles.FileIdentity Identity, FileAttributes Attributes, long Length,

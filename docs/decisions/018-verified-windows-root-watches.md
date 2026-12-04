@@ -1,6 +1,7 @@
 # ADR-018: Verified Windows root watches
 
 Status: Implemented in LFI-040 ([#26](https://github.com/joeseggie/LocalFileIntelligence/issues/26)).
+Extended by [ADR-019](019-bounded-watcher-hints.md).
 Extends [ADR-009](009-selected-folders.md) and [ADR-011](011-reconciliation.md).
 
 ## Context and decision
@@ -16,11 +17,12 @@ open to confirm current list access before scheduling and periodically while
 healthy.
 
 A single worker coordinator owns up to 32 slots, including drains, and checks
-persisted enabled state and storage overlap. Only bounded action flags and
-failure signals cross the adapter boundary. Never normalize, open, or persist
-notification names. On revocation or interruption, invalidate the old signal
-generation, request native cancellation, and wait for completion before
-reusing the slot. Normal shutdown drains before releasing the database lease.
+persisted enabled state and storage overlap. LFI-040 delivered only action flags
+and failure signals. ADR-019 permits transient normalization inside the worker,
+but notification names are never opened, logged, or persisted. On revocation or
+interruption, invalidate the old signal generation, request native cancellation,
+and wait for completion before reusing the slot. Normal shutdown drains before
+releasing the database lease.
 
 Overflow and known attachment or rearm gaps can add a due-now root `reconcile`
 request to the existing leased job table. Transactional eligibility and policy
@@ -49,7 +51,8 @@ rate-limited, but changed watch transitions and native cancellation failures are
 reported immediately. Inventory still comes from verified scans. The serial
 startup pass can leave a scan-to-watch
 gap, dispatch is deferred, and loss after a job is already running is not yet a
-durable successor. LFI-041/042/044 own event processing, dispatch and reconciliation.
+durable successor. ADR-019 covers LFI-041 normalization; LFI-042/044 own dispatch
+and reconciliation.
 
 ## Validation
 

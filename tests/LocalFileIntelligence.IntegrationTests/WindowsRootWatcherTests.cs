@@ -16,14 +16,23 @@ public sealed class WindowsRootWatcherTests
     private static readonly TimeSpan Timeout = TimeSpan.FromSeconds(10);
 
     [WindowsFact]
-    public void NotificationParserAcceptsAlignedChainWithFinalZeroOffset()
+    public void NotificationParserCopiesOrderedNamesFromAlignedChain()
     {
-        byte[] buffer = new byte[32];
-        WriteHeader(buffer, 16, 1, 2);
-        WriteHeader(buffer.AsSpan(16), 0, 5, 2);
+        const string stream = "synthetic.txt:Zone.Identifier";
+        const string invalidUnicode = "unpaired-\uD800";
+        byte[] buffer = Encode((1, "original.txt"), (4, "original.txt"), (5, "renamed.txt"), (3, stream), (2, invalidUnicode));
 
-        Assert.Equal(RootWatchSignal.Created | RootWatchSignal.Renamed,
-            WindowsRootWatcherFactory.ParseNotifications(buffer, 32));
+        RootWatchNotification notification = WindowsRootWatcherFactory.ParseNotifications(buffer, (uint)buffer.Length);
+        Array.Clear(buffer);
+        Assert.False(notification.Lost);
+        Assert.Equal(new[]
+        {
+            (RootWatchAction.Created, "original.txt"), (RootWatchAction.RenameOld, "original.txt"),
+            (RootWatchAction.RenameNew, "renamed.txt"), (RootWatchAction.Changed, stream),
+            (RootWatchAction.Deleted, invalidUnicode),
+        }, notification.Records.ToArray().Select(static record => (record.Action, record.RelativeName)));
+        Assert.DoesNotContain(stream, notification.ToString());
+        Assert.DoesNotContain(stream, notification.Records.Span[3].ToString());
     }
 
     [WindowsTheory]
@@ -43,7 +52,9 @@ public sealed class WindowsRootWatcherTests
         byte[] buffer = new byte[32];
         WriteHeader(buffer, next, 1, nameLength);
 
-        Assert.Equal(RootWatchSignal.Loss, WindowsRootWatcherFactory.ParseNotifications(buffer, transferred));
+        RootWatchNotification notification = WindowsRootWatcherFactory.ParseNotifications(buffer, transferred);
+        Assert.True(notification.Lost);
+        Assert.True(notification.Records.IsEmpty);
     }
 
     [WindowsTheory]
@@ -61,7 +72,7 @@ public sealed class WindowsRootWatcherTests
             OperationReleased: () => Interlocked.Increment(ref releases)));
 
         RootWatchArmResult.Rejected rejection = Assert.IsType<RootWatchArmResult.Rejected>(
-            watcher.Arm(root, (_, _) => { }, CancellationToken.None));
+            watcher.Arm(root, _ => { }, CancellationToken.None));
 
         Assert.Equal(injectedError, rejection.Failure.NativeError);
         Assert.Equal(0, completions);
@@ -78,7 +89,9 @@ public sealed class WindowsRootWatcherTests
         WriteHeader(buffer, 16, 1, 2);
         WriteHeader(buffer.AsSpan(16), 0, action, 2);
 
-        Assert.Equal(RootWatchSignal.Loss, WindowsRootWatcherFactory.ParseNotifications(buffer, 32));
+        RootWatchNotification notification = WindowsRootWatcherFactory.ParseNotifications(buffer, 32);
+        Assert.True(notification.Lost);
+        Assert.True(notification.Records.IsEmpty);
     }
 
     [WindowsFact]
@@ -91,7 +104,8 @@ public sealed class WindowsRootWatcherTests
         TaskCompletionSource firstCompletion = new(TaskCreationOptions.RunContinuationsAsynchronously);
         using ManualResetEventSlim release = new();
         TaskCompletionSource<RootWatchFailure> failed = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        RootWatchSignal delivered = RootWatchSignal.None;
+        List<RootWatchRecord> delivered = [];
+        List<int> submissionsAtDelivery = [];
         int submissions = 0, completions = 0, releases = 0;
         WindowsRootWatcherFactory watcher = new(new(
             RejectSubmission: () => Interlocked.Increment(ref submissions) <= 2 ? null : 1450,
@@ -105,10 +119,15 @@ public sealed class WindowsRootWatcherTests
             },
             OperationReleased: () => Interlocked.Increment(ref releases)));
         IRootWatchSubscription subscription = Assert.IsType<RootWatchArmResult.Armed>(
-            watcher.Arm(root, (signal, error) =>
+            watcher.Arm(root, notification =>
             {
-                delivered |= signal;
-                if (error is not null)
+                if (!notification.Records.IsEmpty)
+                {
+                    submissionsAtDelivery.Add(submissions);
+                    delivered.AddRange(notification.Records.ToArray());
+                }
+
+                if (notification.Failure is { } error)
                 {
                     failed.TrySetResult(error);
                 }
@@ -127,8 +146,13 @@ public sealed class WindowsRootWatcherTests
             await subscription.DisposeAsync().AsTask().WaitAsync(Timeout);
         }
 
-        Assert.True(delivered.HasFlag(RootWatchSignal.Created));
-        Assert.True(delivered.HasFlag(RootWatchSignal.Renamed));
+        Assert.Equal(new[]
+        {
+            (RootWatchAction.Created, "synthetic"), (RootWatchAction.RenameOld, "synthetic"),
+            (RootWatchAction.RenameNew, "renamed"),
+        }, delivered.Where(static record => record.Action != RootWatchAction.Changed)
+            .Select(static record => (record.Action, record.RelativeName)));
+        Assert.Equal(new[] { 2, 3 }, submissionsAtDelivery);
         Assert.Equal(3, submissions);
         Assert.Equal(2, completions);
         Assert.Equal(3, releases);
@@ -150,7 +174,7 @@ public sealed class WindowsRootWatcherTests
             release.Wait(Timeout);
         }, OperationReleased: () => Interlocked.Increment(ref releases)));
         IRootWatchSubscription subscription = Assert.IsType<RootWatchArmResult.Armed>(
-            watcher.Arm(root, (_, _) => Interlocked.Increment(ref callbacks), CancellationToken.None)).Subscription;
+            watcher.Arm(root, _ => Interlocked.Increment(ref callbacks), CancellationToken.None)).Subscription;
         Task drain = subscription.DisposeAsync().AsTask();
         try
         {
@@ -174,6 +198,27 @@ public sealed class WindowsRootWatcherTests
     private static Task<IndexRoot> RegisterAsync(string path, SqliteConnectionFactory storage) =>
         new RootEnrollment(new WindowsRootDirectoryVerifier(), new SqliteIndexRootRepository(storage))
             .RegisterAsync(path);
+
+    private static byte[] Encode(params (uint Action, string Name)[] records)
+    {
+        static int Size(string name) => (12 + name.Length * 2 + 3) & ~3;
+        byte[] buffer = new byte[records.Sum(static record => Size(record.Name))];
+        int offset = 0;
+        for (int i = 0; i < records.Length; i++)
+        {
+            (uint action, string name) = records[i];
+            int size = Size(name);
+            WriteHeader(buffer.AsSpan(offset), i == records.Length - 1 ? 0u : (uint)size, action, (uint)(name.Length * 2));
+            for (int character = 0; character < name.Length; character++)
+            {
+                BinaryPrimitives.WriteUInt16LittleEndian(buffer.AsSpan(offset + 12 + character * 2), name[character]);
+            }
+
+            offset += size;
+        }
+
+        return buffer;
+    }
 
     private static void WriteHeader(Span<byte> buffer, uint next, uint action, uint nameLength)
     {

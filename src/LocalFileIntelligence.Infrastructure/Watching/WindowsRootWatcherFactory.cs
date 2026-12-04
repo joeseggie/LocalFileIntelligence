@@ -14,6 +14,7 @@ namespace LocalFileIntelligence.Infrastructure.Watching;
 [SupportedOSPlatform("windows")]
 public sealed class WindowsRootWatcherFactory : IRootWatcherFactory
 {
+    private const int NotificationBufferSize = 64 * 1024;
     private readonly WatchIoHooks? _hooks;
 
     public WindowsRootWatcherFactory() { }
@@ -34,7 +35,7 @@ public sealed class WindowsRootWatcherFactory : IRootWatcherFactory
     }
 
     public RootWatchArmResult Arm(
-        IndexRoot root, Action<RootWatchSignal, RootWatchFailure?> report, CancellationToken cancellationToken)
+        IndexRoot root, Action<RootWatchNotification> report, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(report);
         SafeFileHandle handle;
@@ -109,10 +110,10 @@ public sealed class WindowsRootWatcherFactory : IRootWatcherFactory
 
     private sealed class WatchSubscription(
         SafeFileHandle handle, ThreadPoolBoundHandle bound, ulong volumeSerial,
-        Action<RootWatchSignal, RootWatchFailure?> report, WatchIoHooks? hooks) : IRootWatchSubscription
+        Action<RootWatchNotification> report, WatchIoHooks? hooks) : IRootWatchSubscription
     {
         private readonly object _gate = new();
-        private readonly byte[] _buffer = GC.AllocateArray<byte>(64 * 1024, pinned: true);
+        private readonly byte[] _buffer = GC.AllocateArray<byte>(NotificationBufferSize, pinned: true);
         private readonly TaskCompletionSource _drained = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private unsafe NativeOverlapped* _operation;
         private bool _stopping;
@@ -233,16 +234,18 @@ public sealed class WindowsRootWatcherFactory : IRootWatcherFactory
 
                 if (error is not (0 or notifyEnumDirectory))
                 {
-                    report(RootWatchSignal.None, new(RootWatchFailureReason.NativeFailure, (int)error));
+                    report(RootWatchNotification.Failed(new(RootWatchFailureReason.NativeFailure, (int)error)));
                     return;
                 }
 
-                RootWatchSignal signal = error == notifyEnumDirectory
-                    ? RootWatchSignal.Loss : ParseNotifications(_buffer, bytes);
-                report(signal, null);
-                if (Submit() is { } failure)
+                RootWatchNotification notification = error == notifyEnumDirectory
+                    ? RootWatchNotification.Loss : ParseNotifications(_buffer, bytes);
+                RootWatchFailure? rearmFailure = Submit();
+                // Rearm before admission, but keep delivery ordered against the next completion.
+                report(notification);
+                if (rearmFailure is not null)
                 {
-                    report(RootWatchSignal.None, failure);
+                    report(RootWatchNotification.Failed(rearmFailure));
                 }
             }
         }
@@ -262,16 +265,16 @@ public sealed class WindowsRootWatcherFactory : IRootWatcherFactory
         private static extern unsafe bool CancelIoEx(SafeFileHandle handle, NativeOverlapped* operation);
     }
 
-    internal static RootWatchSignal ParseNotifications(ReadOnlySpan<byte> buffer, uint bytesTransferred)
+    internal static RootWatchNotification ParseNotifications(ReadOnlySpan<byte> buffer, uint bytesTransferred)
     {
-        if (bytesTransferred == 0 || bytesTransferred > buffer.Length)
+        if (bytesTransferred == 0 || bytesTransferred > buffer.Length || bytesTransferred > NotificationBufferSize)
         {
-            return RootWatchSignal.Loss;
+            return RootWatchNotification.Loss;
         }
 
         const int headerSize = 12;
         ReadOnlySpan<byte> records = buffer[..(int)bytesTransferred];
-        RootWatchSignal signals = RootWatchSignal.None;
+        List<RootWatchRecord> changes = [];
         while (records.Length >= headerSize)
         {
             uint next = BinaryPrimitives.ReadUInt32LittleEndian(records);
@@ -279,38 +282,42 @@ public sealed class WindowsRootWatcherFactory : IRootWatcherFactory
             uint nameLength = BinaryPrimitives.ReadUInt32LittleEndian(records[8..]);
             if (nameLength == 0 || (nameLength & 1) != 0 || nameLength > records.Length - headerSize)
             {
-                return RootWatchSignal.Loss;
+                return RootWatchNotification.Loss;
             }
 
-            RootWatchSignal signal = action switch
+            RootWatchAction? kind = action switch
             {
-                1 => RootWatchSignal.Created,
-                2 => RootWatchSignal.Deleted,
-                3 => RootWatchSignal.Changed,
-                4 or 5 => RootWatchSignal.Renamed,
-                _ => RootWatchSignal.Loss,
+                1 => RootWatchAction.Created,
+                2 => RootWatchAction.Deleted,
+                3 => RootWatchAction.Changed,
+                4 => RootWatchAction.RenameOld,
+                5 => RootWatchAction.RenameNew,
+                _ => null,
             };
-            if (signal == RootWatchSignal.Loss)
+            if (kind is null)
             {
-                return signal;
+                return RootWatchNotification.Loss;
             }
 
-            signals |= signal;
             int recordSize = headerSize + (int)nameLength;
+            // Windows supplies UTF-16LE. Keep even unpaired code units for lexical validation.
+            changes.Add(new(kind.Value, new string(MemoryMarshal.Cast<byte, char>(records[headerSize..recordSize]))));
             if (next == 0)
             {
-                return records.Length - recordSize <= 3 ? signals : RootWatchSignal.Loss;
+                return records.Length - recordSize <= 3
+                    ? RootWatchNotification.ForRecords(changes.ToArray())
+                    : RootWatchNotification.Loss;
             }
 
             if ((next & 3) != 0 || next < recordSize || next > records.Length - headerSize)
             {
-                return RootWatchSignal.Loss;
+                return RootWatchNotification.Loss;
             }
 
             records = records[(int)next..];
         }
 
-        return RootWatchSignal.Loss;
+        return RootWatchNotification.Loss;
     }
 }
 
