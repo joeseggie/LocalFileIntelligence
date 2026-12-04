@@ -1,4 +1,3 @@
-using System.Diagnostics.CodeAnalysis;
 using LocalFileIntelligence.Application.Persistence;
 using LocalFileIntelligence.Application.Watching;
 using LocalFileIntelligence.Core.Configuration;
@@ -6,10 +5,9 @@ using LocalFileIntelligence.Core.Configuration;
 namespace LocalFileIntelligence.Indexer;
 
 internal sealed class RootRecheckBatch(
-    long rootId, long generation, long policyRevision, IReadOnlyList<string> keys, bool rootOnly, bool coverageGap)
+    long rootId, long policyRevision, IReadOnlyList<string> keys, bool rootOnly, bool coverageGap)
 {
     internal long RootId { get; } = rootId;
-    internal long Generation { get; } = generation;
     internal long PolicyRevision { get; } = policyRevision;
     internal IReadOnlyList<string> Keys { get; } = keys;
     internal bool RootOnly { get; } = rootOnly;
@@ -18,7 +16,7 @@ internal sealed class RootRecheckBatch(
 
 internal readonly record struct HintAdmission(int Rejected, bool Saturated);
 
-internal sealed class RootEventDebouncer(long generation, RootExclusionSnapshot policy)
+internal sealed class RootEventDebouncer(RootExclusionSnapshot policy)
 {
     internal const int MaximumKeys = 32;
     internal const int MaximumCharacters = 32768;
@@ -42,23 +40,31 @@ internal sealed class RootEventDebouncer(long generation, RootExclusionSnapshot 
 
     internal HintAdmission Add(ReadOnlySpan<RootWatchRecord> records, TimeSpan now)
     {
-        if (_rules is not { } rules || _gap)
-        {
-            return default;
-        }
-
         int rejected = 0;
         bool accepted = false;
+        bool saturated = false;
         foreach (RootWatchRecord record in records)
         {
-            if (!TryGetKey(record.RelativeName, out string? key, out bool namedStream))
+            if (!TryProjectPath(record.RelativeName, out ReadOnlySpan<char> path, out bool namedStream))
             {
                 rejected++;
                 continue;
             }
 
-            ExclusionMatch match = rules.MatchKey(key);
-            if (match != ExclusionMatch.None && HasShortAlias(key))
+            if (_gap || _rules is not { } rules)
+            {
+                rejected += IndexEntryPath.IsValid(path) ? 0 : 1;
+                continue;
+            }
+
+            if (!IndexEntryPath.TryNormalizeKey(path, out string? key))
+            {
+                rejected++;
+                continue;
+            }
+
+            ExclusionMatch match = rules.MatchKey(key, out int matchedPrefixLength);
+            if (match != ExclusionMatch.None && HasShortAlias(key.AsSpan(0, matchedPrefixLength)))
             {
                 match = ExclusionMatch.None;
             }
@@ -78,7 +84,8 @@ internal sealed class RootEventDebouncer(long generation, RootExclusionSnapshot 
                 if (_keys.Count >= MaximumKeys || key.Length > MaximumCharacters - PendingCharacters)
                 {
                     MarkGap();
-                    return new(rejected, true);
+                    saturated = true;
+                    continue;
                 }
 
                 _keys.Add(key);
@@ -89,13 +96,13 @@ internal sealed class RootEventDebouncer(long generation, RootExclusionSnapshot 
         }
 
         // Arrivals during admission can join a due batch without delaying it again.
-        if (accepted && (_first is null || Due > now))
+        if (accepted && !_gap && (_first is null || Due > now))
         {
             _first ??= now;
             _last = now;
         }
 
-        return new(rejected, false);
+        return new(rejected, saturated);
     }
 
     internal void InvalidatePolicy(long revision)
@@ -128,7 +135,7 @@ internal sealed class RootEventDebouncer(long generation, RootExclusionSnapshot 
             return null;
         }
 
-        RootRecheckBatch batch = new(_rootId, generation, _policyRevision,
+        RootRecheckBatch batch = new(_rootId, _policyRevision,
             _keys.Order(StringComparer.Ordinal).ToArray(), _rootOnly || retry, _gap);
         ResetWindow();
         return batch;
@@ -143,33 +150,47 @@ internal sealed class RootEventDebouncer(long generation, RootExclusionSnapshot 
         _gap = false;
     }
 
-    private static bool TryGetKey(ReadOnlySpan<char> name, [NotNullWhen(true)] out string? key, out bool namedStream)
+    private static bool TryProjectPath(ReadOnlySpan<char> name, out ReadOnlySpan<char> path, out bool namedStream)
     {
         int colon = name.IndexOf(':');
         namedStream = colon >= 0;
-        if (namedStream)
+        if (!namedStream)
         {
-            ReadOnlySpan<char> stream = name[(colon + 1)..];
-            // A drive-relative path must not be reinterpreted as a stream on a root entry.
-            if (colon < 2 || stream.ContainsAny('\\', '/') || !IndexEntryPath.IsValid(stream))
-            {
-                key = null;
-                return false;
-            }
-
-            name = name[..colon];
+            path = name;
+            return true;
         }
 
-        return IndexEntryPath.TryNormalizeKey(name, out key);
+        ReadOnlySpan<char> stream = name[(colon + 1)..];
+        // A drive-relative path must not be reinterpreted as a stream on a root entry.
+        if (colon < 2 || stream.ContainsAny('\\', '/') || !IndexEntryPath.IsValid(stream))
+        {
+            path = default;
+            return false;
+        }
+
+        path = name[..colon];
+        return true;
     }
 
-    private static bool HasShortAlias(ReadOnlySpan<char> key)
+    private static bool HasShortAlias(ReadOnlySpan<char> prefix)
     {
-        for (int i = 1; i < key.Length; i++)
+        foreach (Range range in prefix.Split('\\'))
         {
-            if (key[i - 1] == '~' && char.IsAsciiDigit(key[i]))
+            ReadOnlySpan<char> component = prefix[range];
+            int dot = component.IndexOf('.');
+            ReadOnlySpan<char> stem = dot < 0 ? component : component[..dot];
+            ReadOnlySpan<char> extension = dot < 0 ? default : component[(dot + 1)..];
+            if (stem.Length > 8 || extension.Length > 3 || extension.Contains('.'))
             {
-                return true;
+                continue;
+            }
+
+            for (int i = 1; i < stem.Length; i++)
+            {
+                if (stem[i - 1] == '~' && char.IsAsciiDigit(stem[i]))
+                {
+                    return true;
+                }
             }
         }
 

@@ -110,6 +110,61 @@ public sealed partial class RootWatchCoordinatorTests
         }
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task FirstHintRetriesFromOneSecondAfterArmRecovers(bool hintDuringArm)
+    {
+        TestRoots roots = new(Root(1))
+        {
+            ReadFailure = _ => new IndexRootReadException(new SqliteException("synthetic busy", 5)),
+        };
+        RootWatchRecord hint = new(RootWatchAction.Changed, "synthetic.txt");
+        TestWatcher watcher = new() { AfterArm = hintDuringArm ? watch => watch.Emit(hint) : null };
+        Scheduler jobs = new();
+        TestClock clock = new(Start);
+        Observer observer = new();
+        RootWatchCoordinator coordinator = Create(roots, jobs, watcher, clock, observer);
+        try
+        {
+            foreach (int seconds in new[] { 1, 5, 30 })
+            {
+                await coordinator.RefreshAsync(CancellationToken.None);
+                Assert.Empty(watcher.Armed);
+                clock.Advance(TimeSpan.FromSeconds(seconds));
+            }
+
+            roots.ReadFailure = null;
+            await coordinator.RefreshAsync(CancellationToken.None);
+            FakeWatch watch = Assert.Single(watcher.Armed);
+            Assert.Empty(jobs.Requests);
+            if (!hintDuringArm)
+            {
+                watch.Emit(hint);
+            }
+
+            clock.Advance(TimeSpan.FromMilliseconds(500));
+            jobs.Enqueue = static (_, _, _) => Task.FromException<ReconcileEnqueueOutcome>(new SqliteException("synthetic busy", 5));
+            await coordinator.RefreshAsync(CancellationToken.None);
+            Assert.Equal((1L, 1L), Assert.Single(jobs.Requests));
+            Assert.False(watch.Disposed);
+            Assert.DoesNotContain(observer.Records, record => record.Event == RootWatchEvent.Suspended);
+
+            jobs.Enqueue = null;
+            clock.Advance(TimeSpan.FromMilliseconds(999));
+            await coordinator.RefreshAsync(CancellationToken.None);
+            Assert.Single(jobs.Requests);
+            clock.Advance(TimeSpan.FromMilliseconds(1));
+            await coordinator.RefreshAsync(CancellationToken.None);
+            Assert.Equal(new[] { (1L, 1L), (1L, 1L) }, jobs.Requests);
+            Assert.Same(watch, Assert.Single(watcher.Armed));
+        }
+        finally
+        {
+            await coordinator.StopAsync();
+        }
+    }
+
     [Fact]
     public async Task RevisedRulesApplyBeforeAdmissionAndDiscardOldWorkWithoutRearming()
     {

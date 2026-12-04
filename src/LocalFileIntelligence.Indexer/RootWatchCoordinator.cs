@@ -41,7 +41,6 @@ public sealed class RootWatchCoordinator(
     private Retry _snapshotRetry;
     private Notice _snapshotNotice;
     private long _sweepAfter;
-    private long _watchGeneration;
     private int _refreshRequested;
 
     private TimeSpan Now => clock.GetElapsedTime(_origin);
@@ -245,9 +244,10 @@ public sealed class RootWatchCoordinator(
                 return;
             }
 
-            Inbox inbox = new(++_watchGeneration, policy, () => Now, Wake);
-            if (slot.AttachmentGap || slot.Interrupted || !completedStartupPolicies.TryGetValue(slot.Id, out long revision)
-                || revision != policy.PolicyRevision)
+            Inbox inbox = new(policy, () => Now, Wake);
+            bool needsAttachmentGap = slot.AttachmentGap || slot.Interrupted
+                || !completedStartupPolicies.TryGetValue(slot.Id, out long revision) || revision != policy.PolicyRevision;
+            if (needsAttachmentGap)
             {
                 inbox.MarkGap();
             }
@@ -261,6 +261,12 @@ public sealed class RootWatchCoordinator(
                     slot.Signals = inbox;
                     token.ThrowIfCancellationRequested();
                     slot.AttachmentGap = false;
+                    if (!needsAttachmentGap)
+                    {
+                        // Pre-arm storage failures must not shorten the retry budget for new hints.
+                        slot.StoreRetry = default;
+                    }
+
                     if (slot.Interrupted)
                     {
                         Report(slot, RootWatchEvent.Resumed);
@@ -700,10 +706,10 @@ public sealed class RootWatchCoordinator(
 
     private readonly record struct ReconcileIntent(long RootId, long PolicyRevision);
 
-    private sealed class Inbox(long generation, RootExclusionSnapshot policy, Func<TimeSpan> now, Action wake)
+    private sealed class Inbox(RootExclusionSnapshot policy, Func<TimeSpan> now, Action wake)
     {
         private readonly object _gate = new();
-        private RootEventDebouncer? _work = new(generation, policy);
+        private RootEventDebouncer? _work = new(policy);
         private bool _nativeLoss;
         private int _rejected;
         private int _saturated;
@@ -807,6 +813,7 @@ public sealed class RootWatchCoordinator(
         {
             lock (_gate)
             {
+                // Discard the path keys until LFI-042; the scheduler can only reconcile the whole root.
                 return _failure is null && _work?.Take(asOf, retry) is { } batch
                     ? new(batch.RootId, batch.PolicyRevision)
                     : null;

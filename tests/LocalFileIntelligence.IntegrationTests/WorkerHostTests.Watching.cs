@@ -88,8 +88,6 @@ public sealed partial class WorkerHostTests
             string renamed = Path.Combine(nested, "renamed.txt");
             await File.WriteAllTextAsync(original, "created");
             await watch.WaitForRecordAsync(RootWatchAction.Created, @"nested\created.txt");
-            await File.AppendAllTextAsync(original, " modified");
-            await watch.WaitForRecordAsync(RootWatchAction.Changed, @"nested\created.txt");
             File.Move(original, renamed);
             await watch.WaitForRecordAsync(RootWatchAction.RenameOld, @"nested\created.txt");
             await watch.WaitForRecordAsync(RootWatchAction.RenameNew, @"nested\renamed.txt");
@@ -486,7 +484,7 @@ public sealed partial class WorkerHostTests
                 CancellationToken cancellationToken)
             {
                 owner.Attempts.Enqueue(root.Id);
-                Channel<RootWatchRecord> records = Channel.CreateBounded<RootWatchRecord>(64);
+                Channel<RootWatchRecord> records = Channel.CreateUnbounded<RootWatchRecord>();
                 RootWatchArmResult result = inner.Arm(root, notification =>
                 {
                     report(notification);

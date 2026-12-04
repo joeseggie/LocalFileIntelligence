@@ -16,18 +16,25 @@ Require current exclusion rules before attaching a watch or accepting ordinary
 hints. A policy change discards pending keys, marks a coverage gap, and reloads
 the rules without reopening an otherwise healthy watch. A first attachment
 delayed by policy admission also marks a gap on recovery. Unknown or stale
-rules are not empty rules.
+rules are not empty rules. Each attachment owns a distinct inbox, closed before
+the watch drains so late notifications cannot join a newer attachment. A
+successful arm without an inherited gap clears the pre-arm storage retry
+budget, even when a new hint arrived during the arm.
 
 Validate Windows root-relative paths and match exclusions before charging the
 pending-work budget. Recursively excluded endpoints do not contribute work.
 Exact exclusions drop `Changed`, but create/delete/rename can affect descendants
 and request a root recheck. An attribute-only change to an exact-excluded
 directory may omit descendant notifications; LFI-044 reconciliation covers that
-limitation. Alias-shaped components (`~` followed by digits) are not filtered by
-textual exclusions because NTFS can report a short name; no alias is resolved.
+limitation. Treat a short-alias-shaped component (`~` followed by a digit in
+an 8.3-shaped name) as ambiguous only within the shortest matching recursive
+prefix or the exact match, not in descendants of the excluded prefix. No alias
+is resolved.
 A supported, unambiguous final-component named stream can only recheck its
-validated base path as a change; the stream is never opened or indexed. Driver
-delivery of stream records under the current filters is not assumed.
+validated base path as a change; the stream is never opened or indexed. A
+stream on a one-character root entry is rejected because the spelling (for
+example `a:Zone.Identifier`) can mean a drive-relative path. Driver delivery
+of stream records under the current filters is not assumed.
 
 Normalize each eligible endpoint as a hint to recheck the entry or its subtree,
 not as evidence of its last observed state. Old/new names are coalesced by key
@@ -39,8 +46,9 @@ whichever comes first. Hints that arrive after a batch is due but before
 capture can join it without further delay. A coverage gap clears the pending
 keys and is due without debounce, subject to normal admission and pacing.
 Native overflow is still coverage loss even if excluded-subtree churn fills
-the native buffer.
-Managed saturation is a separate, rate-limited informational event.
+the native buffer. Managed saturation is a separate, rate-limited
+informational event. The worker still counts malformed names, without
+allocating keys, while a gap or missing policy prevents admission.
 
 ## Consequences and compatibility
 

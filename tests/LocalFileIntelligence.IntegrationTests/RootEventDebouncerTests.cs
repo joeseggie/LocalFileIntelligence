@@ -24,7 +24,7 @@ public sealed class RootEventDebouncerTests
         clock.Advance(TimeSpan.FromMilliseconds(1));
         RootRecheckBatch batch = Assert.IsType<RootRecheckBatch>(work.Take(clock.GetElapsedTime(0)));
         Assert.Equal(new[] { "CASE.TXT", @"NESTED\A", @"NESTED\B", @"NESTED\C", @"NESTED\LONE", @"NESTED\Z" }, batch.Keys);
-        Assert.Equal((9L, 3L, 7L), (batch.RootId, batch.Generation, batch.PolicyRevision));
+        Assert.Equal((9L, 7L), (batch.RootId, batch.PolicyRevision));
         Assert.False(batch.CoverageGap);
         Assert.Null(work.Take(clock.GetElapsedTime(0)));
         Assert.DoesNotContain("CASE.TXT", batch.ToString(), StringComparison.OrdinalIgnoreCase);
@@ -76,7 +76,8 @@ public sealed class RootEventDebouncerTests
 
         RootWatchRecord[] repeat = Enumerable.Repeat(Record(0), characterLimit ? 1 : 1024).ToArray();
         Assert.False(work.Add(repeat, TimeSpan.Zero).Saturated);
-        Assert.True(work.Add([Record(limit)], TimeSpan.Zero).Saturated);
+        RootWatchRecord invalid = new(Changed, @"..\rejected.txt");
+        Assert.Equal(new HintAdmission(2, true), work.Add([invalid, Record(limit), invalid], TimeSpan.Zero));
         for (int i = 0; i < 6; i++)
         {
             Assert.False(work.Add(repeat, TimeSpan.Zero).Saturated);
@@ -90,12 +91,16 @@ public sealed class RootEventDebouncerTests
         Assert.Null(work.Take(TimeSpan.Zero));
     }
 
-    [Fact]
-    public void ExcludedBurstsDoNotUseKeyOrCharacterCapacity()
+    [Theory]
+    [InlineData("cache", @"Cache\BACKUP~1", false)]
+    [InlineData("cache", @"Cache\BACKUP~1", true)]
+    [InlineData(@"Backup~2023\node_modules", @"Backup~2023\node_modules", false)]
+    [InlineData("BACKUP~1.long", "BACKUP~1.long", false)]
+    public void ExcludedBurstsDoNotUseKeyOrCharacterCapacity(string exclusion, string parent, bool includeNestedRule)
     {
-        RootEventDebouncer work = Create([new("cache", true)]);
+        RootEventDebouncer work = Create(includeNestedRule ? [new(exclusion, true), new(parent, true)] : [new(exclusion, true)]);
         var excluded = Enumerable.Range(0, 60)
-            .Select(i => new RootWatchRecord(Changed, $@"Cache\file-{i:D2}-{new string('x', 236)}")).ToArray();
+            .Select(i => new RootWatchRecord(Changed, $@"{parent}\file-{i:D2}-{new string('x', 236)}")).ToArray();
         foreach (TimeSpan now in new[] { TimeSpan.Zero, TimeSpan.FromMilliseconds(300), TimeSpan.FromMilliseconds(600) })
         {
             Assert.Equal(default, work.Add(excluded, now));
@@ -104,13 +109,15 @@ public sealed class RootEventDebouncerTests
             Assert.Null(work.Due);
         }
 
-        work.Add([.. excluded, new(Changed, @"cache-old\eligible")], TimeSpan.FromMilliseconds(601));
+        string sibling = $@"{exclusion}-old\eligible";
+        work.Add([.. excluded, new(Changed, sibling)], TimeSpan.FromMilliseconds(601));
         RootRecheckBatch batch = Assert.IsType<RootRecheckBatch>(work.Take(TimeSpan.FromMilliseconds(1101)));
         Assert.False(batch.CoverageGap);
-        Assert.Equal(@"CACHE-OLD\ELIGIBLE", Assert.Single(batch.Keys));
+        Assert.Equal(IndexEntryPath.NormalizeKey(sibling), Assert.Single(batch.Keys));
     }
 
     [Theory]
+    [InlineData(Created)]
     [InlineData(RenameOld)]
     [InlineData(RenameNew)]
     [InlineData(Deleted)]
@@ -147,19 +154,48 @@ public sealed class RootEventDebouncerTests
     {
         RootEventDebouncer work = Create([new("blocked.txt", false)]);
         string[] invalid = [@"..\escape", @"\\host\share\x", @"\\?\C:\x", @"C:\x", "C:relative",
-            @"dir:stream\child", "entry:", "entry:s:$DATA", @"..\base:stream", @"\outside:stream",
+            "a:Zone.Identifier", @"dir:stream\child", "entry:", "entry:s:$DATA", @"..\base:stream", @"\outside:stream",
             "invalid-\uD800", "COM1.txt"];
         HintAdmission admission = work.Add([.. invalid.Select(static path => new RootWatchRecord(RenameNew, path)),
             new(RenameOld, "eligible-mate"), new(Changed, "synthetic.txt:Zone.Identifier"),
-            new(Created, "blocked.txt:Zone.Identifier")], TimeSpan.Zero);
+            new(Changed, @"directory\a:Zone.Identifier"), new(Created, "blocked.txt:Zone.Identifier")], TimeSpan.Zero);
         RootRecheckBatch batch = Assert.IsType<RootRecheckBatch>(work.Take(TimeSpan.FromSeconds(1)));
 
         Assert.Equal(invalid.Length, admission.Rejected);
         Assert.False(admission.Saturated);
         Assert.False(batch.RootOnly);
         Assert.False(batch.CoverageGap);
-        Assert.Equal(new[] { "ELIGIBLE-MATE", "SYNTHETIC.TXT" }, batch.Keys);
+        Assert.Equal(new[] { @"DIRECTORY\A", "ELIGIBLE-MATE", "SYNTHETIC.TXT" }, batch.Keys);
     }
 
-    private static RootEventDebouncer Create(params IndexPathExclusion[] rules) => new(3, new(9, 7, new(rules)));
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void RejectsMalformedNamesWithoutAdmittingWorkWhileGapIsPending(bool waitingForPolicy)
+    {
+        RootEventDebouncer work = Create();
+        if (waitingForPolicy)
+        {
+            work.InvalidatePolicy(8);
+        }
+        else
+        {
+            work.MarkGap();
+        }
+
+        HintAdmission admission = work.Add([new(Changed, @"..\rejected.txt"), new(Changed, "valid.txt"),
+            new(Changed, "valid.txt:"), new(Changed, "valid.txt:Zone.Identifier")], TimeSpan.Zero);
+        Assert.Equal(new HintAdmission(2, false), admission);
+        if (waitingForPolicy)
+        {
+            Assert.Null(work.Take(TimeSpan.Zero));
+            work.SetPolicy(new(9, 8, new([])));
+        }
+
+        RootRecheckBatch gap = Assert.IsType<RootRecheckBatch>(work.Take(TimeSpan.Zero));
+        Assert.True(gap.CoverageGap);
+        Assert.Empty(gap.Keys);
+    }
+
+    private static RootEventDebouncer Create(params IndexPathExclusion[] rules) => new(new(9, 7, new(rules)));
 }

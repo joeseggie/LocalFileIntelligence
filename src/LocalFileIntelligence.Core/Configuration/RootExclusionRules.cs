@@ -62,26 +62,34 @@ public sealed class RootExclusionRules
         ? ExclusionMatch.Recursive
         : _exactKeys.Contains(normalizedKey) ? ExclusionMatch.Exact : ExclusionMatch.None;
 
-    public ExclusionMatch MatchKey(string normalizedKey)
-    {
-        ExclusionMatch ownMatch = MatchOwnKey(normalizedKey);
-        if (ownMatch == ExclusionMatch.Recursive || _recursiveKeys.Count == 0)
-        {
-            return ownMatch;
-        }
+    public ExclusionMatch MatchKey(string normalizedKey) => MatchKey(normalizedKey, out _);
 
-        var recursive = _recursiveKeys.GetAlternateLookup<ReadOnlySpan<char>>();
-        ReadOnlySpan<char> prefix = normalizedKey;
-        for (int separator = prefix.LastIndexOf('\\'); separator >= 0; separator = prefix.LastIndexOf('\\'))
+    public ExclusionMatch MatchKey(string normalizedKey, out int matchedPrefixLength)
+    {
+        if (_recursiveKeys.Count != 0)
         {
-            prefix = prefix[..separator];
-            if (recursive.Contains(prefix))
+            var recursive = _recursiveKeys.GetAlternateLookup<ReadOnlySpan<char>>();
+            ReadOnlySpan<char> key = normalizedKey;
+            // A broader recursive exclusion still applies when a descendant also matches.
+            foreach (Range component in key.Split('\\'))
             {
-                return ExclusionMatch.Recursive;
+                int length = component.End.Value;
+                if (recursive.Contains(key[..length]))
+                {
+                    matchedPrefixLength = length;
+                    return ExclusionMatch.Recursive;
+                }
             }
         }
 
-        return ownMatch;
+        if (_exactKeys.Contains(normalizedKey))
+        {
+            matchedPrefixLength = normalizedKey.Length;
+            return ExclusionMatch.Exact;
+        }
+
+        matchedPrefixLength = 0;
+        return ExclusionMatch.None;
     }
 
     public sealed record Rule(string RelativePath, string PathKey, bool Recursive);
