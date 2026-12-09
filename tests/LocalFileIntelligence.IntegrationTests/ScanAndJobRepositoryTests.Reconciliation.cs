@@ -96,6 +96,29 @@ public sealed partial class ScanAndJobRepositoryTests
     }
 
     [Fact]
+    public async Task VerifiedStartupRetiresExpiredPacingBeforeItCanReappearAfterUtcRollback()
+    {
+        await using DatabaseFixture fixture = await DatabaseFixture.CreateAsync();
+        TestClock clock = new(StartTime);
+        SqliteIndexJobRepository jobs = new(fixture.Factory, clock);
+        await jobs.TryEnqueueAsync(1, 1, StartTime, default);
+        RootMarker failed = await PendingRootAsync(jobs);
+        Assert.True(await jobs.RecordRootOutcomeAsync(failed, null, false,
+            new(RootMarkerDisposition.Failed, ProbeFailure: RootProbeFailure.AccessDenied), default));
+        clock.Advance(TimeSpan.FromMinutes(31));
+
+        var result = await CreateRunner(fixture.Factory, new TestReader(_ => null), clock: clock)
+            .RunAsync(1, ScanType.Initial, TestTimeout);
+        Assert.Equal(ScanStatus.Completed, result.Finish.Status);
+        await jobs.ResetRootPacingAsync(result.Run, default);
+        clock.ShiftUtc(TimeSpan.FromMinutes(-2));
+        await jobs.TryEnqueueAsync(1, 1, clock.GetUtcNow(), default);
+
+        RootMarker demand = await PendingRootAsync(jobs);
+        Assert.NotNull(await jobs.TryStartRootScanAsync(demand, false, default));
+    }
+
+    [Fact]
     public async Task SchedulingSeeksPendingMarkersAndActiveFloorsWithoutSortingScanHistory()
     {
         await using DatabaseFixture db = await DatabaseFixture.CreateAsync();
@@ -121,7 +144,6 @@ public sealed partial class ScanAndJobRepositoryTests
             {
                 command.Parameters.AddWithValue("$now", UtcTimestamp.Format(StartTime));
                 command.Parameters.AddWithValue("$policy", 1);
-                command.Parameters.AddWithValue("$last_success", DBNull.Value);
             }
 
             List<string> steps = [];

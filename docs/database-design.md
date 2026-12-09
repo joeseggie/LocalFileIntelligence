@@ -400,9 +400,12 @@ The dispatcher excludes the exact reserved marker from generic claims, consumes
 it as `completed`, and starts its scan in one writer transaction. A consumed
 marker records dispatch, not successful coverage. One newer request can queue
 while the scan owns execution. Scan finalization and sweeping do not depend on
-job bookkeeping. A committed success supersedes old pacing, including startup
-success. A same-policy successor waits at least 30 seconds after runtime
-completion; transient retries carry their charged attempts and due time into
+job bookkeeping. After verified completion, guarded bookkeeping on the serial
+dispatcher (or during startup before dispatch) retires prior same-policy floors,
+including expired ones, using the root-scoped job index. UTC determines whether
+an unretired floor is active, not which scan or failure came first. A same-policy
+successor waits at least 30 seconds after runtime completion; transient retries
+carry their charged attempts and due time into
 queued demand. Terminal failures and coverage-only attempts leave a 30-minute
 floor in `next_attempt_at` on the outcome row, with an allowlisted
 `error_message`. Delayed new demand still acknowledges `Queued`. Floor lookups
@@ -420,9 +423,11 @@ provides expectedIndexRevision; mismatches require restarting.
 
 The worker's in-process status read uses one guarded, unpooled, read-only lease
 and one deferred transaction. It captures the worker phase, startup observations,
-and UTC evaluation time before reading. Runtime observations are matched to the
-scan correlation or current policy in that snapshot. Results use the captured lifecycle even
-when the pass reaches idle during the read; shutdown prevents success publication.
+and UTC evaluation time before reading. Of the runtime observations captured
+before and after the read, it uses the newest one compatible with the captured
+scan's correlation and status. Terminal probes are matched to the captured
+policy. Results use the captured lifecycle even when the pass reaches idle
+during the read; shutdown prevents success publication.
 The projection contains IDs, state, revisions, counts, UTC times, correlations,
 and allow-listed codes, not names, paths, physical identities, document data,
 dedupe keys, lease owners, or stored error text.
@@ -440,9 +445,10 @@ empty store reports zero, not missing data.
 Each root reports its latest committed scan generation and bounded gap counts.
 A future start or still-held startup clock-skew deferral takes precedence over
 `Stranded`. A latest running scan is `Active` only if its correlation matches
-the active startup or runtime observation. Without that
-evidence during indexing it is `Observed`; in idle or after a matching
-uncommitted finish it is `Stranded`. A committed terminal status takes precedence
+the active startup or runtime observation. A matching uncommitted finish is
+`Stranded`. With neither observation, a running scan is `Observed` during
+indexing or if runtime observations changed during the read, and `Stranded`
+otherwise. A committed terminal status takes precedence
 over an old finish observation. Recovered `interrupted` scans are terminal, not
 stranded, but still degrade health while latest. Metadata is verified only with
 `verified_end`; active scans are in progress and known non-successful coverage is

@@ -4,6 +4,7 @@ using LocalFileIntelligence.Application.Enumeration;
 using LocalFileIntelligence.Application.Health;
 using LocalFileIntelligence.Application.Persistence;
 using LocalFileIntelligence.Core.Configuration;
+using LocalFileIntelligence.Indexer;
 using LocalFileIntelligence.Storage;
 using LocalFileIntelligence.WindowsService;
 using Microsoft.Data.Sqlite;
@@ -322,6 +323,94 @@ public sealed class SqliteIndexStatusReaderTests(ITestOutputHelper output) : IDi
         Assert.Equal(RunningScanState.Stranded, idle.RunningScan);
         Assert.Equal(IndexHealth.Degraded, idle.Health);
         Assert.Equal(new RootInventory.Counted(new(1024, 0, 2, 0), default), idle.Index.Inventory);
+    }
+
+    [Theory]
+    [InlineData(false, false, RunningScanState.Active)]
+    [InlineData(false, true, RunningScanState.Active)]
+    [InlineData(true, true, RunningScanState.Observed)]
+    public async Task FinishingOrReplacingARuntimeScanDuringAReadDoesNotMakeItStranded(
+        bool startDuringRead, bool startSuccessor, RunningScanState expected)
+    {
+        using SqliteConnectionFactory factory = await OpenAsync(1);
+        await AddFilesAsync(factory, 1026);
+        TestClock clock = new(Now);
+        SqliteScanRunRepository scans = new(factory);
+        SqliteIndexRootRepository roots = new(factory);
+        RootScanRunner runner = new(scans, new(new(roots, new TestReader(_ => null), clock),
+            new SqliteFileEntryRepository(factory), clock), clock);
+        TaskCompletionSource opened = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource readSnapshot = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource captured = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource resume = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        int checkpoints = 0;
+        WorkerHealthQueries health = Ready(factory, clock, async token =>
+        {
+            switch (Interlocked.Increment(ref checkpoints))
+            {
+                case 1 when startDuringRead:
+                    opened.SetResult();
+                    await readSnapshot.Task.WaitAsync(token);
+                    break;
+                case 2:
+                    captured.SetResult();
+                    await resume.Task.WaitAsync(token);
+                    break;
+            }
+        });
+
+        ScanRun? active = startDuringRead ? null : await StartRuntimeScanAsync();
+        ScanRun? successor = null;
+        Task<IndexStatusResult> reading = health.GetIndexStatusAsync();
+        try
+        {
+            if (startDuringRead)
+            {
+                await opened.Task.WaitAsync(Wait);
+                active = await StartRuntimeScanAsync();
+                readSnapshot.SetResult();
+            }
+
+            await captured.Task.WaitAsync(Wait);
+            ScanRun run = Assert.IsType<ScanRun>(active);
+            RootScanResult completed = await runner.RunStartedAsync(run, Wait, TimeSpan.FromSeconds(1), default);
+            Assert.Equal(ScanStatus.Completed, completed.Finish.Status);
+            health.RuntimeObserved(new(RootReconciliationEvent.Result, 1, run.ExpectedPolicyRevision,
+                run.CorrelationId, Status: completed.Finish.Status, HashCoverageComplete: completed.Collection.HashCoverageComplete));
+            if (startSuccessor)
+            {
+                successor = await StartRuntimeScanAsync();
+            }
+        }
+        finally
+        {
+            readSnapshot.TrySetResult();
+            resume.SetResult();
+        }
+
+        RootIndexHealth earlier = Assert.Single(Assert.IsType<IndexStatusResult.Success>(await reading.WaitAsync(Wait)).Roots);
+        Assert.Equal(active?.CorrelationId, earlier.Index.LatestScan?.CorrelationId);
+        Assert.Equal(ScanStatus.Running, earlier.Index.LatestScan?.Status);
+        Assert.Equal(expected, earlier.RunningScan);
+        Assert.Equal(expected == RunningScanState.Active ? ScanCoverage.InProgress : ScanCoverage.Unknown, earlier.MetadataCoverage);
+        Assert.Equal(expected == RunningScanState.Active ? IndexHealth.Healthy : IndexHealth.Unknown, earlier.Health);
+        Assert.Null(earlier.HashCoverageComplete);
+
+        RootIndexHealth fresh = Assert.Single((await SuccessAsync(health)).Roots);
+        Assert.Equal((successor ?? active)?.CorrelationId, fresh.Index.LatestScan?.CorrelationId);
+        Assert.Equal(startSuccessor ? RunningScanState.Active : null, fresh.RunningScan);
+        Assert.Equal(startSuccessor ? ScanCoverage.InProgress : ScanCoverage.Verified, fresh.MetadataCoverage);
+        if (!startSuccessor)
+        {
+            Assert.True(fresh.HashCoverageComplete);
+        }
+
+        async Task<ScanRun> StartRuntimeScanAsync()
+        {
+            ScanRun run = await scans.StartAsync(1, ScanType.Reconciliation, Now);
+            health.RuntimeObserved(new(RootReconciliationEvent.Started, 1, run.ExpectedPolicyRevision, run.CorrelationId));
+            return run;
+        }
     }
 
     [Theory]

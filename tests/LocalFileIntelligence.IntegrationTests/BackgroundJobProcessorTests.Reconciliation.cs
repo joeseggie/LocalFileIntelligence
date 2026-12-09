@@ -113,6 +113,64 @@ public sealed partial class BackgroundJobProcessorTests
     }
 
     [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ANewDenialAfterUtcRollbackStillPacesPeriodicAndWatcherDemand(bool preflight)
+    {
+        await using DatabaseFixture db = await DatabaseFixture.CreateAsync();
+        TestClock clock = new(Start);
+        SqliteIndexRootRepository roots = new(db.Factory);
+        SqliteIndexJobRepository jobs = new(db.Factory, clock);
+        SqliteScanRunRepository scans = new(db.Factory);
+        bool denied = false;
+        RootTreeEnumeratorTests.TestReader tree = new(i => denied && i == 0
+            ? new RootEnumerationRecord.Fatal(RootEnumerationFailure.RootAccessDenied) : null);
+        RootScanRunner runner = new(scans, new(new(roots, tree, clock), new SqliteFileEntryRepository(db.Factory), clock), clock);
+        Assert.Equal(ScanStatus.Completed, (await EmptyRunner(db, roots, scans, clock).RunAsync(1, ScanType.Initial, Wait)).Finish.Status);
+        List<RootReconciliationObservation> observations = [];
+        RootReconciliationProcessor processor = new(roots, jobs, jobs, scans, runner, root => root.Id == 2,
+            _ => null, clock, [], observations.Add, () => { });
+        int probes = 0;
+        Assert.False(await TurnAsync());
+
+        clock.ShiftUtc(TimeSpan.FromHours(-1));
+        clock.Advance(TimeSpan.FromMinutes(30));
+        denied = true;
+        Assert.True(await TurnAsync());
+        RootReconciliationObservation failure = Assert.Single(observations, item => item.Outcome is not null);
+        Assert.Equal(preflight
+            ? new RootMarkerOutcome(RootMarkerDisposition.Failed, ProbeFailure: RootProbeFailure.AccessDenied)
+            : new RootMarkerOutcome(RootMarkerDisposition.Failed, ScanTerminalReason.RootAccessDenied), failure.Outcome);
+        Assert.Equal(Start, (await roots.GetByIdAsync(1))?.LastScanAt);
+        DateTimeOffset until = clock.GetUtcNow().AddMinutes(30);
+        Assert.Equal(until, Assert.Single(await jobs.ReadRootWorkAsync([1], default)).Pacing.Until);
+
+        // A preflight denial leaves the periodic scan overdue; it may queue, not probe again.
+        Assert.False(await TurnAsync());
+        Assert.Equal(ReconcileEnqueueOutcome.Queued, await jobs.TryEnqueueAsync(1, 1, clock.GetUtcNow(), default));
+        RootMarker waiting = Assert.IsType<RootMarker>(Assert.Single(await jobs.ReadRootWorkAsync([1], default)).Marker);
+        Assert.Null(await jobs.TryStartRootScanAsync(waiting, expedite: true, default));
+        clock.Advance(until - clock.GetUtcNow() - TimeSpan.FromMilliseconds(1));
+        Assert.False(await TurnAsync(signalled: true));
+        Assert.Equal(waiting, Assert.Single(await jobs.ReadRootWorkAsync([1], default)).Marker);
+        Assert.Equal(1, probes);
+
+        denied = false;
+        clock.Advance(TimeSpan.FromMilliseconds(1));
+        Assert.True(await TurnAsync());
+        Assert.Equal(2, probes);
+        ScanRunSnapshot final = Assert.IsType<ScanRunSnapshot>(await scans.GetLatestAsync(1));
+        Assert.Equal(preflight ? 2 : 3, final.Generation);
+        Assert.True(final.VerifiedEnd);
+
+        Task<bool> TurnAsync(bool signalled = false) => processor.TryRunTurnAsync(signalled, (_, _) =>
+        {
+            probes++;
+            return Task.FromResult<PathJobOutcome?>(preflight && denied ? PathJobOutcome.RootAccessDenied : null);
+        }, (_, _) => { }, default);
+    }
+
+    [Theory]
     [InlineData("clock", RootReconciliationIssue.ClockRegression)]
     [InlineData("timeout", RootReconciliationIssue.FinishDeadline)]
     [InlineData("write", RootReconciliationIssue.WriteFailed)]

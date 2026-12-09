@@ -22,14 +22,13 @@ public sealed partial class SqliteIndexJobRepository
         """;
     private static readonly string RootPacingWhere =
         $"""
-        j.status IN ('completed', 'failed') AND j.next_attempt_at > $now
-        AND j.root_id = $root AND j.expected_policy_revision = $policy
+        j.status IN ('completed', 'failed') AND j.root_id = $root AND j.expected_policy_revision = $policy
         AND {IsRootMarker("j")} AND NOT {HasPathPayload("j")}
         AND {RootPacingPredicate}
         """;
     internal static readonly string RootWorkQuery =
         $"""
-        SELECT r.policy_revision, r.last_scan_at, s.generation, s.completed_at, s.status, j.id, j.status,
+        SELECT r.policy_revision, s.generation, s.completed_at, s.status, j.id, j.status,
                j.attempts, j.next_attempt_at
         FROM index_roots r
         LEFT JOIN scan_runs s ON s.id = (
@@ -44,7 +43,7 @@ public sealed partial class SqliteIndexJobRepository
         SELECT MAX(CASE WHEN NOT ({UnavailableFloor}) THEN j.next_attempt_at END),
                MAX(CASE WHEN ({UnavailableFloor}) THEN j.next_attempt_at END)
         FROM index_jobs j INDEXED BY jobs_ready
-        WHERE {RootPacingWhere} AND ($last_success IS NULL OR j.completed_at >= $last_success);
+        WHERE {RootPacingWhere} AND j.next_attempt_at > $now;
         """;
 
     private static string IsRootMarker(string alias) =>
@@ -185,7 +184,7 @@ public sealed partial class SqliteIndexJobRepository
 
         if (outcome.Disposition == RootMarkerDisposition.Completed && run is { } verified)
         {
-            await ResetRootPacingAsync(tx, verified, UtcTimestamp.Format(finishedAt), cancellationToken).ConfigureAwait(false);
+            await ResetRootPacingAsync(tx, verified, cancellationToken).ConfigureAwait(false);
         }
 
         bool retry = outcome.Disposition == RootMarkerDisposition.RetryScheduled;
@@ -240,17 +239,18 @@ public sealed partial class SqliteIndexJobRepository
         await using SqliteConnectionLease writer = await _connectionFactory.OpenWriterAsync(cancellationToken)
             .ConfigureAwait(false);
         await using SqliteTransaction tx = writer.Connection.BeginTransaction(deferred: false);
-        await ResetRootPacingAsync(tx, verifiedRun, UtcTimestamp.Format(_clock.GetUtcNow()), cancellationToken)
-            .ConfigureAwait(false);
+        await ResetRootPacingAsync(tx, verifiedRun, cancellationToken).ConfigureAwait(false);
         await tx.CommitAsync(cancellationToken).ConfigureAwait(false);
     }
 
     private static async Task ResetRootPacingAsync(
-        SqliteTransaction tx, ScanRun run, string now, CancellationToken cancellationToken)
+        SqliteTransaction tx, ScanRun run, CancellationToken cancellationToken)
     {
+        // The serial dispatcher (or startup) retires prior outcomes before another attempt can settle.
+        // Include expired floors so a later UTC rollback cannot revive them.
         await using SqliteCommand reset = PathCommand(tx,
             $"""
-            UPDATE index_jobs AS j INDEXED BY jobs_ready
+            UPDATE index_jobs AS j INDEXED BY jobs_root_id
             SET error_message = 'prior:' || error_message
             WHERE {RootPacingWhere} AND EXISTS (
                 SELECT 1 FROM scan_runs s JOIN index_roots r ON r.id = s.root_id
@@ -258,7 +258,7 @@ public sealed partial class SqliteIndexJobRepository
                   AND s.expected_policy_revision = $policy AND s.verified_end = 1 AND s.status = 'completed'
                   AND r.scan_generation = s.generation AND r.policy_revision = $policy
             );
-            """, ("$scan", run.Id), ("$generation", run.Generation), ("$now", now),
+            """, ("$scan", run.Id), ("$generation", run.Generation),
             ("$root", run.RootId), ("$policy", run.ExpectedPolicyRevision));
         await reset.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
     }
@@ -278,7 +278,6 @@ public sealed partial class SqliteIndexJobRepository
         await using SqliteCommand select = PathCommand(tx, RootWorkQuery, ("$root", rootId));
         long policy;
         long? generation;
-        string? lastSuccess;
         DateTimeOffset? finish;
         bool blocked;
         RootMarker? marker = null;
@@ -290,27 +289,26 @@ public sealed partial class SqliteIndexJobRepository
             }
 
             policy = reader.GetInt64(0);
-            lastSuccess = reader.IsDBNull(1) ? null : reader.GetString(1);
-            generation = reader.IsDBNull(2) ? null : reader.GetInt64(2);
-            finish = ReadOptionalTimestamp(reader, 3);
-            blocked = (!reader.IsDBNull(4) && reader.GetString(4) == "running")
-                || (!reader.IsDBNull(6) && reader.GetString(6) == "running");
-            if (!reader.IsDBNull(5) && !blocked)
+            generation = reader.IsDBNull(1) ? null : reader.GetInt64(1);
+            finish = ReadOptionalTimestamp(reader, 2);
+            blocked = (!reader.IsDBNull(3) && reader.GetString(3) == "running")
+                || (!reader.IsDBNull(5) && reader.GetString(5) == "running");
+            if (!reader.IsDBNull(4) && !blocked)
             {
-                marker = new(reader.GetInt64(5), rootId, policy, reader.GetInt32(7), UtcTimestamp.Parse(reader.GetString(8)));
+                marker = new(reader.GetInt64(4), rootId, policy, reader.GetInt32(6), UtcTimestamp.Parse(reader.GetString(7)));
             }
         }
 
         RootMarkerPacing pacing = blocked ? default
-            : await ReadRootPacingAsync(tx, rootId, policy, now, lastSuccess, token).ConfigureAwait(false);
+            : await ReadRootPacingAsync(tx, rootId, policy, now, token).ConfigureAwait(false);
         return new(rootId, policy, generation, finish, blocked, marker, pacing);
     }
 
     private static async Task<RootMarkerPacing> ReadRootPacingAsync(
-        SqliteTransaction tx, long rootId, long policy, string now, string? lastSuccess, CancellationToken token)
+        SqliteTransaction tx, long rootId, long policy, string now, CancellationToken token)
     {
         await using SqliteCommand floors = PathCommand(tx, RootPacingQuery,
-            ("$root", rootId), ("$policy", policy), ("$now", now), ("$last_success", lastSuccess));
+            ("$root", rootId), ("$policy", policy), ("$now", now));
         await using SqliteDataReader reader = await floors.ExecuteReaderAsync(token).ConfigureAwait(false);
         if (!await reader.ReadAsync(token).ConfigureAwait(false))
         {

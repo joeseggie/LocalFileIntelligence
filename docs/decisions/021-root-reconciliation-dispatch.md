@@ -38,8 +38,10 @@ the previous scan owner has drained.
 
 Persist the charged attempts and deadlines for transient retries. Pace terminal
 and coverage-only outcomes under the same policy, without discarding later
-requests. A verified rearm can expedite one attempt only across a continuously
-active unavailability floor, not through a denial or a queued retry. The
+requests. Verified completion retires earlier settled floors in dispatch order,
+including expired floors, so a UTC rollback neither hides a newer failure nor
+revives retired pacing. A verified rearm can expedite one attempt only across
+a continuously active unavailability floor, not through a denial or a queued retry. The
 independent native verification still applies. A missing enrolled folder at
 preflight shares the unavailable retry policy; a replaced binding does not.
 

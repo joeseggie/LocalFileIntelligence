@@ -261,6 +261,7 @@ internal sealed class WorkerHealthQueries(TimeProvider clock, TimeSpan readBudge
         ServiceLifecycle lifecycle;
         SqliteIndexStatusReader reader;
         ImmutableDictionary<long, StartupRootObservation> observations;
+        ImmutableDictionary<long, RuntimeState> runtimeBeforeRead;
         CancellationToken readStopping;
         lock (_gate)
         {
@@ -278,6 +279,7 @@ internal sealed class WorkerHealthQueries(TimeProvider clock, TimeSpan readBudge
             reader = _reader ?? throw new InvalidOperationException("The ready worker has no index status reader.");
             readStopping = _readStopping;
             observations = _observations;
+            runtimeBeforeRead = _runtime;
         }
 
         TimeSpan remaining = readBudget - clock.GetElapsedTime(start);
@@ -293,13 +295,13 @@ internal sealed class WorkerHealthQueries(TimeProvider clock, TimeSpan readBudge
             linked.Token.ThrowIfCancellationRequested();
             DateTimeOffset now = clock.GetUtcNow();
             ImmutableArray<RootIndexStatus> roots = await reader.ReadAsync(now, linked.Token).ConfigureAwait(false);
-            ImmutableDictionary<long, RuntimeState> runtime;
+            ImmutableDictionary<long, RuntimeState> runtimeAfterRead;
             lock (_gate)
             {
-                runtime = _runtime;
+                runtimeAfterRead = _runtime;
             }
 
-            return Project(lifecycle, now, roots, observations, runtime);
+            return Project(lifecycle, now, roots, observations, runtimeBeforeRead, runtimeAfterRead);
         }
         catch (OperationCanceledException) when (linked.IsCancellationRequested)
         {
@@ -321,7 +323,8 @@ internal sealed class WorkerHealthQueries(TimeProvider clock, TimeSpan readBudge
 
     private static IndexStatusResult.Success Project(
         ServiceLifecycle lifecycle, DateTimeOffset now, ImmutableArray<RootIndexStatus> roots,
-        ImmutableDictionary<long, StartupRootObservation> observations, ImmutableDictionary<long, RuntimeState> runtime)
+        ImmutableDictionary<long, StartupRootObservation> observations, ImmutableDictionary<long, RuntimeState> runtimeBeforeRead,
+        ImmutableDictionary<long, RuntimeState> runtimeAfterRead)
     {
         ImmutableArray<RootIndexHealth>.Builder rows = ImmutableArray.CreateBuilder<RootIndexHealth>(roots.Length);
         IndexHealth health = IndexHealth.Healthy;
@@ -351,7 +354,7 @@ internal sealed class WorkerHealthQueries(TimeProvider clock, TimeSpan readBudge
 
             jobs = jobs.Add(root.Jobs);
             RootIndexHealth row = ProjectRoot(root, lifecycle.Phase, now, observations.GetValueOrDefault(root.RootId),
-                runtime.GetValueOrDefault(root.RootId));
+                runtimeBeforeRead.GetValueOrDefault(root.RootId), runtimeAfterRead.GetValueOrDefault(root.RootId));
             rows.Add(row);
             if (row.Health == IndexHealth.Degraded || (health == IndexHealth.Healthy && row.Health == IndexHealth.Unknown))
             {
@@ -364,17 +367,17 @@ internal sealed class WorkerHealthQueries(TimeProvider clock, TimeSpan readBudge
     }
 
     private static RootIndexHealth ProjectRoot(
-        RootIndexStatus root, ServicePhase phase, DateTimeOffset now, StartupRootObservation observation, RuntimeState runtime)
+        RootIndexStatus root, ServicePhase phase, DateTimeOffset now, StartupRootObservation observation,
+        RuntimeState beforeRead, RuntimeState afterRead)
     {
         ScanRunSnapshot? scan = root.LatestScan;
         bool matches = scan?.CorrelationId is { } id && observation.CorrelationId == id;
-        RootReconciliationObservation? runtimeScan = scan?.CorrelationId is { } runtimeId
-            && runtime.Scan?.CorrelationId == runtimeId ? runtime.Scan : null;
+        RootReconciliationObservation? runtimeScan = MatchRuntimeScan(afterRead.Scan) ?? MatchRuntimeScan(beforeRead.Scan);
         // A deferral carries an attempt correlation only when recovery follows an uncommitted finish.
         bool uncommitted = matches && observation.State is RootStartupState.FinishUncommitted or RootStartupState.ClockSkewDeferred;
         RootProbeFailure? terminalProbe = root.Enabled && root.Status is
             (IndexRootStatus.Ready or IndexRootStatus.Pending or IndexRootStatus.Scanning or IndexRootStatus.Error)
-            && runtime.TerminalProbe is { } probe && probe.PolicyRevision == root.PolicyRevision
+            && afterRead.TerminalProbe is { } probe && probe.PolicyRevision == root.PolicyRevision
             ? probe.Outcome?.ProbeFailure : null;
         RunningScanState? running = scan is { Status: ScanStatus.Running } ? RunningState(scan) : null;
         ScanCoverage coverage = scan switch
@@ -409,14 +412,27 @@ internal sealed class WorkerHealthQueries(TimeProvider clock, TimeSpan readBudge
         IndexHealth health = root.Jobs.ExpiredRunning > 0 || (root.Enabled && rootProblem)
             ? IndexHealth.Degraded : root.Enabled && unknown ? IndexHealth.Unknown : IndexHealth.Healthy;
         return new(root, observation.State, health, coverage, running,
-            runtimeScan is { Event: RootReconciliationEvent.Result, Status: { } status } && scan?.Status == status
-                ? runtimeScan.Value.HashCoverageComplete : matches ? observation.HashCoverageComplete : null,
+            runtimeScan is { Event: RootReconciliationEvent.Result } result
+                ? result.HashCoverageComplete : matches ? observation.HashCoverageComplete : null,
             uncommitted && running is not null ? observation.Reason : null, terminalProbe,
             running is not null && runtimeScan is { Event: RootReconciliationEvent.Uncommitted } failed ? failed.Issue : null);
 
+        RootReconciliationObservation? MatchRuntimeScan(RootReconciliationObservation? attempt)
+        {
+            if (scan?.CorrelationId is not { } id || attempt is not { } candidate || candidate.CorrelationId != id)
+            {
+                return null;
+            }
+
+            bool compatible = scan.Status == ScanStatus.Running
+                ? candidate.Event is RootReconciliationEvent.Started or RootReconciliationEvent.Uncommitted
+                : candidate.Event == RootReconciliationEvent.Result && candidate.Status == scan.Status;
+            return compatible ? candidate : null;
+        }
+
         RunningScanState RunningState(ScanRunSnapshot current)
         {
-            if (current.StartedAt > now || (runtimeScan is null && !runtime.RecoveryReleased
+            if (current.StartedAt > now || (runtimeScan is null && !afterRead.RecoveryReleased
                 && observation.State == RootStartupState.ClockSkewDeferred))
             {
                 return RunningScanState.ClockSkew;
@@ -427,9 +443,15 @@ internal sealed class WorkerHealthQueries(TimeProvider clock, TimeSpan readBudge
                 return RunningScanState.Active;
             }
 
-            if (phase == ServicePhase.Idle || uncommitted)
+            if (uncommitted || runtimeScan is { Event: RootReconciliationEvent.Uncommitted })
             {
                 return RunningScanState.Stranded;
+            }
+
+            if (phase == ServicePhase.Idle)
+            {
+                // A transition during the read can displace the observation for this snapshot.
+                return beforeRead.Sequence == afterRead.Sequence ? RunningScanState.Stranded : RunningScanState.Observed;
             }
 
             return matches && observation.State == RootStartupState.ScanStarted
