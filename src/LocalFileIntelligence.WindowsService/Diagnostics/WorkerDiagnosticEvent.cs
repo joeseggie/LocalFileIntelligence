@@ -172,7 +172,8 @@ internal readonly record struct WorkerDiagnosticEvent(
         DiagnosticCode.RootReconcileProbeFailed when RootOutcome?.ProbeFailure is not null =>
             ("ROOT_RECONCILE_PROBE_FAILED", DiagnosticLevel.Warning),
         DiagnosticCode.RootReconcileUncommitted when ScanId.HasValue && ReconciliationIssue.HasValue =>
-            ("ROOT_RECONCILE_UNCOMMITTED", DiagnosticLevel.Warning),
+            ("ROOT_RECONCILE_UNCOMMITTED", OutcomeUnrecorded && ReconciliationIssue == RootReconciliationIssue.SettlementRejected
+                ? DiagnosticLevel.Info : DiagnosticLevel.Warning),
         _ => (null, default),
     };
 

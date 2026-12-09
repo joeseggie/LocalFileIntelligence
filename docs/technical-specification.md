@@ -271,7 +271,7 @@ are the same as startup (ten minutes and ten seconds, cooperatively).
 | Result | Handling |
 | --- | --- |
 | Verified, gap-free end, even with incomplete hashing | Commit coverage and sweep under current scan/policy; reset terminal pacing. A same-policy successor waits at least 30 seconds. |
-| Known volume unavailability, missing root during the walk, or confirmed SQLite contention in a charged attempt | Retry after 30 and 60 seconds, at most three attempts. New demand coalesces without resetting the cap. Before charging, contention backs off the dispatcher. |
+| Known volume unavailability, missing enrolled folder at preflight or during the walk, or confirmed SQLite contention in a charged attempt | Retry after 30 and 60 seconds, at most three attempts. New demand coalesces without resetting the cap. Before charging, contention backs off the dispatcher. |
 | Coverage gaps only from busy or vanished children | One retry after 30 seconds; otherwise terminal for this demand. |
 | Gap-only end with no degrading gap | Informational incomplete coverage; no retry or sweep. |
 | Other failures, including denial, ambiguous preflight, replacement, progress mismatch, and a walk deadline | Terminal for this demand. Retain unseen rows. A deadline indicates the budget expired, not that the tree is necessarily oversized. |
@@ -287,9 +287,11 @@ A runtime scan starts atomically with root marker consumption. After a crash the
 new exclusive worker recovers the interrupted scan on startup, without a root
 job lease to expire. After a drained runtime walk with an uncommitted finish,
 recovery never sweeps and rechecks held roots every 30 seconds; other roots can
-progress when storage permits. Boot clock-skew deferrals use the same hold and can
-resume with catch-up and watch refresh after the clock is corrected. Committed
-scan results do not depend on later retry/floor bookkeeping.
+progress when storage permits. A terminal recovery outcome paces catch-up for
+30 minutes from the recovery finish, including when a clock regression or
+finish deadline kept the original scan from closing. Boot clock-skew deferrals
+use the same hold and can resume with catch-up and watch refresh after the clock
+is corrected. Committed scan results do not depend on later retry/floor bookkeeping.
 
 This is not a filesystem snapshot or a latency SLA. At the 32-root limit, the
 serial startup and first-attach waves can each take about 5h20m before extra
@@ -308,9 +310,12 @@ committed observations. No files were tombstoned or changed revision. The WAL
 started and ended at 0 bytes; its sampled peak was 45,352 bytes (50 ms samples,
 not total bytes written). In the same run, a warm status read returned exact
 counts in 552 ms for 100,000 files, and in 1,197 ms with 100,000 consumed job
-markers and 100,000 scans added. These are single-run observations, not latency
-guarantees. See the [development guide](development-guide.md#foreground-worker)
-for the opt-in command.
+markers and 100,000 scans added. Phase 4 convergence evidence covers synthetic
+roots that finish within the scan budget. A root that repeatedly hits the deadline
+cannot reconcile missed deletions until a walk can finish. These measurements do
+not establish a universal file-count threshold or a latency guarantee. LFI-094
+tracks no-change scan throughput and deadline duty cycle. See the
+[development guide](development-guide.md#foreground-worker) for the opt-in command.
 
 ## Installed worker validation
 
@@ -442,7 +447,9 @@ change, rather than on every interval. Identical failures are limited to once
 per five minutes per tracked root, code, reason and disposition. A scan that
 cannot finish is distinguishable from post-commit outcome bookkeeping by
 `reconcile_stage`; the latter does not claim a retry or terminal job disposition
-was persisted. Neither record implies unseen entries were swept.
+was persisted. Rejected settlement after a committed scan is informational;
+clock, deadline and storage failures are warnings. Neither record implies unseen
+entries were swept.
 
 Slots hold at most 1 MiB each, with 1 KiB per encoded record including LF. Use the
 `DIAGNOSTICS_SEGMENT` header's `segment` sequence to order files, not their slot number

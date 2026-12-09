@@ -325,6 +325,7 @@ public sealed class RootReconciliationProcessor(
                 continue;
             }
 
+            IndexRoot? current = snapshot.FirstOrDefault(root => root.Id == rootId);
             try
             {
                 ScanRecoveryOutcome recovered = await scans.TryRecoverInterruptedAsync(rootId, clock.GetUtcNow(), token)
@@ -350,8 +351,7 @@ public sealed class RootReconciliationProcessor(
                         IsUnavailable(recovery.Reason) ? recovery.Reason : null, Issue: issue)).ConfigureAwait(false) && retry;
                 }
 
-                if (!retryScheduled && snapshot.FirstOrDefault(root => root.Id == rootId) is { } current
-                    && StartupIndexingPass.CanStartScan(current) && !overlapsStorage(current))
+                if (!retryScheduled && StartupIndexingPass.CanStartScan(current) && !overlapsStorage(current))
                 {
                     await scheduler.TryEnqueueAsync(rootId, current.PolicyRevision, clock.GetUtcNow(), token)
                         .ConfigureAwait(false);
@@ -368,8 +368,11 @@ public sealed class RootReconciliationProcessor(
                 _recoveries.Remove(rootId);
             }
 
-            observe(new(RootReconciliationEvent.Recovered, rootId, recovery.Run?.ExpectedPolicyRevision ?? 0,
-                recovery.Run?.CorrelationId));
+            if ((recovery.Run?.ExpectedPolicyRevision ?? current?.PolicyRevision) is { } policy)
+            {
+                observe(new(RootReconciliationEvent.Recovered, rootId, policy, recovery.Run?.CorrelationId));
+            }
+
             requestWatchRefresh();
 
             void Defer()

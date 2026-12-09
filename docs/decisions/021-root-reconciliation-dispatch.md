@@ -40,14 +40,17 @@ Persist the charged attempts and deadlines for transient retries. Pace terminal
 and coverage-only outcomes under the same policy, without discarding later
 requests. A verified rearm can expedite one attempt only across a continuously
 active unavailability floor, not through a denial or a queued retry. The
-independent native verification still applies.
+independent native verification still applies. A missing enrolled folder at
+preflight shares the unavailable retry policy; a replaced binding does not.
 
 ## Consequences and compatibility
 
 The first-arm catch-up may repeat startup I/O; arming earlier is a possible
 follow-up, not a reason to assume coverage now. Persistent gaps, including
 unpruned reparse entries and placeholders, prevent sweeping. Neither serial
-delivery nor the interval guarantees completion latency. The active queue
+delivery nor the interval guarantees completion latency. Convergence evidence
+applies to roots that finish within budget; LFI-094 tracks no-change throughput
+and deadline duty cycle separately. The active queue
 remains bounded, but periodic scans alone can add up to about 560,640 job rows
 and as many scans a year at 32 roots. Seen-state writes and root revision changes
 also occur on unchanged trees. Bound history costs before polling consumers;

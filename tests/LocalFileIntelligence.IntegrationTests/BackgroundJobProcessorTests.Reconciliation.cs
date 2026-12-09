@@ -150,7 +150,7 @@ public sealed partial class BackgroundJobProcessorTests
         RootReconciliationProcessor processor = new(roots, jobs, jobs, probe, runner, _ => false, _ => null,
             clock, [], observations.Add, () => { }, (run, _) =>
             {
-                if (failure == "clock" && run.RootId == 1)
+                if (failure == "clock" && run.RootId == 1 && run.Generation == 1)
                 {
                     clock.ShiftUtc(TimeSpan.FromMinutes(-1));
                 }
@@ -177,6 +177,7 @@ public sealed partial class BackgroundJobProcessorTests
         Assert.True(await TurnAsync());
         Assert.True(processor.IsRecoveryHeld(1));
         Assert.Equal(ScanStatus.Completed, (await scans.GetLatestAsync(2))?.Status);
+        await roots.UpdateStateAsync(2, enabled: false, IndexRootStatus.Paused, clock.GetUtcNow());
         blockRecovery = false;
         if (failure == "clock")
         {
@@ -186,9 +187,24 @@ public sealed partial class BackgroundJobProcessorTests
         clock.Advance(TimeSpan.FromSeconds(30));
         Assert.False(await TurnAsync());
         Assert.False(processor.IsRecoveryHeld(1));
-        Assert.Equal(ScanTerminalReason.Interrupted, (await scans.GetLatestAsync(1))?.Reason);
-        Assert.NotNull(Assert.Single(await jobs.ReadRootWorkAsync([1], default)).Marker);
-        Assert.Equal(0, await db.ScalarAsync("SELECT count(*) FROM scan_runs WHERE root_id = 1 AND verified_end = 1;"));
+        ScanRunSnapshot recovered = Assert.IsType<ScanRunSnapshot>(await scans.GetLatestAsync(1));
+        Assert.Equal(interrupted.Id, recovered.Id);
+        Assert.Equal(ScanTerminalReason.Interrupted, recovered.Reason);
+        Assert.False(recovered.VerifiedEnd);
+        RootReconciliationState waiting = Assert.Single(await jobs.ReadRootWorkAsync([1], default));
+        RootMarker catchUp = Assert.IsType<RootMarker>(waiting.Marker);
+        Assert.Equal(0, catchUp.Attempts);
+        DateTimeOffset until = Assert.IsType<DateTimeOffset>(waiting.Pacing.Until);
+        Assert.Equal(recovered.CompletedAt?.AddMinutes(30), until);
+        clock.Advance(until - clock.GetUtcNow() - TimeSpan.FromMilliseconds(1));
+        Assert.False(await TurnAsync());
+        Assert.Equal(recovered.Id, (await scans.GetLatestAsync(1))?.Id);
+
+        clock.Advance(TimeSpan.FromMilliseconds(1));
+        Assert.True(await TurnAsync());
+        ScanRunSnapshot completed = Assert.IsType<ScanRunSnapshot>(await scans.GetLatestAsync(1));
+        Assert.Equal(interrupted.Generation + 1, completed.Generation);
+        Assert.True(completed.VerifiedEnd);
 
         Task<bool> TurnAsync() => processor.TryRunTurnAsync(true, (_, _) => Task.FromResult<PathJobOutcome?>(null),
             (_, _) => { }, default);

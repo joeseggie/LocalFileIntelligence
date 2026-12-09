@@ -418,6 +418,52 @@ public sealed partial class WorkerHostTests
     }
 
     [WindowsFact]
+    public async Task MissingEnrolledFolderRetriesBeforeReconcilingTheRestoredBinding()
+    {
+        IndexRoot root = await EnrollEmptyRuntimeRootAsync();
+        const string prior = "previous.txt", replacement = "current.txt";
+        File.WriteAllText(Path.Combine(root.Path, prior), "synthetic before rename");
+        TestClock clock = new(DateTimeOffset.UtcNow);
+        WatchingProbe watch = new() { RejectArm = true };
+        await using RuntimeHost host = new(Data, clock, new(DecorateFactory: watch.Decorate));
+        await host.Started.WaitAsync(TestTimeout);
+        SqliteConnectionFactory factory = await host.Storage;
+        SqliteScanRunRepository scans = new(factory);
+        SqliteIndexJobRepository jobs = new(factory, clock);
+        SqliteFileEntryRepository files = new(factory);
+        ScanRunSnapshot initial = Assert.IsType<ScanRunSnapshot>(await scans.GetLatestAsync(root.Id));
+        string moved = root.Path + "-away";
+        Directory.Move(root.Path, moved);
+        File.Move(Path.Combine(moved, prior), Path.Combine(moved, replacement));
+
+        TimeSpan advance = TimeSpan.FromMinutes(30);
+        for (int attempt = 1; attempt <= 2; attempt++)
+        {
+            RootReconciliationObservation failure = await host.AdvanceAndReadAsync(advance, RootReconciliationEvent.ProbeFailed);
+            Assert.Equal(new RootMarkerOutcome(RootMarkerDisposition.RetryScheduled, ProbeFailure: RootProbeFailure.Unavailable),
+                failure.Outcome);
+            Assert.Null(failure.CorrelationId);
+            Assert.Equal(initial.Id, (await scans.GetLatestAsync(root.Id))?.Id);
+            Assert.False((await files.GetByPathAsync(root.Id, prior))?.IsDeleted);
+            Assert.Null(await files.GetByPathAsync(root.Id, replacement));
+            RootReconciliationState state = Assert.Single(await jobs.ReadRootWorkAsync([root.Id], default));
+            RootMarker retry = Assert.IsType<RootMarker>(state.Marker);
+            Assert.Equal(attempt, retry.Attempts);
+            Assert.Equal(UtcTimestamp.Parse(UtcTimestamp.Format(clock.GetUtcNow().AddSeconds(30 * attempt))), retry.DueAt);
+            advance = retry.DueAt - clock.GetUtcNow();
+        }
+
+        Directory.Move(moved, root.Path);
+        RootReconciliationObservation restored = await host.AdvanceAndReadAsync(advance, RootReconciliationEvent.Result);
+        Assert.Equal(RootMarkerDisposition.Completed, restored.Outcome?.Disposition);
+        ScanRunSnapshot verified = Assert.IsType<ScanRunSnapshot>(await scans.GetLatestAsync(root.Id));
+        Assert.Equal(initial.Generation + 1, verified.Generation);
+        Assert.True(verified.VerifiedEnd);
+        Assert.True((await files.GetByPathAsync(root.Id, prior))?.IsDeleted);
+        Assert.Equal(verified.Generation, (await files.GetByPathAsync(root.Id, replacement))?.LastSeenGeneration);
+    }
+
+    [WindowsFact]
     public async Task TerminalPreflightDegradesReadyRootWithoutStartingAScanOrTakingPaths()
     {
         IndexRoot root = await EnrollEmptyRuntimeRootAsync();
@@ -472,7 +518,9 @@ public sealed partial class WorkerHostTests
         RootIndexHealth blocked = Assert.Single((await ReadHealthAsync(await host.Health)).Roots);
         Assert.Equal(RunningScanState.ClockSkew, blocked.RunningScan);
         Assert.Empty(watch.Attempts);
-        Assert.Equal(root.Id, (await host.AdvanceAndReadAsync(TimeSpan.FromSeconds(90), RootReconciliationEvent.Recovered)).RootId);
+        RootReconciliationObservation resumed = await host.AdvanceAndReadAsync(TimeSpan.FromSeconds(90), RootReconciliationEvent.Recovered);
+        Assert.Equal(root.Id, resumed.RootId);
+        Assert.Equal(root.PolicyRevision, resumed.PolicyRevision);
         await watch.GetWatchAsync(root.Id);
         Assert.Equal(RootMarkerDisposition.Completed, (await host.NextAsync(RootReconciliationEvent.Result)).Outcome?.Disposition);
         RootIndexHealth recovered = Assert.Single((await ReadHealthAsync(await host.Health)).Roots);
@@ -584,6 +632,7 @@ public sealed partial class WorkerHostTests
         private readonly TaskCompletionSource<SqliteConnectionFactory> _storage = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly TaskCompletionSource<IServiceHealthQueries> _health = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly TaskCompletionSource _started = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource<Action> _wakeDispatcher = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly Channel<RootReconciliationObservation> _events = Channel.CreateUnbounded<RootReconciliationObservation>();
         private readonly CancellationTokenSource _stop = new();
         private readonly StartupOutput _output;
@@ -593,14 +642,20 @@ public sealed partial class WorkerHostTests
 
         internal RuntimeHost(string data, TestClock clock, WorkerWatchHooks? watching = null,
             Func<IEnrolledTreeReader, IEnrolledTreeReader>? decorateReader = null,
-            Func<ScanRun, CancellationToken, Task>? beforeWalk = null, WorkerPathJobHooks? pathJobs = null)
+            Func<ScanRun, CancellationToken, Task>? beforeWalk = null, WorkerPathJobHooks? pathJobs = null,
+            Action<RootReconciliationObservation>? observe = null)
         {
             _clock = clock;
             _output = new(() => _started.TrySetResult());
             _run = RunForegroundAsync(data, _output, _error, _stop.Token, new(IndexingClock: clock,
                 BeforeMigration: (factory, _) => { _storage.SetResult(factory); return Task.CompletedTask; },
                 CaptureHealthQueries: _health.SetResult, Watching: watching, DecorateReader: decorateReader, PathJobs: pathJobs,
-                Reconciliation: new(BeforeWalk: beforeWalk, Observe: observation => _events.Writer.TryWrite(observation))));
+                Reconciliation: new(BeforeWalk: beforeWalk, Observe: observation =>
+                {
+                    observe?.Invoke(observation);
+                    _events.Writer.TryWrite(observation);
+                },
+                    CaptureWake: _wakeDispatcher.SetResult)));
         }
 
         internal Task Started => _started.Task;
@@ -629,18 +684,10 @@ public sealed partial class WorkerHostTests
         internal async Task<RootReconciliationObservation> AdvanceAndReadAsync(
             TimeSpan amount, RootReconciliationEvent kind, long? rootId = null)
         {
+            Action wake = await _wakeDispatcher.Task.WaitAsync(TestTimeout);
             _clock.Advance(amount);
-            Task<RootReconciliationObservation> result = NextAsync(kind, rootId);
-            // A tick may race a not-yet-armed idle timer; allow one bounded poll interval.
-            for (int i = 0; i < 2 && !result.IsCompleted; i++)
-            {
-                if (await Task.WhenAny(result, Task.Delay(100)) != result)
-                {
-                    _clock.Advance(TimeSpan.FromSeconds(5));
-                }
-            }
-
-            return await result;
+            wake();
+            return await NextAsync(kind, rootId);
         }
 
         internal async Task StopAsync()

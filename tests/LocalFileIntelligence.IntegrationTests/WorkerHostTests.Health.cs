@@ -2,6 +2,7 @@ using System.Globalization;
 using LocalFileIntelligence.Application.Enumeration;
 using LocalFileIntelligence.Application.Health;
 using LocalFileIntelligence.Application.Persistence;
+using LocalFileIntelligence.Indexer;
 using LocalFileIntelligence.Storage;
 using LocalFileIntelligence.WindowsService;
 using static LocalFileIntelligence.IntegrationTests.RootTreeEnumeratorTests;
@@ -11,6 +12,67 @@ namespace LocalFileIntelligence.IntegrationTests;
 
 public sealed partial class WorkerHostTests
 {
+    [WindowsFact]
+    public async Task RuntimeFinishWriteFailureStaysStrandedUntilRecovered()
+    {
+        IndexRoot root = await EnrollEmptyRuntimeRootAsync();
+        TaskCompletionSource waitingToRecover = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        bool uncommitted = false;
+        TestClock clock = new(DateTimeOffset.UtcNow)
+        {
+            TimerCreated = delay =>
+            {
+                if (delay == TimeSpan.FromSeconds(5) && Volatile.Read(ref uncommitted))
+                {
+                    waitingToRecover.TrySetResult();
+                }
+            },
+        };
+        WatchingProbe watch = new() { RejectArm = true };
+        await using RuntimeHost host = new(Data, clock, new(DecorateFactory: watch.Decorate), observe: observation =>
+        {
+            if (observation.Event == RootReconciliationEvent.Uncommitted)
+            {
+                Volatile.Write(ref uncommitted, true);
+            }
+        });
+        await host.Started.WaitAsync(TestTimeout);
+        IServiceHealthQueries health = await host.Health;
+        RootIndexHealth ready = Assert.Single((await ReadHealthAsync(health)).Roots);
+        Assert.Equal(ScanCoverage.Verified, ready.MetadataCoverage);
+        Assert.Null(ready.RunningScan);
+        SqliteConnectionFactory factory = await host.Storage;
+        await ExecuteAsync(factory,
+            """
+            CREATE TRIGGER block_synthetic_finish BEFORE UPDATE OF status ON scan_runs
+            WHEN OLD.scan_type = 'reconciliation' AND OLD.status = 'running' AND NEW.status <> 'running'
+            BEGIN
+                SELECT RAISE(ABORT, 'synthetic-finish-constraint');
+            END;
+            """);
+
+        RootReconciliationObservation failure = await host.AdvanceAndReadAsync(TimeSpan.FromMinutes(30), RootReconciliationEvent.Uncommitted);
+        await waitingToRecover.Task.WaitAsync(TestTimeout);
+        Assert.Equal(RootReconciliationIssue.WriteFailed, failure.Issue);
+        RootIndexHealth stranded = Assert.Single((await ReadHealthAsync(health)).Roots);
+        Assert.Equal(RunningScanState.Stranded, stranded.RunningScan);
+        Assert.Equal(RootReconciliationIssue.WriteFailed, stranded.UncommittedIssue);
+        Assert.Equal(IndexHealth.Degraded, stranded.Health);
+        Assert.Equal(ScanCoverage.Incomplete, stranded.MetadataCoverage);
+        Assert.Equal(failure.CorrelationId, stranded.Index.LatestScan?.CorrelationId);
+
+        await ExecuteAsync(factory, "DROP TRIGGER block_synthetic_finish;");
+        RootReconciliationObservation recovered = await host.AdvanceAndReadAsync(TimeSpan.FromSeconds(30), RootReconciliationEvent.Recovered);
+        Assert.Equal(failure.CorrelationId, recovered.CorrelationId);
+        RootIndexHealth settled = Assert.Single((await ReadHealthAsync(health)).Roots);
+        Assert.Null(settled.RunningScan);
+        Assert.Null(settled.UncommittedIssue);
+        Assert.Equal(ScanTerminalReason.Interrupted, settled.Index.LatestScan?.Reason);
+        await host.StopAsync();
+
+        AssertUncommittedDiagnostic(failure, "scan_finish", "write_failed", "warning", "synthetic-finish-constraint");
+    }
+
     [WindowsFact]
     public async Task HealthDistinguishesReadinessAndDegradedIdleWithoutChangingExit()
     {

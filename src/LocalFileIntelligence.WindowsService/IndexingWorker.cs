@@ -300,6 +300,7 @@ internal sealed class IndexingWorker(
             reconciliation is null ? startup.DeferredRoots.Contains : reconciliation.IsRecoveryHeld,
             reconciliation is null ? null : reconciliation.NotifyRearmed);
         watchHooks?.CaptureRefresh?.Invoke(coordinator.RequestRefresh);
+        rootHooks?.CaptureWake?.Invoke(processor.SignalWork);
 
         using CancellationTokenSource peers = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
         Task watches = coordinator.RunAsync(peers.Token, peers.CancelAsync);

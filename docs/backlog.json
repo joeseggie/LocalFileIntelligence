@@ -311,7 +311,7 @@
     {
       "id": "LFI-094", "phase": 9, "title": "Security and acceptance tests", "dependsOn": ["LFI-045", "LFI-073", "LFI-074", "LFI-086", "LFI-091", "LFI-092", "LFI-093"],
       "scope": "Exercise working-index and release acceptance in clean Windows VMs using adversarial synthetic fixtures.",
-      "acceptance": ["Install/UI/root/index/close-UI/change/restart/no-cloud working-index criteria pass.", "Authorization, TOCTOU, parser isolation, upgrade/recovery, resource budgets and unresolved risks are documented."]
+      "acceptance": ["Install/UI/root/index/close-UI/change/restart/no-cloud working-index criteria pass.", "Authorization, TOCTOU, parser isolation, upgrade/recovery, resource budgets and unresolved risks are documented.", "Measure no-change scan throughput and repeated-deadline duty cycle on larger synthetic roots and identify bounded follow-up for convergence."]
     },
     {
       "id": "LFI-100", "phase": 10, "title": "Chunking", "dependsOn": ["LFI-075", "LFI-094"],

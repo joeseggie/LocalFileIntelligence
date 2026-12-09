@@ -17,6 +17,43 @@ namespace LocalFileIntelligence.IntegrationTests;
 public sealed class WorkerDiagnosticsTests
 {
     [Fact]
+    public void ReconciliationFailureRepeatsAreLimitedWithoutHidingChangedReasonsOrDispositions()
+    {
+        using RingFixture fixture = new();
+        using WorkerDiagnostics writer = fixture.Start();
+        WorkerReconciliationDiagnostics reporter = new(writer, fixture.Clock);
+        RootReconciliationObservation retry = new(RootReconciliationEvent.ProbeFailed, 1, 1,
+            Outcome: new(RootMarkerDisposition.RetryScheduled, ProbeFailure: RootProbeFailure.Unavailable));
+
+        reporter.Observe(retry);
+        fixture.Clock.Advance(TimeSpan.FromMinutes(4));
+        reporter.Observe(retry);
+        Assert.Single(Records());
+        reporter.Observe(retry with
+        {
+            Outcome = new(RootMarkerDisposition.Failed, ProbeFailure: RootProbeFailure.Unavailable),
+        });
+        reporter.Observe(retry with
+        {
+            Outcome = new(RootMarkerDisposition.Failed, ProbeFailure: RootProbeFailure.AccessDenied),
+        });
+        Assert.Equal(3, Records().Length);
+        fixture.Clock.Advance(TimeSpan.FromMinutes(1));
+        reporter.Observe(retry);
+
+        Assert.Equal(new (string?, string?)[]
+        {
+            ("probe_unavailable", "retry_scheduled"),
+            ("probe_unavailable", "failed"),
+            ("probe_access_denied", "failed"),
+            ("probe_unavailable", "retry_scheduled"),
+        }, Records().Select(record =>
+            (record.GetProperty("reconcile_reason").GetString(), record.GetProperty("reconcile_disposition").GetString())));
+
+        JsonElement[] Records() => Parse(fixture.Bytes(0)).Where(record => Code(record) == "ROOT_RECONCILE_PROBE_FAILED").ToArray();
+    }
+
+    [Fact]
     public void PathResultsLimitRepeatsWithoutHidingOtherRootsOrOutcomes()
     {
         using RingFixture fixture = new();

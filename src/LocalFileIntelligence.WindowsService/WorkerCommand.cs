@@ -74,7 +74,8 @@ internal sealed record WorkerPathJobHooks(
 internal sealed record WorkerReconciliationHooks(
     bool Disabled = false,
     Func<ScanRun, CancellationToken, Task>? BeforeWalk = null,
-    Action<RootReconciliationObservation>? Observe = null);
+    Action<RootReconciliationObservation>? Observe = null,
+    Action<Action>? CaptureWake = null);
 
 internal static class WorkerCommand
 {

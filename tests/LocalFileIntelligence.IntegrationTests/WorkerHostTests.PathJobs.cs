@@ -241,6 +241,52 @@ public sealed partial class WorkerHostTests
     }
 
     [WindowsFact]
+    public async Task ForegroundProcessesWatchHintsAndPeriodicReconciliationTogether()
+    {
+        IndexRoot root = await EnrollEmptyRuntimeRootAsync();
+        const string name = "synthetic-watch-and-periodic.bin";
+        string path = Path.Combine(root.Path, name);
+        byte[] contents = [3, 1, 4, 1, 5];
+        TestClock clock = new(DateTimeOffset.UtcNow.AddHours(1));
+        WatchingProbe probe = new();
+        TaskCompletionSource<PathJobObservation> verified = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using RuntimeHost host = new(Data, clock, new(DecorateFactory: probe.Decorate),
+            pathJobs: new(Observe: job =>
+            {
+                if (job.Outcome == PathJobOutcome.HashVerified)
+                {
+                    verified.TrySetResult(job);
+                }
+            }));
+        ObservedWatch watch = await probe.GetWatchAsync(root.Id);
+        Assert.Equal(RootMarkerDisposition.Completed, (await host.NextAsync(RootReconciliationEvent.Result)).Outcome?.Disposition);
+        SqliteConnectionFactory factory = await host.Storage;
+        SqliteScanRunRepository scans = new(factory);
+        SqliteIndexJobRepository jobs = new(factory, clock);
+        SqliteFileEntryRepository files = new(factory);
+        ScanRunSnapshot first = Assert.IsType<ScanRunSnapshot>(await scans.GetLatestAsync(root.Id));
+
+        await File.WriteAllBytesAsync(path, contents);
+        WindowsEnrolledTreeReaderTests.PrimeHashFixture(path);
+        await watch.WaitForRecordAsync(RootWatchAction.Created, name);
+        PathJobObservation rechecked = await verified.Task.WaitAsync(TestTimeout);
+        Assert.Equal(root.Id, rechecked.RootId);
+        Assert.Equal(PathJobDisposition.Completed, rechecked.Disposition);
+        string digest = Convert.ToHexStringLower(SHA256.HashData(contents));
+        Assert.Equal(digest, (await files.GetByPathAsync(root.Id, name))?.Sha256);
+        Assert.Null(Assert.Single(await jobs.ReadRootWorkAsync([root.Id], default)).Marker);
+
+        RootReconciliationObservation periodic = await host.AdvanceAndReadAsync(TimeSpan.FromMinutes(30), RootReconciliationEvent.Result);
+        Assert.Equal(RootMarkerDisposition.Completed, periodic.Outcome?.Disposition);
+        ScanRunSnapshot latest = Assert.IsType<ScanRunSnapshot>(await scans.GetLatestAsync(root.Id));
+        Assert.Equal(first.Generation + 1, latest.Generation);
+        Assert.Equal(periodic.CorrelationId, latest.CorrelationId);
+        FileEntry persisted = Assert.IsType<FileEntry>(await files.GetByPathAsync(root.Id, name));
+        Assert.Equal(latest.Generation, persisted.LastSeenGeneration);
+        Assert.Equal(digest, persisted.Sha256);
+    }
+
+    [WindowsFact]
     public async Task ForegroundHashSharingRetrySurvivesRestartAndWaitsUntilDue()
     {
         string selected = CreateDirectory("selected");
@@ -450,7 +496,6 @@ public sealed partial class WorkerHostTests
             root = await EnrollAsync(new(seed), selected);
         }
 
-        TestClock clock = new(DateTimeOffset.UtcNow);
         TaskCompletionSource<Action> refresh = new(TaskCreationOptions.RunContinuationsAsynchronously);
         TaskCompletionSource<ReconcileEnqueueOutcome> armed = new(TaskCreationOptions.RunContinuationsAsynchronously);
         TaskCompletionSource entered = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -459,14 +504,14 @@ public sealed partial class WorkerHostTests
         int failWatch = 0;
         WatchingProbe probe = new()
         {
-            Probe = (_, _) => Volatile.Read(ref failWatch) == 0 ? null
-            : throw new InvalidOperationException("Synthetic watch fault.")
+            Recheck = _ => Volatile.Read(ref failWatch) == 0 ? null
+                : throw new InvalidOperationException("Synthetic watch fault.")
         };
         using CancellationTokenSource stop = new(TestTimeout);
         using StartupOutput output = new();
         using StringWriter error = new(CultureInfo.InvariantCulture);
         Task<int> run = RunForegroundAsync(Data, output, error, stop.Token, new(
-            Watching: new(DecorateFactory: probe.Decorate, Clock: clock, CaptureRefresh: refresh.SetResult,
+            Watching: new(DecorateFactory: probe.Decorate, CaptureRefresh: refresh.SetResult,
                 DecorateScheduler: inner => ObserveScheduling(inner, armed)),
             PathJobs: new(DecorateReader: inner => new BlockingPathReader(inner, entered, cancelled, drain.Task)),
             IndexingClock: new TestClock(DateTimeOffset.UtcNow.AddHours(1)), Reconciliation: new(Disabled: true)));
@@ -478,18 +523,9 @@ public sealed partial class WorkerHostTests
             const string name = "private-synthetic-file.txt";
             await File.WriteAllTextAsync(Path.Combine(selected, name), "private-synthetic-content");
             await watch.WaitForRecordAsync(RootWatchAction.Created, name);
-            clock.Advance(TimeSpan.FromSeconds(5));
-            requestRefresh();
-            if (await Task.WhenAny(entered.Task, Task.Delay(100)) != entered.Task)
-            {
-                clock.Advance(TimeSpan.FromSeconds(5));
-                requestRefresh();
-            }
-
             await entered.Task.WaitAsync(TestTimeout);
 
             Volatile.Write(ref failWatch, 1);
-            clock.Advance(TimeSpan.FromSeconds(30));
             requestRefresh();
             await Task.WhenAll(cancelled.Task, watch.Drained.Task).WaitAsync(TestTimeout);
             WorkerStorageOpenException busy = await Assert.ThrowsAsync<WorkerStorageOpenException>(async () =>

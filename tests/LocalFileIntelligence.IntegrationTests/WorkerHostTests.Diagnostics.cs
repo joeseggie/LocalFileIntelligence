@@ -1,5 +1,8 @@
 using System.Globalization;
 using System.Text.Json;
+using LocalFileIntelligence.Application.Enumeration;
+using LocalFileIntelligence.Application.Persistence;
+using LocalFileIntelligence.Indexer;
 using LocalFileIntelligence.Storage;
 using LocalFileIntelligence.WindowsService;
 using LocalFileIntelligence.WindowsService.Diagnostics;
@@ -12,6 +15,57 @@ namespace LocalFileIntelligence.IntegrationTests;
 
 public sealed partial class WorkerHostTests
 {
+    [WindowsFact]
+    public async Task RetryRejectedByNewerPolicyIsInformationalAfterTheScanCommits()
+    {
+        IndexRoot root = await EnrollEmptyRuntimeRootAsync();
+        bool failWalk = false;
+        TestClock clock = new(DateTimeOffset.UtcNow);
+        WatchingProbe watch = new() { RejectArm = true };
+        await using RuntimeHost host = new(Data, clock, new(DecorateFactory: watch.Decorate),
+            decorateReader: inner => new SelectTreeReader(inner, () => Volatile.Read(ref failWalk)
+                ? new RootEnumerationRecord.Fatal(RootEnumerationFailure.VolumeUnavailable) : null));
+        await host.Started.WaitAsync(TestTimeout);
+        SqliteConnectionFactory factory = await host.Storage;
+        // Make a newer policy visible after the failed scan commits but before its retry is admitted.
+        await ExecuteAsync(factory,
+            """
+            CREATE TRIGGER supersede_synthetic_retry AFTER UPDATE OF status ON scan_runs
+            WHEN OLD.scan_type = 'reconciliation' AND NEW.reason_code = 'volume_unavailable'
+            BEGIN
+                UPDATE index_roots SET policy_revision = policy_revision + 1, index_revision = index_revision + 1
+                WHERE id = NEW.root_id;
+            END;
+            """);
+        Volatile.Write(ref failWalk, true);
+
+        RootReconciliationObservation rejected = await host.AdvanceAndReadAsync(TimeSpan.FromMinutes(30),
+            RootReconciliationEvent.OutcomeUnrecorded);
+        Assert.Equal(RootReconciliationIssue.SettlementRejected, rejected.Issue);
+        ScanRunSnapshot scan = Assert.IsType<ScanRunSnapshot>(await new SqliteScanRunRepository(factory).GetLatestAsync(root.Id));
+        Assert.Equal(rejected.CorrelationId, scan.CorrelationId);
+        Assert.Equal(ScanStatus.Failed, scan.Status);
+        Assert.Equal(ScanTerminalReason.VolumeUnavailable, scan.Reason);
+        Assert.Equal(root.PolicyRevision + 1, (await new SqliteIndexRootRepository(factory).GetByIdAsync(root.Id))?.PolicyRevision);
+        await host.StopAsync();
+
+        AssertUncommittedDiagnostic(rejected, "outcome_unrecorded", "settlement_rejected", "info");
+    }
+
+    private void AssertUncommittedDiagnostic(RootReconciliationObservation observation, string stage, string reason,
+        string level, string? privateText = null)
+    {
+        JsonElement record = Assert.Single(ReadDiagnostics(Data), record => Code(record) == "ROOT_RECONCILE_UNCOMMITTED");
+        Assert.Equal(observation.CorrelationId, record.GetProperty("correlation_id").GetGuid());
+        Assert.Equal(observation.RootId, record.GetProperty("root_id").GetInt64());
+        Assert.Equal(stage, record.GetProperty("reconcile_stage").GetString());
+        Assert.Equal(reason, record.GetProperty("reconcile_reason").GetString());
+        Assert.Equal(level, record.GetProperty("level").GetString());
+        Assert.False(record.TryGetProperty("pass_id", out _));
+        Assert.False(record.TryGetProperty("reconcile_disposition", out _));
+        AssertRedacted(record.GetRawText(), contents: privateText);
+    }
+
     [WindowsFact]
     public async Task IdleDiagnosticsAreReadableAndSummariesSurviveCooperativeRestarts()
     {

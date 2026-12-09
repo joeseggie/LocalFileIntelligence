@@ -48,7 +48,9 @@ bound read costs as job and scan histories grow. Define bounded history retentio
 or use indexed running-state lookups and bounded job aggregates. Add any indexes
 in a new migration; see [index status snapshots](database-design.md#index-status-snapshots).
 LFI-084/086 should measure repeat observation writes and revision churn before
-relying on Phase 8 pagination stability during no-change reconciliation.
+relying on Phase 8 pagination stability during no-change reconciliation. LFI-094
+should measure no-change scan throughput and repeated-deadline duty cycle on
+larger synthetic roots, and identify any bounded follow-up needed for convergence.
 
 | Phase | Deliverable | LFI issues | Done when |
 | --- | --- | --- | --- |
