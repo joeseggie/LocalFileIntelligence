@@ -191,6 +191,14 @@ public sealed class SqliteIndexRootRepository : IIndexRootRepository
             """;
         command.Parameters.AddWithValue("$updated_at", timestamp);
         await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+        command.CommandText =
+            $"""
+            UPDATE index_jobs SET status = 'cancelled', completed_at = $updated_at,
+                lease_owner = NULL, lease_until = NULL
+            WHERE root_id = $root_id AND status IN ('queued', 'running')
+              AND {SqliteIndexJobRepository.HasPathPayload("index_jobs")};
+            """;
+        await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
         IndexRoot updated = await GetByIdAsync(connection, transaction, id, cancellationToken).ConfigureAwait(false)
             ?? throw new InvalidOperationException("The updated root could not be read back.");
         cancellationToken.ThrowIfCancellationRequested();
@@ -492,7 +500,7 @@ public sealed class SqliteIndexRootRepository : IIndexRootRepository
         command.Parameters.Remove(key);
     }
 
-    private static async Task<IndexRoot?> GetByIdAsync(
+    internal static async Task<IndexRoot?> GetByIdAsync(
         SqliteConnection connection,
         SqliteTransaction? transaction,
         long id,

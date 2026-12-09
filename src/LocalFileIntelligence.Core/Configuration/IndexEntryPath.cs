@@ -99,6 +99,31 @@ public static class IndexEntryPath
         return NormalizeParent(relativePath).ToUpperInvariant();
     }
 
+    public static bool HasShortAliasComponent(ReadOnlySpan<char> path)
+    {
+        foreach (Range range in path.Split('\\'))
+        {
+            ReadOnlySpan<char> component = path[range];
+            int dot = component.IndexOf('.');
+            ReadOnlySpan<char> stem = dot < 0 ? component : component[..dot];
+            ReadOnlySpan<char> extension = dot < 0 ? default : component[(dot + 1)..];
+            if (stem.Length > 8 || extension.Length > 3 || extension.Contains('.'))
+            {
+                continue;
+            }
+
+            for (int i = 1; i < stem.Length; i++)
+            {
+                if (stem[i - 1] == '~' && char.IsAsciiDigit(stem[i]))
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
     private static bool IsReserved(ReadOnlySpan<char> component)
     {
         int dot = component.IndexOf('.');

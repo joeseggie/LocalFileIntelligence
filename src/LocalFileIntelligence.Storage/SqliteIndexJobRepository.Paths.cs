@@ -1,0 +1,585 @@
+using LocalFileIntelligence.Application.Enumeration;
+using LocalFileIntelligence.Application.Persistence;
+using LocalFileIntelligence.Core.Configuration;
+using Microsoft.Data.Sqlite;
+
+namespace LocalFileIntelligence.Storage;
+
+public sealed partial class SqliteIndexJobRepository
+{
+    private const int PathPriority = 50;
+    private const int ReleaseDelaySeconds = 30;
+    private const string PathReady =
+        """
+        r.status IN ('pending', 'ready')
+        AND NOT EXISTS (SELECT 1 FROM scan_runs AS scan WHERE scan.root_id = r.id AND scan.status = 'running')
+        """;
+    private static readonly string PathSlotColumns =
+        $"""
+        j.id, j.root_id, j.expected_policy_revision, p.path_key, p.successor, p.automatic,
+        p.cooldown_seconds, j.attempts, j.started_at, j.lease_until,
+        {CurrentWorkPredicate("j", RetainedRootStatuses)},
+        (SELECT r.scan_generation FROM index_roots AS r WHERE r.id = j.root_id AND {PathReady})
+        """;
+
+    public async Task<PathBatchOutcome> TryEnqueuePathsAsync(
+        long rootId, long policyRevision, IReadOnlyList<string> keys, DateTimeOffset requestedAt, CancellationToken token)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(rootId);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(policyRevision);
+        ArgumentNullException.ThrowIfNull(keys);
+        if (keys.Count is 0 or > PathRecheckLimits.BatchKeys)
+        {
+            throw new ArgumentException("The path batch size is invalid.", nameof(keys));
+        }
+
+        var distinct = new HashSet<string>(StringComparer.Ordinal);
+        int characters = 0;
+        foreach (string key in keys)
+        {
+            if (key is null || !IndexEntryPath.TryNormalizeKey(key, out string? normalized)
+                || !string.Equals(key, normalized, StringComparison.Ordinal)
+                || (characters += key.Length) > PathRecheckLimits.BatchCharacters)
+            {
+                throw new ArgumentException("The path batch contains an invalid key or exceeds its size limit.", nameof(keys));
+            }
+
+            distinct.Add(key);
+        }
+
+        await using SqliteConnectionLease writer = await _connectionFactory.OpenWriterAsync(token).ConfigureAwait(false);
+        await using SqliteTransaction tx = writer.Connection.BeginTransaction(deferred: false);
+        IndexRoot? root = await SqliteIndexRootRepository.GetByIdAsync(writer.Connection, tx, rootId, token).ConfigureAwait(false);
+        if (root is not
+            {
+                Enabled: true, Status: IndexRootStatus.Pending or IndexRootStatus.Ready
+            or IndexRootStatus.Scanning or IndexRootStatus.Error
+            } || root.PolicyRevision != policyRevision)
+        {
+            return PathBatchOutcome.NotAdmitted;
+        }
+
+        RootExclusionRules rules = await SqliteIndexRootRepository.ReadExclusionsAsync(writer.Connection, tx, rootId, token)
+            .ConfigureAwait(false);
+        if (root.Status == IndexRootStatus.Error || distinct.Any(key =>
+            IndexEntryPath.HasShortAliasComponent(key) || rules.MatchKey(key) != ExclusionMatch.None))
+        {
+            ReconcileEnqueueOutcome rootOutcome = await EnqueueRootMarkerAsync(tx, rootId, policyRevision, requestedAt, token)
+                .ConfigureAwait(false);
+            if (rootOutcome != ReconcileEnqueueOutcome.NotAdmitted)
+            {
+                await tx.CommitAsync(token).ConfigureAwait(false);
+            }
+
+            return rootOutcome switch
+            {
+                ReconcileEnqueueOutcome.Queued => PathBatchOutcome.RootQueued,
+                ReconcileEnqueueOutcome.AlreadyRunning => PathBatchOutcome.RootAlreadyRunning,
+                _ => PathBatchOutcome.NotAdmitted,
+            };
+        }
+
+        string now = UtcTimestamp.Format(requestedAt);
+        await ExpirePacingSlotsAsync(tx, UtcTimestamp.Format(_clock.GetUtcNow()), token).ConfigureAwait(false);
+        var matches = new List<long>(distinct.Count);
+        var additions = new List<string>(distinct.Count);
+        foreach (string key in distinct.Order(StringComparer.Ordinal))
+        {
+            await using SqliteCommand find = PathCommand(tx,
+                "SELECT job_id FROM path_recheck_jobs WHERE root_id = $root AND path_key = $key;",
+                ("$root", rootId), ("$key", key));
+            if (await find.ExecuteScalarAsync(token).ConfigureAwait(false) is long id)
+            {
+                matches.Add(id);
+            }
+            else
+            {
+                additions.Add(key);
+            }
+        }
+
+        await using (SqliteCommand count = PathCommand(tx,
+            "SELECT count(*), count(CASE WHEN root_id = $root THEN 1 END) FROM path_recheck_jobs;", ("$root", rootId)))
+        await using (SqliteDataReader reader = await count.ExecuteReaderAsync(token).ConfigureAwait(false))
+        {
+            if (!await reader.ReadAsync(token).ConfigureAwait(false))
+            {
+                throw new InvalidDataException("Path queue counts are unavailable.");
+            }
+
+            if (reader.GetInt64(0) + additions.Count > PathRecheckLimits.TotalSlots
+                || reader.GetInt64(1) + additions.Count > PathRecheckLimits.SlotsPerRoot)
+            {
+                return PathBatchOutcome.CapacityDeferred;
+            }
+        }
+
+        foreach (long id in matches)
+        {
+            await using SqliteCommand merge = PathCommand(tx,
+                """
+                UPDATE path_recheck_jobs
+                SET successor = (SELECT status = 'running' FROM index_jobs WHERE id = $id),
+                    automatic = 0, pacing_only = 0
+                WHERE job_id = $id;
+                """, ("$id", id));
+            await merge.ExecuteNonQueryAsync(token).ConfigureAwait(false);
+        }
+
+        foreach (string key in additions)
+        {
+            await InsertPathAsync(tx, rootId, policyRevision, key, now, now, 0, automatic: false, pacingOnly: false, token)
+                .ConfigureAwait(false);
+        }
+
+        token.ThrowIfCancellationRequested();
+        await tx.CommitAsync(token).ConfigureAwait(false);
+        return PathBatchOutcome.Queued;
+    }
+
+    public async Task<PathRecheckLease?> ClaimPathAsync(
+        string owner, TimeSpan duration, IReadOnlyCollection<long> deferredRoots, CancellationToken token)
+    {
+        ValidateLeaseOwner(owner);
+        ValidateLeaseDuration(duration);
+        ArgumentNullException.ThrowIfNull(deferredRoots);
+        if (deferredRoots.Count > IndexingConfiguration.MaximumSelectedFolders)
+        {
+            throw new ArgumentException("Too many deferred roots.", nameof(deferredRoots));
+        }
+
+        await using SqliteConnectionLease writer = await _connectionFactory.OpenWriterAsync(token).ConfigureAwait(false);
+        await using SqliteTransaction tx = writer.Connection.BeginTransaction(deferred: false);
+        DateTimeOffset instant = _clock.GetUtcNow();
+        string now = UtcTimestamp.Format(instant);
+        DateTimeOffset expiry = instant.Add(duration);
+        _ = await RecoverExpiredLeasesAsync(writer.Connection, tx, now, token).ConfigureAwait(false);
+        await CancelStaleQueuedJobsAsync(writer.Connection, tx, now, token).ConfigureAwait(false);
+        await ExpirePacingSlotsAsync(tx, now, token).ConfigureAwait(false);
+        string[] deferred = Enumerable.Range(0, deferredRoots.Count).Select(i => $"$deferred{i}").ToArray();
+        string deferredFilter = deferred.Length == 0 ? string.Empty : $"AND j.root_id NOT IN ({string.Join(", ", deferred)})";
+        long? id = null;
+        await using (SqliteCommand claim = PathCommand(tx,
+            $"""
+            UPDATE index_jobs
+            SET status = 'running', attempts = attempts + 1, started_at = $now, completed_at = NULL,
+                lease_owner = $owner, lease_until = $until
+            WHERE id = (
+                SELECT j.id FROM path_recheck_jobs AS p
+                JOIN index_jobs AS j ON j.id = p.job_id
+                JOIN index_roots AS r ON r.id = j.root_id
+                WHERE j.status = 'queued' AND j.next_attempt_at <= $now AND p.pacing_only = 0
+                  AND {PathReady} AND {ClaimableJobPredicate} {deferredFilter}
+                ORDER BY j.priority DESC, j.next_attempt_at, j.created_at, j.id LIMIT 1
+            )
+            RETURNING id;
+            """, ("$now", now), ("$owner", owner), ("$until", UtcTimestamp.Format(expiry))))
+        {
+            int index = 0;
+            foreach (long root in deferredRoots)
+            {
+                claim.Parameters.AddWithValue(deferred[index++], root);
+            }
+
+            id = await claim.ExecuteScalarAsync(token).ConfigureAwait(false) as long?;
+        }
+
+        PathRecheckLease? result = null;
+        if (id is { } claimed)
+        {
+            await using SqliteCommand command = PathCommand(tx,
+                """
+                SELECT j.root_id, j.expected_policy_revision, p.path_key, j.attempts FROM index_jobs AS j
+                JOIN path_recheck_jobs AS p ON p.job_id = j.id WHERE j.id = $id;
+                """, ("$id", claimed));
+            await using SqliteDataReader reader = await command.ExecuteReaderAsync(token).ConfigureAwait(false);
+            if (!await reader.ReadAsync(token).ConfigureAwait(false))
+            {
+                throw new InvalidDataException("The claimed path job has no payload.");
+            }
+
+            result = new(claimed, reader.GetInt64(0), reader.GetInt64(1), reader.GetString(2), owner, reader.GetInt32(3),
+                UtcTimestamp.Parse(UtcTimestamp.Format(expiry)));
+        }
+
+        token.ThrowIfCancellationRequested();
+        await tx.CommitAsync(token).ConfigureAwait(false);
+        return result;
+    }
+
+    public async Task<PathRecheckContext?> ReadPathContextAsync(PathRecheckLease lease, CancellationToken token)
+    {
+        await using SqliteConnectionLease reader = await _connectionFactory.OpenReaderAsync(token).ConfigureAwait(false);
+        SqliteConnection connection = reader.Connection;
+        await using SqliteTransaction tx = connection.BeginTransaction(deferred: true);
+        PathSlot? slot = await ReadOwnedPathAsync(tx, lease, _clock.GetUtcNow(), token).ConfigureAwait(false);
+        if (slot is not { Retained: true, Generation: { } generation })
+        {
+            return null;
+        }
+
+        IndexRoot root = await SqliteIndexRootRepository.GetByIdAsync(connection, tx, slot.RootId, token).ConfigureAwait(false)
+            ?? throw new InvalidDataException("The path job has no registered root.");
+        RootExclusionRules rules = await SqliteIndexRootRepository.ReadExclusionsAsync(connection, tx, slot.RootId, token)
+            .ConfigureAwait(false);
+        FileEntry? entry = await SqliteFileEntryRepository.GetByPathKeyAsync(connection, tx, slot.RootId, slot.Key, token)
+            .ConfigureAwait(false);
+        return entry is { IndexingStatus: FileEntryIndexingStatus.Excluded }
+            ? null : new(root, new(root.Id, slot.Policy, rules), generation, entry);
+    }
+
+    public async Task<bool> IsPathCurrentAsync(PathRecheckLease lease, PathRecheckContext context, CancellationToken token)
+    {
+        await using SqliteConnectionLease reader = await _connectionFactory.OpenReaderAsync(token).ConfigureAwait(false);
+        await using SqliteTransaction tx = reader.Connection.BeginTransaction(deferred: true);
+        PathSlot? slot = await ReadOwnedPathAsync(tx, lease, _clock.GetUtcNow(), token).ConfigureAwait(false);
+        return slot is not null && await ContextMatchesAsync(tx, slot, context, token).ConfigureAwait(false);
+    }
+
+    public async Task<PathObservationGate> CheckPathObservationAsync(
+        PathRecheckLease lease, PathRecheckContext context, VerifiedPathObservation observation, CancellationToken token)
+    {
+        await using SqliteConnectionLease reader = await _connectionFactory.OpenReaderAsync(token).ConfigureAwait(false);
+        await using SqliteTransaction tx = reader.Connection.BeginTransaction(deferred: true);
+        PathSlot? slot = await ReadOwnedPathAsync(tx, lease, _clock.GetUtcNow(), token).ConfigureAwait(false);
+        if (slot is null || !await ContextMatchesAsync(tx, slot, context, token).ConfigureAwait(false))
+        {
+            return PathObservationGate.Stale;
+        }
+
+        return await CheckObservationAsync(tx, slot, context, observation, token).ConfigureAwait(false);
+    }
+
+    public async Task<PathJobOutcome> SettlePathAsync(
+        PathRecheckLease lease, PathRecheckContext? context, PathRecheckResult result, CancellationToken token)
+    {
+        if (result.Outcome is PathJobOutcome.LeaseLost or PathJobOutcome.StorageUnavailable
+            || Publishes(result.Outcome) != (result.Observation is not null)
+            || (result.Outcome == PathJobOutcome.HashVerified) != (result.Sha256 is not null))
+        {
+            throw new ArgumentException("Invalid path job result.", nameof(result));
+        }
+
+        await using SqliteConnectionLease writer = await _connectionFactory.OpenWriterAsync(token).ConfigureAwait(false);
+        await using SqliteTransaction tx = writer.Connection.BeginTransaction(deferred: false);
+        PathSlot? slot = await ReadOwnedPathAsync(tx, lease, _clock.GetUtcNow(), token).ConfigureAwait(false);
+        if (slot is null)
+        {
+            return PathJobOutcome.LeaseLost;
+        }
+
+        PathJobOutcome outcome = result.Outcome;
+        if (!slot.Retained || (outcome != PathJobOutcome.JobStale
+            && (context is not null
+                ? !await ContextMatchesAsync(tx, slot, context, token).ConfigureAwait(false)
+                : outcome is not (PathJobOutcome.Stopped or PathJobOutcome.JobDeadline or PathJobOutcome.StorageBusy)
+                    || slot.Generation is null)))
+        {
+            outcome = PathJobOutcome.JobStale;
+        }
+
+        if (Publishes(outcome) && result.Observation is { } observation && context is not null)
+        {
+            PathObservationGate gate = await CheckObservationAsync(tx, slot, context, observation, token).ConfigureAwait(false);
+            if (gate == PathObservationGate.Reconcile)
+            {
+                outcome = PathJobOutcome.RootRecheckRequired;
+            }
+            else if (outcome == PathJobOutcome.HashCurrent && gate != PathObservationGate.CurrentDigest)
+            {
+                outcome = PathJobOutcome.JobStale;
+            }
+            else
+            {
+                await SqliteFileEntryRepository.PublishPathObservationAsync(writer.Connection, tx, slot.RootId,
+                    context.Generation, context.Entry, observation.File, result.Sha256, _clock.GetUtcNow(), token)
+                    .ConfigureAwait(false);
+            }
+        }
+
+        bool unstable = outcome is PathJobOutcome.HashRecent or PathJobOutcome.HashDeferred or PathJobOutcome.FileChanged;
+        bool followUp = unstable && !slot.Automatic;
+        if (outcome == PathJobOutcome.RootRecheckRequired
+            || (outcome == PathJobOutcome.FileChanged && !followUp && !slot.Successor))
+        {
+            const string marker = "path_root_marker";
+            tx.Save(marker);
+            if (await EnqueueRootMarkerAsync(tx, slot.RootId, slot.Policy, _clock.GetUtcNow(), token).ConfigureAwait(false)
+                != ReconcileEnqueueOutcome.Queued)
+            {
+                tx.Rollback(marker);
+                outcome = PathJobOutcome.ReconciliationDeferred;
+            }
+
+            tx.Release(marker);
+        }
+
+        DateTimeOffset settledAt = _clock.GetUtcNow();
+        string now = UtcTimestamp.Format(settledAt);
+        if (string.CompareOrdinal(now, slot.StartedAt) < 0 || string.CompareOrdinal(now, slot.LeaseUntil) >= 0)
+        {
+            return PathJobOutcome.LeaseLost;
+        }
+
+        int cooldown = outcome switch
+        {
+            PathJobOutcome.HashVerified or PathJobOutcome.HashCurrent => 0,
+            _ when unstable => slot.Cooldown == 0 ? 5 : Math.Min(slot.Cooldown * 2, 300),
+            _ => slot.Cooldown,
+        };
+        bool delayed = outcome is PathJobOutcome.RootUnavailable or PathJobOutcome.RootUnverified
+            or PathJobOutcome.JobDeadline or PathJobOutcome.ReconciliationDeferred or PathJobOutcome.StorageBusy;
+        string due = UtcTimestamp.Format(settledAt.AddSeconds(delayed ? Math.Max(cooldown, ReleaseDelaySeconds) : cooldown));
+        if (delayed && slot.Attempts < MaximumAttempts)
+        {
+            await RequeuePathAsync(tx, slot, due, cooldown, PathJobDiagnostics.Code(outcome), token).ConfigureAwait(false);
+        }
+        else
+        {
+            bool stopped = outcome == PathJobOutcome.Stopped;
+            string status = outcome switch
+            {
+                PathJobOutcome.JobStale or PathJobOutcome.Stopped => "cancelled",
+                PathJobOutcome.FileChanged or PathJobOutcome.RootRecheckRequired => "completed",
+                _ => Publishes(outcome) ? "completed" : "failed",
+            };
+            await FinishPathAsync(tx, slot.Id, now, status, PathJobDiagnostics.Code(outcome), token).ConfigureAwait(false);
+            bool successor = slot.Successor;
+            bool demand = successor || followUp || stopped;
+            bool paceOnly = !demand && cooldown > 0 && (unstable || Publishes(outcome));
+            if (slot.Retained && (demand || paceOnly))
+            {
+                await InsertPathAsync(tx, slot.RootId, slot.Policy, slot.Key, now, due, cooldown,
+                    automatic: !successor && (stopped ? slot.Automatic : followUp), paceOnly, token).ConfigureAwait(false);
+            }
+        }
+
+        token.ThrowIfCancellationRequested();
+        await tx.CommitAsync(token).ConfigureAwait(false);
+        return outcome;
+    }
+
+    private static bool Publishes(PathJobOutcome result) => result is PathJobOutcome.HashVerified or PathJobOutcome.HashCurrent
+        or PathJobOutcome.HashRecent or PathJobOutcome.HashDeferred or PathJobOutcome.HashBusy or PathJobOutcome.HashReadFailed;
+
+    private static async Task<PathObservationGate> CheckObservationAsync(
+        SqliteTransaction tx, PathSlot slot, PathRecheckContext context, VerifiedPathObservation observation, CancellationToken token)
+    {
+        VerifiedRootMetadata file = observation.File;
+        if (file.RootId != slot.RootId || file.PolicyRevision != slot.Policy || file.EntryType != IndexEntryType.File
+            || file.NtfsChangeTimeTicks is null || IndexEntryPath.NormalizeKey(file.RelativePath) != slot.Key)
+        {
+            throw new ArgumentException("The verified observation does not match the leased key.", nameof(observation));
+        }
+
+        if (context.Entry is { IsDeleted: false, EntryType: IndexEntryType.Directory })
+        {
+            return PathObservationGate.Reconcile;
+        }
+
+        int index = 0;
+        for (int separator = slot.Key.IndexOf('\\'); separator >= 0; separator = slot.Key.IndexOf('\\', separator + 1))
+        {
+            string ancestorKey = slot.Key[..separator];
+            if (index >= observation.Ancestors.Count || observation.Ancestors[index++] is not { } ancestor
+                || ancestor.PathKey != ancestorKey)
+            {
+                throw new ArgumentException("The verified observation has an invalid ancestor chain.", nameof(observation));
+            }
+
+            if (context.Exclusions.Rules.MatchOwnKey(ancestorKey) == ExclusionMatch.Exact)
+            {
+                continue;
+            }
+
+            FileEntry? row = await SqliteFileEntryRepository.GetByPathKeyAsync(PathConnection(tx), tx, slot.RootId, ancestorKey, token)
+                .ConfigureAwait(false);
+            if (row is not { EntryType: IndexEntryType.Directory, IsDeleted: false }
+                || row.IndexingStatus == FileEntryIndexingStatus.Excluded || row.VolumeFileIdentity != ancestor.VolumeFileIdentity)
+            {
+                return PathObservationGate.Reconcile;
+            }
+        }
+
+        if (observation.Ancestors.Count != index)
+        {
+            throw new ArgumentException("The verified observation has an invalid ancestor chain.", nameof(observation));
+        }
+
+        return context.Entry is { Sha256: not null } existing && SqliteFileEntryRepository.IsSamePathObservation(existing, file)
+            ? PathObservationGate.CurrentDigest : PathObservationGate.Eligible;
+    }
+
+    private static async Task<bool> ContextMatchesAsync(SqliteTransaction tx, PathSlot slot, PathRecheckContext context,
+        CancellationToken token)
+    {
+        if (!slot.Retained || context.Root.Id != slot.RootId || context.Root.PolicyRevision != slot.Policy
+            || context.Generation != slot.Generation)
+        {
+            return false;
+        }
+
+        FileEntry? current = await SqliteFileEntryRepository.GetByPathKeyAsync(PathConnection(tx), tx, slot.RootId, slot.Key, token)
+            .ConfigureAwait(false);
+        return current is not { IndexingStatus: FileEntryIndexingStatus.Excluded }
+            && current?.Id == context.Entry?.Id && current?.Revision == context.Entry?.Revision;
+    }
+
+    private static async Task<PathSlot?> ReadOwnedPathAsync(
+        SqliteTransaction tx, PathRecheckLease lease, DateTimeOffset now, CancellationToken token)
+    {
+        await using SqliteCommand command = PathCommand(tx,
+            $"""
+            SELECT {PathSlotColumns} FROM path_recheck_jobs AS p JOIN index_jobs AS j ON j.id = p.job_id
+            WHERE j.id = $id AND j.root_id = $root AND j.expected_policy_revision = $policy AND p.path_key = $key
+              AND j.status = 'running' AND j.lease_owner = $owner AND j.attempts = $attempt
+              AND j.started_at <= $now AND j.lease_until > $now;
+            """, ("$id", lease.Id), ("$root", lease.RootId), ("$policy", lease.PolicyRevision), ("$key", lease.PathKey),
+            ("$owner", lease.Owner), ("$attempt", lease.Attempt), ("$now", UtcTimestamp.Format(now)));
+        await using SqliteDataReader reader = await command.ExecuteReaderAsync(token).ConfigureAwait(false);
+        return await reader.ReadAsync(token).ConfigureAwait(false) ? ReadSlot(reader) : null;
+    }
+
+    private static async Task<int> RecoverExpiredPathsAsync(SqliteTransaction tx, string now, CancellationToken token)
+    {
+        List<PathSlot> expired = [];
+        await using (SqliteCommand command = PathCommand(tx,
+            $"""
+            SELECT {PathSlotColumns} FROM path_recheck_jobs AS p JOIN index_jobs AS j ON j.id = p.job_id
+            WHERE j.status = 'running' AND j.lease_until <= $now
+            LIMIT {PathRecheckLimits.TotalSlots + 1};
+            """, ("$now", now)))
+        await using (SqliteDataReader reader = await command.ExecuteReaderAsync(token).ConfigureAwait(false))
+        {
+            while (await reader.ReadAsync(token).ConfigureAwait(false))
+            {
+                expired.Add(ReadSlot(reader));
+            }
+        }
+
+        if (expired.Count > PathRecheckLimits.TotalSlots)
+        {
+            throw new InvalidDataException("The leased path queue exceeds its limit.");
+        }
+
+        foreach (PathSlot slot in expired)
+        {
+            if (slot.Retained && slot.Attempts < MaximumAttempts)
+            {
+                await RequeuePathAsync(tx, slot, now, slot.Cooldown, error: null, token).ConfigureAwait(false);
+            }
+            else
+            {
+                bool current = slot.Retained;
+                await FinishPathAsync(tx, slot.Id, now, current ? "failed" : "cancelled",
+                    current ? LeaseExpiredError : PathJobDiagnostics.Code(PathJobOutcome.JobStale), token).ConfigureAwait(false);
+                if (current && slot.Successor)
+                {
+                    string due = UtcTimestamp.Format(UtcTimestamp.Parse(now).AddSeconds(slot.Cooldown));
+                    await InsertPathAsync(tx, slot.RootId, slot.Policy, slot.Key, now, due, slot.Cooldown,
+                        automatic: false, pacingOnly: false, token).ConfigureAwait(false);
+                }
+            }
+        }
+
+        return expired.Count;
+    }
+
+    private static async Task<ReconcileEnqueueOutcome> EnqueueRootMarkerAsync(
+        SqliteTransaction tx, long rootId, long policy, DateTimeOffset now, CancellationToken token) =>
+        ReconcileOutcome(await EnqueueCoreAsync(PathConnection(tx), tx,
+            new(rootId, null, IndexJobType.Reconcile, IRootReconciliationScheduler.DedupeKey, PathPriority, now, now, null, policy),
+            forRootReconciliation: true, token).ConfigureAwait(false));
+
+    private static async Task InsertPathAsync(SqliteTransaction tx, long rootId, long policy, string key, string now,
+        string due, int cooldown, bool automatic, bool pacingOnly, CancellationToken token)
+    {
+        await using SqliteCommand insert = PathCommand(tx,
+            """
+            INSERT INTO index_jobs (root_id, job_type, dedupe_key, status, priority, created_at, next_attempt_at, expected_policy_revision)
+            VALUES ($root, 'reconcile', $opaque, 'queued', $priority, $now, $due, $policy) RETURNING id;
+            """, ("$root", rootId), ("$opaque", Guid.NewGuid().ToString("N")), ("$priority", PathPriority),
+            ("$now", now), ("$due", due), ("$policy", policy));
+        if (await insert.ExecuteScalarAsync(token).ConfigureAwait(false) is not long id)
+        {
+            throw new InvalidDataException("The path job could not be inserted.");
+        }
+
+        await using SqliteCommand payload = PathCommand(tx,
+            """
+            INSERT INTO path_recheck_jobs (job_id, root_id, path_key, cooldown_seconds, automatic, pacing_only)
+            VALUES ($id, $root, $key, $cooldown, $automatic, $pacing);
+            """, ("$id", id), ("$root", rootId), ("$key", key), ("$cooldown", cooldown), ("$automatic", automatic),
+            ("$pacing", pacingOnly));
+        await payload.ExecuteNonQueryAsync(token).ConfigureAwait(false);
+    }
+
+    private static async Task RequeuePathAsync(
+        SqliteTransaction tx, PathSlot slot, string due, int cooldown, string? error, CancellationToken token)
+    {
+        await using SqliteCommand command = PathCommand(tx,
+            """
+            UPDATE index_jobs SET status = 'queued', completed_at = NULL, next_attempt_at = $due,
+                lease_owner = NULL, lease_until = NULL, error_message = COALESCE($error, error_message)
+            WHERE id = $id AND status = 'running';
+            """, ("$id", slot.Id), ("$due", due), ("$error", error));
+        await RequirePathTransitionAsync(command, token).ConfigureAwait(false);
+        await using SqliteCommand payload = PathCommand(tx,
+            "UPDATE path_recheck_jobs SET successor = 0, cooldown_seconds = $cooldown WHERE job_id = $id;",
+            ("$id", slot.Id), ("$cooldown", cooldown));
+        await RequirePathTransitionAsync(payload, token).ConfigureAwait(false);
+    }
+
+    private static async Task FinishPathAsync(SqliteTransaction tx, long id, string now, string status, string error,
+        CancellationToken token)
+    {
+        await using SqliteCommand command = PathCommand(tx,
+            """
+            UPDATE index_jobs SET status = $status, completed_at = $now, error_message = $error,
+                lease_owner = NULL, lease_until = NULL WHERE id = $id AND status = 'running';
+            """, ("$id", id), ("$now", now), ("$status", status), ("$error", error));
+        await RequirePathTransitionAsync(command, token).ConfigureAwait(false);
+    }
+
+    private static async Task RequirePathTransitionAsync(SqliteCommand command, CancellationToken token)
+    {
+        if (await command.ExecuteNonQueryAsync(token).ConfigureAwait(false) != 1)
+        {
+            throw new InvalidDataException("The path job transition did not affect exactly one row.");
+        }
+    }
+
+    private static async Task ExpirePacingSlotsAsync(SqliteTransaction tx, string now, CancellationToken token)
+    {
+        await using SqliteCommand command = PathCommand(tx,
+            """
+            DELETE FROM index_jobs WHERE status = 'queued' AND next_attempt_at <= $now
+              AND id IN (SELECT job_id FROM path_recheck_jobs WHERE pacing_only = 1);
+            """, ("$now", now));
+        await command.ExecuteNonQueryAsync(token).ConfigureAwait(false);
+    }
+
+    private static SqliteCommand PathCommand(SqliteTransaction tx, string sql, params (string Name, object? Value)[] parameters)
+    {
+        var command = PathConnection(tx).CreateCommand();
+        command.Transaction = tx;
+        command.CommandText = sql;
+        foreach ((string name, object? value) in parameters)
+        {
+            command.Parameters.AddWithValue(name, value ?? DBNull.Value);
+        }
+
+        return command;
+    }
+
+    private static SqliteConnection PathConnection(SqliteTransaction tx) =>
+        tx.Connection ?? throw new InvalidOperationException("The path job transaction is closed.");
+
+    private static PathSlot ReadSlot(SqliteDataReader reader) =>
+        new(reader.GetInt64(0), reader.GetInt64(1), reader.GetInt64(2), reader.GetString(3), reader.GetBoolean(4),
+            reader.GetBoolean(5), reader.GetInt32(6), reader.GetInt32(7), reader.GetString(8), reader.GetString(9),
+            reader.GetBoolean(10), reader.IsDBNull(11) ? null : reader.GetInt64(11));
+
+    private sealed record PathSlot(long Id, long RootId, long Policy, string Key, bool Successor, bool Automatic,
+        int Cooldown, int Attempts, string StartedAt, string LeaseUntil, bool Retained, long? Generation);
+}
