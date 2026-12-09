@@ -234,9 +234,13 @@ see the outcome matrix in [ADR-020](decisions/020-durable-path-rechecks.md).
 
 LFI-043 persists up to two retries after the initial claim for transient failures
 such as sharing violations and SQLite contention. Retry delays start at 30 and
-60 seconds and honor any longer path cooldown. Permanent denial fails the job;
-repeat hints respect terminal pacing, including under queue pressure. A terminal
-hash failure can still publish independently verified metadata without a digest.
+60 seconds and honor any longer path cooldown. Permanent denial fails the job.
+With unchanged eligibility, no administrative cancellation and a normal clock,
+repeat hints cannot trigger another claim within 60 seconds of a terminal
+dispatch failure, even under queue pressure. The full 60-to-300-second cooldown
+applies unless an unused reservation is evicted after the first minute. A
+terminal hash failure can still publish independently verified metadata without
+a digest.
 File publication and lease settlement commit together. Queued schedules survive
 restart; clean shutdown drains native I/O before handing off a current attempt
 without refunding previous failures. A faulted attempt is left to expire.
@@ -450,7 +454,8 @@ measured product guarantees from Phase 0.
 | Roots / crawl depth | 32 selected roots; depth 128, with visible incomplete-scan status at the limit |
 | Work ingestion | Queue 1,024; one extraction worker; 500 ms event debounce |
 | Reconciliation | Startup, overflow, reconnect, and every 30 minutes |
-| Path recheck retries | Three attempts total; 30 and 60 seconds between attempts, or the existing cooldown if longer; terminal dispatch failures pace repeat hints for 60 to 300 seconds |
+| Retries (other job types) | Finite attempts, explicit terminal failure, and no hot loop on permanent denial; delays defined by the owning issue |
+| Path recheck retries | Three attempts total; 30 and 60 seconds between attempts, or the existing cooldown if longer; terminal dispatch failures impose a 60-second floor, with cooldown up to 300 seconds |
 | Extraction | 16 MiB source; 2 Mi UTF-16 text units; 10 seconds; 256 MiB worker budget |
 | Search | Query <=1,024 characters; limit 1-100; offset 0-10,000 |
 | Directory tree | Depth 1-8; 1-1,000 returned entries; explicit truncation |

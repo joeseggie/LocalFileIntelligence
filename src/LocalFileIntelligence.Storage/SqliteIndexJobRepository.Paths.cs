@@ -344,7 +344,8 @@ public sealed partial class SqliteIndexJobRepository
                     automatic: false, pacingOnly: !slot.Successor, token, error: slot.Successor ? null : code)
                     .ConfigureAwait(false);
             }
-            else if (disposition == PathJobDisposition.Completed)
+            else if (disposition == PathJobDisposition.Completed
+                || (outcome == PathJobOutcome.JobStale && slot.Retained && slot.Successor))
             {
                 bool demand = slot.Successor || followUp;
                 if (demand || (cooldown > 0 && (unstable || Publishes(outcome))))

@@ -365,11 +365,14 @@ Admit at most 32 path slots per root and 992 across roots. An admitted queued
 match keeps its due time and attempt count; a running match records a durable
 successor. A non-final requeue merges demand into the same slot. Completion,
 failure, or final expiry can replace it with a fresh, zero-attempt successor
-even when a root marker is queued. A failed job's successor waits through the
-60-to-300-second failure cooldown. Without a successor, a committed dispatch
-failure creates a nonclaimable pacing-only slot tagged with its allowlisted
-reason; final expiry without a successor does not. Pacing-only slots can accept
-new demand without shortening the delay and expire without another terminal row.
+even when a root marker is queued. Cancelling a stale owned attempt also
+preserves a pending successor if the root and policy still allow retaining
+that key. It is due at settlement plus the existing cooldown, and an active
+scan blocks its claim. A failed job's successor waits through the 60-to-300-second
+failure cooldown. Without a successor, a committed dispatch failure creates
+a nonclaimable pacing-only slot tagged with its allowlisted reason; final
+expiry without a successor does not. Pacing-only slots can accept new demand
+without shortening the delay and expire without another terminal row.
 Admission can evict only unused failure reservations at least 60 seconds old,
 never batch matches or quiet-window reservations. Capacity deferral is atomic.
 Pause, revocation, policy changes and explicit cancellation discard affected work.

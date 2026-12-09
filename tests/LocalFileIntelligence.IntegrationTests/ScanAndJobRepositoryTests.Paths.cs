@@ -2,6 +2,7 @@ using LocalFileIntelligence.Application.Enumeration;
 using LocalFileIntelligence.Application.Persistence;
 using LocalFileIntelligence.Storage;
 using Microsoft.Data.Sqlite;
+using static LocalFileIntelligence.IntegrationTests.RootTreeEnumeratorTests;
 
 namespace LocalFileIntelligence.IntegrationTests;
 
@@ -125,6 +126,7 @@ public sealed partial class ScanAndJobRepositoryTests
         await jobs.TryEnqueuePathsAsync(1, 1, [PathKey, siblingKey], clock.Now, default);
         PathRecheckLease claimed = Assert.IsType<PathRecheckLease>(await Claim(jobs));
         PathRecheckContext context = Assert.IsType<PathRecheckContext>(await jobs.ReadPathContextAsync(claimed, default));
+        Assert.Equal(PathBatchOutcome.Queued, await jobs.TryEnqueuePathsAsync(1, 1, [PathKey], clock.Now, default));
         long sibling = Assert.IsType<long>(Assert.Single(Assert.Single(
             await fixture.ReadRowsAsync("SELECT job_id FROM path_recheck_jobs WHERE path_key = $key;", ("$key", siblingKey)))));
         switch (change)
@@ -178,6 +180,8 @@ public sealed partial class ScanAndJobRepositoryTests
                 new(PathJobOutcome.LeaseLost, PathJobDisposition.NotSettled),
             });
         Assert.Equal(0, await fixture.ScalarAsync("SELECT count(*) FROM path_recheck_jobs WHERE job_id = $id;", claimed.Id));
+        Assert.Equal(change == "revision" ? 1 : 0, (await fixture.ReadRowsAsync(
+            "SELECT job_id FROM path_recheck_jobs WHERE path_key = $key;", ("$key", PathKey))).Length);
         Assert.Null((await files.GetByPathAsync(1, PathKey))?.Sha256);
 
         if (change == "policy")
@@ -246,7 +250,7 @@ public sealed partial class ScanAndJobRepositoryTests
     }
 
     [Fact]
-    public async Task ActiveScanPreventsClaimsAndInvalidatesPublicationFromAnEarlierGeneration()
+    public async Task ActiveScanInvalidatesTheAttemptButPreservesOneRunningSuccessor()
     {
         await using DatabaseFixture fixture = await DatabaseFixture.CreateAsync();
         JobClock clock = new();
@@ -255,15 +259,36 @@ public sealed partial class ScanAndJobRepositoryTests
         await jobs.TryEnqueuePathsAsync(1, 1, [PathKey], clock.Now, default);
         PathRecheckLease old = Assert.IsType<PathRecheckLease>(await Claim(jobs));
         PathRecheckContext beforeScan = Assert.IsType<PathRecheckContext>(await jobs.ReadPathContextAsync(old, default));
-        ScanRun scan = await scans.StartAsync(1, ScanType.Reconciliation, clock.Now);
-        await jobs.TryEnqueuePathsAsync(1, 1, ["ANOTHER.TXT"], clock.Now, default);
+        Assert.Equal(PathBatchOutcome.Queued, await jobs.TryEnqueuePathsAsync(1, 1, [PathKey], clock.Now, default));
+        ScanRepositoryProbe probe = new(scans)
+        {
+            Complete = async (evidence, time, token) =>
+            {
+                Assert.Equal(PathBatchOutcome.Queued, await jobs.TryEnqueuePathsAsync(1, 1, ["ANOTHER.TXT"], clock.Now, token));
+                Assert.False(await jobs.IsPathCurrentAsync(old, beforeScan, token));
+                Assert.Equal(new(PathJobOutcome.JobStale, PathJobDisposition.Cancelled), await jobs.SettlePathAsync(old, beforeScan,
+                    new(PathJobOutcome.HashVerified, Sample(), PathDigest), token));
+                Assert.Equal("cancelled", await fixture.ScalarTextAsync(JobStatus, old.Id));
+                Assert.Equal(0, await fixture.ScalarAsync("SELECT count(*) FROM file_entries WHERE path_key = 'NEW.TXT';"));
+                Assert.Single(await fixture.ReadRowsAsync(
+                    """
+                    SELECT p.job_id FROM path_recheck_jobs AS p JOIN index_jobs AS j ON j.id = p.job_id
+                    WHERE p.path_key = $key AND p.pacing_only = 0 AND j.status = 'queued';
+                    """, ("$key", PathKey)));
+                Assert.Null(await Claim(jobs));
+                return await scans.CompleteAsync(evidence, time, token);
+            },
+        };
+
+        var scan = await CreateRunner(fixture.Factory, new TestReader(_ => null), probe)
+            .RunAsync(1, ScanType.Reconciliation, TestTimeout);
+        Assert.Equal(new ScanFinishResult(ScanStatus.Completed, null), scan.Finish);
+        Assert.Equal("ANOTHER.TXT", (await Claim(jobs))?.PathKey);
+        PathRecheckLease successor = Assert.IsType<PathRecheckLease>(await Claim(jobs));
+        Assert.NotEqual(old.Id, successor.Id);
+        Assert.Equal(PathKey, successor.PathKey);
+        Assert.Equal(1, successor.Attempt);
         Assert.Null(await Claim(jobs));
-        Assert.False(await jobs.IsPathCurrentAsync(old, beforeScan, default));
-        Assert.Equal(new(PathJobOutcome.JobStale, PathJobDisposition.Cancelled), await jobs.SettlePathAsync(old, beforeScan,
-            new(PathJobOutcome.HashVerified, Sample(), PathDigest), default));
-        Assert.Equal(0, await fixture.ScalarAsync("SELECT count(*) FROM file_entries WHERE path_key = 'NEW.TXT';"));
-        Assert.Equal(scan.Generation, (await scans.GetLatestAsync(1))?.Generation);
-        Assert.Equal(1, await fixture.ScalarAsync("SELECT count(*) FROM path_recheck_jobs WHERE path_key = 'ANOTHER.TXT';"));
     }
 
     [Fact]

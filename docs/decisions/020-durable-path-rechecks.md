@@ -82,7 +82,7 @@ when the owned attempt passes the applicable fences and settlement commits.
 | `root_access_denied` | Fail the discovering job without retry or publication on explicit native/root denial. | Probe every 30 seconds | Warning |
 | `job_deadline`, `reconciliation_deferred`, `storage_busy` | Retry, then fail at the cap, without publishing. If settlement cannot commit, leave the lease for expiry. | None | Info on retry or if unsettled; warning at cap |
 | `storage_unavailable`, `lease_lost` | Not settled; do not write through a denied guard or change an unowned lease. | None | Warning for guard denial; info for lost lease |
-| `job_stale` | Cancel stale owned work without publication or successor. | None | Info |
+| `job_stale` | Cancel the owned attempt without publication. Preserve a pending successor only if the root and policy still allow retaining that key; an active scan still blocks its claim. | None | Info |
 | `stopped` | Cancel the still-current leased row after a fault-free drain and preserve demand as below. | None | Info |
 
 A marker must actually be queued under the same policy, not merely running,
