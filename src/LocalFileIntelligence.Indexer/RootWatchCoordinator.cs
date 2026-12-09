@@ -25,7 +25,7 @@ public sealed class RootWatchCoordinator(
     IIndexRootRepository roots, IRootReconciliationScheduler scheduler, IRootWatcherFactory factory,
     Func<IndexRoot, bool> overlapsStorage, Func<Exception, WatchStorageFailure> classifyStorageFailure,
     IReadOnlyDictionary<long, long> completedStartupPolicies, IReadOnlySet<long> deferredStartupRoots,
-    IRootWatchObserver observer, TimeProvider clock)
+    IRootWatchObserver observer, TimeProvider clock, IPathRecheckScheduler? pathScheduler = null, Action? wakeJobs = null)
 {
     private static readonly TimeSpan RefreshInterval = TimeSpan.FromSeconds(5);
     private static readonly TimeSpan FreshProbeInterval = TimeSpan.FromSeconds(30);
@@ -51,7 +51,7 @@ public sealed class RootWatchCoordinator(
         Wake();
     }
 
-    public async Task RunAsync(CancellationToken stoppingToken)
+    public async Task RunAsync(CancellationToken stoppingToken, Func<Task>? stopPeer = null)
     {
         try
         {
@@ -65,7 +65,17 @@ public sealed class RootWatchCoordinator(
         }
         finally
         {
-            await StopAsync().ConfigureAwait(false);
+            try
+            {
+                if (stopPeer is not null)
+                {
+                    await stopPeer().ConfigureAwait(false);
+                }
+            }
+            finally
+            {
+                await StopAsync().ConfigureAwait(false);
+            }
         }
     }
 
@@ -389,46 +399,74 @@ public sealed class RootWatchCoordinator(
     }
 
     private async Task ScheduleAsync(
-        Slot slot, Inbox inbox, ReconcileIntent intent, CancellationToken token, CancellationToken passToken)
+        Slot slot, Inbox inbox, RootRecheckBatch batch, CancellationToken token, CancellationToken passToken)
     {
-        ReconcileEnqueueOutcome result;
+        bool admitPaths = pathScheduler is not null && !batch.RootOnly && !batch.CoverageGap && batch.Keys.Count != 0;
+        PathBatchOutcome result;
         try
         {
             token.ThrowIfCancellationRequested();
-            result = await AwaitStorageAsync(
-                scheduler.TryEnqueueAsync(intent.RootId, intent.PolicyRevision, clock.GetUtcNow(), token), token).ConfigureAwait(false);
+            DateTimeOffset requestedAt = clock.GetUtcNow();
+            if (admitPaths && pathScheduler is { } paths)
+            {
+                result = await AwaitStorageAsync(
+                    paths.TryEnqueuePathsAsync(batch.RootId, batch.PolicyRevision, batch.Keys, requestedAt, token), token)
+                    .ConfigureAwait(false);
+            }
+            else
+            {
+                result = (await AwaitStorageAsync(
+                    scheduler.TryEnqueueAsync(batch.RootId, batch.PolicyRevision, requestedAt, token), token)
+                    .ConfigureAwait(false)) switch
+                {
+                    ReconcileEnqueueOutcome.Queued => PathBatchOutcome.RootQueued,
+                    ReconcileEnqueueOutcome.AlreadyRunning => PathBatchOutcome.RootAlreadyRunning,
+                    ReconcileEnqueueOutcome.NotAdmitted => PathBatchOutcome.NotAdmitted,
+                    _ => throw new InvalidOperationException("The scheduler returned an invalid reconciliation outcome."),
+                };
+            }
         }
         catch (Exception error) when (ClassifySlotStorageFailure(error, token, passToken) is var failure
             && failure.Reason != WatchStorageFailureReason.Unexpected)
         {
-            inbox.MarkGap();
+            ReturnWork();
             FailStorage(slot, failure);
             return;
         }
         catch (OperationCanceledException error) when (IsOwnedCancellation(error, token))
         {
-            inbox.MarkGap();
+            ReturnWork();
             throw;
         }
 
         switch (result)
         {
-            case ReconcileEnqueueOutcome.Queued:
-                // New work during the write remains in the subscription inbox.
+            case PathBatchOutcome.Queued:
+            case PathBatchOutcome.RootQueued:
                 slot.RetryRequest = false;
                 slot.StoreRetry = default;
                 slot.ScheduleDue = Now + RefreshInterval;
+                if (result == PathBatchOutcome.Queued)
+                {
+                    wakeJobs?.Invoke();
+                }
+
                 break;
-            case ReconcileEnqueueOutcome.AlreadyRunning:
+            case PathBatchOutcome.RootAlreadyRunning:
                 slot.RetryRequest = true;
                 slot.StoreRetry = default;
                 slot.ScheduleDue = Now + FreshProbeInterval;
                 break;
-            case ReconcileEnqueueOutcome.NotAdmitted:
+            case PathBatchOutcome.CapacityDeferred:
+                ReturnWork();
+                slot.StoreRetry = default;
+                slot.ScheduleDue = Now + RefreshInterval;
+                break;
+            case PathBatchOutcome.NotAdmitted:
                 inbox.MarkGap();
                 if (await ReadAdmissionAsync(slot, token, passToken).ConfigureAwait(false))
                 {
-                    if (slot.Root.PolicyRevision == intent.PolicyRevision)
+                    if (slot.Root.PolicyRevision == batch.PolicyRevision)
                     {
                         FailStorage(slot, new(WatchStorageFailureReason.Contention));
                     }
@@ -442,6 +480,18 @@ public sealed class RootWatchCoordinator(
                 break;
             default:
                 throw new InvalidOperationException("The scheduler returned an invalid reconciliation outcome.");
+        }
+
+        void ReturnWork()
+        {
+            if (!admitPaths)
+            {
+                inbox.MarkGap();
+            }
+            else if (inbox.RestoreDeferred(batch))
+            {
+                Report(slot, RootWatchEvent.HintSaturated);
+            }
         }
     }
 
@@ -704,8 +754,6 @@ public sealed class RootWatchCoordinator(
         internal readonly Notice[] Notices = new Notice[(int)RootWatchEvent.HintSaturated + 1];
     }
 
-    private readonly record struct ReconcileIntent(long RootId, long PolicyRevision);
-
     private sealed class Inbox(RootExclusionSnapshot policy, Func<TimeSpan> now, Action wake)
     {
         private readonly object _gate = new();
@@ -809,14 +857,19 @@ public sealed class RootWatchCoordinator(
             }
         }
 
-        internal ReconcileIntent? Capture(TimeSpan asOf, bool retry)
+        internal RootRecheckBatch? Capture(TimeSpan asOf, bool retry)
         {
             lock (_gate)
             {
-                // Discard the path keys until LFI-042; the scheduler can only reconcile the whole root.
-                return _failure is null && _work?.Take(asOf, retry) is { } batch
-                    ? new(batch.RootId, batch.PolicyRevision)
-                    : null;
+                return _failure is null ? _work?.Take(asOf, retry) : null;
+            }
+        }
+
+        internal bool RestoreDeferred(RootRecheckBatch batch)
+        {
+            lock (_gate)
+            {
+                return _failure is null && _work?.RestoreDeferred(batch, now()) == true;
             }
         }
 

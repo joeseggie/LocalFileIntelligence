@@ -205,7 +205,7 @@ internal static class RootDirectoryHandles
     internal static int ToWin32Error(int status) => RtlNtStatusToDosError(status);
 
     [StructLayout(LayoutKind.Sequential)]
-    private unsafe struct UnicodeString
+    internal unsafe struct UnicodeString
     {
         public ushort Length, MaximumLength;
         public char* Buffer;

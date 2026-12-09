@@ -1,5 +1,6 @@
 using System.Runtime.Versioning;
 using LocalFileIntelligence.Application.Enumeration;
+using LocalFileIntelligence.Application.Persistence;
 using LocalFileIntelligence.Infrastructure.Enrollment;
 
 namespace LocalFileIntelligence.Infrastructure.Enumeration;
@@ -34,6 +35,32 @@ internal static class WindowsDirectoryErrors
     };
 
     internal static RootEnumerationGap? ForChild(DirectoryNativeException error) => ForChild(Classify(error));
+
+    internal static PathJobOutcome ForPathRoot(Exception error) => ForRoot(error) == RootEnumerationFailure.VolumeUnavailable
+        ? PathJobOutcome.RootUnavailable : PathJobOutcome.RootUnverified;
+
+    internal static PathJobOutcome ForPath(Exception error) => error switch
+    {
+        DirectoryNativeException native => Classify(native) switch
+        {
+            ErrorKind.Missing or ErrorKind.NotDirectory or ErrorKind.IsDirectory => PathJobOutcome.RootRecheckRequired,
+            ErrorKind.AccessDenied => PathJobOutcome.PathAccessDenied,
+            ErrorKind.Offline => PathJobOutcome.PathUnsafe,
+            ErrorKind.FileCorrupt => PathJobOutcome.PathInvalidMetadata,
+            ErrorKind.SharingViolation => PathJobOutcome.PathBusy,
+            ErrorKind.Device => PathJobOutcome.RootUnavailable,
+            _ => PathJobOutcome.NativeIoFailed,
+        },
+        DirectoryVerificationException verification => verification.Issue switch
+        {
+            DirectoryVerificationIssue.Malformed => PathJobOutcome.NativeProtocolError,
+            DirectoryVerificationIssue.Unavailable => PathJobOutcome.RootUnavailable,
+            DirectoryVerificationIssue.Replaced => PathJobOutcome.RootRecheckRequired,
+            _ => PathJobOutcome.PathUnsafe,
+        },
+        UnauthorizedAccessException => PathJobOutcome.PathAccessDenied,
+        _ => throw new ArgumentException("The exception is not a path verification failure.", nameof(error)),
+    };
 
     internal static RootEnumerationGap? ForFile(DirectoryNativeException error)
     {
