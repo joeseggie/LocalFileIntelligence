@@ -48,7 +48,7 @@ LFI-030 adds a Generic Host that migrates one service-owned database, recovers
 interrupted scans and expired job leases, and runs a serial startup pass for metadata
 and SHA-256 without Desktop or MCP. It scans only previously enrolled, enabled,
 eligible roots; roots overlapping its data directory in either direction are skipped.
-It does not enroll or enable folders or dispatch jobs. No service is installed.
+It does not enroll or enable folders. No service is installed.
 SCM exit status, stop ordering, and recovery remain unverified.
 
 LFI-032 adds service-internal queries for readiness and redacted per-root inventory,
@@ -71,11 +71,12 @@ and disposable Windows VM verification.
 LFI-040 [watches eligible roots](docs/technical-specification.md#selected-root-watching)
 through verified Windows directory handles after the serial startup pass. Disable,
 removal, or loss of the verified binding suspends the watch. LFI-041 validates and
-debounces hints in memory; eligible batches and coverage gaps queue root
-reconciliation without changing inventory. The first roots can have roughly
-five hours between scan completion and watch attachment at the 32-root limit.
-File-level incremental indexing, job dispatch, and reconciliation scans after
-attachment are not implemented; the Phase 4 convergence gate remains open.
+debounces hints in memory. LFI-042 dispatches bounded, durable file rechecks:
+verified changes under inventoried parents can update metadata and SHA-256.
+Coverage gaps and inconclusive lookups still queue root reconciliation, which is
+not dispatched yet. The first roots can have roughly five hours between scan
+completion and watch attachment at the 32-root limit. New subtrees and old
+rename/delete rows still need a complete scan; the Phase 4 convergence gate remains open.
 
 `McpServer` fails explicitly until Phase 8; Desktop is a boundary-only library until Phase 6.
 

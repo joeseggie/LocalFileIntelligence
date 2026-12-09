@@ -33,6 +33,7 @@ internal enum DiagnosticCode
     RootWatchHintSaturated,
     RootReconcileScheduleFailed,
     WatchRootSnapshotFailed,
+    PathJobResult,
 }
 
 internal enum DiagnosticLevel
@@ -84,7 +85,8 @@ internal readonly record struct WorkerDiagnosticEvent(
     DiagnosticCode Code, Guid? PassId = null, Guid? ScanId = null, long? RootId = null,
     bool? HashCoverageComplete = null, StartupIndexingSummary? Summary = null, ScanTerminalReason? ScanReason = null,
     WorkerFailure? HostFailure = null, DiagnosticFailure? Failure = null, ServicePhase? Phase = null, long? Sequence = null,
-    RootWatchFailureReason? WatchFailure = null, int SuppressedCount = 0, WatchStorageFailureReason? StorageFailure = null)
+    RootWatchFailureReason? WatchFailure = null, int SuppressedCount = 0, WatchStorageFailureReason? StorageFailure = null,
+    long? JobId = null, PathJobOutcome? PathOutcome = null)
 {
     internal const int Version = 1;
     internal const string SegmentCode = "DIAGNOSTICS_SEGMENT";
@@ -119,6 +121,9 @@ internal readonly record struct WorkerDiagnosticEvent(
                 ? new(FailureCategory.Sqlite, SqliteExtendedError: sqliteCode)
                 : observation.Failure?.NativeError is int win32Code ? new(FailureCategory.Win32, NativeError: win32Code) : null);
 
+    internal static WorkerDiagnosticEvent FromPathJob(PathJobObservation observation) =>
+        new(DiagnosticCode.PathJobResult, RootId: observation.RootId, JobId: observation.JobId, PathOutcome: observation.Outcome);
+
     internal (string? Code, DiagnosticLevel Level) Describe() => Code switch
     {
         DiagnosticCode.Started => ("WORKER_STARTED", DiagnosticLevel.Info),
@@ -142,6 +147,9 @@ internal readonly record struct WorkerDiagnosticEvent(
         DiagnosticCode.RootWatchHintSaturated => ("ROOT_WATCH_HINT_SATURATED", DiagnosticLevel.Info),
         DiagnosticCode.RootReconcileScheduleFailed => ("ROOT_RECONCILE_SCHEDULE_FAILED", DiagnosticLevel.Warning),
         DiagnosticCode.WatchRootSnapshotFailed => ("WATCH_ROOT_SNAPSHOT_FAILED", DiagnosticLevel.Warning),
+        DiagnosticCode.PathJobResult when PathOutcome is { } outcome && Enum.IsDefined(outcome) =>
+            ("PATH_JOB_RESULT", outcome is PathJobOutcome.HashVerified or PathJobOutcome.HashCurrent or PathJobOutcome.HashRecent
+                or PathJobOutcome.RootRecheckRequired or PathJobOutcome.Stopped ? DiagnosticLevel.Info : DiagnosticLevel.Warning),
         _ => (null, default),
     };
 
@@ -160,7 +168,7 @@ internal readonly record struct WorkerDiagnosticEvent(
             _ => null,
         };
         if (code is null || (Phase.HasValue && phaseName is null) || (Failure.HasValue && Failure.Value.CategoryName is null)
-            || PassId == Guid.Empty || ScanId == Guid.Empty || RootId is <= 0)
+            || PassId == Guid.Empty || ScanId == Guid.Empty || RootId is <= 0 || JobId is <= 0)
         {
             return default;
         }
@@ -188,6 +196,16 @@ internal readonly record struct WorkerDiagnosticEvent(
             if (RootId is { } root)
             {
                 json.WriteNumber("root_id", root);
+            }
+
+            if (JobId is { } job)
+            {
+                json.WriteNumber("job_id", job);
+            }
+
+            if (PathOutcome is { } outcome && Enum.IsDefined(outcome))
+            {
+                json.WriteString("job_result", PathJobDiagnostics.Code(outcome));
             }
 
             if (HashCoverageComplete is { } hash)

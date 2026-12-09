@@ -81,10 +81,11 @@ already running as that owner. See `security.md` and ADR-003/016.
    committed to `file_contents` only if the revision and consent are still current.
 5. FTS5 insert/update/delete triggers maintain the external-content index.
 6. After the startup pass, Windows notifications on verified root handles supply
-   lossy hints. LFI-041 filters and debounces root-relative hints in memory.
-   The worker queues deduplicated root reconciliation for eligible batches or
-   coverage gaps. Job dispatch, file-level work, and reconciliation scans after
-   attachment are later Phase 4 work.
+   lossy hints. The watcher filters and debounces them before guarded admission.
+   A single dispatcher leases durable file rechecks, resolves each file by
+   verified parent-relative handles, and publishes only under current lease,
+   policy, file revision, and scan generation. Coverage gaps can queue
+   deduplicated root reconciliation; these markers are not dispatched.
 
 Watchers are hints, never the source of truth. Only a complete successful scan may
 tombstone unseen entries. Inaccessible subtrees, offline roots, cancellation, and
@@ -92,8 +93,8 @@ partial enumeration must not become false mass deletion. Directory metadata is i
 as well as files, enabling `list_directory` and bounded trees.
 
 See [ADR-018](decisions/018-verified-windows-root-watches.md) for watcher admission
-and handle ownership, and [ADR-019](decisions/019-bounded-watcher-hints.md) for
-normalization and the root-level handoff.
+and handle ownership, [ADR-019](decisions/019-bounded-watcher-hints.md) for hint
+normalization, and [ADR-020](decisions/020-durable-path-rechecks.md) for dispatch.
 
 ## Identity, consent, and query boundary
 

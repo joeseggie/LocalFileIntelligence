@@ -32,7 +32,7 @@ semantics.
 
 The normative initial design is `database/schema.sql`, described in
 `database-design.md`. It contains `index_roots`, `file_entries`, `file_contents`,
-`scan_runs`, `index_jobs`, `excluded_paths`, `settings`, `mcp_clients`, `agent_sessions`,
+`scan_runs`, `index_jobs`, `path_recheck_jobs`, `excluded_paths`, `settings`, `mcp_clients`, `agent_sessions`,
 `audit_events`, reserved `pending_operations`, and `schema_migrations`.
 `client_root_grants` is an explicit authorization addition. Version/generation/lease
 columns make interrupted work and concurrent clients safe.
@@ -122,8 +122,8 @@ Malformed UTF-8/Unicode is rejected rather than replaced silently.
 
 The worker uses only enrolled, enabled roots and one guarded owner database. It
 migrates and recovers at startup, scans serially with a ten-minute per-root budget
-and a ten-second per-file hash budget, then watches eligible roots. The budgets are
-cooperative.
+and a ten-second per-file hash budget, then watches eligible roots and dispatches
+durable file rechecks. The budgets are cooperative.
 
 | CLI/foreground exit | Meaning |
 | --- | --- |
@@ -187,15 +187,11 @@ hints on exact exclusions can still request root work for descendants.
 Native loss, saturation, rearm after interruption, a policy revision change,
 and first attachment without current startup coverage or after a policy delay
 mark gaps, independently of hash coverage. Gaps supersede partial work without
-waiting for debounce. A policy
-change clears old hints but does not itself reopen the enrollment. Eligible
-batches and gaps queue one deduplicated root-level `reconcile` request under
-transactional eligibility and policy checks. An already-running row does not
-acknowledge new work. Shutdown discards unsent hints and drains the watches.
-Events never establish that a file should be removed. This slice does not
-dispatch requests, index individual changes, or scan periodically; only a
-verified complete scan may sweep unseen inventory. See
-[ADR-019](decisions/019-bounded-watcher-hints.md) for limitations.
+waiting for debounce and queue a path-free, deduplicated `root-reconcile` marker.
+A policy change clears old hints but does not itself reopen the enrollment.
+Ordinary batches can admit [durable file rechecks](#durable-file-rechecks).
+A running root marker does not acknowledge new work. Shutdown discards unsent
+hints and drains the watches. See [ADR-019](decisions/019-bounded-watcher-hints.md).
 
 Watch attachment follows the entire serial startup pass. Earlier roots can have
 roughly five hours between scan completion and attachment at the 32-root limit,
@@ -207,9 +203,39 @@ infer watch coverage from worker readiness.
 The leaf shares delete; NTFS can still block an ancestor rename and an open handle
 can veto orderly device removal. Surprise disconnect or path loss is detected on
 native completion or revalidation; this is not eject coordination. Stop closes
-admission, cancels and drains notifications, and waits for the current probe before
+admission, cancels and drains notifications, and waits for both loops before
 releasing storage. A blocked driver can exceed the existing stop budget (exit `9`);
 it does not authorize freeing active native resources.
+
+## Durable file rechecks
+
+LFI-042 admits bounded batches under the current root and policy. Aliases,
+excluded keys and root-only intents do not become path jobs. At capacity a
+whole batch returns to the current bounded inbox for retry; overflow still
+queues a root marker. At most 32 path slots per root and 992 across roots are
+active. A duplicate arriving during execution preserves a durable successor.
+
+One worker picks due file rechecks in priority/due/creation/ID order with a
+60-second lease, a 20-second work budget, and a 10-second limit on hashing. It
+wakes on committed admission or after five seconds. Claim and publication
+require enabled `pending` or `ready` roots with no active scan. Ineligible,
+overlapping, and boot-deferred roots do not get file I/O. Failed volume or root
+verification holds that root for a fresh probe after 30 seconds, without consuming
+other queued attempts for it.
+
+The reader resolves the requested path on verified parent-relative NTFS handles
+using at most two filtered directory pages per component and 128 components.
+It never follows reparse points, opens streams, recalls placeholders, or searches
+for an alternative match. It verifies file and ancestor identities, polls for
+revocation while working, and rechecks the file and root before publication.
+Current digests are reused. Recent file changes or a hash deadline can leave
+verified metadata without a new digest. Follow-up work is limited and paced;
+see the outcome matrix in [ADR-020](decisions/020-durable-path-rechecks.md).
+
+File publication and lease settlement commit together; a clean stop can release
+a current attempt only after its native I/O drains. A faulted attempt is left to
+expire. No root marker is dispatched. Events never establish deletion; new
+subtrees and stale rename/delete rows still need a verified complete scan.
 
 ## Installed worker validation
 
@@ -299,6 +325,7 @@ records, including across worker starts.
 | `warning` | `ROOT_STORAGE_OVERLAP`, `SCAN_RECOVERY_CLOCK_SKEW` | JSONL and existing stdout |
 | `info` | `ROOT_WATCH_RESUMED`, `ROOT_WATCH_HINT_SATURATED` | JSONL |
 | `warning` | `ROOT_WATCH_SUSPENDED`, `ROOT_WATCH_OVERFLOW`, `ROOT_WATCH_HINT_REJECTED`, `ROOT_RECONCILE_SCHEDULE_FAILED`, `WATCH_ROOT_SNAPSHOT_FAILED` | JSONL |
+| `info` / `warning` | `PATH_JOB_RESULT` with optional numeric `root_id` and `job_id` and an allowlisted `job_result` | JSONL |
 | `info` / `warning` / `error` | Lowercase [scan reasons](database-design.md#transaction-invariants): cancelled / incomplete / failed, excluding `legacy` | JSONL and existing stdout |
 | `error` | `MIGRATION_FAILED`, `HOST_WORKER_FAILED` | JSONL if recorded under the lease; existing stderr for the selected failure; SCM ETW if not recorded |
 | `error` | `HOST_IDENTITY_UNSUPPORTED`, `DATA_DIRECTORY_INVALID`, `DATA_DIRECTORY_WORKING_DIRECTORY`, `DATA_DIRECTORY_UNAVAILABLE`, `HOST_LEASE_BUSY`, `HOST_LEASE_UNAVAILABLE`, `HOST_STOP_TIMEOUT` | Existing stderr and SCM ETW; not JSONL |

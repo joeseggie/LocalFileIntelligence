@@ -34,11 +34,10 @@ storage, or a later crawler policy must supply a verified storage-subtree
 exclusion. LFI-033 adds bounded, redacted worker diagnostics and makes loss and
 rotation visible without changing scan or health semantics. LFI-064/093 own
 diagnostic views and support workflows. LFI-040 watches eligible roots after
-the startup pass. LFI-041 normalizes and debounces transient watcher hints, then
-queues the same root-level reconciliation used for coverage gaps. LFI-042 owns
-job processing and the follow-up for targeted durable path payloads (separate
-ADR and migration review). LFI-044 owns reconciliation scans and generation
-coordination with incremental writers.
+the startup pass. LFI-041 normalizes and debounces transient watcher hints.
+LFI-042 admits and processes bounded durable file rechecks and leaves root
+reconciliation markers queued. LFI-043 owns classified retries. LFI-044 owns
+reconciliation scans after attachment and coordinates them with file rechecks.
 LFI-045 owns stale-row hiding and invalidation. The first product milestone is a
 working local index through Phases 1-6, not the engineering scaffold or an AI demo.
 

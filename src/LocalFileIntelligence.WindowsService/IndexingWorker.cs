@@ -247,7 +247,9 @@ internal sealed class IndexingWorker(
     {
         SqliteIndexRootRepository roots = new(storage.Factory);
         SqliteScanRunRepository scans = new(storage.Factory);
-        SqliteIndexJobRepository jobs = new(storage.Factory);
+        WorkerPathJobHooks? pathHooks = hooks?.PathJobs;
+        TimeProvider jobClock = pathHooks?.Clock ?? TimeProvider.System;
+        SqliteIndexJobRepository jobs = new(storage.Factory, jobClock);
         SqliteFileEntryRepository entries = new(storage.Factory);
         IEnrolledTreeReader reader = new WindowsEnrolledTreeReader();
         if (hooks?.DecorateReader is { } decorate)
@@ -270,13 +272,54 @@ internal sealed class IndexingWorker(
         stoppingToken.ThrowIfCancellationRequested();
         WorkerWatchHooks? watchHooks = hooks?.Watching;
         IRootWatcherFactory factory = new WindowsRootWatcherFactory();
+        IVerifiedPathReader pathReader = new WindowsVerifiedPathReader();
+        BackgroundJobProcessor processor = new(jobs, roots, pathHooks?.DecorateReader?.Invoke(pathReader) ?? pathReader,
+            storage.Overlaps, startup.DeferredRoots,
+            error => error switch
+            {
+                InstalledStorageGuardException when installed is not null => PathJobOutcome.StorageUnavailable,
+                _ when WorkerCommand.ClassifyWatchStorageFailure(error, installed is not null).Reason == WatchStorageFailureReason.Contention
+                    => PathJobOutcome.StorageBusy,
+                _ => null,
+            },
+            observation =>
+            {
+                diagnostics.Write(WorkerDiagnosticEvent.FromPathJob(observation));
+                pathHooks?.Observe?.Invoke(observation);
+            }, jobClock);
         RootWatchCoordinator coordinator = new(roots, watchHooks?.DecorateScheduler?.Invoke(jobs) ?? jobs,
             watchHooks?.DecorateFactory?.Invoke(factory) ?? factory, storage.Overlaps,
             error => WorkerCommand.ClassifyWatchStorageFailure(error, installed is not null),
             startup.CompletedPolicies, startup.DeferredRoots, new WatchObserver(diagnostics, watchHooks?.Observe),
-            watchHooks?.Clock ?? TimeProvider.System);
+            watchHooks?.Clock ?? TimeProvider.System, watchHooks?.RootMarkersOnly == true ? null : jobs, processor.SignalWork);
         watchHooks?.CaptureRefresh?.Invoke(coordinator.RequestRefresh);
-        await coordinator.RunAsync(stoppingToken);
+
+        using CancellationTokenSource peers = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
+        Task watches = coordinator.RunAsync(peers.Token, peers.CancelAsync);
+        Task dispatch = processor.RunAsync(peers.Token);
+        await Task.WhenAny(watches, dispatch);
+        try
+        {
+            await peers.CancelAsync();
+        }
+        finally
+        {
+            await Task.WhenAll(DrainAsync(watches, peers.Token), DrainAsync(dispatch, peers.Token));
+        }
+
+        stoppingToken.ThrowIfCancellationRequested();
+        throw new InvalidOperationException("An indexing loop stopped unexpectedly.");
+    }
+
+    private static async Task DrainAsync(Task loop, CancellationToken token)
+    {
+        try
+        {
+            await loop.ConfigureAwait(false);
+        }
+        catch (OperationCanceledException error) when (token.IsCancellationRequested && error.CancellationToken == token)
+        {
+        }
     }
 
     internal static void ReportStartupObservation(

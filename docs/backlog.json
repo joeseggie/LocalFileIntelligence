@@ -140,7 +140,7 @@
     },
     {
       "id": "LFI-042", "phase": 4, "title": "Background job processor", "dependsOn": ["LFI-014", "LFI-041"],
-      "scope": "Process durable leased jobs using backpressure and current file/root-policy checks.",
+      "scope": "Process bounded durable file rechecks using backpressure and current lease, file, generation, and root-policy checks; leave root reconciliation queued.",
       "acceptance": ["Concurrent claims, restarts and duplicate delivery do not corrupt or duplicate results.", "Stale/revoked work cannot commit and cancellation releases or expires leases safely."]
     },
     {

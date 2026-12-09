@@ -22,6 +22,7 @@ authorize or verify filesystem access.
 | `scan_runs` | Root, generation/type/status, start/completion, observation counts, expected policy revision, correlation ID, verified-end marker, redacted reason code |
 | `scan_run_gaps` | Per-run counts by allow-listed coverage gap reason; cascades with the scan run |
 | `index_jobs` | File/root, type/status/priority/attempts, created/started/completed/next-attempt times, dedupe key, expected revisions, lease, redacted error |
+| `path_recheck_jobs` | Active-only normalized relative key, root/job FK, successor, automatic follow-up and pacing state; private to the worker |
 | `excluded_paths` | Per-root normalized relative exclusions and recursive flag |
 | `settings` | Local JSON-valued configuration and update time; never plaintext credentials |
 | `mcp_clients` | Registered profile, capability hash, enabled state, declared locality and activity times |
@@ -148,7 +149,7 @@ version gaps, checksum mismatch, unknown schema objects, corruption, and unsuppo
 newer versions fail without resetting the database. Backups are retained; cleanup and
 retention policy are not implemented.
 
-The design snapshot matches the cumulative schema from embedded migrations 0001-0007
+The design snapshot matches the cumulative schema from embedded migrations 0001-0008
 plus the runner-created ledger table. Integration tests compare normalized SQL for
 each object and exercise fresh/repeat/upgrade/rollback/reopen/concurrent-lock cases
 on actual temporary files. In-memory design tests do not prove WAL or production
@@ -194,9 +195,8 @@ revision, resets hash/index time and processing state, and invalidates content a
 FTS. Cancellation or rollback cannot partially sweep.
 
 The counters describe observations, not live-row cardinality or a filesystem
-snapshot. Non-scan mutations do not adjust them. Before running incremental
-writers alongside scans, LFI-042/044 must coordinate generations or order writes
-so verified creates/renames after the crawler passes are not swept. Partial
+snapshot. Non-scan mutations do not adjust them. File rechecks publish only in
+the captured generation and never while a scan of that root is running. Partial
 coverage retains prior rows without asserting that particular descendants are
 accessible. LFI-045 owns stale-row hiding/invalidation; LFI-063/075 must check live
 access and grants before exposure.
@@ -346,33 +346,44 @@ A retry schedule must be at or after the failure time, even on the final attempt
 it will not be used. An initial enqueue may specify an already-due time. The limit of
 three attempts applies per job row; expiry of the final attempt of current work marks
 it failed with `lease_expired`. A non-final expiry requeues current work without
-changing `error_message`. That field stores the last recorded failure reason when
-available and is not cleared by successful completion; `status` gives the current
-outcome. Re-enqueueing work after terminal failure creates a new row; the scheduler
-(LFI-043) must avoid hot loops. Explicit cancellation does not require a lease or an
+changing `error_message`. For legacy jobs the field stores the last recorded
+failure reason when available and is not cleared by successful completion. Path
+jobs record an allowlisted outcome. Re-enqueueing after failure creates a new
+row; LFI-043 owns classified retries. Explicit cancellation does not require a lease or an
 ordered timestamp, so clock skew does not prevent revocation.
 
-Startup recovers leases expired at the captured recovery time. Unexpired leases
-remain in place until another start or a future dispatcher's claim-time recovery.
+Startup and dispatch claims share expiry recovery. The dispatcher claims only
+typed path rechecks. An active recheck is an opaque-key `reconcile` row with a
+`path_recheck_jobs` payload: a normalized relative key, a successor flag,
+automatic-follow-up and pacing flags, and the cooldown. A composite FK binds
+the job and root, and `(root_id, path_key)` is unique for active payloads.
+Terminal transitions retire the payload; deleting a job cascades it. Terminal
+history has no path-derived key. Legacy claim, complete and retry do not settle
+typed jobs.
 
-When a debounced hint batch or coverage gap is due, the watcher scheduler submits
-a root-level `reconcile` with dedupe key `root-reconcile`, no file ID/revision or
-path payload, and the expected current policy revision. It accepts eligible
-`pending`, `scanning`, `ready`, and `error` roots.
-It is the only enqueue path that also admits an enabled `error` root; generic
-enqueue continues to reject new work there. Existing claim and retention rules
-can keep current, previously admitted root-level `scan` and `reconcile` work on
-`error` roots. An admitted request retires conflicting stale active work in the
-same transaction. If the root no longer qualifies or the revision is stale, the
-transaction rolls back retirement instead of cancelling current work.
+Admit at most 32 path slots per root and 992 across roots. An admitted queued
+match keeps its due time; a running match records a durable successor. Terminal
+settlement or final expiry can replace the active slot with a fresh, zero-attempt
+successor even when root reconciliation is already queued. Non-final requeue
+merges demand into the same slot. Pause, revocation, policy changes, and explicit
+cancellation discard affected work. Pacing-only queued slots reserve a cooldown,
+can accept a new hint without shortening it, and expire without a claim or
+terminal row. See [ADR-020](decisions/020-durable-path-rechecks.md).
 
-A new or deduplicated queued row acknowledges the captured batch or gap, not
-hints received during the write. A running row does not acknowledge it: the
-watcher keeps a path-free scheduling intent and retries no sooner than 30
-seconds. LFI-042/044 own a durable successor for new work during a running job
-across restart. A completed startup scan does not retire an older queued request
-in this slice; future retirement requires verified same-policy coverage and no
-newer work.
+File publication rechecks the owned, unexpired attempt, root state/policy,
+generation/no active scan, captured revision or absence, and inventoried
+ancestors. It stamps the current generation and binds a new digest to the written
+file revision. File, job and successor changes commit together. An identical
+same-generation replay with no digest change leaves both revisions and the
+last-seen timestamp unchanged. A fault leaves outstanding leases to expire;
+cooperative stop can replace a still-current attempt after native I/O drains.
+
+Coverage gaps and inconclusive or unsafe-to-target hints can queue a path-free
+marker with dedupe key `root-reconcile`. This is the only new work admitted on
+an enabled `error` root. An admitted request retires a conflicting stale marker
+in the same transaction. A queued marker acknowledges only the captured request;
+a running marker does not. The watcher retries such a request after 30 seconds.
+This worker does not dispatch or retire root markers on startup scan completion.
 
 **Scoped revisions:** increment each affected index_roots.index_revision in the same
 transaction as query-visible changes. API indexRevision is the sum for the requested,
@@ -439,8 +450,10 @@ persisted lease, not active execution. Its lease is expired at or before the cap
 UTC time at stored millisecond precision. Expired running leases degrade health;
 historical terminal jobs do not. Failed rows distinguish `lease_expired` from
 other failures without returning error text. Reporting does not change any row.
-The worker can queue root reconciliation for debounced hints or coverage gaps
-but does not dispatch jobs.
+Queued counts include root markers, due or delayed path rechecks, and pacing-only
+reservations. Terminal path history can grow without retaining active payloads.
+Before LFI-061 adds a polling consumer, bound retention or aggregate costs to
+avoid `INDEX_STATUS_DEADLINE` as history grows.
 Root `index_revision` is for later scoped metadata aggregation, not job or
 lease-time freshness.
 

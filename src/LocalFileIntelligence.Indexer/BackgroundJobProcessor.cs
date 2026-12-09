@@ -1,0 +1,324 @@
+using System.Threading.Channels;
+using LocalFileIntelligence.Application.Enumeration;
+using LocalFileIntelligence.Application.Persistence;
+using LocalFileIntelligence.Core.Configuration;
+
+namespace LocalFileIntelligence.Indexer;
+
+public readonly record struct PathJobObservation(long? JobId, long? RootId, PathJobOutcome Outcome);
+
+public sealed class BackgroundJobProcessor(
+    IPathRecheckJobRepository jobs, IIndexRootRepository roots, IVerifiedPathReader reader,
+    Func<IndexRoot, bool> overlapsStorage, IReadOnlySet<long> deferredStartupRoots,
+    Func<Exception, PathJobOutcome?> classifyStorageFailure,
+    Action<PathJobObservation> observe, TimeProvider clock)
+{
+    private static readonly TimeSpan LeaseDuration = TimeSpan.FromSeconds(60);
+    private static readonly TimeSpan WorkBudget = TimeSpan.FromSeconds(20);
+    private static readonly TimeSpan HashBudget = TimeSpan.FromSeconds(10);
+    private static readonly TimeSpan QuietPeriod = TimeSpan.FromSeconds(5);
+    private static readonly TimeSpan PollInterval = TimeSpan.FromSeconds(5);
+    private static readonly TimeSpan PolicyInterval = TimeSpan.FromMilliseconds(250);
+    private static readonly TimeSpan ProbeBudget = TimeSpan.FromSeconds(5);
+    private static readonly TimeSpan RootHold = TimeSpan.FromSeconds(30);
+    private static readonly TimeSpan CleanupBudget = TimeSpan.FromSeconds(5);
+    private readonly string _owner = Guid.NewGuid().ToString("N");
+    private readonly long _origin = clock.GetTimestamp();
+    private readonly Dictionary<long, TimeSpan> _held = [];
+    private readonly Channel<byte> _wake = Channel.CreateBounded<byte>(new BoundedChannelOptions(1)
+    {
+        SingleReader = true,
+        FullMode = BoundedChannelFullMode.DropWrite,
+    });
+
+    private TimeSpan Now => clock.GetElapsedTime(_origin);
+
+    public void SignalWork() => _wake.Writer.TryWrite(0);
+
+    public async Task RunAsync(CancellationToken stoppingToken)
+    {
+        while (true)
+        {
+            stoppingToken.ThrowIfCancellationRequested();
+            _wake.Reader.TryRead(out _);
+            PathRecheckLease? lease = null;
+            try
+            {
+                IReadOnlyCollection<long> deferred = await RefreshHoldsAsync(stoppingToken).ConfigureAwait(false);
+                lease = await jobs.ClaimPathAsync(_owner, LeaseDuration, deferred, stoppingToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException error) when (IsOwnedCancellation(error, stoppingToken))
+            {
+                stoppingToken.ThrowIfCancellationRequested();
+                throw;
+            }
+            catch (Exception error) when (classifyStorageFailure(error) is { } failure)
+            {
+                observe(new(null, null, failure));
+            }
+
+            if (lease is not null)
+            {
+                await ProcessAsync(lease, stoppingToken).ConfigureAwait(false);
+            }
+            else
+            {
+                await WaitForWorkAsync(stoppingToken).ConfigureAwait(false);
+            }
+        }
+    }
+
+    private async Task<IReadOnlyCollection<long>> RefreshHoldsAsync(CancellationToken token)
+    {
+        if (_held.Count == 0)
+        {
+            return deferredStartupRoots;
+        }
+
+        IReadOnlyList<IndexRoot> snapshot = await roots.ListAsync(token).ConfigureAwait(false);
+        if (snapshot.Count > IndexingConfiguration.MaximumSelectedFolders)
+        {
+            throw new InvalidDataException("The path dispatcher snapshot exceeds the registration limit.");
+        }
+
+        Dictionary<long, IndexRoot> eligible = snapshot.Where(root => CanRetainPathWork(root) && !overlapsStorage(root)
+            && !deferredStartupRoots.Contains(root.Id)).ToDictionary(static root => root.Id);
+        foreach (long id in _held.Keys.ToArray())
+        {
+            if (!eligible.ContainsKey(id))
+            {
+                _held.Remove(id);
+            }
+        }
+
+        TimeSpan now = Now;
+        var next = _held.Where(hold => hold.Value <= now && eligible[hold.Key].Status != IndexRootStatus.Scanning)
+            .OrderBy(static hold => hold.Value).FirstOrDefault();
+        if (next.Key != 0)
+        {
+            using CancellationTokenSource deadline = new(ProbeBudget, clock);
+            using CancellationTokenSource probe = CancellationTokenSource.CreateLinkedTokenSource(deadline.Token, token);
+            IndexRoot root = eligible[next.Key];
+            PathJobOutcome? failure;
+            try
+            {
+                failure = await Task.Run(() => reader.ProbeRoot(root, probe.Token), probe.Token).ConfigureAwait(false);
+                probe.Token.ThrowIfCancellationRequested();
+            }
+            catch (OperationCanceledException error) when (IsOwnedCancellation(error, probe.Token))
+            {
+                token.ThrowIfCancellationRequested();
+                failure = PathJobOutcome.RootUnverified;
+            }
+
+            if (failure is null)
+            {
+                _held.Remove(root.Id);
+            }
+            else
+            {
+                _held[root.Id] = Now + RootHold;
+                observe(new(null, root.Id, failure.Value));
+            }
+        }
+
+        return snapshot.Select(static root => root.Id).Where(id => _held.ContainsKey(id) || deferredStartupRoots.Contains(id))
+            .ToArray();
+    }
+
+    private static bool CanRetainPathWork(IndexRoot root) =>
+        root is { Enabled: true, Status: IndexRootStatus.Pending or IndexRootStatus.Ready or IndexRootStatus.Scanning };
+
+    private async Task ProcessAsync(PathRecheckLease lease, CancellationToken stoppingToken)
+    {
+        using CancellationTokenSource deadline = new(WorkBudget, clock);
+        using CancellationTokenSource work = CancellationTokenSource.CreateLinkedTokenSource(deadline.Token, stoppingToken);
+        CancellationToken token = work.Token;
+        PathRecheckContext? context = null;
+        PathJobOutcome outcome;
+        try
+        {
+            context = await jobs.ReadPathContextAsync(lease, token).ConfigureAwait(false);
+            PathRecheckResult result = context is not null && !overlapsStorage(context.Root)
+                ? await InspectWithRevocationAsync(lease, context, token).ConfigureAwait(false)
+                : new(PathJobOutcome.JobStale);
+            token.ThrowIfCancellationRequested();
+            if (result.Outcome is PathJobOutcome.RootUnavailable or PathJobOutcome.RootUnverified)
+            {
+                _held[lease.RootId] = Now + RootHold;
+            }
+
+            outcome = await jobs.SettlePathAsync(lease, context, result, token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException error) when (IsOwnedCancellation(error, token))
+        {
+            outcome = await ReleaseAsync(lease, context, stoppingToken.IsCancellationRequested
+                ? PathJobOutcome.Stopped : PathJobOutcome.JobDeadline).ConfigureAwait(false);
+        }
+        catch (Exception error) when (classifyStorageFailure(error) is { } failure)
+        {
+            outcome = failure == PathJobOutcome.StorageBusy
+                ? await ReleaseAsync(lease, context, failure).ConfigureAwait(false)
+                : failure;
+        }
+
+        observe(new(lease.Id, lease.RootId, outcome));
+    }
+
+    // The native attempt is drained here. An unhandled fault never reaches this release.
+    private async Task<PathJobOutcome> ReleaseAsync(PathRecheckLease lease, PathRecheckContext? context, PathJobOutcome outcome)
+    {
+        using CancellationTokenSource cleanup = new(CleanupBudget, clock);
+        try
+        {
+            return await jobs.SettlePathAsync(lease, context, new(outcome), cleanup.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException error) when (IsOwnedCancellation(error, cleanup.Token))
+        {
+            return PathJobOutcome.JobDeadline;
+        }
+        catch (Exception error) when (classifyStorageFailure(error) is { } failure)
+        {
+            return failure;
+        }
+    }
+
+    private async Task<PathRecheckResult> InspectWithRevocationAsync(
+        PathRecheckLease lease, PathRecheckContext context, CancellationToken token)
+    {
+        using CancellationTokenSource operation = CancellationTokenSource.CreateLinkedTokenSource(token);
+        Task<PathRecheckResult> pending = Task.Run(() => InspectAsync(lease, context, operation.Token));
+        PathRecheckResult? result = null;
+        bool stale = false;
+        try
+        {
+            while (!pending.IsCompleted)
+            {
+                Task tick = Task.Delay(PolicyInterval, clock, operation.Token);
+                if (await Task.WhenAny(pending, tick).ConfigureAwait(false) == pending)
+                {
+                    break;
+                }
+
+                token.ThrowIfCancellationRequested();
+                if (overlapsStorage(context.Root)
+                    || !await jobs.IsPathCurrentAsync(lease, context, token).ConfigureAwait(false))
+                {
+                    stale = true;
+                    break;
+                }
+            }
+        }
+        finally
+        {
+            try
+            {
+                await operation.CancelAsync().ConfigureAwait(false);
+            }
+            finally
+            {
+                try
+                {
+                    result = await pending.ConfigureAwait(false);
+                }
+                catch (OperationCanceledException error) when (IsOwnedCancellation(error, operation.Token))
+                {
+                }
+            }
+        }
+
+        token.ThrowIfCancellationRequested();
+        return stale ? new(PathJobOutcome.JobStale)
+            : result ?? throw new InvalidOperationException("The path attempt ended without a result.");
+    }
+
+    private async Task<PathRecheckResult> InspectAsync(
+        PathRecheckLease lease, PathRecheckContext context, CancellationToken token)
+    {
+        if (!await jobs.IsPathCurrentAsync(lease, context, token).ConfigureAwait(false) || overlapsStorage(context.Root))
+        {
+            return new(PathJobOutcome.JobStale);
+        }
+
+        token.ThrowIfCancellationRequested();
+        VerifiedPathLookup lookup = reader.Open(context.Root, context.Exclusions, lease.PathKey, token);
+        if (lookup is VerifiedPathLookup.Rejected rejected)
+        {
+            return new(rejected.Outcome);
+        }
+
+        using IVerifiedPathFile file = ((VerifiedPathLookup.Opened)lookup).File;
+        VerifiedPathObservation observation = file.Observation;
+        PathObservationGate gate = await jobs.CheckPathObservationAsync(lease, context, observation, token).ConfigureAwait(false);
+        if (gate == PathObservationGate.Stale || overlapsStorage(context.Root))
+        {
+            return new(PathJobOutcome.JobStale);
+        }
+
+        if (gate == PathObservationGate.Reconcile)
+        {
+            return new(PathJobOutcome.RootRecheckRequired);
+        }
+
+        VerifiedPathHash hash;
+        if (gate == PathObservationGate.CurrentDigest)
+        {
+            hash = new(PathJobOutcome.HashCurrent);
+        }
+        else if (gate == PathObservationGate.Eligible)
+        {
+            DateTimeOffset quietBefore = clock.GetUtcNow() - QuietPeriod;
+            hash = observation.File.ModifiedAtFs >= quietBefore || observation.File.NtfsChangeTimeTicks >= quietBefore.ToFileTime()
+                ? new(PathJobOutcome.HashRecent)
+                : await HashAsync(file, token).ConfigureAwait(false);
+        }
+        else
+        {
+            throw new InvalidOperationException("The observation gate returned an invalid outcome.");
+        }
+
+        if (hash.Outcome is not (PathJobOutcome.HashVerified or PathJobOutcome.HashCurrent or PathJobOutcome.HashRecent
+            or PathJobOutcome.HashDeferred or PathJobOutcome.HashBusy or PathJobOutcome.HashReadFailed))
+        {
+            return new(hash.Outcome);
+        }
+
+        token.ThrowIfCancellationRequested();
+        return file.Recheck(token) is { } failure ? new(failure) : new(hash.Outcome, observation, hash.Digest);
+    }
+
+    private async ValueTask<VerifiedPathHash> HashAsync(IVerifiedPathFile file, CancellationToken token)
+    {
+        using CancellationTokenSource deadline = new(HashBudget, clock);
+        using CancellationTokenSource hash = CancellationTokenSource.CreateLinkedTokenSource(deadline.Token, token);
+        try
+        {
+            VerifiedPathHash result = await file.HashAsync(hash.Token).ConfigureAwait(false);
+            hash.Token.ThrowIfCancellationRequested();
+            return result;
+        }
+        catch (OperationCanceledException error) when (IsOwnedCancellation(error, hash.Token))
+        {
+            token.ThrowIfCancellationRequested();
+            return new(PathJobOutcome.HashDeferred);
+        }
+    }
+
+    private async Task WaitForWorkAsync(CancellationToken token)
+    {
+        using CancellationTokenSource elapsed = new(PollInterval, clock);
+        using CancellationTokenSource wait = CancellationTokenSource.CreateLinkedTokenSource(elapsed.Token, token);
+        try
+        {
+            await _wake.Reader.WaitToReadAsync(wait.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException error) when (IsOwnedCancellation(error, wait.Token))
+        {
+            token.ThrowIfCancellationRequested();
+        }
+    }
+
+    private static bool IsOwnedCancellation(OperationCanceledException error, CancellationToken token) =>
+        token.IsCancellationRequested && (error.CancellationToken == token
+            || (error is TaskCanceledException && error.CancellationToken == new CancellationToken(canceled: true)));
+}

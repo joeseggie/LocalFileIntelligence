@@ -50,7 +50,7 @@ public sealed partial class WorkerHostTests
         WindowsEnrolledTreeReaderTests.CreateFixtureJunction(Fixture, relativeJunction, "outside");
         Task<int> run = RunForegroundAsync(Data, output, error, stop.Token, new(
             BeforeMigration: (factory, _) => { opened.SetResult(factory); return Task.CompletedTask; },
-            Watching: new(DecorateFactory: probe.Decorate, CaptureRefresh: refresh.SetResult,
+            Watching: new(DecorateFactory: probe.Decorate, CaptureRefresh: refresh.SetResult, RootMarkersOnly: true,
                 DecorateScheduler: inner => ObserveScheduling(inner, scheduled),
                 Observe: observation =>
                 {

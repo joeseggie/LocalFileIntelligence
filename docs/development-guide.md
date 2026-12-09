@@ -32,21 +32,21 @@ NTFS integration tests seed synthetic registrations via the enrollment and root-
 repositories before starting the worker. There is no enrollment CLI.
 
 The worker migrates, recovers, scans at most one eligible root at a time, and then
-watches eligible persisted roots. Roots containing or contained by the data directory
+watches eligible persisted roots and dispatches one durable file recheck at a time.
+Roots containing or contained by the data directory
 are skipped. The pass reports overlaps and future-dated interrupted runs; the latter
 wait for a later start after clock correction. Roots marked offline or access denied
-are not watched until their persisted state is eligible. Debounced hints and
-coverage gaps queue root-level reconciliation, but the worker does not dispatch
-jobs or index individual changes. Unexpired job leases wait for expiry and another
-start, or the future job dispatcher.
+are not watched until their persisted state is eligible. The dispatcher can update
+verified file metadata and SHA-256 without running another scan. Coverage gaps
+and inconclusive outcomes can queue a root marker, which remains undispatched.
+Startup and dispatcher claims recover expired leases.
 
-The Windows watcher tests use synthetic roots and exercise real notifications,
-disable/removal, and move/delete. Synthetic batches and an injected clock exercise
-exclusions, debounce, capacity, and cancellation; injected loss and storage
-failures isolate scheduling from ordinary changes. See
-[selected-root watching](technical-specification.md#selected-root-watching)
-for the startup gap, rename/eject limitations, and diagnostics. Do not use personal
-folders, a physical device disconnect, or a live SCM registration for routine tests.
+Windows tests use synthetic NTFS roots and exercise actual notifications, filtered
+lookup, disable/removal, and move/delete. Repository and processor tests cover
+restart, revocation, pacing, capacity, and shutdown with synthetic fixtures and
+an injected clock. See [durable file rechecks](technical-specification.md#durable-file-rechecks)
+for remaining limitations. Do not use personal folders, a physical device
+disconnect, or a live SCM registration for routine tests.
 
 Ctrl+C is a cooperative stop (`0`); window close and OS shutdown can cut off managed
 cleanup. The worker process-kill test exercises recovery from abrupt exit, not Windows
