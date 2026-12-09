@@ -149,7 +149,7 @@ version gaps, checksum mismatch, unknown schema objects, corruption, and unsuppo
 newer versions fail without resetting the database. Backups are retained; cleanup and
 retention policy are not implemented.
 
-The design snapshot matches the cumulative schema from embedded migrations 0001-0008
+The design snapshot matches the cumulative schema from embedded migrations 0001-0009
 plus the runner-created ledger table. Integration tests compare normalized SQL for
 each object and exercise fresh/repeat/upgrade/rollback/reopen/concurrent-lock cases
 on actual temporary files. In-memory design tests do not prove WAL or production
@@ -402,15 +402,16 @@ marker records dispatch, not successful coverage. One newer request can queue
 while the scan owns execution. Scan finalization and sweeping do not depend on
 job bookkeeping. After verified completion, guarded bookkeeping on the serial
 dispatcher (or during startup before dispatch) retires prior same-policy floors,
-including expired ones, using the root-scoped job index. UTC determines whether
-an unretired floor is active, not which scan or failure came first. A same-policy
+including expired ones. The `jobs_root_pacing` partial index excludes retired
+outcomes and unrelated jobs. Reset seeks by root and policy without a time
+cutoff; floor lookups also seek by live due time. UTC determines whether an
+unretired floor is active, not which scan or failure came first. A same-policy
 successor waits at least 30 seconds after runtime completion; transient retries
-carry their charged attempts and due time into
-queued demand. Terminal failures and coverage-only attempts leave a 30-minute
-floor in `next_attempt_at` on the outcome row, with an allowlisted
-`error_message`. Delayed new demand still acknowledges `Queued`. Floor lookups
-seek `jobs_ready` by status and live time range; pending requests use the active
-dedupe index and the cadence anchor seeks the latest root generation.
+carry their charged attempts and due time into queued demand. Terminal failures
+and coverage-only attempts leave a 30-minute floor in `next_attempt_at` on the
+outcome row, with an allowlisted `error_message`. Delayed new demand still
+acknowledges `Queued`. Pending requests use the active dedupe index and the
+cadence anchor seeks the latest root generation.
 See [ADR-021](decisions/021-root-reconciliation-dispatch.md).
 
 **Scoped revisions:** increment each affected index_roots.index_revision in the same

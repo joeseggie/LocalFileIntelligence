@@ -33,9 +33,9 @@ public sealed class SqliteMigrationRunnerTests
         await ExecuteAsync(
             snapshot,
             File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "Fixtures", "schema.sql")));
-        Assert.Equal(8, await ScalarAsync<long>(lease.Connection, "SELECT count(*) FROM schema_migrations;"));
+        Assert.Equal(9, await ScalarAsync<long>(lease.Connection, "SELECT count(*) FROM schema_migrations;"));
         (string Type, string Name, string? Sql)[] migrated = await GetSchemaObjectsAsync(lease.Connection);
-        Assert.Equal(40, migrated.Length);
+        Assert.Equal(41, migrated.Length);
         Assert.Equal(await GetSchemaObjectsAsync(snapshot), migrated);
     }
 
@@ -66,7 +66,7 @@ public sealed class SqliteMigrationRunnerTests
         await SqliteMigrationRunner.ApplyAsync(factory);
 
         await using SqliteConnectionLease lease = await factory.OpenReaderAsync();
-        Assert.Equal(8, await ScalarAsync<long>(lease.Connection, "SELECT count(*) FROM schema_migrations;"));
+        Assert.Equal(9, await ScalarAsync<long>(lease.Connection, "SELECT count(*) FROM schema_migrations;"));
         Assert.Empty(await FtsRowIdsAsync(lease.Connection, "former"));
         Assert.Equal(new[] { 2L }, await FtsRowIdsAsync(lease.Connection, "current"));
         Assert.Equal("pending", await ScalarAsync<string>(lease.Connection, "SELECT extraction_status FROM file_entries WHERE id = 1;"));
@@ -239,6 +239,63 @@ public sealed class SqliteMigrationRunnerTests
                 "INSERT INTO path_recheck_jobs (job_id, root_id, path_key) VALUES ($id, $root, 'ITEM.TXT');",
                 ("$id", id), ("$root", root)));
         }
+    }
+
+    [Fact]
+    public async Task PacingMigrationPreservesFloorsAndRetiresOnlyVerifiedRootAndPolicyOutcomes()
+    {
+        using TemporaryDirectory directory = new();
+        using SqliteConnectionFactory factory = await SqliteConnectionFactory.CreateAsync(directory.Path);
+        SqliteMigrationRunner.SqliteMigrationDefinition[] legacy =
+            [.. await LoadMigrationsThroughDigestPurgeAsync(), await LoadEmbeddedMigrationAsync(6, "ntfs_change_time"),
+                await LoadEmbeddedMigrationAsync(7, "scan_progress"), await LoadEmbeddedMigrationAsync(8, "path_recheck_jobs")];
+        await SqliteMigrationRunner.ApplyAsync(factory, legacy);
+        const string now = "2026-01-01T00:00:00.000Z";
+        const string live = "2026-01-01T00:30:00.000Z";
+        const string unrelated = "2026-01-01T01:00:00.000Z";
+        Guid correlation = Guid.NewGuid();
+        await using (SqliteConnectionLease writer = await factory.OpenWriterAsync())
+        {
+            await SeedIndexedFileAsync(writer.Connection, 1);
+            await SeedIndexedFileAsync(writer.Connection, 2);
+            await ExecuteAsync(writer.Connection,
+                """
+                UPDATE index_roots SET scan_generation = 1 WHERE id = 1;
+                INSERT INTO scan_runs (id, root_id, generation, scan_type, status, started_at,
+                    completed_at, expected_policy_revision, correlation_id, verified_end)
+                VALUES (1, 1, 1, 'initial', 'completed', $now, $now, 1, $correlation, 1);
+                INSERT INTO index_jobs (id, root_id, job_type, dedupe_key, status, created_at,
+                    completed_at, next_attempt_at, error_message, expected_policy_revision)
+                VALUES (1, 1, 'reconcile', 'root-reconcile', 'failed', $now, $now, $live, 'reconcile_failed:volume_unavailable', 1),
+                       (2, 1, 'reconcile', 'root-reconcile', 'completed', $now, $now, $now, 'reconcile_coverage_only', 1),
+                       (3, 1, 'reconcile', 'root-reconcile', 'failed', $now, $now, $other, 'prior:reconcile_failed:volume_unavailable', 1),
+                       (4, 1, 'reconcile', 'synthetic-path-job', 'failed', $now, $now, $other, 'reconcile_failed:volume_unavailable', 1),
+                       (5, 1, 'reconcile', 'root-reconcile', 'failed', $now, $now, $other, 'reconcile_failed:volume_unavailable', 2),
+                       (6, 2, 'reconcile', 'root-reconcile', 'failed', $now, $now, $other, 'reconcile_failed:volume_unavailable', 1);
+                """, ("$now", now), ("$live", live), ("$other", unrelated), ("$correlation", correlation.ToString("D")));
+        }
+
+        await SqliteMigrationRunner.ApplyAsync(factory);
+        SqliteIndexJobRepository jobs = new(factory, new RootTreeEnumeratorTests.TestClock(UtcTimestamp.Parse(now)));
+        Assert.Equal(UtcTimestamp.Parse(live), Assert.Single(await jobs.ReadRootWorkAsync([1], default)).Pacing.UnavailableUntil);
+
+        await jobs.ResetRootPacingAsync(new(1, 1, 1, 1, correlation), default);
+
+        await using SqliteConnectionLease reader = await factory.OpenReaderAsync();
+        await using SqliteCommand command = reader.Connection.CreateCommand();
+        command.CommandText = "SELECT error_message FROM index_jobs ORDER BY id;";
+        await using SqliteDataReader rows = await command.ExecuteReaderAsync();
+        List<string> codes = [];
+        while (await rows.ReadAsync())
+        {
+            codes.Add(rows.GetString(0));
+        }
+
+        Assert.Equal(
+            ["prior:reconcile_failed:volume_unavailable", "prior:reconcile_coverage_only",
+                "prior:reconcile_failed:volume_unavailable", "reconcile_failed:volume_unavailable",
+                "reconcile_failed:volume_unavailable", "reconcile_failed:volume_unavailable"],
+            codes);
     }
 
     [Theory]

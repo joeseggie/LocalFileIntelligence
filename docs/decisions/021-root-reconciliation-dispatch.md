@@ -40,7 +40,9 @@ Persist the charged attempts and deadlines for transient retries. Pace terminal
 and coverage-only outcomes under the same policy, without discarding later
 requests. Verified completion retires earlier settled floors in dispatch order,
 including expired floors, so a UTC rollback neither hides a newer failure nor
-revives retired pacing. A verified rearm can expedite one attempt only across
+revives retired pacing. Pacing lookups and retirement seek a partial index
+of unretired outcomes for that root and policy rather than scanning job history.
+A verified rearm can expedite one attempt only across
 a continuously active unavailability floor, not through a denial or a queued retry. The
 independent native verification still applies. A missing enrolled folder at
 preflight shares the unavailable retry policy; a replaced binding does not.
@@ -58,9 +60,10 @@ and as many scans a year at 32 roots. Seen-state writes and root revision change
 also occur on unchanged trees. Bound history costs before polling consumers;
 evaluate revision churn before relying on Phase 8 pagination.
 
-No schema, configuration, CLI, IPC or MCP changes. Runtime outcomes are redacted
-local diagnostics, separate from startup stdout. A complete disposition table
-and status semantics are in the technical specification and database design.
+The worker's schema adds the pacing index in migration 0009 without rewriting
+job history. No configuration, CLI, IPC or MCP changes. Runtime outcomes are
+redacted local diagnostics, separate from startup stdout. A complete disposition
+table and status semantics are in the technical specification and database design.
 
 ## Validation
 

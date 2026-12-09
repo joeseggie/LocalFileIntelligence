@@ -10,6 +10,7 @@ public sealed partial class SqliteIndexJobRepository
     private const string RootSuccess = "reconcile_completed";
     private const string RootLimitedCoverage = "reconcile_coverage_only";
     private const string RootFailurePrefix = "reconcile_failed:";
+    // The marker and outcome predicates must match the partial index in migration 0009.
     private const string RootPacingPredicate =
         $"""
         (j.status = 'failed' AND j.error_message GLOB '{RootFailurePrefix}*'
@@ -22,7 +23,7 @@ public sealed partial class SqliteIndexJobRepository
         """;
     private static readonly string RootPacingWhere =
         $"""
-        j.status IN ('completed', 'failed') AND j.root_id = $root AND j.expected_policy_revision = $policy
+        j.root_id = $root AND j.expected_policy_revision = $policy
         AND {IsRootMarker("j")} AND NOT {HasPathPayload("j")}
         AND {RootPacingPredicate}
         """;
@@ -42,8 +43,19 @@ public sealed partial class SqliteIndexJobRepository
         $"""
         SELECT MAX(CASE WHEN NOT ({UnavailableFloor}) THEN j.next_attempt_at END),
                MAX(CASE WHEN ({UnavailableFloor}) THEN j.next_attempt_at END)
-        FROM index_jobs j INDEXED BY jobs_ready
+        FROM index_jobs j INDEXED BY jobs_root_pacing
         WHERE {RootPacingWhere} AND j.next_attempt_at > $now;
+        """;
+    internal static readonly string ResetRootPacingQuery =
+        $"""
+        UPDATE index_jobs AS j INDEXED BY jobs_root_pacing
+        SET error_message = 'prior:' || error_message
+        WHERE {RootPacingWhere} AND EXISTS (
+            SELECT 1 FROM scan_runs s JOIN index_roots r ON r.id = s.root_id
+            WHERE s.id = $scan AND s.root_id = $root AND s.generation = $generation
+              AND s.expected_policy_revision = $policy AND s.verified_end = 1 AND s.status = 'completed'
+              AND r.scan_generation = s.generation AND r.policy_revision = $policy
+        );
         """;
 
     private static string IsRootMarker(string alias) =>
@@ -248,17 +260,8 @@ public sealed partial class SqliteIndexJobRepository
     {
         // The serial dispatcher (or startup) retires prior outcomes before another attempt can settle.
         // Include expired floors so a later UTC rollback cannot revive them.
-        await using SqliteCommand reset = PathCommand(tx,
-            $"""
-            UPDATE index_jobs AS j INDEXED BY jobs_root_id
-            SET error_message = 'prior:' || error_message
-            WHERE {RootPacingWhere} AND EXISTS (
-                SELECT 1 FROM scan_runs s JOIN index_roots r ON r.id = s.root_id
-                WHERE s.id = $scan AND s.root_id = $root AND s.generation = $generation
-                  AND s.expected_policy_revision = $policy AND s.verified_end = 1 AND s.status = 'completed'
-                  AND r.scan_generation = s.generation AND r.policy_revision = $policy
-            );
-            """, ("$scan", run.Id), ("$generation", run.Generation),
+        await using SqliteCommand reset = PathCommand(tx, ResetRootPacingQuery,
+            ("$scan", run.Id), ("$generation", run.Generation),
             ("$root", run.RootId), ("$policy", run.ExpectedPolicyRevision));
         await reset.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
     }

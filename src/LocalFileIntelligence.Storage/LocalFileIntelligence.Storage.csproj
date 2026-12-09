@@ -15,5 +15,6 @@
     <EmbeddedResource Include="Migrations\0006_ntfs_change_time.sql" LogicalName="LocalFileIntelligence.Storage.Migrations.0006_ntfs_change_time.sql" />
     <EmbeddedResource Include="Migrations\0007_scan_progress.sql" LogicalName="LocalFileIntelligence.Storage.Migrations.0007_scan_progress.sql" />
     <EmbeddedResource Include="Migrations\0008_path_recheck_jobs.sql" LogicalName="LocalFileIntelligence.Storage.Migrations.0008_path_recheck_jobs.sql" />
+    <EmbeddedResource Include="Migrations\0009_root_reconciliation_pacing.sql" LogicalName="LocalFileIntelligence.Storage.Migrations.0009_root_reconciliation_pacing.sql" />
   </ItemGroup>
 </Project>

@@ -119,7 +119,7 @@ public sealed partial class ScanAndJobRepositoryTests
     }
 
     [Fact]
-    public async Task SchedulingSeeksPendingMarkersAndActiveFloorsWithoutSortingScanHistory()
+    public async Task SchedulingAndPacingRetirementSeekWorkWithoutScanningJobHistory()
     {
         await using DatabaseFixture db = await DatabaseFixture.CreateAsync();
         await using SqliteConnectionLease reader = await db.Factory.OpenReaderAsync();
@@ -130,20 +130,24 @@ public sealed partial class ScanAndJobRepositoryTests
         Assert.Contains(work, line => line.Contains("SEARCH scan_runs", StringComparison.Ordinal)
             && line.Contains("root_id=?", StringComparison.Ordinal));
         Assert.DoesNotContain(work, line => line.Contains("TEMP B-TREE", StringComparison.OrdinalIgnoreCase));
-        string[] pacing = await ExplainAsync(SqliteIndexJobRepository.RootPacingQuery);
+        string[] pacing = await ExplainAsync(SqliteIndexJobRepository.RootPacingQuery,
+            ("$policy", 1), ("$now", UtcTimestamp.Format(StartTime)));
         Assert.Contains(pacing, line => line.Contains("SEARCH", StringComparison.Ordinal)
-            && line.Contains("jobs_ready", StringComparison.Ordinal)
-            && line.Contains("next_attempt_at>?", StringComparison.Ordinal));
+            && line.Contains("jobs_root_pacing (root_id=? AND expected_policy_revision=? AND next_attempt_at>?)",
+                StringComparison.Ordinal));
+        string[] reset = await ExplainAsync(SqliteIndexJobRepository.ResetRootPacingQuery,
+            ("$policy", 1), ("$scan", 1), ("$generation", 1));
+        Assert.Contains(reset, line => line.Contains("SEARCH", StringComparison.Ordinal)
+            && line.Contains("jobs_root_pacing (root_id=? AND expected_policy_revision=?)", StringComparison.Ordinal));
 
-        async Task<string[]> ExplainAsync(string sql)
+        async Task<string[]> ExplainAsync(string sql, params (string Name, object Value)[] parameters)
         {
             await using SqliteCommand command = reader.Connection.CreateCommand();
             command.CommandText = "EXPLAIN QUERY PLAN " + sql;
             command.Parameters.AddWithValue("$root", 1);
-            if (sql == SqliteIndexJobRepository.RootPacingQuery)
+            foreach ((string name, object value) in parameters)
             {
-                command.Parameters.AddWithValue("$now", UtcTimestamp.Format(StartTime));
-                command.Parameters.AddWithValue("$policy", 1);
+                command.Parameters.AddWithValue(name, value);
             }
 
             List<string> steps = [];
