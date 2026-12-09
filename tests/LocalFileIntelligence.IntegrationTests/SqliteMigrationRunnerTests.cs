@@ -33,9 +33,9 @@ public sealed class SqliteMigrationRunnerTests
         await ExecuteAsync(
             snapshot,
             File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "Fixtures", "schema.sql")));
-        Assert.Equal(7, await ScalarAsync<long>(lease.Connection, "SELECT count(*) FROM schema_migrations;"));
+        Assert.Equal(8, await ScalarAsync<long>(lease.Connection, "SELECT count(*) FROM schema_migrations;"));
         (string Type, string Name, string? Sql)[] migrated = await GetSchemaObjectsAsync(lease.Connection);
-        Assert.Equal(36, migrated.Length);
+        Assert.Equal(40, migrated.Length);
         Assert.Equal(await GetSchemaObjectsAsync(snapshot), migrated);
     }
 
@@ -66,7 +66,7 @@ public sealed class SqliteMigrationRunnerTests
         await SqliteMigrationRunner.ApplyAsync(factory);
 
         await using SqliteConnectionLease lease = await factory.OpenReaderAsync();
-        Assert.Equal(7, await ScalarAsync<long>(lease.Connection, "SELECT count(*) FROM schema_migrations;"));
+        Assert.Equal(8, await ScalarAsync<long>(lease.Connection, "SELECT count(*) FROM schema_migrations;"));
         Assert.Empty(await FtsRowIdsAsync(lease.Connection, "former"));
         Assert.Equal(new[] { 2L }, await FtsRowIdsAsync(lease.Connection, "current"));
         Assert.Equal("pending", await ScalarAsync<string>(lease.Connection, "SELECT extraction_status FROM file_entries WHERE id = 1;"));
@@ -195,6 +195,50 @@ public sealed class SqliteMigrationRunnerTests
         Assert.Equal(active.Progress, recovered.Progress);
         Assert.False(Assert.IsType<FileEntry>(await entries.GetByIdAsync(1, 1)).IsDeleted);
         Assert.Equal(active.Generation + 1, (await scans.StartAsync(1, ScanType.Reconciliation, future.AddDays(2))).Generation);
+    }
+
+    [Fact]
+    public async Task PathMigrationPreservesLegacyJobsAndRejectsPayloadsWithTheWrongRootOrJobType()
+    {
+        using TemporaryDirectory directory = new();
+        using SqliteConnectionFactory factory = await SqliteConnectionFactory.CreateAsync(directory.Path);
+        SqliteMigrationRunner.SqliteMigrationDefinition[] legacy =
+            [.. await LoadMigrationsThroughDigestPurgeAsync(), await LoadEmbeddedMigrationAsync(6, "ntfs_change_time"),
+                await LoadEmbeddedMigrationAsync(7, "scan_progress")];
+        await SqliteMigrationRunner.ApplyAsync(factory, legacy);
+        const string now = "2026-01-01T00:00:00.000Z";
+        await using (SqliteConnectionLease writer = await factory.OpenWriterAsync())
+        {
+            await SeedIndexedFileAsync(writer.Connection, 1);
+            await SeedIndexedFileAsync(writer.Connection, 2);
+            await ExecuteAsync(writer.Connection,
+                """
+                INSERT INTO index_jobs (id, root_id, job_type, dedupe_key, status, priority, attempts, created_at,
+                    next_attempt_at, started_at, expected_policy_revision, lease_owner, lease_until)
+                VALUES (1, 1, 'reconcile', 'root-reconcile', 'running', 50, 2, $now, $now, $now, 1,
+                          'previous-worker', '2026-01-01T00:01:00.000Z'),
+                       (2, 2, 'scan', 'legacy-scan', 'queued', 50, 0, $now, $now, NULL, 1, NULL, NULL),
+                       (3, 2, 'reconcile', 'legacy-marker', 'queued', 50, 0, $now, $now, NULL, 1, NULL, NULL);
+                """, ("$now", now));
+        }
+
+        await SqliteMigrationRunner.ApplyAsync(factory);
+        await using SqliteConnectionLease opened = await factory.OpenWriterAsync();
+        SqliteConnection connection = opened.Connection;
+        Assert.Equal(1, await ScalarAsync<long>(connection,
+            """
+            SELECT count(*) FROM index_jobs WHERE id = 1 AND status = 'running' AND attempts = 2
+                AND dedupe_key = 'root-reconcile' AND lease_owner = 'previous-worker'
+                AND lease_until = '2026-01-01T00:01:00.000Z';
+            """));
+        Assert.Equal(2, await ScalarAsync<long>(connection, "SELECT count(*) FROM index_jobs WHERE status = 'queued';"));
+        Assert.Equal(0, await ScalarAsync<long>(connection, "SELECT count(*) FROM path_recheck_jobs;"));
+        foreach ((int id, int root) in new[] { (1, 1), (2, 2), (3, 1) })
+        {
+            await Assert.ThrowsAsync<SqliteException>(() => ExecuteAsync(connection,
+                "INSERT INTO path_recheck_jobs (job_id, root_id, path_key) VALUES ($id, $root, 'ITEM.TXT');",
+                ("$id", id), ("$root", root)));
+        }
     }
 
     [Theory]

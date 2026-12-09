@@ -2,6 +2,7 @@ using System.Text.Json;
 using LocalFileIntelligence.Application.Persistence;
 using LocalFileIntelligence.Application.Watching;
 using LocalFileIntelligence.Indexer;
+using LocalFileIntelligence.WindowsService;
 using LocalFileIntelligence.WindowsService.Diagnostics;
 using Microsoft.Data.Sqlite;
 using static LocalFileIntelligence.IntegrationTests.RootTreeEnumeratorTests;
@@ -359,6 +360,87 @@ public sealed partial class RootWatchCoordinatorTests
         finally
         {
             await coordinator.StopAsync();
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task DeferredPathsMergeWithNewArrivalsAndOnlySaturationFallsBack(bool saturate)
+    {
+        TestRoots roots = new(Root(1), Root(2));
+        TestWatcher watcher = new();
+        Scheduler markers = new();
+        TestClock clock = new(Start);
+        Observer observer = new();
+        PathScheduler paths = new();
+        int wakes = 0;
+        RootWatchCoordinator coordinator = new(roots, markers, watcher, _ => false,
+            error => WorkerCommand.ClassifyWatchStorageFailure(error, true),
+            new Dictionary<long, long> { [1] = 1, [2] = 1 }, new HashSet<long>(), observer, clock, paths, () => wakes++);
+        try
+        {
+            await coordinator.RefreshAsync(default);
+            FakeWatch first = watcher.Armed[0];
+            FakeWatch second = watcher.Armed[1];
+            string[] captured = saturate
+                ? Enumerable.Range(0, 32).Select(i => $"CAPTURED{i:D2}.TXT").ToArray() : ["CAPTURED.TXT"];
+            first.Emit(captured.Select(key => new RootWatchRecord(RootWatchAction.Changed, key)).ToArray());
+            second.Emit(new RootWatchRecord(RootWatchAction.Created, "other.txt"));
+            paths.Enqueue = id =>
+            {
+                if (id == first.RootId)
+                {
+                    first.Emit(new RootWatchRecord(RootWatchAction.Changed, "later.txt"));
+                    return PathBatchOutcome.CapacityDeferred;
+                }
+
+                return PathBatchOutcome.Queued;
+            };
+            clock.Advance(TimeSpan.FromMilliseconds(500));
+            await coordinator.RefreshAsync(default);
+            Assert.Equal(captured, paths.Requests[0].Keys);
+            Assert.Equal((2L, "OTHER.TXT"), (paths.Requests[1].Root, Assert.Single(paths.Requests[1].Keys)));
+            Assert.Equal(1, wakes);
+            Assert.Empty(markers.Requests);
+
+            paths.Enqueue = _ => PathBatchOutcome.Queued;
+            clock.Advance(TimeSpan.FromMilliseconds(4999));
+            await coordinator.RefreshAsync(default);
+            Assert.Equal(2, paths.Requests.Count);
+            Assert.Empty(markers.Requests);
+            clock.Advance(TimeSpan.FromMilliseconds(1));
+            await coordinator.RefreshAsync(default);
+            if (saturate)
+            {
+                Assert.Equal((1L, 1L), Assert.Single(markers.Requests));
+                Assert.Single(observer.Records, record => record.Event == RootWatchEvent.HintSaturated);
+                Assert.Equal(2, paths.Requests.Count);
+                Assert.Equal(1, wakes);
+            }
+            else
+            {
+                Assert.Empty(markers.Requests);
+                Assert.Equal(new[] { "CAPTURED.TXT", "LATER.TXT" }, paths.Requests.Last().Keys);
+                Assert.Equal(2, wakes);
+            }
+        }
+        finally
+        {
+            await coordinator.StopAsync();
+        }
+    }
+
+    private sealed class PathScheduler : IPathRecheckScheduler
+    {
+        internal List<(long Root, string[] Keys)> Requests { get; } = [];
+        internal Func<long, PathBatchOutcome> Enqueue { get; set; } = _ => PathBatchOutcome.Queued;
+
+        public Task<PathBatchOutcome> TryEnqueuePathsAsync(long rootId, long policyRevision, IReadOnlyList<string> keys,
+            DateTimeOffset requestedAt, CancellationToken token)
+        {
+            Requests.Add((rootId, keys.ToArray()));
+            return Task.FromResult(Enqueue(rootId));
         }
     }
 

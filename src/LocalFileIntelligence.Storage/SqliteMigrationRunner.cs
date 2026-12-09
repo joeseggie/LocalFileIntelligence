@@ -171,6 +171,7 @@ public static class SqliteMigrationRunner
             LoadMigration(5, "root_digest_invalidation"),
             LoadMigration(6, "ntfs_change_time"),
             LoadMigration(7, "scan_progress"),
+            LoadMigration(8, "path_recheck_jobs"),
         ];
     }
 

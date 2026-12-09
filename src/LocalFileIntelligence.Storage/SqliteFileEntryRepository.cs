@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.IO;
+using LocalFileIntelligence.Application.Enumeration;
 using LocalFileIntelligence.Application.Persistence;
 using LocalFileIntelligence.Core.Configuration;
 using Microsoft.Data.Sqlite;
@@ -302,6 +303,55 @@ public sealed class SqliteFileEntryRepository : IFileEntryRepository, IScanFileE
         return HashCommitOutcome.Committed;
     }
 
+    internal static bool IsSamePathObservation(FileEntry existing, VerifiedRootMetadata metadata) =>
+        !HasObservationChanged(existing, NormalizePathObservation(metadata, existing.LastSeenGeneration, existing.LastSeenAt),
+            excluded: false);
+
+    internal static async Task PublishPathObservationAsync(
+        SqliteConnection connection, SqliteTransaction tx, long rootId, long generation, FileEntry? existing,
+        VerifiedRootMetadata metadata, string? digest, DateTimeOffset now, CancellationToken token)
+    {
+        NormalizedObservation observation = NormalizePathObservation(metadata, generation, now);
+        bool needsObservation = existing is null || existing.LastSeenGeneration != generation
+            || HasObservationChanged(existing, observation, excluded: false);
+        FileEntry applied = needsObservation
+            ? await WriteObservationAsync(connection, tx, rootId, existing, observation, excluded: false, token)
+                .ConfigureAwait(false)
+            : existing ?? throw new InvalidOperationException("An unchanged observation requires an existing entry.");
+        if (digest is null || string.Equals(applied.Sha256, digest, StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        if (digest.Length != 64 || digest.AsSpan().ContainsAnyExcept("0123456789abcdef"))
+        {
+            throw new ArgumentException("The hash must be 64 lowercase hexadecimal characters.", nameof(digest));
+        }
+
+        await using SqliteCommand command = connection.CreateCommand();
+        command.Transaction = tx;
+        command.CommandText = $"UPDATE file_entries SET sha256 = $sha256 WHERE {CurrentHashFile} AND sha256 IS NULL;";
+        command.Parameters.AddWithValue("$root_id", rootId);
+        command.Parameters.AddWithValue("$id", applied.Id);
+        command.Parameters.AddWithValue("$revision", applied.Revision);
+        command.Parameters.AddWithValue("$identity", metadata.VolumeFileIdentity);
+        command.Parameters.AddWithValue("$generation", generation);
+        command.Parameters.AddWithValue("$sha256", digest);
+        if (await command.ExecuteNonQueryAsync(token).ConfigureAwait(false) != 1)
+        {
+            throw new InvalidDataException("The verified digest did not match the committed file revision.");
+        }
+
+        if (!needsObservation)
+        {
+            await BumpRootRevisionAsync(connection, tx, rootId, token).ConfigureAwait(false);
+        }
+    }
+
+    private static NormalizedObservation NormalizePathObservation(VerifiedRootMetadata metadata, long generation, DateTimeOffset now) =>
+        NormalizeObservation(new(metadata.RelativePath, metadata.EntryType, metadata.SizeBytes, metadata.CreatedAtFs,
+            metadata.ModifiedAtFs, now, metadata.VolumeFileIdentity, generation, metadata.NtfsChangeTimeTicks));
+
     public async Task<FileEntry?> RenameAsync(
         long rootId,
         string oldRelativePath,
@@ -465,15 +515,7 @@ public sealed class SqliteFileEntryRepository : IFileEntryRepository, IScanFileE
         bool excluded,
         CancellationToken cancellationToken)
     {
-        bool changed = existing.IsDeleted
-            || excluded != (existing.IndexingStatus == FileEntryIndexingStatus.Excluded)
-            || !string.Equals(existing.RelativePath, observation.RelativePath, StringComparison.Ordinal)
-            || existing.EntryType != observation.EntryType
-            || existing.SizeBytes != observation.SizeBytes
-            || UtcTimestamp.Format(existing.CreatedAtFs) != observation.CreatedAtFs
-            || UtcTimestamp.Format(existing.ModifiedAtFs) != observation.ModifiedAtFs
-            || existing.NtfsChangeTimeTicks != observation.NtfsChangeTimeTicks
-            || !string.Equals(existing.VolumeFileIdentity, observation.VolumeFileIdentity, StringComparison.Ordinal);
+        bool changed = HasObservationChanged(existing, observation, excluded);
         bool seenChanged = UtcTimestamp.Format(existing.LastSeenAt) != observation.LastSeenAt
             || existing.LastSeenGeneration < observation.LastSeenGeneration;
         if (!changed && !seenChanged)
@@ -520,6 +562,17 @@ public sealed class SqliteFileEntryRepository : IFileEntryRepository, IScanFileE
             ?? throw new InvalidOperationException("The updated file entry could not be read back.");
     }
 
+    private static bool HasObservationChanged(FileEntry existing, NormalizedObservation observation, bool excluded) =>
+        existing.IsDeleted
+        || excluded != (existing.IndexingStatus == FileEntryIndexingStatus.Excluded)
+        || !string.Equals(existing.RelativePath, observation.RelativePath, StringComparison.Ordinal)
+        || existing.EntryType != observation.EntryType
+        || existing.SizeBytes != observation.SizeBytes
+        || UtcTimestamp.Format(existing.CreatedAtFs) != observation.CreatedAtFs
+        || UtcTimestamp.Format(existing.ModifiedAtFs) != observation.ModifiedAtFs
+        || existing.NtfsChangeTimeTicks != observation.NtfsChangeTimeTicks
+        || !string.Equals(existing.VolumeFileIdentity, observation.VolumeFileIdentity, StringComparison.Ordinal);
+
     private static async Task<long> InsertAsync(
         SqliteConnection connection,
         SqliteTransaction transaction,
@@ -547,7 +600,7 @@ public sealed class SqliteFileEntryRepository : IFileEntryRepository, IScanFileE
             CultureInfo.InvariantCulture);
     }
 
-    private static async Task<FileEntry?> GetByPathKeyAsync(
+    internal static async Task<FileEntry?> GetByPathKeyAsync(
         SqliteConnection connection,
         SqliteTransaction? transaction,
         long rootId,

@@ -27,6 +27,7 @@ public sealed partial class WindowsEnrolledTreeReaderTests
         Directory.CreateDirectory(Path.Combine(Selected, "cache"));
         Directory.CreateDirectory(Path.Combine(Selected, "exact"));
         WriteHashFixtures(prunedChild, exactChild);
+        string[] expected = [.. siblings, exactChild];
         using SqliteConnectionFactory database = await CreateDatabaseAsync();
         var (root, run, roots, entries, scans) = await StartHashScanAsync(database,
             [new("CACHE", true), new("Exact", false), new("private.txt", false)]);
@@ -42,8 +43,7 @@ public sealed partial class WindowsEnrolledTreeReaderTests
         {
             Assert.Contains(name, siblings.Append("visible.txt"));
             return RootDirectoryHandles.OpenFileForHash(parent, name);
-        });
-        string[] expected = [.. siblings, exactChild];
+        }, readBasicInfo: StableChangeTimeFor(expected));
 
         var (result, discoveries) = await WalkAsync(roots, root.Id, reader);
         Assert.True(result.Exhausted);
@@ -69,7 +69,9 @@ public sealed partial class WindowsEnrolledTreeReaderTests
 
         root = await roots.ReplaceExclusionsAsync(root.Id, root.PolicyRevision, [new("cache", false)], Start);
         run = await RestartHashScanAsync(scans, run);
-        RootMetadataCollector narrowed = new(new(roots, new WindowsEnrolledTreeReader()), entries);
+        WindowsEnrolledTreeReader narrowedReader = new(WindowsDirectoryCursor.QueryPage,
+            readBasicInfo: StableChangeTimeFor([.. expected, prunedChild, "private.txt"]));
+        RootMetadataCollector narrowed = new(new(roots, narrowedReader), entries);
         Assert.True((await narrowed.CollectAndHashAsync(run, Budget, HashBudget)).HashCoverageComplete);
         Assert.NotNull((await ReadEntryAsync(entries, root.Id, prunedChild)).Sha256);
         Assert.NotNull((await ReadEntryAsync(entries, root.Id, "private.txt")).Sha256);

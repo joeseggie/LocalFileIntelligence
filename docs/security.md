@@ -167,19 +167,27 @@ no link traversal, recall, or backup intent. The leaf shares delete; the watcher
 does not pin the ancestor chain after binding. Refresh checks the live handle and
 periodically verifies the current name and list access with a new relative open.
 LFI-041 delivers notification names only for bounded, in-process lexical checks and
-debounce against the current exclusion revision. Names and keys are never logged or
-persisted. An alias-shaped hint or a named stream recheck does not grant access
-to any entry; no child or stream is opened. Rejected paths cannot become path
-work. No notification authorizes inventory changes.
+debounce against the current exclusion revision. LFI-042 admits normalized relative
+keys only for active rechecks in the guarded database. Raw names, stream names,
+alias-shaped keys and excluded keys are not persisted as job payloads. Terminal
+jobs retain only opaque IDs and allowlisted outcomes; payload retirement is logical,
+not secure erasure. Names and keys stay out of diagnostics, status, IPC and MCP.
+No notification authorizes inventory changes or byte reads on its own.
 
 Disable/removal and access drift stop observation on detection, not instantaneously.
 Future root controls should signal a post-commit refresh; the enqueue transaction
 independently rejects revoked state or stale policy even before a watch drains.
 Fresh verification before enqueue is a point-in-time check. An ineligible,
 replaced, or disconnected binding is not re-enrolled, and watcher failure does not
-purge cached rows or grant access to them. See
-[ADR-018](decisions/018-verified-windows-root-watches.md) and
-[ADR-019](decisions/019-bounded-watcher-hints.md).
+purge cached rows or grant access to them. The dispatcher independently
+reopens the root and verifies a bounded chain of matching long names, never
+traversing reparse points or case-sensitive directories. It checks for revocation
+before and during lookup or hashing, drains cancelled I/O, and fences publication
+on the current lease, file revision, generation, ancestry and policy. Neither
+native verification nor SQLite checks imply a filesystem snapshot. See
+[ADR-018](decisions/018-verified-windows-root-watches.md),
+[ADR-019](decisions/019-bounded-watcher-hints.md) and
+[ADR-020](decisions/020-durable-path-rechecks.md).
 
 Selecting a root does not grant an MCP client access to it. Every client/root pair
 gets a separate grant, metadata first; extracted content is an additional opt-in.

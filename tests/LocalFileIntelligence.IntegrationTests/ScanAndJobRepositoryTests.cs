@@ -7,7 +7,7 @@ using static LocalFileIntelligence.IntegrationTests.RootTreeEnumeratorTests;
 
 namespace LocalFileIntelligence.IntegrationTests;
 
-public sealed class ScanAndJobRepositoryTests
+public sealed partial class ScanAndJobRepositoryTests
 {
     private const string RootRows = "SELECT * FROM index_roots ORDER BY id;";
     private const string EntryRows = "SELECT * FROM file_entries ORDER BY id;";
@@ -1835,7 +1835,7 @@ public sealed class ScanAndJobRepositoryTests
                 : TryRecover(rootId, recoveredAt, cancellationToken);
     }
 
-    private sealed class DatabaseFixture : IAsyncDisposable
+    internal sealed class DatabaseFixture : IAsyncDisposable
     {
         private readonly string _directory;
 

@@ -25,6 +25,7 @@ requirements have been implemented or verified.
 | [ADR-017](017-windows-service-installation-and-recovery.md) | Gate least-privileged service installation and crash recovery |
 | [ADR-018](018-verified-windows-root-watches.md) | Bind Windows notifications to verified roots and queue reconciliation on loss |
 | [ADR-019](019-bounded-watcher-hints.md) | Normalize and debounce transient hints into guarded root reconciliation |
+| [ADR-020](020-durable-path-rechecks.md) | Dispatch bounded durable file rechecks with fenced publication and recovery |
 
 New decisions should describe context, alternatives, consequences, compatibility,
 and required validation. Never overwrite a shipped migration or silently widen a

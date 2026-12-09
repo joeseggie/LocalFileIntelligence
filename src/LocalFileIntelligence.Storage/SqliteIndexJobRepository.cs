@@ -4,7 +4,7 @@ using Microsoft.Data.Sqlite;
 
 namespace LocalFileIntelligence.Storage;
 
-public sealed class SqliteIndexJobRepository : IIndexJobRepository, IRootReconciliationScheduler
+public sealed partial class SqliteIndexJobRepository : IIndexJobRepository, IRootReconciliationScheduler, IPathRecheckJobRepository
 {
     public const int MaximumAttempts = 3;
     internal const string LeaseExpiredError = "lease_expired";
@@ -15,10 +15,12 @@ public sealed class SqliteIndexJobRepository : IIndexJobRepository, IRootReconci
     private static readonly string ClaimableJobPredicate = CurrentWorkPredicate("j", ClaimableRootStatuses);
     private static readonly string RetainedJobPredicate = CurrentWorkPredicate("index_jobs", RetainedRootStatuses);
     private readonly SqliteConnectionFactory _connectionFactory;
+    private readonly TimeProvider _clock;
 
-    public SqliteIndexJobRepository(SqliteConnectionFactory connectionFactory)
+    public SqliteIndexJobRepository(SqliteConnectionFactory connectionFactory, TimeProvider? pathClock = null)
     {
         _connectionFactory = connectionFactory ?? throw new ArgumentNullException(nameof(connectionFactory));
+        _clock = pathClock ?? TimeProvider.System;
     }
 
     public async Task<long> EnqueueAsync(
@@ -37,9 +39,12 @@ public sealed class SqliteIndexJobRepository : IIndexJobRepository, IRootReconci
             50, requestedAt, requestedAt, null, expectedPolicyRevision);
         EnqueuedJob? job = await EnqueueCoreAsync(request, forRootReconciliation: true, cancellationToken)
             .ConfigureAwait(false);
-        return job is null ? ReconcileEnqueueOutcome.NotAdmitted
-            : job.Value.IsRunning ? ReconcileEnqueueOutcome.AlreadyRunning : ReconcileEnqueueOutcome.Queued;
+        return ReconcileOutcome(job);
     }
+
+    private static ReconcileEnqueueOutcome ReconcileOutcome(EnqueuedJob? job) =>
+        job is null ? ReconcileEnqueueOutcome.NotAdmitted
+            : job.Value.IsRunning ? ReconcileEnqueueOutcome.AlreadyRunning : ReconcileEnqueueOutcome.Queued;
 
     private readonly record struct EnqueuedJob(long Id, bool IsRunning);
 
@@ -48,21 +53,36 @@ public sealed class SqliteIndexJobRepository : IIndexJobRepository, IRootReconci
     {
         ArgumentNullException.ThrowIfNull(request);
         ValidateRequest(request);
-        string createdAt = SqliteRepositoryValues.FormatTimestamp(request.CreatedAt);
-        string nextAttemptAt = SqliteRepositoryValues.FormatTimestamp(request.NextAttemptAt);
         await using SqliteConnectionLease lease = await _connectionFactory.OpenWriterAsync(cancellationToken)
             .ConfigureAwait(false);
         SqliteConnection connection = lease.Connection;
         await using SqliteTransaction transaction = connection.BeginTransaction();
+        EnqueuedJob? result = await EnqueueCoreAsync(connection, transaction, request, forRootReconciliation, cancellationToken)
+            .ConfigureAwait(false);
+        if (result is not null)
+        {
+            await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+        }
+
+        return result;
+    }
+
+    private static async Task<EnqueuedJob?> EnqueueCoreAsync(
+        SqliteConnection connection, SqliteTransaction transaction, IndexJobRequest request,
+        bool forRootReconciliation, CancellationToken cancellationToken)
+    {
+        string createdAt = SqliteRepositoryValues.FormatTimestamp(request.CreatedAt);
+        string nextAttemptAt = SqliteRepositoryValues.FormatTimestamp(request.NextAttemptAt);
 
         await using SqliteCommand retireCommand = connection.CreateCommand();
         retireCommand.Transaction = transaction;
         retireCommand.CommandText =
-            """
+            $"""
             UPDATE index_jobs
             SET status = 'cancelled', completed_at = $created_at, lease_owner = NULL, lease_until = NULL
             WHERE root_id = $root_id AND job_type = $job_type AND dedupe_key = $dedupe_key
               AND status IN ('queued', 'running')
+              AND NOT {HasPathPayload("index_jobs")}
               AND NOT (
                   file_id IS $file_id
                   AND expected_file_revision IS $file_revision
@@ -100,6 +120,7 @@ public sealed class SqliteIndexJobRepository : IIndexJobRepository, IRootReconci
               )
             ON CONFLICT(root_id, job_type, dedupe_key) WHERE status IN ('queued', 'running')
             DO UPDATE SET priority = MAX(index_jobs.priority, excluded.priority)
+            WHERE NOT {HasPathPayload("index_jobs")}
             RETURNING id, status;
             """;
         AddRequestParameters(command, request, createdAt);
@@ -123,7 +144,6 @@ public sealed class SqliteIndexJobRepository : IIndexJobRepository, IRootReconci
             });
         }
 
-        await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
         return result;
     }
 
@@ -155,6 +175,7 @@ public sealed class SqliteIndexJobRepository : IIndexJobRepository, IRootReconci
                 SELECT j.id
                 FROM index_jobs AS j
                 WHERE j.status = 'queued' AND j.next_attempt_at <= $now
+                  AND NOT {HasPathPayload("j")}
                   AND {ClaimableJobPredicate}
                 ORDER BY j.priority DESC, j.next_attempt_at, j.created_at, j.id
                 LIMIT 1
@@ -205,6 +226,7 @@ public sealed class SqliteIndexJobRepository : IIndexJobRepository, IRootReconci
         string timestamp = SqliteRepositoryValues.FormatTimestamp(completedAt);
         await using SqliteConnectionLease lease = await _connectionFactory.OpenWriterAsync(cancellationToken)
             .ConfigureAwait(false);
+        await RequireLegacyJobAsync(lease.Connection, jobId, cancellationToken).ConfigureAwait(false);
         await using SqliteCommand command = lease.Connection.CreateCommand();
         command.CommandText =
             $"""
@@ -213,6 +235,7 @@ public sealed class SqliteIndexJobRepository : IIndexJobRepository, IRootReconci
                 completed_at = $completed_at, lease_owner = NULL, lease_until = NULL
             WHERE id = $job_id AND status = 'running' AND lease_owner = $lease_owner
               AND attempts = $attempt_number AND started_at <= $completed_at AND lease_until > $completed_at
+              AND NOT {HasPathPayload("index_jobs")}
             RETURNING status;
             """;
         command.Parameters.AddWithValue("$completed_at", timestamp);
@@ -245,6 +268,7 @@ public sealed class SqliteIndexJobRepository : IIndexJobRepository, IRootReconci
 
         await using SqliteConnectionLease lease = await _connectionFactory.OpenWriterAsync(cancellationToken)
             .ConfigureAwait(false);
+        await RequireLegacyJobAsync(lease.Connection, jobId, cancellationToken).ConfigureAwait(false);
         await using SqliteCommand command = lease.Connection.CreateCommand();
         string canRequeue = $"attempts < $maximum_attempts AND {RetainedJobPredicate}";
         command.CommandText =
@@ -260,6 +284,7 @@ public sealed class SqliteIndexJobRepository : IIndexJobRepository, IRootReconci
                 error_message = $error_message, lease_owner = NULL, lease_until = NULL
             WHERE id = $job_id AND status = 'running' AND lease_owner = $lease_owner
               AND attempts = $attempt_number AND started_at <= $failed_at AND lease_until > $failed_at
+              AND NOT {HasPathPayload("index_jobs")}
             RETURNING status;
             """;
         command.Parameters.AddWithValue("$maximum_attempts", MaximumAttempts);
@@ -303,6 +328,8 @@ public sealed class SqliteIndexJobRepository : IIndexJobRepository, IRootReconci
         string timestamp,
         CancellationToken cancellationToken)
     {
+        int pathRecovered = await RecoverExpiredPathsAsync(transaction, timestamp, cancellationToken)
+            .ConfigureAwait(false);
         await using SqliteCommand recoverCommand = connection.CreateCommand();
         recoverCommand.Transaction = transaction;
         recoverCommand.CommandText =
@@ -314,6 +341,7 @@ public sealed class SqliteIndexJobRepository : IIndexJobRepository, IRootReconci
                 error_message = CASE WHEN attempts < $maximum_attempts THEN error_message ELSE $lease_expired END,
                 lease_owner = NULL, lease_until = NULL
             WHERE status = 'running' AND lease_until <= $now
+              AND NOT {HasPathPayload("index_jobs")}
               AND {RetainedJobPredicate};
             """;
         recoverCommand.Parameters.AddWithValue("$maximum_attempts", MaximumAttempts);
@@ -324,13 +352,13 @@ public sealed class SqliteIndexJobRepository : IIndexJobRepository, IRootReconci
         await using SqliteCommand cancelCommand = connection.CreateCommand();
         cancelCommand.Transaction = transaction;
         cancelCommand.CommandText =
-            """
+            $"""
             UPDATE index_jobs
             SET status = 'cancelled', completed_at = $now, lease_owner = NULL, lease_until = NULL
-            WHERE status = 'running' AND lease_until <= $now;
+            WHERE status = 'running' AND lease_until <= $now AND NOT {HasPathPayload("index_jobs")};
             """;
         cancelCommand.Parameters.AddWithValue("$now", timestamp);
-        return recovered + await cancelCommand.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+        return pathRecovered + recovered + await cancelCommand.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
     }
 
     private static async Task CancelStaleQueuedJobsAsync(
@@ -362,9 +390,15 @@ public sealed class SqliteIndexJobRepository : IIndexJobRepository, IRootReconci
                 WHERE r.id = {job}.root_id AND r.enabled = 1
                   AND (
                       r.status IN ({rootStatuses})
-                      OR (r.status = 'error' AND {job}.file_id IS NULL AND {job}.job_type IN ('scan', 'reconcile'))
+                      OR (r.status = 'error' AND {job}.file_id IS NULL AND {job}.job_type IN ('scan', 'reconcile')
+                          AND NOT {HasPathPayload(job)})
                   )
                   AND r.policy_revision = {job}.expected_policy_revision
+                  AND NOT EXISTS (
+                      SELECT 1 FROM path_recheck_jobs AS path WHERE path.job_id = {job}.id
+                        AND (r.status NOT IN ({ClaimableRootStatuses})
+                             OR {SqliteExclusionPolicy.Matches("path.root_id", "path.path_key")})
+                  )
                   AND (
                       {job}.file_id IS NULL
                       OR EXISTS (
@@ -378,6 +412,20 @@ public sealed class SqliteIndexJobRepository : IIndexJobRepository, IRootReconci
                   )
             )
             """;
+    }
+
+    internal static string HasPathPayload(string job) =>
+        $"EXISTS (SELECT 1 FROM path_recheck_jobs AS path WHERE path.job_id = {job}.id)";
+
+    private static async Task RequireLegacyJobAsync(SqliteConnection connection, long jobId, CancellationToken token)
+    {
+        await using SqliteCommand command = connection.CreateCommand();
+        command.CommandText = "SELECT 1 FROM path_recheck_jobs WHERE job_id = $id;";
+        command.Parameters.AddWithValue("$id", jobId);
+        if (await command.ExecuteScalarAsync(token).ConfigureAwait(false) is not null)
+        {
+            throw new InvalidOperationException("A path recheck must be settled through the typed job repository.");
+        }
     }
 
     private static void AddRequestParameters(SqliteCommand command, IndexJobRequest request, string createdAt)

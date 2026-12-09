@@ -18,8 +18,8 @@ internal readonly record struct HintAdmission(int Rejected, bool Saturated);
 
 internal sealed class RootEventDebouncer(RootExclusionSnapshot policy)
 {
-    internal const int MaximumKeys = 32;
-    internal const int MaximumCharacters = 32768;
+    internal const int MaximumKeys = PathRecheckLimits.BatchKeys;
+    internal const int MaximumCharacters = PathRecheckLimits.BatchCharacters;
     private static readonly TimeSpan QuietPeriod = TimeSpan.FromMilliseconds(500);
     private static readonly TimeSpan MaximumDelay = TimeSpan.FromSeconds(2);
     private readonly long _rootId = policy.RootId;
@@ -64,7 +64,7 @@ internal sealed class RootEventDebouncer(RootExclusionSnapshot policy)
             }
 
             ExclusionMatch match = rules.MatchKey(key, out int matchedPrefixLength);
-            if (match != ExclusionMatch.None && HasShortAlias(key.AsSpan(0, matchedPrefixLength)))
+            if (match != ExclusionMatch.None && IndexEntryPath.HasShortAliasComponent(key.AsSpan(0, matchedPrefixLength)))
             {
                 match = ExclusionMatch.None;
             }
@@ -135,10 +135,44 @@ internal sealed class RootEventDebouncer(RootExclusionSnapshot policy)
             return null;
         }
 
+        if (retry)
+        {
+            return new(_rootId, _policyRevision, [], rootOnly: true, coverageGap: false);
+        }
+
         RootRecheckBatch batch = new(_rootId, _policyRevision,
-            _keys.Order(StringComparer.Ordinal).ToArray(), _rootOnly || retry, _gap);
+            _keys.Order(StringComparer.Ordinal).ToArray(), _rootOnly, _gap);
         ResetWindow();
         return batch;
+    }
+
+    internal bool RestoreDeferred(RootRecheckBatch batch, TimeSpan now)
+    {
+        if (!HasPolicy || _gap || batch.RootId != _rootId || batch.PolicyRevision != _policyRevision)
+        {
+            return false;
+        }
+
+        foreach (string key in batch.Keys)
+        {
+            if (_keys.Contains(key))
+            {
+                continue;
+            }
+
+            if (_keys.Count >= MaximumKeys || key.Length > MaximumCharacters - PendingCharacters)
+            {
+                MarkGap();
+                return true;
+            }
+
+            _keys.Add(key);
+            PendingCharacters += key.Length;
+        }
+
+        _first ??= now;
+        _last = now;
+        return false;
     }
 
     private void ResetWindow()
@@ -170,30 +204,5 @@ internal sealed class RootEventDebouncer(RootExclusionSnapshot policy)
 
         path = name[..colon];
         return true;
-    }
-
-    private static bool HasShortAlias(ReadOnlySpan<char> prefix)
-    {
-        foreach (Range range in prefix.Split('\\'))
-        {
-            ReadOnlySpan<char> component = prefix[range];
-            int dot = component.IndexOf('.');
-            ReadOnlySpan<char> stem = dot < 0 ? component : component[..dot];
-            ReadOnlySpan<char> extension = dot < 0 ? default : component[(dot + 1)..];
-            if (stem.Length > 8 || extension.Length > 3 || extension.Contains('.'))
-            {
-                continue;
-            }
-
-            for (int i = 1; i < stem.Length; i++)
-            {
-                if (stem[i - 1] == '~' && char.IsAsciiDigit(stem[i]))
-                {
-                    return true;
-                }
-            }
-        }
-
-        return false;
     }
 }

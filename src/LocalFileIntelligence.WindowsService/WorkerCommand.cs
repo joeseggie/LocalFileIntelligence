@@ -54,14 +54,21 @@ internal sealed record WorkerRunHooks(
     TimeSpan? HealthReadBudget = null,
     WorkerDiagnosticHooks? Diagnostics = null,
     InstalledWorkerHooks? Installed = null,
-    WorkerWatchHooks? Watching = null);
+    WorkerWatchHooks? Watching = null,
+    WorkerPathJobHooks? PathJobs = null);
 
 internal sealed record WorkerWatchHooks(
     Func<IRootWatcherFactory, IRootWatcherFactory>? DecorateFactory = null,
     Func<IRootReconciliationScheduler, IRootReconciliationScheduler>? DecorateScheduler = null,
     TimeProvider? Clock = null,
     Action<Action>? CaptureRefresh = null,
-    Action<RootWatchObservation>? Observe = null);
+    Action<RootWatchObservation>? Observe = null,
+    bool RootMarkersOnly = false);
+
+internal sealed record WorkerPathJobHooks(
+    Func<IVerifiedPathReader, IVerifiedPathReader>? DecorateReader = null,
+    TimeProvider? Clock = null,
+    Action<PathJobObservation>? Observe = null);
 
 internal static class WorkerCommand
 {

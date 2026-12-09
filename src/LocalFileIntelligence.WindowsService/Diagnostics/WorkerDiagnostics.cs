@@ -28,7 +28,7 @@ internal sealed record WorkerDiagnosticHooks(
     Func<IDiagnosticSlot, IDiagnosticSlot>? DecorateSlot = null,
     Action<WorkerDiagnosticFallback>? CaptureFallback = null);
 
-// The worker's ExecuteAsync flow owns the sink and uses it serially.
+// The worker finishes and disposes the sink only after both runtime loops drain.
 internal sealed class WorkerDiagnostics(
     Func<int, bool, IDiagnosticSlot?> openSlot,
     WorkerDiagnosticFallback fallback,
@@ -42,6 +42,7 @@ internal sealed class WorkerDiagnostics(
     internal static readonly TimeSpan DefaultBudget = TimeSpan.FromMilliseconds(250);
     private const long MaximumSegmentSequence = uint.MaxValue;
     private static readonly TimeSpan Cooldown = TimeSpan.FromMinutes(1);
+    private readonly Lock _writeGate = new();
 
     private Slot?[]? _slots;
     private Slot? _active;
@@ -60,7 +61,14 @@ internal sealed class WorkerDiagnostics(
     private bool _closeReported;
     private bool _disposed;
 
-    internal bool Write(WorkerDiagnosticEvent value) => Write(value, clock.GetTimestamp(), bypassCooldown: false, out _);
+    internal bool Write(WorkerDiagnosticEvent value)
+    {
+        long start = clock.GetTimestamp();
+        lock (_writeGate)
+        {
+            return Write(value, start, bypassCooldown: false, out _);
+        }
+    }
 
     internal bool Finish(WorkerDiagnosticEvent? failure)
     {

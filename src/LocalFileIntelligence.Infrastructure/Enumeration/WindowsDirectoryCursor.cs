@@ -9,11 +9,14 @@ namespace LocalFileIntelligence.Infrastructure.Enumeration;
 
 internal delegate int DirectoryPageQuery(SafeFileHandle directory, Span<byte> buffer, out nuint bytesWritten);
 
+internal delegate int NamedDirectoryPageQuery(
+    SafeFileHandle directory, Span<byte> buffer, string? exactName, out nuint bytesWritten);
+
 internal readonly record struct WindowsDirectoryRecord(string Name, FileAttributes Attributes, uint ReparseTag, Guid Id);
 
 [SupportedOSPlatform("windows")]
 internal sealed class WindowsDirectoryCursor(
-    SafeFileHandle handle, int pathLength, int keyLength, DirectoryPageQuery query) : IDisposable
+    SafeFileHandle handle, int pathLength, int keyLength, DirectoryPageQuery query, bool leaveOpen = false) : IDisposable
 {
     private const int PageSize = 16 * 1024;
     private const int FileIdExtdDirectoryInformation = 60;
@@ -87,7 +90,10 @@ internal sealed class WindowsDirectoryCursor(
 
     public void Dispose()
     {
-        Handle.Dispose();
+        if (!leaveOpen)
+        {
+            Handle.Dispose();
+        }
         if (_page is not null)
         {
             ArrayPool<byte>.Shared.Return(_page, clearArray: true);
@@ -95,12 +101,19 @@ internal sealed class WindowsDirectoryCursor(
         }
     }
 
-    internal static unsafe int QueryPage(SafeFileHandle directory, Span<byte> buffer, out nuint bytesWritten)
+    internal static int QueryPage(SafeFileHandle directory, Span<byte> buffer, out nuint bytesWritten) =>
+        QueryNamedPage(directory, buffer, null, out bytesWritten);
+
+    internal static unsafe int QueryNamedPage(
+        SafeFileHandle directory, Span<byte> buffer, string? exactName, out nuint bytesWritten)
     {
         fixed (byte* data = buffer)
+        fixed (char* chars = exactName)
         {
+            ushort length = checked((ushort)((exactName?.Length ?? 0) * sizeof(char)));
+            RootDirectoryHandles.UnicodeString name = new() { Length = length, MaximumLength = length, Buffer = chars };
             int status = NtQueryDirectoryFile(directory, 0, 0, 0, out var result, data, (uint)buffer.Length,
-                FileIdExtdDirectoryInformation, 0, 0, 0);
+                FileIdExtdDirectoryInformation, 0, exactName is null ? 0 : (nint)(&name), 0);
             bytesWritten = status == 0 ? result.Information : 0;
             return status;
         }

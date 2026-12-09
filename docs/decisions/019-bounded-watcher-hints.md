@@ -2,6 +2,7 @@
 
 Status: Implemented in LFI-041 ([#27](https://github.com/joeseggie/LocalFileIntelligence/issues/27)).
 Extends [ADR-018](018-verified-windows-root-watches.md) and [ADR-011](011-reconciliation.md).
+Extended by [ADR-020](020-durable-path-rechecks.md) for targeted durable file work.
 
 ## Context and decision
 

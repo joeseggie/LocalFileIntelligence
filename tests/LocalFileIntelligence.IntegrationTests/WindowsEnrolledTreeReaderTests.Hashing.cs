@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Security.Cryptography;
 using LocalFileIntelligence.Application.Enumeration;
 using LocalFileIntelligence.Application.Persistence;
@@ -136,10 +137,12 @@ public sealed partial class WindowsEnrolledTreeReaderTests
         File.SetLastWriteTimeUtc(path, Start.UtcDateTime);
         DateTime lastWriteTime = File.GetLastWriteTimeUtc(path);
         PrimeHashFixture(path);
+        StableFileChangeTimes snapshots = new(path, Path.Combine(Selected, "unchanged.bin"));
 
         using SqliteConnectionFactory database = await CreateDatabaseAsync();
         var (root, run, roots, entries, scans) = await StartHashScanAsync(database);
-        RootMetadataCollector collector = new(new(roots, new WindowsEnrolledTreeReader()), entries);
+        WindowsEnrolledTreeReader reader = new(WindowsDirectoryCursor.QueryPage, readBasicInfo: snapshots.Read);
+        RootMetadataCollector collector = new(new(roots, reader), entries);
         RootMetadataCollectionResult initial = await collector.CollectAndHashAsync(run, Budget, HashBudget);
         Assert.True(initial.HashCoverageComplete, initial.Enumeration.Failure?.ToString());
         FileEntry original = await ReadEntryAsync(entries, root.Id, name);
@@ -155,10 +158,11 @@ public sealed partial class WindowsEnrolledTreeReaderTests
         File.SetLastWriteTimeUtc(path, lastWriteTime);
         Assert.Equal(lastWriteTime, File.GetLastWriteTimeUtc(path));
         PrimeHashFixture(path);
+        snapshots.Capture(path);
 
         run = await RestartHashScanAsync(scans, run);
         RootMetadataCollectionResult repeat = await collector.CollectAndHashAsync(run, Budget, HashBudget);
-        Assert.True(repeat.HashCoverageComplete, repeat.Enumeration.Failure?.ToString());
+        Assert.True(repeat.HashCoverageComplete, DescribeHashOutcomes(repeat));
         Assert.Equal(1, repeat.HashCounts[RootHashOutcome.Hashed]);
         Assert.Equal(1, repeat.HashCounts[RootHashOutcome.SkippedCurrent]);
         FileEntry rewritten = await ReadEntryAsync(entries, root.Id, name);
@@ -286,7 +290,7 @@ public sealed partial class WindowsEnrolledTreeReaderTests
         WriteHashFixtures(prior, blocked, safe);
         using SqliteConnectionFactory database = await CreateDatabaseAsync();
         var (root, run, roots, entries, scans) = await StartHashScanAsync(database);
-        var readBasicInfo = StableChangeTimeFor(prior, safe);
+        var readBasicInfo = StableChangeTimeFor(prior, blocked, safe);
         TestClock clock = new();
         TaskCompletionSource entered = new(TaskCreationOptions.RunContinuationsAsynchronously);
         SafeFileHandle? blockedHandle = null;
@@ -718,26 +722,38 @@ public sealed partial class WindowsEnrolledTreeReaderTests
         return RootDirectoryHandles.OpenFileForHash(directory, Path.GetFileName(path));
     }
 
-    private Func<SafeFileHandle, RootDirectoryHandles.BasicInfo> StableChangeTimeFor(params string[] unchanged)
+    private Func<SafeFileHandle, RootDirectoryHandles.BasicInfo> StableChangeTimeFor(params string[] unchanged) =>
+        new StableFileChangeTimes(unchanged.Select(name => Path.Combine(Selected, name)).ToArray()).Read;
+
+    // NTFS can advance ChangeTime during a data open even without a fixture write.
+    internal sealed class StableFileChangeTimes
     {
-        // NTFS can advance ChangeTime between passes even without a fixture write. Stabilize only the reuse controls.
-        Dictionary<Guid, long> changeTimes = [];
-        foreach (string name in unchanged)
+        private readonly ConcurrentDictionary<Guid, long> _changeTimes = new();
+
+        internal StableFileChangeTimes(params string[] paths)
         {
-            using SafeFileHandle file = OpenHashFixtureReader(Path.Combine(Selected, name));
-            changeTimes.Add(RootDirectoryHandles.GetIdentity(file).Id, RootDirectoryHandles.GetBasicInfo(file).ChangeTime);
+            foreach (string path in paths)
+            {
+                Capture(path);
+            }
         }
 
-        return handle =>
+        internal void Capture(string path)
+        {
+            using SafeFileHandle file = OpenHashFixtureReader(path);
+            _changeTimes[RootDirectoryHandles.GetIdentity(file).Id] = RootDirectoryHandles.GetBasicInfo(file).ChangeTime;
+        }
+
+        internal RootDirectoryHandles.BasicInfo Read(SafeFileHandle handle)
         {
             RootDirectoryHandles.BasicInfo basic = RootDirectoryHandles.GetBasicInfo(handle);
-            if (changeTimes.TryGetValue(RootDirectoryHandles.GetIdentity(handle).Id, out long stableChangeTime))
+            if (_changeTimes.TryGetValue(RootDirectoryHandles.GetIdentity(handle).Id, out long stableChangeTime))
             {
                 basic.ChangeTime = stableChangeTime;
             }
 
             return basic;
-        };
+        }
     }
 
     private async Task<(IndexRoot Root, ScanRun Run, SqliteIndexRootRepository Roots,

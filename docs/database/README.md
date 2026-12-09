@@ -1,6 +1,6 @@
 # Database schema snapshot
 
-`schema.sql` is the executable snapshot of migrations 0001-0007 and the
+`schema.sql` is the executable snapshot of migrations 0001-0008 and the
 runner-created ledger table, without ledger rows. Integration tests compare
 normalized SQL for each object against the migrated database, including the ledger.
 See [database-design.md](../database-design.md) for the data dictionary, invariants,
@@ -19,4 +19,7 @@ pre-upgrade digests because they cannot be matched to that marker.
 `0007_scan_progress.sql` adds the scan policy/correlation binding, verified-end
 marker, terminal reason, and bounded per-reason gap counts. It preserves legacy scan
 history and leaves any running rows for explicit recovery by the next owner.
+`0008_path_recheck_jobs.sql` adds private, active path recheck payloads, per-root
+key uniqueness and automatic payload retirement. It preserves legacy jobs and
+their leases and does not backfill path payloads.
 None of the migrations starts indexing.
