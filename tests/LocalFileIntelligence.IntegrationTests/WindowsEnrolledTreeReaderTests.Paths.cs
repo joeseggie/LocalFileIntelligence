@@ -78,6 +78,15 @@ public sealed partial class WindowsEnrolledTreeReaderTests
     }
 
     [WindowsTheory]
+    [InlineData(0xC0000022u, PathJobOutcome.RootAccessDenied)]
+    [InlineData(0xC000026Eu, PathJobOutcome.RootUnavailable)]
+    [InlineData(0xC0000034u, PathJobOutcome.RootUnverified)]
+    public void RootRecheckDistinguishesExplicitDenialFromAnUnverifiedBinding(uint status, PathJobOutcome expected)
+    {
+        Assert.Equal(expected, WindowsDirectoryErrors.ForPathRoot(new DirectoryNativeException(unchecked((int)status), isNtStatus: true)));
+    }
+
+    [WindowsTheory]
     [InlineData("different-long-name", PathJobOutcome.RootRecheckRequired, 1)]
     [InlineData("ambiguous", PathJobOutcome.RootRecheckRequired, 2)]
     [InlineData("offline", PathJobOutcome.PathUnsafe, 2)]

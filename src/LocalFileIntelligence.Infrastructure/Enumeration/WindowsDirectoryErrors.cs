@@ -36,8 +36,12 @@ internal static class WindowsDirectoryErrors
 
     internal static RootEnumerationGap? ForChild(DirectoryNativeException error) => ForChild(Classify(error));
 
-    internal static PathJobOutcome ForPathRoot(Exception error) => ForRoot(error) == RootEnumerationFailure.VolumeUnavailable
-        ? PathJobOutcome.RootUnavailable : PathJobOutcome.RootUnverified;
+    internal static PathJobOutcome ForPathRoot(Exception error) => ForRoot(error) switch
+    {
+        RootEnumerationFailure.VolumeUnavailable => PathJobOutcome.RootUnavailable,
+        RootEnumerationFailure.RootAccessDenied => PathJobOutcome.RootAccessDenied,
+        _ => PathJobOutcome.RootUnverified,
+    };
 
     internal static PathJobOutcome ForPath(Exception error) => error switch
     {

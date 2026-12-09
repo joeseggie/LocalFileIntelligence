@@ -138,6 +138,64 @@ public sealed class BackgroundJobProcessorTests
         Assert.Equal(PathJobOutcome.HashVerified, (await fixture.NextAsync()).Outcome);
     }
 
+    [Theory]
+    [InlineData(PathJobOutcome.RootUnverified, PathJobDisposition.RetryScheduled)]
+    [InlineData(PathJobOutcome.RootAccessDenied, PathJobDisposition.Failed)]
+    public async Task AFailedRootVerificationChargesOnlyTheDiscoveringJob(
+        PathJobOutcome failure, PathJobDisposition disposition)
+    {
+        await using Fixture fixture = await Fixture.CreateAsync();
+        int rootAvailable = 0;
+        int opens = 0;
+        int probes = 0;
+        fixture.Reader.Lookup = (root, key, _) =>
+        {
+            Interlocked.Increment(ref opens);
+            return Volatile.Read(ref rootAvailable) == 0 ? new VerifiedPathLookup.Rejected(failure)
+                : new VerifiedPathLookup.Opened(new TestFile(File(root, key)));
+        };
+        fixture.Reader.Probe = (_, _) =>
+        {
+            Interlocked.Increment(ref probes);
+            return Volatile.Read(ref rootAvailable) == 0 ? failure : null;
+        };
+        await fixture.HintAsync(1, Key, Other);
+        fixture.Start();
+
+        PathJobObservation observed = await fixture.NextAsync();
+        Assert.Equal(failure, observed.Outcome);
+        Assert.Equal(disposition, observed.Disposition);
+        Assert.Equal(disposition == PathJobDisposition.Failed ? "failed" : "queued",
+            await fixture.Database.ScalarTextAsync("SELECT status FROM index_jobs WHERE id = $id;", observed.JobId));
+        Assert.Equal(1, await fixture.AttemptsAsync(1));
+        await fixture.Polling.Reader.ReadAsync().AsTask().WaitAsync(Wait);
+        fixture.Clock.Advance(TimeSpan.FromSeconds(30));
+        // The first five-second timer after the advance belongs to ProbeRoot; the next is the idle poll.
+        await fixture.Polling.Reader.ReadAsync().AsTask().WaitAsync(Wait);
+        await fixture.Polling.Reader.ReadAsync().AsTask().WaitAsync(Wait);
+        Assert.Equal(1, Volatile.Read(ref probes));
+        Assert.Equal(1, Volatile.Read(ref opens));
+        Assert.Equal(1, await fixture.AttemptsAsync(1));
+
+        Volatile.Write(ref rootAvailable, 1);
+        fixture.Clock.Advance(TimeSpan.FromSeconds(30));
+        PathJobObservation resumed = await fixture.NextAsync();
+        Assert.Equal(PathJobDisposition.Completed, resumed.Disposition);
+        Assert.NotEqual(observed.JobId, resumed.JobId);
+        if (disposition == PathJobDisposition.RetryScheduled)
+        {
+            Assert.Equal(new PathJobObservation(observed.JobId, 1, PathJobOutcome.HashVerified, PathJobDisposition.Completed),
+                await fixture.NextAsync());
+        }
+        else
+        {
+            Assert.Equal("root_access_denied",
+                await fixture.Database.ScalarTextAsync("SELECT error_message FROM index_jobs WHERE id = $id;", observed.JobId));
+        }
+
+        Assert.NotNull(await fixture.Entries.GetByPathAsync(1, Other));
+    }
+
     [Fact]
     public async Task PauseCancelsAndDrainsAnInProgressHashBeforeSettlement()
     {
@@ -212,6 +270,59 @@ public sealed class BackgroundJobProcessorTests
         Assert.Equal(unavailable, await fixture.NextAsync());
     }
 
+    [Fact]
+    public async Task DispatchContentionBacksOffDespiteWakeSignalsAndResetsAfterAnEmptyClaim()
+    {
+        Channel<DateTimeOffset> claims = Channel.CreateUnbounded<DateTimeOffset>();
+        Channel<TimeSpan> timers = Channel.CreateUnbounded<TimeSpan>();
+        await using Fixture fixture = await Fixture.CreateAsync(due => timers.Writer.TryWrite(due));
+        int claimCount = 0;
+        fixture.JobHooks.BeforeClaim = () =>
+        {
+            int claim = Interlocked.Increment(ref claimCount);
+            claims.Writer.TryWrite(fixture.Clock.GetUtcNow());
+            if (claim != 6)
+            {
+                throw new TestStorageFailure(PathJobOutcome.StorageBusy);
+            }
+        };
+        fixture.Start();
+        DateTimeOffset expected = Start;
+        Assert.Equal(expected, await ClaimTimeAsync());
+        int completedClaims = 1;
+        foreach (int seconds in new[] { 5, 10, 20, 30, 30 })
+        {
+            await AdvanceBackoffAsync(seconds, completedClaims++);
+            Assert.Equal(expected, await ClaimTimeAsync());
+        }
+
+        // Let the successful empty claim finish its normal poll before provoking another failure.
+        TimeSpan poll = TimeSpan.FromSeconds(5);
+        Assert.Equal(poll, await timers.Reader.ReadAsync().AsTask().WaitAsync(Wait));
+        fixture.Clock.Advance(poll);
+        expected += poll;
+        Assert.Equal(expected, await ClaimTimeAsync());
+        await AdvanceBackoffAsync(5, completedClaims + 1);
+        Assert.Equal(expected, await ClaimTimeAsync());
+
+        Task<DateTimeOffset> ClaimTimeAsync() => claims.Reader.ReadAsync().AsTask().WaitAsync(Wait);
+
+        async Task AdvanceBackoffAsync(int seconds, int attempts)
+        {
+            TimeSpan delay = TimeSpan.FromSeconds(seconds);
+            Assert.Equal(delay, await timers.Reader.ReadAsync().AsTask().WaitAsync(Wait));
+            for (int wake = 0; wake < 16; wake++)
+            {
+                fixture.Signal();
+            }
+
+            fixture.Clock.Advance(delay - TimeSpan.FromMilliseconds(1));
+            Assert.Equal(attempts, Volatile.Read(ref claimCount));
+            fixture.Clock.Advance(TimeSpan.FromMilliseconds(1));
+            expected += delay;
+        }
+    }
+
     [Theory]
     [InlineData(false, true)]
     [InlineData(true, false)]
@@ -222,8 +333,14 @@ public sealed class BackgroundJobProcessorTests
         await fixture.HintAsync(1, Key);
         var duration = TimeSpan.FromSeconds(60);
         PathRecheckLease old = Assert.IsType<PathRecheckLease>(await fixture.Jobs.ClaimPathAsync("first", duration, [], default));
-        fixture.Clock.Advance(duration);
-        Assert.Equal(2, (await fixture.Jobs.ClaimPathAsync("second", duration, [], default))?.Attempt);
+        Assert.Equal(new(PathJobOutcome.StorageBusy, PathJobDisposition.RetryScheduled),
+            await fixture.Jobs.SettlePathAsync(old, null, new(PathJobOutcome.StorageBusy), default));
+        fixture.Clock.Advance(TimeSpan.FromSeconds(30));
+        PathRecheckLease second = Assert.IsType<PathRecheckLease>(
+            await fixture.Jobs.ClaimPathAsync("second", duration, [], default));
+        Assert.Equal(2, second.Attempt);
+        Assert.Equal(new(PathJobOutcome.StorageBusy, PathJobDisposition.RetryScheduled),
+            await fixture.Jobs.SettlePathAsync(second, null, new(PathJobOutcome.StorageBusy), default));
         fixture.Clock.Advance(duration);
         TaskCompletionSource entered = new(TaskCreationOptions.RunContinuationsAsynchronously);
         TaskCompletionSource fail = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -264,11 +381,19 @@ public sealed class BackgroundJobProcessorTests
         }
         else
         {
-            Assert.Equal(PathJobOutcome.Stopped, (await fixture.NextAsync()).Outcome);
+            Assert.Equal(new PathJobObservation(old.Id, 1, PathJobOutcome.Stopped, PathJobDisposition.Cancelled),
+                await fixture.NextAsync());
             PathRecheckLease fresh = Assert.IsType<PathRecheckLease>(
                 await fixture.Jobs.ClaimPathAsync("fresh", duration, [], default));
             Assert.NotEqual(old.Id, fresh.Id);
-            Assert.Equal(1, fresh.Attempt);
+            Assert.Equal(3, fresh.Attempt);
+            Assert.Equal("storage_busy",
+                await fixture.Database.ScalarTextAsync("SELECT error_message FROM index_jobs WHERE id = $id;", fresh.Id));
+            Assert.Equal(UtcTimestamp.Format(Start.AddSeconds(90)),
+                await fixture.Database.ScalarTextAsync("SELECT next_attempt_at FROM index_jobs WHERE id = $id;", fresh.Id));
+            Assert.Equal(new(PathJobOutcome.StorageBusy, PathJobDisposition.Failed),
+                await fixture.Jobs.SettlePathAsync(fresh, null, new(PathJobOutcome.StorageBusy), default));
+            Assert.Null(await fixture.Jobs.ClaimPathAsync("fresh", duration, [], default));
         }
 
         Assert.Null(await fixture.Entries.GetByPathAsync(1, Key));
@@ -323,6 +448,7 @@ public sealed class BackgroundJobProcessorTests
 
         PathJobObservation result = await fixture.NextAsync();
         Assert.Equal(staysBusy ? PathJobOutcome.StorageBusy : PathJobOutcome.HashVerified, result.Outcome);
+        Assert.Equal(staysBusy ? PathJobDisposition.RetryScheduled : PathJobDisposition.Completed, result.Disposition);
         Assert.True(drained.Task.IsCompletedSuccessfully);
         Assert.Equal(1, await fixture.AttemptsAsync(1));
         Assert.Equal(staysBusy ? "queued" : "completed",
@@ -331,12 +457,42 @@ public sealed class BackgroundJobProcessorTests
     }
 
     [Theory]
-    [InlineData(PathJobOutcome.HashBusy, true)]
+    [InlineData(PathJobOutcome.HashBusy)]
+    [InlineData(PathJobOutcome.PathBusy)]
+    public async Task SharingFailuresDelayOnlyTheAffectedJobAndRecoverWithoutAnotherHint(PathJobOutcome failure)
+    {
+        await using Fixture fixture = await Fixture.CreateAsync();
+        int shared = 1;
+        bool metadataOnly = failure == PathJobOutcome.HashBusy;
+        fixture.Reader.Lookup = (root, key, _) => root.Id == 1 && Volatile.Read(ref shared) != 0
+            ? metadataOnly
+                ? new VerifiedPathLookup.Opened(new TestFile(File(root, key), _ => ValueTask.FromResult(new VerifiedPathHash(failure))))
+                : new VerifiedPathLookup.Rejected(failure)
+            : new VerifiedPathLookup.Opened(new TestFile(File(root, key)));
+        await fixture.HintAsync(1, Key);
+        await fixture.HintAsync(2, Other);
+        fixture.Start();
+
+        PathJobObservation first = await fixture.NextAsync();
+        Assert.Equal(failure, first.Outcome);
+        Assert.Equal(PathJobDisposition.RetryScheduled, first.Disposition);
+        Assert.Equal(2, (await fixture.NextAsync()).RootId);
+        FileEntry? entry = await fixture.Entries.GetByPathAsync(1, Key);
+        Assert.Equal(metadataOnly, entry is not null);
+        Assert.Null(entry?.Sha256);
+        await fixture.Polling.Reader.ReadAsync().AsTask().WaitAsync(Wait);
+        Volatile.Write(ref shared, 0);
+        fixture.Clock.Advance(TimeSpan.FromSeconds(30));
+        Assert.Equal(new PathJobObservation(first.JobId, 1, PathJobOutcome.HashVerified, PathJobDisposition.Completed),
+            await fixture.NextAsync());
+        Assert.Equal(Digest, (await fixture.Entries.GetByPathAsync(1, Key))?.Sha256);
+    }
+
+    [Theory]
     [InlineData(PathJobOutcome.HashReadFailed, true)]
     [InlineData(PathJobOutcome.PathAccessDenied, false)]
     [InlineData(PathJobOutcome.PathUnsafe, false)]
     [InlineData(PathJobOutcome.PathInvalidMetadata, false)]
-    [InlineData(PathJobOutcome.PathBusy, false)]
     [InlineData(PathJobOutcome.NativeIoFailed, false)]
     [InlineData(PathJobOutcome.NativeProtocolError, false)]
     public async Task KnownNativeOutcomesSettleWithoutRetryingOrPublishingUnverifiedBytes(PathJobOutcome expected, bool metadataOnly)
@@ -350,13 +506,36 @@ public sealed class BackgroundJobProcessorTests
 
         PathJobObservation observed = await fixture.NextAsync();
         Assert.Equal(expected, observed.Outcome);
+        Assert.Equal(PathJobDisposition.Failed, observed.Disposition);
         FileEntry? entry = await fixture.Entries.GetByPathAsync(1, Key);
         Assert.Equal(metadataOnly, entry is not null);
         Assert.Null(entry?.Sha256);
-        Assert.Equal(metadataOnly ? "completed" : "failed", await fixture.Database.ScalarTextAsync(
+        Assert.Equal("failed", await fixture.Database.ScalarTextAsync(
             "SELECT status FROM index_jobs WHERE id = $id;", observed.JobId));
-        Assert.Equal(1, await fixture.Database.ScalarAsync("SELECT count(*) FROM index_jobs;"));
-        Assert.Equal(0, await fixture.Database.ScalarAsync("SELECT count(*) FROM path_recheck_jobs;"));
+        Assert.Equal(0, await fixture.Database.ScalarAsync("SELECT count(*) FROM path_recheck_jobs WHERE job_id = $id;", observed.JobId));
+        Assert.Equal(1, await fixture.Database.ScalarAsync("SELECT count(*) FROM path_recheck_jobs WHERE pacing_only = 1;"));
+    }
+
+    [Fact]
+    public async Task CleanupContentionLeavesTheLeaseUnsettledWithoutACommittedRetry()
+    {
+        await using Fixture fixture = await Fixture.CreateAsync();
+        List<PathJobOutcome> calls = [];
+        fixture.JobHooks.BeforeSettle = result =>
+        {
+            calls.Add(result.Outcome);
+            throw new TestStorageFailure(PathJobOutcome.StorageBusy);
+        };
+        await fixture.HintAsync(1, Key);
+        fixture.Start();
+
+        PathJobObservation observed = await fixture.NextAsync();
+        Assert.Equal(PathJobOutcome.StorageBusy, observed.Outcome);
+        Assert.Equal(PathJobDisposition.NotSettled, observed.Disposition);
+        Assert.Equal([PathJobOutcome.HashVerified, PathJobOutcome.StorageBusy], calls);
+        Assert.Equal("running",
+            await fixture.Database.ScalarTextAsync("SELECT status FROM index_jobs WHERE id = $id;", observed.JobId));
+        Assert.Null(await fixture.Entries.GetByPathAsync(1, Key));
     }
 
     [Fact]
@@ -382,6 +561,7 @@ public sealed class BackgroundJobProcessorTests
         fixture.Clock.Advance(TimeSpan.FromSeconds(20));
         PathJobObservation delayed = await fixture.NextAsync();
         Assert.Equal(PathJobOutcome.JobDeadline, delayed.Outcome);
+        Assert.Equal(PathJobDisposition.RetryScheduled, delayed.Disposition);
         Assert.Equal(UtcTimestamp.Format(Start.AddSeconds(50)), await fixture.Database.ScalarTextAsync(
             "SELECT next_attempt_at FROM index_jobs WHERE id = $id AND status = 'queued';", delayed.JobId));
         Assert.Equal(PathJobOutcome.HashVerified, (await fixture.NextAsync()).Outcome);
@@ -422,6 +602,7 @@ public sealed class BackgroundJobProcessorTests
     {
         internal Action? BeforeClaim { get; set; }
         internal Action? BeforeCurrentCheck { get; set; }
+        internal Action<PathRecheckResult>? BeforeSettle { get; set; }
 
         public Task<PathBatchOutcome> TryEnqueuePathsAsync(
             long rootId, long policyRevision, IReadOnlyList<string> keys, DateTimeOffset requestedAt, CancellationToken token) =>
@@ -447,9 +628,12 @@ public sealed class BackgroundJobProcessorTests
             PathRecheckLease lease, PathRecheckContext context, VerifiedPathObservation observation, CancellationToken token) =>
             inner.CheckPathObservationAsync(lease, context, observation, token);
 
-        public Task<PathJobOutcome> SettlePathAsync(
-            PathRecheckLease lease, PathRecheckContext? context, PathRecheckResult result, CancellationToken token) =>
-            inner.SettlePathAsync(lease, context, result, token);
+        public Task<PathJobSettlement> SettlePathAsync(
+            PathRecheckLease lease, PathRecheckContext? context, PathRecheckResult result, CancellationToken token)
+        {
+            BeforeSettle?.Invoke(result);
+            return inner.SettlePathAsync(lease, context, result, token);
+        }
     }
 
     private sealed class Fixture : IAsyncDisposable
@@ -457,13 +641,14 @@ public sealed class BackgroundJobProcessorTests
         private readonly CancellationTokenSource _stop = new(Wait + Wait);
         private readonly BackgroundJobProcessor _processor;
 
-        private Fixture(DatabaseFixture database)
+        private Fixture(DatabaseFixture database, Action<TimeSpan>? observeTimer)
         {
             Database = database;
             Clock = new(BackgroundJobProcessorTests.Start)
             {
                 TimerCreated = due =>
                 {
+                    observeTimer?.Invoke(due);
                     if (due == TimeSpan.FromSeconds(5))
                     {
                         Polling.Writer.TryWrite(0);
@@ -494,7 +679,8 @@ public sealed class BackgroundJobProcessorTests
         internal Channel<byte> PolicyTimers { get; } = Channel.CreateUnbounded<byte>();
         internal Task Run { get; private set; } = Task.CompletedTask;
 
-        internal static async Task<Fixture> CreateAsync() => new(await DatabaseFixture.CreateAsync());
+        internal static async Task<Fixture> CreateAsync(Action<TimeSpan>? observeTimer = null) =>
+            new(await DatabaseFixture.CreateAsync(), observeTimer);
         internal void Start() => Run = _processor.RunAsync(_stop.Token);
         internal void Signal() => _processor.SignalWork();
         internal async Task HintAsync(long root, params string[] keys)

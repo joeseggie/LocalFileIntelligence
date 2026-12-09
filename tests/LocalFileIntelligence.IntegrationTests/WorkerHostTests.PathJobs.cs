@@ -228,6 +228,118 @@ public sealed partial class WorkerHostTests
     }
 
     [WindowsFact]
+    public async Task ForegroundHashSharingRetrySurvivesRestartAndWaitsUntilDue()
+    {
+        string selected = CreateDirectory("selected");
+        const string name = "synthetic-busy.bin", key = "SYNTHETIC-BUSY.BIN";
+        string path = Path.Combine(selected, name);
+        byte[] contents = [3, 1, 4, 1, 5];
+        await File.WriteAllBytesAsync(path, contents);
+        WindowsEnrolledTreeReaderTests.PrimeHashFixture(path);
+        WindowsEnrolledTreeReaderTests.StableFileChangeTimes snapshots = new(path);
+        Channel<byte> polls = Channel.CreateUnbounded<byte>();
+        Channel<PathJobObservation> results = Channel.CreateUnbounded<PathJobObservation>();
+        int restarted = 0, opens = 0;
+        TestClock clock = new(DateTimeOffset.UtcNow.AddHours(1))
+        {
+            TimerCreated = due =>
+            {
+                if (Volatile.Read(ref restarted) != 0 && due == TimeSpan.FromSeconds(5))
+                {
+                    polls.Writer.TryWrite(0);
+                }
+            },
+        };
+
+        using FileStream held = File.Open(path, FileMode.Open, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete);
+        IndexRoot root;
+        using (SqliteConnectionFactory seed = await CreateMigratedAsync(Data))
+        {
+            root = await EnrollAsync(new(seed), selected);
+            SqliteIndexJobRepository jobs = new(seed, clock);
+            Assert.Equal(PathBatchOutcome.Queued, await jobs.TryEnqueuePathsAsync(
+                root.Id, root.PolicyRevision, [key], clock.GetUtcNow(), default));
+        }
+
+        long jobId = 0;
+        DateTimeOffset retryDue = clock.GetUtcNow().AddSeconds(30);
+        await RunUntilAsync(async factory =>
+        {
+            PathJobObservation first = await results.Reader.ReadAsync().AsTask().WaitAsync(TestTimeout);
+            Assert.Equal(root.Id, first.RootId);
+            Assert.Equal(PathJobOutcome.HashBusy, first.Outcome);
+            Assert.Equal(PathJobDisposition.RetryScheduled, first.Disposition);
+            jobId = Assert.IsType<long>(first.JobId);
+            Assert.Null((await new SqliteFileEntryRepository(factory).GetByPathAsync(root.Id, name))?.Sha256);
+        });
+
+        const string PendingRetry =
+            """
+            SELECT next_attempt_at FROM index_jobs AS j
+            JOIN path_recheck_jobs AS p ON p.job_id = j.id
+            WHERE j.id = $id AND j.status = 'queued' AND j.attempts = 1 AND j.error_message = 'hash_busy'
+                AND p.path_key = 'SYNTHETIC-BUSY.BIN' AND p.pacing_only = 0;
+            """;
+        using (SqliteConnectionFactory reopened = await SqliteConnectionFactory.CreateAsync(Data))
+        {
+            Assert.Equal(UtcTimestamp.Format(retryDue), await ScalarAsync<string>(reopened, PendingRetry, jobId));
+        }
+
+        Volatile.Write(ref restarted, 1);
+        await RunUntilAsync(async factory =>
+        {
+            await polls.Reader.ReadAsync().AsTask().WaitAsync(TestTimeout);
+            clock.Advance(retryDue - clock.GetUtcNow() - TimeSpan.FromMilliseconds(1));
+            await polls.Reader.ReadAsync().AsTask().WaitAsync(TestTimeout);
+            Assert.Equal(0, Volatile.Read(ref opens));
+            Assert.Equal(UtcTimestamp.Format(retryDue), await ScalarAsync<string>(factory, PendingRetry, jobId));
+            FileEntry before = Assert.IsType<FileEntry>(await new SqliteFileEntryRepository(factory).GetByPathAsync(root.Id, name));
+            Assert.Null(before.Sha256);
+
+            held.Dispose();
+            clock.Advance(TimeSpan.FromSeconds(5));
+            Assert.Equal(new PathJobObservation(jobId, root.Id, PathJobOutcome.HashVerified, PathJobDisposition.Completed),
+                await results.Reader.ReadAsync().AsTask().WaitAsync(TestTimeout));
+            FileEntry after = Assert.IsType<FileEntry>(await new SqliteFileEntryRepository(factory).GetByPathAsync(root.Id, name));
+            Assert.Equal(Convert.ToHexStringLower(SHA256.HashData(contents)), after.Sha256);
+            Assert.Equal(1, Volatile.Read(ref opens));
+            Assert.Equal(2, await ScalarAsync<long>(factory, "SELECT attempts FROM index_jobs WHERE id = $id;", jobId));
+        });
+
+        async Task RunUntilAsync(Func<SqliteConnectionFactory, Task> check)
+        {
+            TaskCompletionSource<SqliteConnectionFactory> opened = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            using CancellationTokenSource stop = new();
+            using StartupOutput output = new();
+            using StringWriter error = new(CultureInfo.InvariantCulture);
+            Task<int> run = RunForegroundAsync(Data, output, error, stop.Token, new(
+                BeforeMigration: (factory, _) => { opened.SetResult(factory); return Task.CompletedTask; },
+                DecorateReader: _ => new WindowsEnrolledTreeReader(WindowsDirectoryCursor.QueryPage, readBasicInfo: snapshots.Read),
+                Watching: new(RootMarkersOnly: true),
+                PathJobs: new(DecorateReader: _ => new ObservingPathReader(
+                    new WindowsVerifiedPathReader(WindowsDirectoryCursor.QueryNamedPage, readBasic: snapshots.Read), pathKey =>
+                    {
+                        if (pathKey == key && Volatile.Read(ref restarted) != 0)
+                        {
+                            Interlocked.Increment(ref opens);
+                        }
+                    }), Clock: clock, Observe: result => results.Writer.TryWrite(result))));
+            try
+            {
+                await check(await opened.Task.WaitAsync(TestTimeout));
+            }
+            finally
+            {
+                await stop.CancelAsync();
+                await run.WaitAsync(TestTimeout);
+            }
+
+            Assert.Equal(0, await run);
+            Assert.Empty(error.ToString());
+        }
+    }
+
+    [WindowsFact]
     public async Task StartupRecoveryPromotesTheFinalExpiredPathsSuccessorAndKeepsTheRootMarker()
     {
         string selected = CreateDirectory("selected");
@@ -256,15 +368,36 @@ public sealed partial class WorkerHostTests
         }
 
         TaskCompletionSource<PathJobObservation> settled = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource idle = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource<SqliteConnectionFactory> opened = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TestClock jobClock = new(DateTimeOffset.UtcNow)
+        {
+            TimerCreated = due =>
+            {
+                if (due == TimeSpan.FromSeconds(5))
+                {
+                    idle.TrySetResult();
+                }
+            },
+        };
         using CancellationTokenSource stop = new(TestTimeout);
         using StartupOutput output = new();
         using StringWriter error = new(CultureInfo.InvariantCulture);
         Task<int> run = RunForegroundAsync(Data, output, error, stop.Token,
-            new(DecorateReader: _ => new WindowsEnrolledTreeReader(WindowsDirectoryCursor.QueryPage, readBasicInfo: snapshots.Read),
+            new(BeforeMigration: (factory, _) => { opened.SetResult(factory); return Task.CompletedTask; },
+                DecorateReader: _ => new WindowsEnrolledTreeReader(WindowsDirectoryCursor.QueryPage, readBasicInfo: snapshots.Read),
                 PathJobs: new(DecorateReader: _ => new WindowsVerifiedPathReader(WindowsDirectoryCursor.QueryNamedPage, readBasic: snapshots.Read),
-                    Observe: result => settled.TrySetResult(result))));
+                    Clock: jobClock, Observe: result => settled.TrySetResult(result))));
         try
         {
+            await idle.Task.WaitAsync(TestTimeout);
+            Assert.False(settled.Task.IsCompleted);
+            string due = await ScalarAsync<string>(await opened.Task.WaitAsync(TestTimeout),
+                """
+                SELECT j.next_attempt_at FROM index_jobs AS j JOIN path_recheck_jobs AS p ON p.job_id = j.id
+                WHERE j.status = 'queued';
+                """);
+            jobClock.Advance(UtcTimestamp.Parse(due) - jobClock.GetUtcNow());
             PathJobObservation successor = await settled.Task.WaitAsync(TestTimeout);
             Assert.Equal(root.Id, successor.RootId);
             Assert.NotEqual(oldJob, successor.JobId);
