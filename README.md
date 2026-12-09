@@ -73,6 +73,7 @@ through verified Windows directory handles after the serial startup pass. Disabl
 removal, or loss of the verified binding suspends the watch. LFI-041 validates and
 debounces hints in memory. LFI-042 dispatches bounded, durable file rechecks:
 verified changes under inventoried parents can update metadata and SHA-256.
+Files that consistently exceed the ten-second hash budget can remain unhashed.
 Coverage gaps and inconclusive lookups still queue root reconciliation, which is
 not dispatched yet. The first roots can have roughly five hours between scan
 completion and watch attachment at the 32-root limit. New subtrees and old

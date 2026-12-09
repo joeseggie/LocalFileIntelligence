@@ -109,20 +109,22 @@ public sealed partial class ScanAndJobRepositoryTests
     [InlineData("revision")]
     public async Task StalePathWorkCannotPublishAfterRevocationOrRevisionChanges(string change)
     {
+        const string siblingKey = "OTHER.TXT";
         await using DatabaseFixture fixture = await DatabaseFixture.CreateAsync();
         JobClock clock = new();
         SqliteIndexJobRepository jobs = new(fixture.Factory, clock);
         SqliteIndexRootRepository roots = new(fixture.Factory);
         SqliteFileEntryRepository files = new(fixture.Factory);
-        await jobs.TryEnqueuePathsAsync(1, 1, [PathKey, "OTHER.TXT"], clock.Now, default);
+        await jobs.TryEnqueuePathsAsync(1, 1, [PathKey, siblingKey], clock.Now, default);
         PathRecheckLease claimed = Assert.IsType<PathRecheckLease>(await Claim(jobs));
         PathRecheckContext context = Assert.IsType<PathRecheckContext>(await jobs.ReadPathContextAsync(claimed, default));
+        long sibling = Assert.IsType<long>(Assert.Single(Assert.Single(
+            await fixture.ReadRowsAsync("SELECT job_id FROM path_recheck_jobs WHERE path_key = $key;", ("$key", siblingKey)))));
         switch (change)
         {
             case "error":
                 await roots.UpdateStateAsync(1, true, IndexRootStatus.Error, clock.Now);
                 Assert.Equal(PathBatchOutcome.RootQueued, await jobs.TryEnqueuePathsAsync(1, 1, ["ANOTHER.TXT"], clock.Now, default));
-                Assert.Null(await Claim(jobs));
                 break;
             case "pause":
                 await roots.UpdateStateAsync(1, true, IndexRootStatus.Paused, clock.Now);
@@ -137,7 +139,7 @@ public sealed partial class ScanAndJobRepositoryTests
                 await roots.UpdateStateAsync(1, true, IndexRootStatus.AccessDenied, clock.Now);
                 break;
             case "policy":
-                await roots.ReplaceExclusionsAsync(1, 1, [new(PathKey, false)], clock.Now);
+                await roots.ReplaceExclusionsAsync(1, 1, [new("Excluded", true)], clock.Now);
                 break;
             case "remove":
                 await roots.RemoveAsync(1);
@@ -150,11 +152,37 @@ public sealed partial class ScanAndJobRepositoryTests
                 break;
         }
 
+        bool queued = change is "error" or "admin" or "revision";
+        if (change == "remove")
+        {
+            Assert.Equal(0, await fixture.ScalarAsync("SELECT count(*) FROM index_jobs WHERE id = $id;", sibling));
+        }
+        else
+        {
+            Assert.Equal(queued ? "queued" : "cancelled", await fixture.ScalarTextAsync(JobStatus, sibling));
+        }
+
+        Assert.Equal(queued ? 1 : 0, await fixture.ScalarAsync("SELECT count(*) FROM path_recheck_jobs WHERE job_id = $id;", sibling));
         Assert.False(await jobs.IsPathCurrentAsync(claimed, context, default));
         Assert.Contains(await jobs.SettlePathAsync(claimed, context, new(PathJobOutcome.HashVerified, Sample(), PathDigest), default),
             new[] { PathJobOutcome.JobStale, PathJobOutcome.LeaseLost });
         Assert.Equal(0, await fixture.ScalarAsync("SELECT count(*) FROM path_recheck_jobs WHERE job_id = $id;", claimed.Id));
         Assert.Null((await files.GetByPathAsync(1, PathKey))?.Sha256);
+
+        if (change == "policy")
+        {
+            IndexRoot current = Assert.IsType<IndexRoot>(await roots.GetByIdAsync(1));
+            Assert.Equal(PathBatchOutcome.Queued, await jobs.TryEnqueuePathsAsync(
+                1, current.PolicyRevision, [siblingKey], clock.Now, default));
+            PathRecheckLease fresh = Assert.IsType<PathRecheckLease>(await Claim(jobs));
+            Assert.NotEqual(sibling, fresh.Id);
+            Assert.Equal(siblingKey, fresh.PathKey);
+            Assert.Equal(current.PolicyRevision, fresh.PolicyRevision);
+        }
+        else if (change == "error")
+        {
+            Assert.Null(await Claim(jobs));
+        }
     }
 
     [Fact]
@@ -277,7 +305,7 @@ public sealed partial class ScanAndJobRepositoryTests
     }
 
     [Fact]
-    public async Task UnusedPacingSlotExpiresWithoutAClaimOrTerminalHistory()
+    public async Task UnusedPacingSlotDefersAFullBurstUntilExpiryWithoutLeavingHistory()
     {
         await using DatabaseFixture fixture = await DatabaseFixture.CreateAsync();
         JobClock clock = new();
@@ -292,12 +320,17 @@ public sealed partial class ScanAndJobRepositoryTests
         context = Assert.IsType<PathRecheckContext>(await jobs.ReadPathContextAsync(followUp, default));
         Assert.Equal(PathJobOutcome.HashDeferred, await jobs.SettlePathAsync(
             followUp, context, new(PathJobOutcome.HashDeferred, Sample()), default));
+        string[] burst = Enumerable.Range(1, PathRecheckLimits.BatchKeys).Select(i => $"BURST{i:D2}.TXT").ToArray();
+        Assert.Equal(PathBatchOutcome.CapacityDeferred, await jobs.TryEnqueuePathsAsync(1, 1, burst, clock.Now, default));
+        Assert.Equal(1, await fixture.ScalarAsync("SELECT count(*) FROM path_recheck_jobs;"));
         Assert.Equal(1, await fixture.ScalarAsync("SELECT count(*) FROM path_recheck_jobs WHERE pacing_only = 1;"));
         clock.Now = clock.Now.AddSeconds(10);
         Assert.Null(await Claim(jobs));
         Assert.Equal(0, await fixture.ScalarAsync("SELECT count(*) FROM path_recheck_jobs;"));
         Assert.Equal(2, await fixture.ScalarAsync("SELECT count(*) FROM index_jobs WHERE status = 'completed';"));
         Assert.Equal(2, await fixture.ScalarAsync("SELECT count(*) FROM index_jobs;"));
+        Assert.Equal(PathBatchOutcome.Queued, await jobs.TryEnqueuePathsAsync(1, 1, burst, clock.Now, default));
+        Assert.Equal(burst.Length, await fixture.ScalarAsync("SELECT count(*) FROM path_recheck_jobs;"));
     }
 
     private static VerifiedPathObservation Sample() =>

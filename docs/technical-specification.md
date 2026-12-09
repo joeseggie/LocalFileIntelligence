@@ -315,8 +315,8 @@ match the persisted scan run. Root events carry only an opaque numeric `root_id`
 Other fields are allowlisted counts, phases, hash coverage, or a fixed failure category
 with numeric Win32, HRESULT, or SQLite extended codes when available. The typed event
 shape accepts no paths, contents, raw queries, credentials, protocol payloads, or
-exception messages. Outside the watcher rate limit, repeated failures are distinct
-records, including across worker starts.
+exception messages. Outside watcher and path-job rate limits, repeated failures
+are distinct records, including across worker starts.
 
 | Level | Codes | Sinks |
 | --- | --- | --- |
@@ -347,6 +347,14 @@ sink `lost_records`.
 A rejected name does not imply native loss. Managed hint saturation is separate
 from `ROOT_WATCH_OVERFLOW`, which means native loss or an unusable completion.
 A healthy empty snapshot emits nothing.
+
+Path-job records also use the worker correlation ID. The first result for a
+tracked root and outcome is reported immediately, then at most once per five
+minutes; the next report includes any rate-limited repeats in `suppressed_count`.
+Results without a root and storage guard denials use worker-wide limits.
+Unchanged held-root probe failures and uninterrupted guard denials do not
+produce new observations. Routine changes, deferrals, and busy results are
+informational; access, volume, and native failures can be warnings.
 
 Slots hold at most 1 MiB each, with 1 KiB per encoded record including LF. Use the
 `DIAGNOSTICS_SEGMENT` header's `segment` sequence to order files, not their slot number

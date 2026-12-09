@@ -121,8 +121,9 @@ internal readonly record struct WorkerDiagnosticEvent(
                 ? new(FailureCategory.Sqlite, SqliteExtendedError: sqliteCode)
                 : observation.Failure?.NativeError is int win32Code ? new(FailureCategory.Win32, NativeError: win32Code) : null);
 
-    internal static WorkerDiagnosticEvent FromPathJob(PathJobObservation observation) =>
-        new(DiagnosticCode.PathJobResult, RootId: observation.RootId, JobId: observation.JobId, PathOutcome: observation.Outcome);
+    internal static WorkerDiagnosticEvent FromPathJob(PathJobObservation observation, int suppressedCount = 0) =>
+        new(DiagnosticCode.PathJobResult, RootId: observation.RootId, JobId: observation.JobId,
+            PathOutcome: observation.Outcome, SuppressedCount: suppressedCount);
 
     internal (string? Code, DiagnosticLevel Level) Describe() => Code switch
     {
@@ -148,8 +149,10 @@ internal readonly record struct WorkerDiagnosticEvent(
         DiagnosticCode.RootReconcileScheduleFailed => ("ROOT_RECONCILE_SCHEDULE_FAILED", DiagnosticLevel.Warning),
         DiagnosticCode.WatchRootSnapshotFailed => ("WATCH_ROOT_SNAPSHOT_FAILED", DiagnosticLevel.Warning),
         DiagnosticCode.PathJobResult when PathOutcome is { } outcome && Enum.IsDefined(outcome) =>
-            ("PATH_JOB_RESULT", outcome is PathJobOutcome.HashVerified or PathJobOutcome.HashCurrent or PathJobOutcome.HashRecent
-                or PathJobOutcome.RootRecheckRequired or PathJobOutcome.Stopped ? DiagnosticLevel.Info : DiagnosticLevel.Warning),
+            ("PATH_JOB_RESULT", outcome is PathJobOutcome.HashReadFailed or PathJobOutcome.PathAccessDenied
+                or PathJobOutcome.PathInvalidMetadata or PathJobOutcome.RootUnavailable or PathJobOutcome.RootUnverified
+                or PathJobOutcome.NativeIoFailed or PathJobOutcome.NativeProtocolError or PathJobOutcome.StorageUnavailable
+                or PathJobOutcome.JobDeadline ? DiagnosticLevel.Warning : DiagnosticLevel.Info),
         _ => (null, default),
     };
 

@@ -81,17 +81,24 @@ public sealed partial class WindowsEnrolledTreeReaderTests
     [InlineData("different-long-name", PathJobOutcome.RootRecheckRequired, 1)]
     [InlineData("ambiguous", PathJobOutcome.RootRecheckRequired, 2)]
     [InlineData("offline", PathJobOutcome.PathUnsafe, 2)]
+    [InlineData("reparse", PathJobOutcome.PathUnsafe, 2)]
+    [InlineData("reparse", PathJobOutcome.PathUnsafe, 2, true)]
+    [InlineData("reparse-tag", PathJobOutcome.PathUnsafe, 2)]
+    [InlineData("reparse-tag", PathJobOutcome.PathUnsafe, 2, true)]
+    [InlineData("device", PathJobOutcome.PathUnsafe, 2)]
+    [InlineData("device", PathJobOutcome.PathUnsafe, 2, true)]
     [InlineData("directory", PathJobOutcome.RootRecheckRequired, 2)]
     [InlineData("malformed", PathJobOutcome.NativeProtocolError, 1)]
     public void NamedRecheckRejectsUncertainMatchesWithoutTryingAnUnfilteredWalk(string scenario, PathJobOutcome expected,
-        int expectedQueries)
+        int expectedQueries, bool ancestor = false)
     {
         Directory.CreateDirectory(Selected);
         IndexRoot root = OpenSyntheticRoot();
         int queries = 0;
         WindowsVerifiedPathReader reader = new(Query, openFile: (_, _) =>
             throw new InvalidOperationException("A rejected path must not be opened."));
-        var rejected = Assert.IsType<VerifiedPathLookup.Rejected>(reader.Open(root, EmptyExclusions(root), "ITEM.TXT", default));
+        string key = ancestor ? @"ITEM.TXT\CHILD.TXT" : "ITEM.TXT";
+        var rejected = Assert.IsType<VerifiedPathLookup.Rejected>(reader.Open(root, EmptyExclusions(root), key, default));
         Assert.Equal(expected, rejected.Outcome);
         Assert.Equal(expectedQueries, queries);
 
@@ -110,13 +117,21 @@ public sealed partial class WindowsEnrolledTreeReaderTests
                 return WriteMalformedPage(buffer, PageCorruption.OddNameLength, out bytes);
             }
 
+            FileAttributes attributes = scenario switch
+            {
+                "offline" => RecallOnDataAccess,
+                "reparse" => FileAttributes.ReparsePoint,
+                "device" => FileAttributes.Device,
+                "directory" => FileAttributes.Directory,
+                _ => ancestor ? FileAttributes.Directory : FileAttributes.Normal,
+            };
+            if (ancestor)
+            {
+                attributes |= FileAttributes.Directory;
+            }
+
             bytes = (nuint)WriteRecord(buffer, scenario == "different-long-name" ? "other.txt" : "Item.txt", Guid.NewGuid(),
-                last: true, attributes: scenario switch
-                {
-                    "offline" => RecallOnDataAccess,
-                    "directory" => FileAttributes.Directory,
-                    _ => FileAttributes.Normal,
-                });
+                last: true, attributes, reparseTag: scenario == "reparse-tag" ? 0xA000000Cu : 0u);
             return 0;
         }
     }

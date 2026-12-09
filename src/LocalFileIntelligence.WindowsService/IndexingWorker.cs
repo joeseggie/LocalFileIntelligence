@@ -273,6 +273,7 @@ internal sealed class IndexingWorker(
         WorkerWatchHooks? watchHooks = hooks?.Watching;
         IRootWatcherFactory factory = new WindowsRootWatcherFactory();
         IVerifiedPathReader pathReader = new WindowsVerifiedPathReader();
+        WorkerPathJobDiagnostics pathDiagnostics = new(diagnostics, jobClock);
         BackgroundJobProcessor processor = new(jobs, roots, pathHooks?.DecorateReader?.Invoke(pathReader) ?? pathReader,
             storage.Overlaps, startup.DeferredRoots,
             error => error switch
@@ -284,7 +285,7 @@ internal sealed class IndexingWorker(
             },
             observation =>
             {
-                diagnostics.Write(WorkerDiagnosticEvent.FromPathJob(observation));
+                pathDiagnostics.Observe(observation);
                 pathHooks?.Observe?.Invoke(observation);
             }, jobClock);
         RootWatchCoordinator coordinator = new(roots, watchHooks?.DecorateScheduler?.Invoke(jobs) ?? jobs,

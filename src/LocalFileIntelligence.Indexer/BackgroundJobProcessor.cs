@@ -24,12 +24,13 @@ public sealed class BackgroundJobProcessor(
     private static readonly TimeSpan CleanupBudget = TimeSpan.FromSeconds(5);
     private readonly string _owner = Guid.NewGuid().ToString("N");
     private readonly long _origin = clock.GetTimestamp();
-    private readonly Dictionary<long, TimeSpan> _held = [];
+    private readonly Dictionary<long, (TimeSpan Due, PathJobOutcome? ReportedReason)> _held = [];
     private readonly Channel<byte> _wake = Channel.CreateBounded<byte>(new BoundedChannelOptions(1)
     {
         SingleReader = true,
         FullMode = BoundedChannelFullMode.DropWrite,
     });
+    private bool _storageUnavailable;
 
     private TimeSpan Now => clock.GetElapsedTime(_origin);
 
@@ -41,7 +42,7 @@ public sealed class BackgroundJobProcessor(
         {
             stoppingToken.ThrowIfCancellationRequested();
             _wake.Reader.TryRead(out _);
-            PathRecheckLease? lease = null;
+            PathRecheckLease? lease;
             try
             {
                 IReadOnlyCollection<long> deferred = await RefreshHoldsAsync(stoppingToken).ConfigureAwait(false);
@@ -54,7 +55,9 @@ public sealed class BackgroundJobProcessor(
             }
             catch (Exception error) when (classifyStorageFailure(error) is { } failure)
             {
-                observe(new(null, null, failure));
+                ReportDispatch(new(null, null, failure));
+                await WaitForWorkAsync(stoppingToken).ConfigureAwait(false);
+                continue;
             }
 
             if (lease is not null)
@@ -63,6 +66,7 @@ public sealed class BackgroundJobProcessor(
             }
             else
             {
+                _storageUnavailable = false;
                 await WaitForWorkAsync(stoppingToken).ConfigureAwait(false);
             }
         }
@@ -92,8 +96,8 @@ public sealed class BackgroundJobProcessor(
         }
 
         TimeSpan now = Now;
-        var next = _held.Where(hold => hold.Value <= now && eligible[hold.Key].Status != IndexRootStatus.Scanning)
-            .OrderBy(static hold => hold.Value).FirstOrDefault();
+        var next = _held.Where(hold => hold.Value.Due <= now && eligible[hold.Key].Status != IndexRootStatus.Scanning)
+            .OrderBy(static hold => hold.Value.Due).FirstOrDefault();
         if (next.Key != 0)
         {
             using CancellationTokenSource deadline = new(ProbeBudget, clock);
@@ -111,14 +115,17 @@ public sealed class BackgroundJobProcessor(
                 failure = PathJobOutcome.RootUnverified;
             }
 
-            if (failure is null)
+            if (failure is not { } reason)
             {
                 _held.Remove(root.Id);
             }
             else
             {
-                _held[root.Id] = Now + RootHold;
-                observe(new(null, root.Id, failure.Value));
+                _held[root.Id] = (Now + RootHold, reason);
+                if (reason != next.Value.ReportedReason)
+                {
+                    observe(new(null, root.Id, reason));
+                }
             }
         }
 
@@ -135,6 +142,7 @@ public sealed class BackgroundJobProcessor(
         using CancellationTokenSource work = CancellationTokenSource.CreateLinkedTokenSource(deadline.Token, stoppingToken);
         CancellationToken token = work.Token;
         PathRecheckContext? context = null;
+        PathJobOutcome? holdReason = null;
         PathJobOutcome outcome;
         try
         {
@@ -145,7 +153,7 @@ public sealed class BackgroundJobProcessor(
             token.ThrowIfCancellationRequested();
             if (result.Outcome is PathJobOutcome.RootUnavailable or PathJobOutcome.RootUnverified)
             {
-                _held[lease.RootId] = Now + RootHold;
+                holdReason = result.Outcome;
             }
 
             outcome = await jobs.SettlePathAsync(lease, context, result, token).ConfigureAwait(false);
@@ -162,7 +170,23 @@ public sealed class BackgroundJobProcessor(
                 : failure;
         }
 
-        observe(new(lease.Id, lease.RootId, outcome));
+        if (holdReason is { } reason)
+        {
+            _held[lease.RootId] = (Now + RootHold, outcome == reason ? reason : null);
+        }
+
+        ReportDispatch(new(lease.Id, lease.RootId, outcome));
+    }
+
+    private void ReportDispatch(PathJobObservation observation)
+    {
+        bool unavailable = observation.Outcome == PathJobOutcome.StorageUnavailable;
+        bool repeat = unavailable && _storageUnavailable;
+        _storageUnavailable = unavailable;
+        if (!repeat)
+        {
+            observe(observation);
+        }
     }
 
     // The native attempt is drained here. An unhandled fault never reaches this release.
@@ -190,6 +214,7 @@ public sealed class BackgroundJobProcessor(
         Task<PathRecheckResult> pending = Task.Run(() => InspectAsync(lease, context, operation.Token));
         PathRecheckResult? result = null;
         bool stale = false;
+        bool previousPollBusy = false;
         try
         {
             while (!pending.IsCompleted)
@@ -201,11 +226,26 @@ public sealed class BackgroundJobProcessor(
                 }
 
                 token.ThrowIfCancellationRequested();
-                if (overlapsStorage(context.Root)
-                    || !await jobs.IsPathCurrentAsync(lease, context, token).ConfigureAwait(false))
+                if (overlapsStorage(context.Root))
                 {
                     stale = true;
                     break;
+                }
+
+                try
+                {
+                    if (!await jobs.IsPathCurrentAsync(lease, context, token).ConfigureAwait(false))
+                    {
+                        stale = true;
+                        break;
+                    }
+
+                    previousPollBusy = false;
+                }
+                catch (Exception error) when (!previousPollBusy && classifyStorageFailure(error) == PathJobOutcome.StorageBusy)
+                {
+                    // Allow one transient miss; sustained contention or a denied guard must still stop the read.
+                    previousPollBusy = true;
                 }
             }
         }

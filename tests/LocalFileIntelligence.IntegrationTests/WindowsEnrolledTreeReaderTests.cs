@@ -1275,7 +1275,7 @@ public sealed partial class WindowsEnrolledTreeReaderTests(ITestOutputHelper out
     }
 
     private static int WriteRecord(
-        Span<byte> buffer, string name, Guid id, bool last, FileAttributes attributes = FileAttributes.Normal)
+        Span<byte> buffer, string name, Guid id, bool last, FileAttributes attributes = FileAttributes.Normal, uint reparseTag = 0)
     {
         // Build an independent FILE_ID_EXTD_DIR_INFORMATION fixture, including alignment between records.
         int length = 88 + name.Length * sizeof(char);
@@ -1284,6 +1284,7 @@ public sealed partial class WindowsEnrolledTreeReaderTests(ITestOutputHelper out
         BinaryPrimitives.WriteUInt32LittleEndian(buffer, last ? 0u : (uint)alignedLength);
         BinaryPrimitives.WriteUInt32LittleEndian(buffer[56..], (uint)attributes);
         BinaryPrimitives.WriteInt32LittleEndian(buffer[60..], length - 88);
+        BinaryPrimitives.WriteUInt32LittleEndian(buffer[68..], reparseTag);
         Assert.True(id.TryWriteBytes(buffer[72..88]));
         MemoryMarshal.AsBytes(name.AsSpan()).CopyTo(buffer[88..]);
         return alignedLength;

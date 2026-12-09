@@ -17,6 +17,51 @@ namespace LocalFileIntelligence.IntegrationTests;
 public sealed class WorkerDiagnosticsTests
 {
     [Fact]
+    public void PathResultsLimitRepeatsWithoutHidingOtherRootsOrOutcomes()
+    {
+        using RingFixture fixture = new();
+        using WorkerDiagnostics writer = fixture.Start();
+        WorkerPathJobDiagnostics reporter = new(writer, fixture.Clock);
+        PathJobObservation deferred = new(1, 1, PathJobOutcome.HashDeferred);
+
+        reporter.Observe(deferred);
+        reporter.Observe(deferred with { JobId = 2 });
+        reporter.Observe(deferred with { JobId = 3, RootId = 2 });
+        reporter.Observe(new(4, 1, PathJobOutcome.NativeProtocolError));
+        fixture.Clock.Advance(TimeSpan.FromMinutes(4));
+        reporter.Observe(deferred with { JobId = 5 });
+        Assert.Equal(3, PathRecords().Length);
+
+        fixture.Clock.Advance(TimeSpan.FromMinutes(1));
+        reporter.Observe(deferred with { JobId = 6 });
+
+        Assert.Collection(PathRecords(),
+            first =>
+            {
+                AssertRecord(first, 1, 1, "hash_deferred", "info");
+                Assert.False(first.TryGetProperty("suppressed_count", out _));
+            },
+            otherRoot => AssertRecord(otherRoot, 3, 2, "hash_deferred", "info"),
+            warning => AssertRecord(warning, 4, 1, "native_protocol_error", "warning"),
+            followUp =>
+            {
+                AssertRecord(followUp, 6, 1, "hash_deferred", "info");
+                Assert.Equal(2, followUp.GetProperty("suppressed_count").GetInt32());
+                Assert.False(followUp.TryGetProperty("lost_records", out _));
+            });
+
+        JsonElement[] PathRecords() => Parse(fixture.Bytes(0)).Where(record => Code(record) == "PATH_JOB_RESULT").ToArray();
+
+        static void AssertRecord(JsonElement record, long job, long root, string outcome, string level)
+        {
+            Assert.Equal(job, record.GetProperty("job_id").GetInt64());
+            Assert.Equal(root, record.GetProperty("root_id").GetInt64());
+            Assert.Equal(outcome, record.GetProperty("job_result").GetString());
+            Assert.Equal(level, record.GetProperty("level").GetString());
+        }
+    }
+
+    [Fact]
     public void RotationRetainsRecentCorrelatedRecordsAcrossStarts()
     {
         using RingFixture fixture = new();
