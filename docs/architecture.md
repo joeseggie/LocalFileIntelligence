@@ -42,7 +42,7 @@ only after active work unwinds. There is no enrollment, durable dispatch or IPC
 listener in this slice. Installed service lifecycle and recovery remain unverified.
 
 LFI-032 adds the in-process Application port `IServiceHealthQueries`. The host
-tracks lifecycle and startup observations; Storage projects committed counts,
+tracks lifecycle and separate startup/runtime observations; Storage projects committed counts,
 scans, and jobs from one read-only SQLite snapshot. The port provides an owner
 view, not an authorization check. Future IPC/MCP queries must scope status,
 counts, and revisions to currently authorized roots rather than forwarding the
@@ -85,7 +85,10 @@ already running as that owner. See `security.md` and ADR-003/016.
    A single dispatcher leases durable file rechecks, resolves each file by
    verified parent-relative handles, and publishes only under current lease,
    policy, file revision, and scan generation. Coverage gaps can queue
-   deduplicated root reconciliation; these markers are not dispatched.
+   deduplicated root reconciliation. The same dispatcher atomically consumes a
+   root marker and starts its scan; no job lease is held across the walk. The
+   watch keeps admitting work independently, including a durable successor for
+   loss during the scan. Periodic admission does not require a watch.
 
 Watchers are hints, never the source of truth. Only a complete successful scan may
 tombstone unseen entries. Inaccessible subtrees, offline roots, cancellation, and
@@ -94,7 +97,9 @@ as well as files, enabling `list_directory` and bounded trees.
 
 See [ADR-018](decisions/018-verified-windows-root-watches.md) for watcher admission
 and handle ownership, [ADR-019](decisions/019-bounded-watcher-hints.md) for hint
-normalization, and [ADR-020](decisions/020-durable-path-rechecks.md) for dispatch.
+normalization, [ADR-020](decisions/020-durable-path-rechecks.md) for file rechecks,
+and [ADR-021](decisions/021-root-reconciliation-dispatch.md) for root dispatch,
+cadence and recovery.
 
 ## Identity, consent, and query boundary
 

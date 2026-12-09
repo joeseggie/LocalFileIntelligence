@@ -85,11 +85,12 @@ public enum ScanCoverage
 public sealed record RootIndexHealth(
     RootIndexStatus Index, RootStartupState StartupState, IndexHealth Health,
     ScanCoverage MetadataCoverage, RunningScanState? RunningScan,
-    bool? HashCoverageComplete, ScanTerminalReason? UncommittedReason);
+    bool? HashCoverageComplete, ScanTerminalReason? UncommittedReason,
+    RootProbeFailure? TerminalProbeFailure = null, RootReconciliationIssue? UncommittedIssue = null);
 
 public sealed record RootIndexStatus(
     long RootId, bool Enabled, IndexRootStatus Status, long IndexRevision,
-    RootInventory Inventory, ScanRunSnapshot? LatestScan, IndexJobCounts Jobs);
+    RootInventory Inventory, ScanRunSnapshot? LatestScan, IndexJobCounts Jobs, long PolicyRevision);
 
 public enum InventoryOmission
 {

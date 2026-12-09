@@ -440,8 +440,9 @@ public sealed class SqliteIndexStatusReaderTests(ITestOutputHelper output) : IDi
             SELECT 1, n, 'reconciliation', 'completed', $stamp, $stamp FROM seq;
             WITH RECURSIVE seq(n) AS (VALUES (1) UNION ALL SELECT n+1 FROM seq WHERE n < $count)
             INSERT INTO index_jobs (root_id, job_type, dedupe_key, status, created_at, next_attempt_at,
-                started_at, completed_at, expected_policy_revision)
-            SELECT 1, 'reconcile', 'history-' || n, 'completed', $stamp, $stamp, $stamp, $stamp, 1 FROM seq;
+                started_at, completed_at, expected_policy_revision, attempts, error_message)
+            SELECT 1, 'reconcile', 'root-reconcile', 'completed', $stamp, $stamp, $stamp, $stamp, 1, 1, 'reconcile_completed'
+            FROM seq;
             """,
             ("$count", historyRows), ("$stamp", UtcTimestamp.Format(Now)));
         await MeasureAsync("100,000 files, 100,000 jobs, 100,000 scans", historyRows, historyRows);

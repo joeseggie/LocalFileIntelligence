@@ -40,7 +40,7 @@ public sealed partial class ScanAndJobRepositoryTests
             await jobs.TryEnqueueAsync(1, updated.PolicyRevision, StartTime, CancellationToken.None));
         if (running)
         {
-            Assert.NotNull(await jobs.ClaimNextAsync(Worker, StartTime, JobLease));
+            await SeedLegacyRootLeaseAsync(fixture, StartTime);
         }
 
         object[] original = Assert.Single(await fixture.ReadRowsAsync(JobRows));
@@ -59,7 +59,7 @@ public sealed partial class ScanAndJobRepositoryTests
         SqliteIndexRootRepository roots = new(fixture.Factory);
         SqliteIndexJobRepository jobs = new(fixture.Factory);
         await jobs.TryEnqueueAsync(1, 1, StartTime, CancellationToken.None);
-        IndexJob previous = Assert.IsType<IndexJob>(await jobs.ClaimNextAsync(Worker, StartTime, JobLease));
+        long previous = await SeedLegacyRootLeaseAsync(fixture, StartTime);
         IndexRoot updated = await roots.ReplaceExclusionsAsync(1, 1, [new("excluded", true)], StartTime);
         await roots.UpdateStateAsync(1, true, IndexRootStatus.Error, StartTime);
         IndexJobRequest legacy = JobRequest(IRootReconciliationScheduler.DedupeKey, 50, policyRevision: updated.PolicyRevision);
@@ -74,15 +74,13 @@ public sealed partial class ScanAndJobRepositoryTests
                 FileJobRequest(1) with { JobType = type, ExpectedPolicyRevision = updated.PolicyRevision }));
         }
 
-        Assert.Equal("running", await fixture.ScalarTextAsync("SELECT status FROM index_jobs WHERE id = $id;", previous.Id));
+        Assert.Equal("running", await fixture.ScalarTextAsync("SELECT status FROM index_jobs WHERE id = $id;", previous));
         Assert.Equal(ReconcileEnqueueOutcome.Queued,
             await jobs.TryEnqueueAsync(1, updated.PolicyRevision, StartTime.AddSeconds(1), CancellationToken.None));
-        Assert.Equal("cancelled", await fixture.ScalarTextAsync("SELECT status FROM index_jobs WHERE id = $id;", previous.Id));
-        IndexJob current = Assert.IsType<IndexJob>(await jobs.ClaimNextAsync(Worker, StartTime.AddSeconds(1), JobLease));
-        Assert.Equal(updated.PolicyRevision, current.ExpectedPolicyRevision);
-        Assert.Equal(IndexJobType.Reconcile, current.JobType);
-        Assert.Null(current.FileId);
-        Assert.Null(current.ExpectedFileRevision);
+        Assert.Equal("cancelled", await fixture.ScalarTextAsync("SELECT status FROM index_jobs WHERE id = $id;", previous));
+        Assert.Null(await jobs.ClaimNextAsync(Worker, StartTime.AddSeconds(1), JobLease));
+        RootMarker current = Assert.IsType<RootMarker>(Assert.Single(await jobs.ReadRootWorkAsync([1], default)).Marker);
+        Assert.Equal(updated.PolicyRevision, current.PolicyRevision);
     }
 
     [Theory]
@@ -613,9 +611,9 @@ public sealed partial class ScanAndJobRepositoryTests
         object[][] scansBefore = await fixture.ReadRowsAsync(ScanRows);
         DateTimeOffset beforeStart = StartTime.AddMilliseconds(-1);
 
-        InvalidOperationException error = await Assert.ThrowsAsync<InvalidOperationException>(() => reason is { } failure
-            ? scans.FinishAsync(scan, failure, beforeStart)
-            : scans.RecoverInterruptedAsync(1, beforeStart));
+        InvalidOperationException error = reason is { } failure
+            ? await Assert.ThrowsAsync<ScanClockRegressionException>(() => scans.FinishAsync(scan, failure, beforeStart))
+            : await Assert.ThrowsAsync<InvalidOperationException>(() => scans.RecoverInterruptedAsync(1, beforeStart));
 
         Assert.Equal(reason.HasValue
             ? "The scan completion time precedes its start."
@@ -1760,9 +1758,9 @@ public sealed partial class ScanAndJobRepositoryTests
         new Dictionary<RootEnumerationGap, long> { [RootEnumerationGap.ChildDenied] = count };
 
     private static RootScanRunner CreateRunner(
-        SqliteConnectionFactory factory, IEnrolledTreeReader reader, IScanRunRepository? scans = null)
+        SqliteConnectionFactory factory, IEnrolledTreeReader reader, IScanRunRepository? scans = null, TimeProvider? clock = null)
     {
-        TestClock clock = new(StartTime);
+        clock ??= new TestClock(StartTime);
         return new(scans ?? new SqliteScanRunRepository(factory),
             new(new(new SqliteIndexRootRepository(factory), reader, clock, RootEnumerationLimits.MaximumDepth),
                 new SqliteFileEntryRepository(factory), clock), clock);

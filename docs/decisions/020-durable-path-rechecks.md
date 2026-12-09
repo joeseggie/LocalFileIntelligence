@@ -47,10 +47,11 @@ consistently exceeds the budget stays unhashed (startup scans also use ten secon
 
 Selected-root scans remain authoritative. Missing or ambiguous paths and
 unindexed parent directories can require a root marker rather than a write.
-This worker does not dispatch those markers, run periodic scans, or tombstone
-from a notification. A new subtree and stale rename/delete rows may remain
-unreconciled until a complete scan. LFI-044/045 still own reconciliation
-scheduling and stale-row handling. No CLI, IPC or MCP changes.
+No path recheck tombstones from a notification. A new subtree and stale
+rename/delete rows may remain unreconciled until a complete scan.
+[ADR-021](021-root-reconciliation-dispatch.md) implements dispatch of the root
+markers and periodic scans. LFI-045 owns subsequent stale-row handling.
+No CLI, IPC or MCP changes.
 
 ## Outcomes
 

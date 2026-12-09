@@ -330,7 +330,7 @@ public sealed partial class WorkerHostTests
                 }
             }),
             CaptureHealthQueries: value => query = value,
-            HealthClock: clock);
+            HealthClock: clock, Reconciliation: new(Disabled: true));
 
         using CancellationTokenSource stop = new(TestTimeout);
         using StartupOutput output = new(() => passFinished.TrySetResult());
@@ -387,9 +387,14 @@ public sealed partial class WorkerHostTests
     public async Task StopTimeoutKeepsOwnershipUntilTheTesthostActuallyExits()
     {
         IndexRoot root;
+        TestClock clock = new(DateTimeOffset.UtcNow);
+        string selected = CreateDirectory("crashed");
+        const string unseen = "synthetic-missed.txt";
+        string file = Path.Combine(selected, unseen);
+        File.WriteAllText(file, "synthetic prior coverage");
         using (SqliteConnectionFactory seed = await CreateMigratedAsync(Data))
         {
-            root = await EnrollAsync(new(seed), CreateDirectory("crashed"));
+            root = await EnrollAsync(new(seed), selected);
         }
 
         string marker = Path.Combine(Fixture, "timeout-ready");
@@ -404,6 +409,7 @@ public sealed partial class WorkerHostTests
         start.ArgumentList.Add(typeof(WorkerHostTests).Assembly.Location);
         start.ArgumentList.Add($"--TestCaseFilter:FullyQualifiedName={typeof(WorkerHostTests).FullName}.{nameof(WorkerCrashHelper)}");
         start.Environment["LFI_WORKER_CRASH_FIXTURE"] = Path.GetFileName(Fixture);
+        start.Environment["LFI_WORKER_CRASH_UTC"] = UtcTimestamp.Format(clock.GetUtcNow());
         using Process child = Process.Start(start) ?? throw new InvalidOperationException("The test helper did not launch.");
         using CancellationTokenSource timeout = new(TestTimeout);
         Task<string> childOutput = child.StandardOutput.ReadToEndAsync(timeout.Token);
@@ -420,6 +426,7 @@ public sealed partial class WorkerHostTests
 
             int pid = int.Parse(await File.ReadAllTextAsync(marker, timeout.Token), CultureInfo.InvariantCulture);
             helper = Process.GetProcessById(pid);
+            File.Delete(file);
             IServiceHealthQueries? health = null;
             (int exit, string output, string error) = await RunSinglePassAsync(Data, new(CaptureHealthQueries: value => health = value));
             Assert.Equal(5, exit);
@@ -441,14 +448,25 @@ public sealed partial class WorkerHostTests
             }
         }
 
+        ScanRunSnapshot killed;
         using (WorkerStorageOwner afterCrash = await SqliteConnectionFactory.CreateForWorkerAsync(Data))
         {
-            Assert.Equal(ScanStatus.Running, (await new SqliteScanRunRepository(afterCrash.Factory).GetLatestAsync(root.Id))?.Status);
+            killed = Assert.IsType<ScanRunSnapshot>(await new SqliteScanRunRepository(afterCrash.Factory).GetLatestAsync(root.Id));
+            Assert.Equal(ScanStatus.Running, killed.Status);
+            Assert.Equal(ScanType.Reconciliation, killed.Type);
+            Assert.Equal(2, killed.Generation);
+            Assert.Equal(0, await ScalarAsync<long>(afterCrash.Factory,
+                "SELECT count(*) FROM index_jobs WHERE dedupe_key = 'root-reconcile' AND status = 'running';"));
+            Assert.False((await new SqliteFileEntryRepository(afterCrash.Factory).GetByPathAsync(root.Id, unseen))?.IsDeleted);
         }
 
-        (int replacement, string replacementOutput, _) = await RunSinglePassAsync(Data);
-        Assert.Equal(0, replacement);
-        Assert.Contains("recovered_scans=1", replacementOutput);
+        await using RuntimeHost restart = new(Data, clock);
+        RootReconciliationObservation attached = await restart.NextAsync(RootReconciliationEvent.Result, root.Id);
+        Assert.Equal(RootMarkerDisposition.Completed, attached.Outcome?.Disposition);
+        SqliteConnectionFactory reopened = await restart.Storage;
+        Assert.Equal(("interrupted", 0L, false), await ReadRecoveredScanAsync(reopened, killed.Id));
+        Assert.True((await new SqliteFileEntryRepository(reopened).GetByPathAsync(root.Id, unseen))?.IsDeleted);
+        Assert.Equal(killed.Generation + 2, (await new SqliteScanRunRepository(reopened).GetLatestAsync(root.Id))?.Generation);
     }
 
     [WindowsFact]
@@ -456,8 +474,9 @@ public sealed partial class WorkerHostTests
     {
         const string prefix = "lfi-worker-";
         string? fixtureName = Environment.GetEnvironmentVariable("LFI_WORKER_CRASH_FIXTURE");
+        string? utc = Environment.GetEnvironmentVariable("LFI_WORKER_CRASH_UTC");
         if (fixtureName is null || !fixtureName.StartsWith(prefix, StringComparison.Ordinal)
-            || !Guid.TryParseExact(fixtureName.AsSpan(prefix.Length), "N", out _))
+            || !Guid.TryParseExact(fixtureName.AsSpan(prefix.Length), "N", out _) || utc is null)
         {
             return;
         }
@@ -473,14 +492,18 @@ public sealed partial class WorkerHostTests
         {
             storage.SetResult(factory);
             return Task.CompletedTask;
-        }, DecorateReader: inner => new ObservedReader(inner, (_, _) =>
-        {
-            entered.TrySetResult();
-            if (!release.Wait(TimeSpan.FromMinutes(1)))
+        }, IndexingClock: new TestClock(UtcTimestamp.Parse(utc)),
+            DecorateReader: inner => new ObservedReader(inner, (_, _) => { }, () => Interlocked.Increment(ref disposed)),
+            Reconciliation: new(BeforeWalk: (_, _) =>
             {
-                throw new TimeoutException("The parent did not stop the fixture.");
-            }
-        }, () => Interlocked.Increment(ref disposed)),
+                entered.TrySetResult();
+                if (!release.Wait(TimeSpan.FromMinutes(1)))
+                {
+                    throw new TimeoutException("The parent did not stop the fixture.");
+                }
+
+                return Task.CompletedTask;
+            }),
             ShutdownTimeout: TimeSpan.FromMilliseconds(150), DrainTimeout: TimeSpan.FromMilliseconds(150),
             CaptureHealthQueries: value => query = value,
             Diagnostics: new(CaptureFallback: value => fallback = value));
@@ -499,7 +522,7 @@ public sealed partial class WorkerHostTests
             await AssertUnavailableAsync(health, ServicePhase.Stopping);
             Assert.Equal(new ServiceLifecycle(ServicePhase.Stopping, "HOST_STOP_TIMEOUT", ServicePhase.Stopping),
                 health.GetLifecycle());
-            Assert.Equal(0, Volatile.Read(ref disposed));
+            Assert.Equal(1, Volatile.Read(ref disposed));
             Assert.DoesNotContain(fixture, error.ToString(), StringComparison.OrdinalIgnoreCase);
             Assert.StartsWith("HOST_STOP_TIMEOUT:", Assert.Single(Lines(error.ToString())), StringComparison.Ordinal);
             WorkerDiagnosticFallback late = Assert.IsType<WorkerDiagnosticFallback>(fallback);

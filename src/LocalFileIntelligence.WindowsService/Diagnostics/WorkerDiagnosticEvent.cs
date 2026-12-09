@@ -34,6 +34,9 @@ internal enum DiagnosticCode
     RootReconcileScheduleFailed,
     WatchRootSnapshotFailed,
     PathJobResult,
+    RootReconcileResult,
+    RootReconcileProbeFailed,
+    RootReconcileUncommitted,
 }
 
 internal enum DiagnosticLevel
@@ -86,7 +89,9 @@ internal readonly record struct WorkerDiagnosticEvent(
     bool? HashCoverageComplete = null, StartupIndexingSummary? Summary = null, ScanTerminalReason? ScanReason = null,
     WorkerFailure? HostFailure = null, DiagnosticFailure? Failure = null, ServicePhase? Phase = null, long? Sequence = null,
     RootWatchFailureReason? WatchFailure = null, int SuppressedCount = 0, WatchStorageFailureReason? StorageFailure = null,
-    long? JobId = null, PathJobOutcome? PathOutcome = null, PathJobDisposition? JobDisposition = null)
+    long? JobId = null, PathJobOutcome? PathOutcome = null, PathJobDisposition? JobDisposition = null,
+    RootMarkerOutcome? RootOutcome = null, RootReconciliationIssue? ReconciliationIssue = null,
+    bool OutcomeUnrecorded = false)
 {
     internal const int Version = 1;
     internal const string SegmentCode = "DIAGNOSTICS_SEGMENT";
@@ -125,6 +130,17 @@ internal readonly record struct WorkerDiagnosticEvent(
         new(DiagnosticCode.PathJobResult, RootId: observation.RootId, JobId: observation.JobId,
             PathOutcome: observation.Outcome, JobDisposition: observation.Disposition, SuppressedCount: suppressedCount);
 
+    internal static WorkerDiagnosticEvent FromReconciliation(RootReconciliationObservation observation) =>
+        new(observation.Event switch
+        {
+            RootReconciliationEvent.Result => DiagnosticCode.RootReconcileResult,
+            RootReconciliationEvent.ProbeFailed => DiagnosticCode.RootReconcileProbeFailed,
+            RootReconciliationEvent.Uncommitted or RootReconciliationEvent.OutcomeUnrecorded => DiagnosticCode.RootReconcileUncommitted,
+            _ => DiagnosticCode.Invalid,
+        }, ScanId: observation.CorrelationId, RootId: observation.RootId, HashCoverageComplete: observation.HashCoverageComplete,
+            RootOutcome: observation.Outcome, ReconciliationIssue: observation.Issue,
+            OutcomeUnrecorded: observation.Event == RootReconciliationEvent.OutcomeUnrecorded);
+
     internal (string? Code, DiagnosticLevel Level) Describe() => Code switch
     {
         DiagnosticCode.Started => ("WORKER_STARTED", DiagnosticLevel.Info),
@@ -150,6 +166,13 @@ internal readonly record struct WorkerDiagnosticEvent(
         DiagnosticCode.WatchRootSnapshotFailed => ("WATCH_ROOT_SNAPSHOT_FAILED", DiagnosticLevel.Warning),
         DiagnosticCode.PathJobResult when PathOutcome is { } outcome && Enum.IsDefined(outcome) =>
             ("PATH_JOB_RESULT", DescribePathJob(outcome, JobDisposition)),
+        DiagnosticCode.RootReconcileResult when ScanId.HasValue && RootOutcome.HasValue =>
+            ("ROOT_RECONCILE_RESULT", RootOutcome.Value.Disposition is RootMarkerDisposition.Failed or RootMarkerDisposition.RetryScheduled
+                ? DiagnosticLevel.Warning : DiagnosticLevel.Info),
+        DiagnosticCode.RootReconcileProbeFailed when RootOutcome?.ProbeFailure is not null =>
+            ("ROOT_RECONCILE_PROBE_FAILED", DiagnosticLevel.Warning),
+        DiagnosticCode.RootReconcileUncommitted when ScanId.HasValue && ReconciliationIssue.HasValue =>
+            ("ROOT_RECONCILE_UNCOMMITTED", DiagnosticLevel.Warning),
         _ => (null, default),
     };
 
@@ -226,6 +249,27 @@ internal readonly record struct WorkerDiagnosticEvent(
             if (JobDisposition is { } jobDisposition)
             {
                 json.WriteString("job_disposition", PathJobDiagnostics.Code(jobDisposition));
+            }
+
+            if (RootOutcome is { } rootOutcome)
+            {
+                json.WriteString("reconcile_reason", rootOutcome.ReasonCode);
+                json.WriteString("reconcile_disposition", rootOutcome.Disposition switch
+                {
+                    RootMarkerDisposition.Completed => "completed",
+                    RootMarkerDisposition.CoverageOnly => "coverage_only",
+                    RootMarkerDisposition.RetryScheduled => "retry_scheduled",
+                    RootMarkerDisposition.Failed => "failed",
+                    RootMarkerDisposition.Superseded => "superseded",
+                    RootMarkerDisposition.Stopped => "stopped",
+                    _ => throw new InvalidOperationException("The diagnostic reconciliation disposition is invalid."),
+                });
+            }
+
+            if (ReconciliationIssue is { } issue)
+            {
+                json.WriteString("reconcile_reason", new RootMarkerOutcome(RootMarkerDisposition.Failed, Issue: issue).ReasonCode);
+                json.WriteString("reconcile_stage", OutcomeUnrecorded ? "outcome_unrecorded" : "scan_finish");
             }
 
             if (HashCoverageComplete is { } hash)

@@ -62,8 +62,8 @@ durable normalized work: the existing job schema cannot address a new or
 removed name by path. A single save or an exact-excluded log rotation can
 mean a whole-root scan once dispatch exists. A busy root can repeat admission,
 a fresh probe, and a deduplicated write every five seconds after success.
-Do not skip a flush based on a previous acknowledgment: a future dispatcher
-can claim the row in between. A running row does not acknowledge newer work.
+Do not skip a flush based on a previous acknowledgment: the dispatcher can
+consume the row in between. See [ADR-021](021-root-reconciliation-dispatch.md).
 
 Targeted durable path jobs belong with LFI-042 and require a separate ADR and
 migration review. `ReadDirectoryChangesExW` attribute data could improve

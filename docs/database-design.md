@@ -389,12 +389,26 @@ leases to expire. After a clean drain, cooperative stop cancels the owned row an
 replaces still-current work with a new ID, keeping the due time, cooldown, prior
 reason and charged attempts other than the interrupted attempt.
 
-Coverage gaps and inconclusive or unsafe-to-target hints can queue a path-free
-marker with dedupe key `root-reconcile`. This is the only new work admitted on
-an enabled `error` root. An admitted request retires a conflicting stale marker
-in the same transaction. A queued marker acknowledges only the captured request;
-a running marker does not. The watcher retries such a request after 30 seconds.
-This worker does not dispatch or retire root markers on startup scan completion.
+Coverage gaps, inconclusive or unsafe-to-target hints, verified attachment and
+per-root periodic scheduling can queue the exact `reconcile` marker with dedupe
+key `root-reconcile`, null file/revision, and no path payload. This is the only
+new work admitted on an enabled `error` root. Admission retires conflicting stale
+markers. A queued marker acknowledges the captured request; a legacy running row
+does not. Startup recovers expired legacy leases as before.
+
+The dispatcher excludes the exact reserved marker from generic claims, consumes
+it as `completed`, and starts its scan in one writer transaction. A consumed
+marker records dispatch, not successful coverage. One newer request can queue
+while the scan owns execution. Scan finalization and sweeping do not depend on
+job bookkeeping. A committed success supersedes old pacing, including startup
+success. A same-policy successor waits at least 30 seconds after runtime
+completion; transient retries carry their charged attempts and due time into
+queued demand. Terminal failures and coverage-only attempts leave a 30-minute
+floor in `next_attempt_at` on the outcome row, with an allowlisted
+`error_message`. Delayed new demand still acknowledges `Queued`. Floor lookups
+seek `jobs_ready` by status and live time range; pending requests use the active
+dedupe index and the cadence anchor seeks the latest root generation.
+See [ADR-021](decisions/021-root-reconciliation-dispatch.md).
 
 **Scoped revisions:** increment each affected index_roots.index_revision in the same
 transaction as query-visible changes. API indexRevision is the sum for the requested,
@@ -406,7 +420,8 @@ provides expectedIndexRevision; mismatches require restarting.
 
 The worker's in-process status read uses one guarded, unpooled, read-only lease
 and one deferred transaction. It captures the worker phase, startup observations,
-and UTC evaluation time before reading. Results use the captured lifecycle even
+and UTC evaluation time before reading. Runtime observations are matched to the
+scan correlation or current policy in that snapshot. Results use the captured lifecycle even
 when the pass reaches idle during the read; shutdown prevents success publication.
 The projection contains IDs, state, revisions, counts, UTC times, correlations,
 and allow-listed codes, not names, paths, physical identities, document data,
@@ -419,13 +434,13 @@ rules. Enabled `pending`, `scanning`, `ready`, and `paused` roots are counted.
 Disabled roots (even if paused) and enabled `offline`, `access_denied`, or `error`
 roots report `NotCounted` with the reason and no numbers. This does not imply a
 purge: error roots retain rows and FTS content and remain eligible for a later
-startup scan. The owner inventory subtotal includes only counted roots. A real
+root scan. The owner inventory subtotal includes only counted roots. A real
 empty store reports zero, not missing data.
 
 Each root reports its latest committed scan generation and bounded gap counts.
-A future start or remembered startup clock-skew deferral takes precedence over
-`Stranded`, even after the clock catches up. A latest running scan is `Active`
-only if its correlation matches the active startup observation. Without that
+A future start or still-held startup clock-skew deferral takes precedence over
+`Stranded`. A latest running scan is `Active` only if its correlation matches
+the active startup or runtime observation. Without that
 evidence during indexing it is `Observed`; in idle or after a matching
 uncommitted finish it is `Stranded`. A committed terminal status takes precedence
 over an old finish observation. Recovered `interrupted` scans are terminal, not
@@ -434,7 +449,10 @@ stranded, but still degrade health while latest. Metadata is verified only with
 incomplete. Legacy or unverified completions are not proof of coverage. Hash
 coverage is separate and reported only for the matching in-process attempt. If
 clock skew defers recovery after an uncommitted finish, the matching running row
-still reports that attempt's reason and hash coverage.
+still reports that attempt's reason and hash coverage when known. A terminal
+runtime root preflight can degrade health with a typed reason under the current
+policy until verified access or revocation; it does not change the committed
+scan, root status or inventory.
 
 | Scan reason classification | Codes |
 | --- | --- |
@@ -464,7 +482,9 @@ other failures without returning error text. Reporting does not change any row.
 Queued counts include root markers, due or delayed path rechecks and nonclaimable
 quiet-window and failure reservations with no demand. Both exhausted `hash_busy`
 and `hash_read_failed` increment `FailedOther` even if verified metadata was
-published. Terminal path history can grow without retaining active payloads.
+published. Runtime scan dispatch and coverage-only rows count as `completed`;
+terminal root failures count as `FailedOther`. Use the scan and verified-end flag
+for coverage, not job counts. History can grow without retaining active payloads.
 Before LFI-061 adds a polling consumer, bound retention or aggregate costs to
 avoid `INDEX_STATUS_DEADLINE` as history grows.
 Root `index_revision` is for later scoped metadata aggregation, not job or

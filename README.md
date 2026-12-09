@@ -77,10 +77,13 @@ LFI-043 retries transient sharing and storage contention with persisted backoff
 and a three-attempt limit. Permanent denials fail without automatic retry;
 redacted diagnostics distinguish scheduled retries from terminal failures.
 Files that consistently exceed the ten-second hash budget can remain unhashed.
-Coverage gaps and inconclusive lookups still queue root reconciliation, which is
-not dispatched yet. The first roots can have roughly five hours between scan
-completion and watch attachment at the 32-root limit. New subtrees and old
-rename/delete rows still need a complete scan; the Phase 4 convergence gate remains open.
+LFI-044 [reconciles selected roots](docs/technical-specification.md#runtime-root-reconciliation)
+after the first verified watch attachment, reconnect, overflow, inconclusive
+lookups, and every 30 minutes per eligible root after its last finished scan.
+This catches missed changes, including new subtrees and old rename/delete rows.
+Only a verified, gap-free scan can retire unseen entries; incomplete scans leave
+them in place. The first roots can still wait roughly five hours for watch
+attachment at the 32-root limit. LFI-045's stale-row handling remains open.
 
 `McpServer` fails explicitly until Phase 8; Desktop is a boundary-only library until Phase 6.
 

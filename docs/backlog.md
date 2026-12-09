@@ -35,17 +35,20 @@ exclusion. LFI-033 adds bounded, redacted worker diagnostics and makes loss and
 rotation visible without changing scan or health semantics. LFI-064/093 own
 diagnostic views and support workflows. LFI-040 watches eligible roots after
 the startup pass. LFI-041 normalizes and debounces transient watcher hints.
-LFI-042 admits and processes bounded durable file rechecks and leaves root
-reconciliation markers queued. LFI-043 classifies failures, persists bounded
-retry schedules, and exposes terminal failures service-locally. LFI-044 owns
-reconciliation scans after attachment and coordinates them with file rechecks.
-LFI-045 owns stale-row hiding and invalidation. The first product milestone is a
+LFI-042 admits and processes bounded durable file rechecks. LFI-043 classifies
+failures, persists bounded retry schedules, and exposes terminal failures
+service-locally. LFI-044 dispatches complete root reconciliation after attachment,
+loss, reconnect and on an interval, coordinated with file rechecks. LFI-045 owns
+stale-row hiding and invalidation; any change to sweep safety for persistently
+expected gaps needs a separate ADR. The first product milestone is a
 working local index through Phases 1-6, not the engineering scaffold or an AI demo.
 
 Before adding an IPC or polling consumer for index status (including LFI-061),
 bound read costs as job and scan histories grow. Define bounded history retention
 or use indexed running-state lookups and bounded job aggregates. Add any indexes
 in a new migration; see [index status snapshots](database-design.md#index-status-snapshots).
+LFI-084/086 should measure repeat observation writes and revision churn before
+relying on Phase 8 pagination stability during no-change reconciliation.
 
 | Phase | Deliverable | LFI issues | Done when |
 | --- | --- | --- | --- |

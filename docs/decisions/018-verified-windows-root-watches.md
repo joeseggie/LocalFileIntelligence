@@ -49,10 +49,9 @@ No schema, migration, configuration, CLI, IPC, or MCP contract changes. The work
 adds redacted JSONL observations and may persist queued work. Repeated notices are
 rate-limited, but changed watch transitions and native cancellation failures are
 reported immediately. Inventory still comes from verified scans. The serial
-startup pass can leave a scan-to-watch
-gap, dispatch is deferred, and loss after a job is already running is not yet a
-durable successor. ADR-019 covers LFI-041 normalization; LFI-042/044 own dispatch
-and reconciliation.
+startup pass can leave a scan-to-watch gap. ADR-019 covers LFI-041 normalization;
+[ADR-021](021-root-reconciliation-dispatch.md) specifies first-arm catch-up, dispatch
+and a durable successor for later losses.
 
 ## Validation
 
@@ -61,4 +60,5 @@ disable/removal, replacement/deletion, and cooperative stop. Inject overflow,
 disconnect and storage faults to test coalescing, isolation, revocation and drain
 ownership without flooding a native buffer or touching owner data. Physical
 device loss, installed-service identity and shutdown remain separate approved
-Windows VM checks; CI does not prove them or Phase 4 convergence.
+Windows VM checks. Watcher tests alone do not prove convergence; ADR-021 covers
+the foreground synthetic convergence tests.
