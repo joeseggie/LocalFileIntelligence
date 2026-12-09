@@ -5,7 +5,8 @@ using LocalFileIntelligence.Core.Configuration;
 
 namespace LocalFileIntelligence.Indexer;
 
-public readonly record struct PathJobObservation(long? JobId, long? RootId, PathJobOutcome Outcome);
+public readonly record struct PathJobObservation(
+    long? JobId, long? RootId, PathJobOutcome Outcome, PathJobDisposition? Disposition = null);
 
 public sealed class BackgroundJobProcessor(
     IPathRecheckJobRepository jobs, IIndexRootRepository roots, IVerifiedPathReader reader,
@@ -18,6 +19,7 @@ public sealed class BackgroundJobProcessor(
     private static readonly TimeSpan HashBudget = TimeSpan.FromSeconds(10);
     private static readonly TimeSpan QuietPeriod = TimeSpan.FromSeconds(5);
     private static readonly TimeSpan PollInterval = TimeSpan.FromSeconds(5);
+    private static readonly TimeSpan MaximumContentionDelay = TimeSpan.FromSeconds(30);
     private static readonly TimeSpan PolicyInterval = TimeSpan.FromMilliseconds(250);
     private static readonly TimeSpan ProbeBudget = TimeSpan.FromSeconds(5);
     private static readonly TimeSpan RootHold = TimeSpan.FromSeconds(30);
@@ -38,6 +40,7 @@ public sealed class BackgroundJobProcessor(
 
     public async Task RunAsync(CancellationToken stoppingToken)
     {
+        TimeSpan contentionDelay = PollInterval;
         while (true)
         {
             stoppingToken.ThrowIfCancellationRequested();
@@ -56,10 +59,21 @@ public sealed class BackgroundJobProcessor(
             catch (Exception error) when (classifyStorageFailure(error) is { } failure)
             {
                 ReportDispatch(new(null, null, failure));
-                await WaitForWorkAsync(stoppingToken).ConfigureAwait(false);
+                if (failure == PathJobOutcome.StorageBusy)
+                {
+                    await Task.Delay(contentionDelay, clock, stoppingToken).ConfigureAwait(false);
+                    contentionDelay = contentionDelay < MaximumContentionDelay / 2
+                        ? contentionDelay * 2 : MaximumContentionDelay;
+                }
+                else
+                {
+                    await WaitForWorkAsync(stoppingToken).ConfigureAwait(false);
+                }
+
                 continue;
             }
 
+            contentionDelay = PollInterval;
             if (lease is not null)
             {
                 await ProcessAsync(lease, stoppingToken).ConfigureAwait(false);
@@ -143,7 +157,7 @@ public sealed class BackgroundJobProcessor(
         CancellationToken token = work.Token;
         PathRecheckContext? context = null;
         PathJobOutcome? holdReason = null;
-        PathJobOutcome outcome;
+        PathJobSettlement settlement;
         try
         {
             context = await jobs.ReadPathContextAsync(lease, token).ConfigureAwait(false);
@@ -151,31 +165,31 @@ public sealed class BackgroundJobProcessor(
                 ? await InspectWithRevocationAsync(lease, context, token).ConfigureAwait(false)
                 : new(PathJobOutcome.JobStale);
             token.ThrowIfCancellationRequested();
-            if (result.Outcome is PathJobOutcome.RootUnavailable or PathJobOutcome.RootUnverified)
+            if (result.Outcome is PathJobOutcome.RootUnavailable or PathJobOutcome.RootUnverified or PathJobOutcome.RootAccessDenied)
             {
                 holdReason = result.Outcome;
             }
 
-            outcome = await jobs.SettlePathAsync(lease, context, result, token).ConfigureAwait(false);
+            settlement = await jobs.SettlePathAsync(lease, context, result, token).ConfigureAwait(false);
         }
         catch (OperationCanceledException error) when (IsOwnedCancellation(error, token))
         {
-            outcome = await ReleaseAsync(lease, context, stoppingToken.IsCancellationRequested
+            settlement = await ReleaseAsync(lease, context, stoppingToken.IsCancellationRequested
                 ? PathJobOutcome.Stopped : PathJobOutcome.JobDeadline).ConfigureAwait(false);
         }
         catch (Exception error) when (classifyStorageFailure(error) is { } failure)
         {
-            outcome = failure == PathJobOutcome.StorageBusy
+            settlement = failure == PathJobOutcome.StorageBusy
                 ? await ReleaseAsync(lease, context, failure).ConfigureAwait(false)
-                : failure;
+                : new(failure, PathJobDisposition.NotSettled);
         }
 
         if (holdReason is { } reason)
         {
-            _held[lease.RootId] = (Now + RootHold, outcome == reason ? reason : null);
+            _held[lease.RootId] = (Now + RootHold, settlement.Outcome == reason ? reason : null);
         }
 
-        ReportDispatch(new(lease.Id, lease.RootId, outcome));
+        ReportDispatch(new(lease.Id, lease.RootId, settlement.Outcome, settlement.Disposition));
     }
 
     private void ReportDispatch(PathJobObservation observation)
@@ -190,7 +204,7 @@ public sealed class BackgroundJobProcessor(
     }
 
     // The native attempt is drained here. An unhandled fault never reaches this release.
-    private async Task<PathJobOutcome> ReleaseAsync(PathRecheckLease lease, PathRecheckContext? context, PathJobOutcome outcome)
+    private async Task<PathJobSettlement> ReleaseAsync(PathRecheckLease lease, PathRecheckContext? context, PathJobOutcome outcome)
     {
         using CancellationTokenSource cleanup = new(CleanupBudget, clock);
         try
@@ -199,11 +213,11 @@ public sealed class BackgroundJobProcessor(
         }
         catch (OperationCanceledException error) when (IsOwnedCancellation(error, cleanup.Token))
         {
-            return PathJobOutcome.JobDeadline;
+            return new(PathJobOutcome.JobDeadline, PathJobDisposition.NotSettled);
         }
         catch (Exception error) when (classifyStorageFailure(error) is { } failure)
         {
-            return failure;
+            return new(failure, PathJobDisposition.NotSettled);
         }
     }
 

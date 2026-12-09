@@ -52,7 +52,12 @@ public enum PathJobOutcome
     StorageBusy,
     StorageUnavailable,
     Stopped,
+    RootAccessDenied,
 }
+
+public enum PathJobDisposition { Completed, RetryScheduled, Failed, Cancelled, NotSettled }
+
+public readonly record struct PathJobSettlement(PathJobOutcome Outcome, PathJobDisposition Disposition);
 
 public static class PathJobDiagnostics
 {
@@ -81,7 +86,18 @@ public static class PathJobDiagnostics
         PathJobOutcome.StorageBusy => "storage_busy",
         PathJobOutcome.StorageUnavailable => "storage_unavailable",
         PathJobOutcome.Stopped => "stopped",
+        PathJobOutcome.RootAccessDenied => "root_access_denied",
         _ => throw new ArgumentOutOfRangeException(nameof(outcome)),
+    };
+
+    public static string Code(PathJobDisposition disposition) => disposition switch
+    {
+        PathJobDisposition.Completed => "completed",
+        PathJobDisposition.RetryScheduled => "retry_scheduled",
+        PathJobDisposition.Failed => "failed",
+        PathJobDisposition.Cancelled => "cancelled",
+        PathJobDisposition.NotSettled => "not_settled",
+        _ => throw new ArgumentOutOfRangeException(nameof(disposition)),
     };
 }
 
@@ -106,6 +122,6 @@ public interface IPathRecheckJobRepository : IPathRecheckScheduler
     Task<PathObservationGate> CheckPathObservationAsync(
         PathRecheckLease lease, PathRecheckContext context, VerifiedPathObservation observation, CancellationToken token);
 
-    Task<PathJobOutcome> SettlePathAsync(
+    Task<PathJobSettlement> SettlePathAsync(
         PathRecheckLease lease, PathRecheckContext? context, PathRecheckResult result, CancellationToken token);
 }

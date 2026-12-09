@@ -8,7 +8,9 @@ namespace LocalFileIntelligence.Storage;
 public sealed partial class SqliteIndexJobRepository
 {
     private const int PathPriority = 50;
-    private const int ReleaseDelaySeconds = 30;
+    private const int InitialRetrySeconds = 30;
+    private const int TerminalCooldownFloorSeconds = 60;
+    private const int MaximumCooldownSeconds = 300;
     private const string PathReady =
         """
         r.status IN ('pending', 'ready')
@@ -17,7 +19,7 @@ public sealed partial class SqliteIndexJobRepository
     private static readonly string PathSlotColumns =
         $"""
         j.id, j.root_id, j.expected_policy_revision, p.path_key, p.successor, p.automatic,
-        p.cooldown_seconds, j.attempts, j.started_at, j.lease_until,
+        p.cooldown_seconds, j.attempts, j.started_at, j.lease_until, j.next_attempt_at, j.error_message,
         {CurrentWorkPredicate("j", RetainedRootStatuses)},
         (SELECT r.scan_generation FROM index_roots AS r WHERE r.id = j.root_id AND {PathReady})
         """;
@@ -79,9 +81,10 @@ public sealed partial class SqliteIndexJobRepository
             };
         }
 
-        string now = UtcTimestamp.Format(requestedAt);
-        await ExpirePacingSlotsAsync(tx, UtcTimestamp.Format(_clock.GetUtcNow()), token).ConfigureAwait(false);
-        var matches = new List<long>(distinct.Count);
+        string requested = UtcTimestamp.Format(requestedAt);
+        DateTimeOffset now = _clock.GetUtcNow();
+        await ExpirePacingSlotsAsync(tx, UtcTimestamp.Format(now), token).ConfigureAwait(false);
+        var matches = new HashSet<long>(distinct.Count);
         var additions = new List<string>(distinct.Count);
         foreach (string key in distinct.Order(StringComparer.Ordinal))
         {
@@ -98,20 +101,9 @@ public sealed partial class SqliteIndexJobRepository
             }
         }
 
-        await using (SqliteCommand count = PathCommand(tx,
-            "SELECT count(*), count(CASE WHEN root_id = $root THEN 1 END) FROM path_recheck_jobs;", ("$root", rootId)))
-        await using (SqliteDataReader reader = await count.ExecuteReaderAsync(token).ConfigureAwait(false))
+        if (!await MakeRoomForPathsAsync(tx, rootId, additions.Count, matches, now, token).ConfigureAwait(false))
         {
-            if (!await reader.ReadAsync(token).ConfigureAwait(false))
-            {
-                throw new InvalidDataException("Path queue counts are unavailable.");
-            }
-
-            if (reader.GetInt64(0) + additions.Count > PathRecheckLimits.TotalSlots
-                || reader.GetInt64(1) + additions.Count > PathRecheckLimits.SlotsPerRoot)
-            {
-                return PathBatchOutcome.CapacityDeferred;
-            }
+            return PathBatchOutcome.CapacityDeferred;
         }
 
         foreach (long id in matches)
@@ -128,8 +120,8 @@ public sealed partial class SqliteIndexJobRepository
 
         foreach (string key in additions)
         {
-            await InsertPathAsync(tx, rootId, policyRevision, key, now, now, 0, automatic: false, pacingOnly: false, token)
-                .ConfigureAwait(false);
+            await InsertPathAsync(tx, rootId, policyRevision, key, requested, requested, 0, automatic: false,
+                pacingOnly: false, token).ConfigureAwait(false);
         }
 
         token.ThrowIfCancellationRequested();
@@ -250,10 +242,10 @@ public sealed partial class SqliteIndexJobRepository
         return await CheckObservationAsync(tx, slot, context, observation, token).ConfigureAwait(false);
     }
 
-    public async Task<PathJobOutcome> SettlePathAsync(
+    public async Task<PathJobSettlement> SettlePathAsync(
         PathRecheckLease lease, PathRecheckContext? context, PathRecheckResult result, CancellationToken token)
     {
-        if (result.Outcome is PathJobOutcome.LeaseLost or PathJobOutcome.StorageUnavailable
+        if (!Enum.IsDefined(result.Outcome) || result.Outcome is PathJobOutcome.LeaseLost or PathJobOutcome.StorageUnavailable
             || Publishes(result.Outcome) != (result.Observation is not null)
             || (result.Outcome == PathJobOutcome.HashVerified) != (result.Sha256 is not null))
         {
@@ -265,7 +257,7 @@ public sealed partial class SqliteIndexJobRepository
         PathSlot? slot = await ReadOwnedPathAsync(tx, lease, _clock.GetUtcNow(), token).ConfigureAwait(false);
         if (slot is null)
         {
-            return PathJobOutcome.LeaseLost;
+            return new(PathJobOutcome.LeaseLost, PathJobDisposition.NotSettled);
         }
 
         PathJobOutcome outcome = result.Outcome;
@@ -318,46 +310,73 @@ public sealed partial class SqliteIndexJobRepository
         string now = UtcTimestamp.Format(settledAt);
         if (string.CompareOrdinal(now, slot.StartedAt) < 0 || string.CompareOrdinal(now, slot.LeaseUntil) >= 0)
         {
-            return PathJobOutcome.LeaseLost;
+            return new(PathJobOutcome.LeaseLost, PathJobDisposition.NotSettled);
         }
 
         int cooldown = outcome switch
         {
             PathJobOutcome.HashVerified or PathJobOutcome.HashCurrent => 0,
-            _ when unstable => slot.Cooldown == 0 ? 5 : Math.Min(slot.Cooldown * 2, 300),
+            _ when unstable => slot.Cooldown == 0 ? 5 : Math.Min(slot.Cooldown * 2, MaximumCooldownSeconds),
             _ => slot.Cooldown,
         };
-        bool delayed = outcome is PathJobOutcome.RootUnavailable or PathJobOutcome.RootUnverified
-            or PathJobOutcome.JobDeadline or PathJobOutcome.ReconciliationDeferred or PathJobOutcome.StorageBusy;
-        string due = UtcTimestamp.Format(settledAt.AddSeconds(delayed ? Math.Max(cooldown, ReleaseDelaySeconds) : cooldown));
-        if (delayed && slot.Attempts < MaximumAttempts)
+        PathJobDisposition disposition = GetDisposition(outcome, slot.Attempts);
+        string code = PathJobDiagnostics.Code(outcome);
+        if (disposition == PathJobDisposition.RetryScheduled)
         {
-            await RequeuePathAsync(tx, slot, due, cooldown, PathJobDiagnostics.Code(outcome), token).ConfigureAwait(false);
+            int delay = Math.Max(cooldown, slot.Attempts == 1 ? InitialRetrySeconds : InitialRetrySeconds * 2);
+            string due = UtcTimestamp.Format(settledAt.AddSeconds(delay));
+            await RequeuePathAsync(tx, slot, due, cooldown, code, token).ConfigureAwait(false);
         }
         else
         {
-            bool stopped = outcome == PathJobOutcome.Stopped;
-            string status = outcome switch
+            await FinishPathAsync(tx, slot.Id, now, disposition, code, token).ConfigureAwait(false);
+            if (outcome == PathJobOutcome.Stopped)
             {
-                PathJobOutcome.JobStale or PathJobOutcome.Stopped => "cancelled",
-                PathJobOutcome.FileChanged or PathJobOutcome.RootRecheckRequired => "completed",
-                _ => Publishes(outcome) ? "completed" : "failed",
-            };
-            await FinishPathAsync(tx, slot.Id, now, status, PathJobDiagnostics.Code(outcome), token).ConfigureAwait(false);
-            bool successor = slot.Successor;
-            bool demand = successor || followUp || stopped;
-            bool paceOnly = !demand && cooldown > 0 && (unstable || Publishes(outcome));
-            if (slot.Retained && (demand || paceOnly))
+                await InsertPathAsync(tx, slot.RootId, slot.Policy, slot.Key, now, slot.NextAttemptAt, cooldown,
+                    automatic: !slot.Successor && slot.Automatic, pacingOnly: false, token,
+                    attempts: slot.Attempts - 1, error: slot.Error).ConfigureAwait(false);
+            }
+            else if (disposition == PathJobDisposition.Failed)
             {
+                cooldown = TerminalCooldown(slot.Cooldown);
+                string due = UtcTimestamp.Format(settledAt.AddSeconds(cooldown));
                 await InsertPathAsync(tx, slot.RootId, slot.Policy, slot.Key, now, due, cooldown,
-                    automatic: !successor && (stopped ? slot.Automatic : followUp), paceOnly, token).ConfigureAwait(false);
+                    automatic: false, pacingOnly: !slot.Successor, token, error: slot.Successor ? null : code)
+                    .ConfigureAwait(false);
+            }
+            else if (disposition == PathJobDisposition.Completed)
+            {
+                bool demand = slot.Successor || followUp;
+                if (demand || (cooldown > 0 && (unstable || Publishes(outcome))))
+                {
+                    string due = UtcTimestamp.Format(settledAt.AddSeconds(cooldown));
+                    await InsertPathAsync(tx, slot.RootId, slot.Policy, slot.Key, now, due, cooldown,
+                        automatic: !slot.Successor && followUp, pacingOnly: !demand, token).ConfigureAwait(false);
+                }
             }
         }
 
         token.ThrowIfCancellationRequested();
         await tx.CommitAsync(token).ConfigureAwait(false);
-        return outcome;
+        return new(outcome, disposition);
     }
+
+    private static PathJobDisposition GetDisposition(PathJobOutcome outcome, int attempts) => outcome switch
+    {
+        PathJobOutcome.HashVerified or PathJobOutcome.HashCurrent or PathJobOutcome.HashRecent or PathJobOutcome.HashDeferred
+            or PathJobOutcome.FileChanged or PathJobOutcome.RootRecheckRequired => PathJobDisposition.Completed,
+        PathJobOutcome.JobStale or PathJobOutcome.Stopped => PathJobDisposition.Cancelled,
+        PathJobOutcome.PathBusy or PathJobOutcome.HashBusy or PathJobOutcome.RootUnavailable or PathJobOutcome.RootUnverified
+            or PathJobOutcome.JobDeadline or PathJobOutcome.ReconciliationDeferred or PathJobOutcome.StorageBusy
+            => attempts < MaximumAttempts ? PathJobDisposition.RetryScheduled : PathJobDisposition.Failed,
+        PathJobOutcome.RootAccessDenied or PathJobOutcome.PathAccessDenied or PathJobOutcome.PathInvalidMetadata
+            or PathJobOutcome.PathUnsafe or PathJobOutcome.HashReadFailed or PathJobOutcome.NativeIoFailed
+            or PathJobOutcome.NativeProtocolError => PathJobDisposition.Failed,
+        _ => throw new ArgumentOutOfRangeException(nameof(outcome)),
+    };
+
+    private static int TerminalCooldown(int cooldown) =>
+        Math.Clamp(cooldown * 2, TerminalCooldownFloorSeconds, MaximumCooldownSeconds);
 
     private static bool Publishes(PathJobOutcome result) => result is PathJobOutcome.HashVerified or PathJobOutcome.HashCurrent
         or PathJobOutcome.HashRecent or PathJobOutcome.HashDeferred or PathJobOutcome.HashBusy or PathJobOutcome.HashReadFailed;
@@ -471,12 +490,13 @@ public sealed partial class SqliteIndexJobRepository
             else
             {
                 bool current = slot.Retained;
-                await FinishPathAsync(tx, slot.Id, now, current ? "failed" : "cancelled",
+                await FinishPathAsync(tx, slot.Id, now, current ? PathJobDisposition.Failed : PathJobDisposition.Cancelled,
                     current ? LeaseExpiredError : PathJobDiagnostics.Code(PathJobOutcome.JobStale), token).ConfigureAwait(false);
                 if (current && slot.Successor)
                 {
-                    string due = UtcTimestamp.Format(UtcTimestamp.Parse(now).AddSeconds(slot.Cooldown));
-                    await InsertPathAsync(tx, slot.RootId, slot.Policy, slot.Key, now, due, slot.Cooldown,
+                    int cooldown = TerminalCooldown(slot.Cooldown);
+                    string due = UtcTimestamp.Format(UtcTimestamp.Parse(now).AddSeconds(cooldown));
+                    await InsertPathAsync(tx, slot.RootId, slot.Policy, slot.Key, now, due, cooldown,
                         automatic: false, pacingOnly: false, token).ConfigureAwait(false);
                 }
             }
@@ -492,14 +512,15 @@ public sealed partial class SqliteIndexJobRepository
             forRootReconciliation: true, token).ConfigureAwait(false));
 
     private static async Task InsertPathAsync(SqliteTransaction tx, long rootId, long policy, string key, string now,
-        string due, int cooldown, bool automatic, bool pacingOnly, CancellationToken token)
+        string due, int cooldown, bool automatic, bool pacingOnly, CancellationToken token, int attempts = 0, string? error = null)
     {
         await using SqliteCommand insert = PathCommand(tx,
             """
-            INSERT INTO index_jobs (root_id, job_type, dedupe_key, status, priority, created_at, next_attempt_at, expected_policy_revision)
-            VALUES ($root, 'reconcile', $opaque, 'queued', $priority, $now, $due, $policy) RETURNING id;
+            INSERT INTO index_jobs (root_id, job_type, dedupe_key, status, priority, created_at, next_attempt_at,
+                                    expected_policy_revision, attempts, error_message)
+            VALUES ($root, 'reconcile', $opaque, 'queued', $priority, $now, $due, $policy, $attempts, $error) RETURNING id;
             """, ("$root", rootId), ("$opaque", Guid.NewGuid().ToString("N")), ("$priority", PathPriority),
-            ("$now", now), ("$due", due), ("$policy", policy));
+            ("$now", now), ("$due", due), ("$policy", policy), ("$attempts", attempts), ("$error", error));
         if (await insert.ExecuteScalarAsync(token).ConfigureAwait(false) is not long id)
         {
             throw new InvalidDataException("The path job could not be inserted.");
@@ -530,9 +551,16 @@ public sealed partial class SqliteIndexJobRepository
         await RequirePathTransitionAsync(payload, token).ConfigureAwait(false);
     }
 
-    private static async Task FinishPathAsync(SqliteTransaction tx, long id, string now, string status, string error,
-        CancellationToken token)
+    private static async Task FinishPathAsync(SqliteTransaction tx, long id, string now, PathJobDisposition disposition,
+        string error, CancellationToken token)
     {
+        string status = disposition switch
+        {
+            PathJobDisposition.Completed => "completed",
+            PathJobDisposition.Failed => "failed",
+            PathJobDisposition.Cancelled => "cancelled",
+            _ => throw new ArgumentOutOfRangeException(nameof(disposition)),
+        };
         await using SqliteCommand command = PathCommand(tx,
             """
             UPDATE index_jobs SET status = $status, completed_at = $now, error_message = $error,
@@ -547,6 +575,79 @@ public sealed partial class SqliteIndexJobRepository
         {
             throw new InvalidDataException("The path job transition did not affect exactly one row.");
         }
+    }
+
+    private static async Task<bool> MakeRoomForPathsAsync(SqliteTransaction tx, long rootId, int additions,
+        HashSet<long> matches, DateTimeOffset now, CancellationToken token)
+    {
+        long rootExcess;
+        long needed;
+        await using (SqliteCommand count = PathCommand(tx,
+            "SELECT count(*), count(CASE WHEN root_id = $root THEN 1 END) FROM path_recheck_jobs;", ("$root", rootId)))
+        await using (SqliteDataReader reader = await count.ExecuteReaderAsync(token).ConfigureAwait(false))
+        {
+            if (!await reader.ReadAsync(token).ConfigureAwait(false))
+            {
+                throw new InvalidDataException("Path queue counts are unavailable.");
+            }
+
+            rootExcess = reader.GetInt64(1) + additions - PathRecheckLimits.SlotsPerRoot;
+            long totalExcess = reader.GetInt64(0) + additions - PathRecheckLimits.TotalSlots;
+            needed = Math.Max(rootExcess, totalExcess);
+        }
+
+        if (needed <= 0)
+        {
+            return true;
+        }
+
+        if (needed > additions)
+        {
+            return false;
+        }
+
+        List<long> evictions = [];
+        int local = 0;
+        // Among pacing-only slots, only failure reservations carry an error code. Protect their first minute.
+        await using (SqliteCommand candidate = PathCommand(tx,
+            """
+            SELECT j.id, j.root_id FROM path_recheck_jobs AS p JOIN index_jobs AS j ON j.id = p.job_id
+            WHERE p.pacing_only = 1 AND j.status = 'queued' AND j.error_message IS NOT NULL AND j.created_at <= $cutoff
+            ORDER BY (j.root_id = $root) DESC, j.created_at, j.id LIMIT $limit;
+            """, ("$root", rootId), ("$cutoff", UtcTimestamp.Format(now.AddSeconds(-TerminalCooldownFloorSeconds))),
+            ("$limit", needed + matches.Count)))
+        await using (SqliteDataReader reader = await candidate.ExecuteReaderAsync(token).ConfigureAwait(false))
+        {
+            while (evictions.Count < needed && await reader.ReadAsync(token).ConfigureAwait(false))
+            {
+                long id = reader.GetInt64(0);
+                if (matches.Contains(id))
+                {
+                    continue;
+                }
+
+                evictions.Add(id);
+                if (reader.GetInt64(1) == rootId)
+                {
+                    local++;
+                }
+            }
+        }
+
+        if (evictions.Count < needed || local < rootExcess)
+        {
+            return false;
+        }
+
+        await using SqliteCommand delete = PathCommand(tx, "DELETE FROM index_jobs WHERE id = $id;");
+        SqliteParameter parameter = delete.Parameters.Add("$id", SqliteType.Integer);
+        foreach (long id in evictions)
+        {
+            parameter.Value = id;
+            await RequirePathTransitionAsync(delete, token).ConfigureAwait(false);
+        }
+
+        return true;
     }
 
     private static async Task ExpirePacingSlotsAsync(SqliteTransaction tx, string now, CancellationToken token)
@@ -578,8 +679,10 @@ public sealed partial class SqliteIndexJobRepository
     private static PathSlot ReadSlot(SqliteDataReader reader) =>
         new(reader.GetInt64(0), reader.GetInt64(1), reader.GetInt64(2), reader.GetString(3), reader.GetBoolean(4),
             reader.GetBoolean(5), reader.GetInt32(6), reader.GetInt32(7), reader.GetString(8), reader.GetString(9),
-            reader.GetBoolean(10), reader.IsDBNull(11) ? null : reader.GetInt64(11));
+            reader.GetString(10), reader.IsDBNull(11) ? null : reader.GetString(11),
+            reader.GetBoolean(12), reader.IsDBNull(13) ? null : reader.GetInt64(13));
 
     private sealed record PathSlot(long Id, long RootId, long Policy, string Key, bool Successor, bool Automatic,
-        int Cooldown, int Attempts, string StartedAt, string LeaseUntil, bool Retained, long? Generation);
+        int Cooldown, int Attempts, string StartedAt, string LeaseUntil, string NextAttemptAt, string? Error,
+        bool Retained, long? Generation);
 }

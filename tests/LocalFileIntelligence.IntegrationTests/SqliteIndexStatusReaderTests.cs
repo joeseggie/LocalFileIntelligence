@@ -113,6 +113,49 @@ public sealed class SqliteIndexStatusReaderTests(ITestOutputHelper output) : IDi
     }
 
     [Theory]
+    [InlineData(PathJobOutcome.HashBusy, 3)]
+    [InlineData(PathJobOutcome.HashReadFailed, 1)]
+    public async Task CommittedHashFailuresStayVisibleWithMetadataAndANonclaimableReservation(PathJobOutcome outcome, int finalAttempt)
+    {
+        const string leaf = "sentinel-unhashed.txt";
+        TestClock clock = new(Now);
+        TimeSpan leaseDuration = TimeSpan.FromMinutes(1);
+        using (SqliteConnectionFactory seed = await OpenAsync(1))
+        {
+            SqliteIndexJobRepository jobs = new(seed, clock);
+            await jobs.TryEnqueuePathsAsync(1, 1, [leaf.ToUpperInvariant()], Now, default);
+            VerifiedPathObservation file = new(new(1, 1, leaf, IndexEntryType.File, 3, Now, Now, "synthetic-file", Now.ToFileTime()), []);
+            for (int attempt = 1; attempt <= finalAttempt; attempt++)
+            {
+                PathRecheckLease lease = Assert.IsType<PathRecheckLease>(await jobs.ClaimPathAsync("test", leaseDuration, [], default));
+                PathRecheckContext context = Assert.IsType<PathRecheckContext>(await jobs.ReadPathContextAsync(lease, default));
+                PathJobSettlement result = await jobs.SettlePathAsync(lease, context, new(outcome, file), default);
+                Assert.Equal(attempt == finalAttempt ? PathJobDisposition.Failed : PathJobDisposition.RetryScheduled, result.Disposition);
+                if (attempt != finalAttempt)
+                {
+                    clock.Advance(TimeSpan.FromSeconds(60));
+                }
+            }
+        }
+
+        using SqliteConnectionFactory reopened = await OpenAsync();
+        SqliteIndexJobRepository pathJobs = new(reopened, clock);
+        WorkerHealthQueries health = Ready(reopened, clock);
+        FileEntry entry = Assert.IsType<FileEntry>(await new SqliteFileEntryRepository(reopened).GetByPathAsync(1, leaf));
+        Assert.Null(entry.Sha256);
+        IndexStatusResult.Success status = await SuccessAsync(health);
+        Assert.True(status.Lifecycle.IsReady);
+        Assert.Equal(new(1, 0, 0, 1, 0, 0, 0), status.Totals.Jobs);
+        Assert.Equal(1, status.Totals.Jobs.FailedOther);
+        Assert.DoesNotContain("sentinel", JsonSerializer.Serialize(status), StringComparison.OrdinalIgnoreCase);
+        Assert.Null(await pathJobs.ClaimPathAsync("test", leaseDuration, [], default));
+
+        clock.Advance(TimeSpan.FromSeconds(60));
+        Assert.Null(await pathJobs.ClaimPathAsync("test", leaseDuration, [], default));
+        Assert.Equal(new(0, 0, 0, 1, 0, 0, 0), (await SuccessAsync(health)).Totals.Jobs);
+    }
+
+    [Theory]
     [InlineData("UPDATE index_roots SET status = 'READY' WHERE id = 1;")]
     [InlineData("UPDATE scan_runs SET status = '3' WHERE root_id = 1;")]
     [InlineData("UPDATE scan_runs SET scan_type = 'INITIAL' WHERE root_id = 1;")]

@@ -73,6 +73,9 @@ through verified Windows directory handles after the serial startup pass. Disabl
 removal, or loss of the verified binding suspends the watch. LFI-041 validates and
 debounces hints in memory. LFI-042 dispatches bounded, durable file rechecks:
 verified changes under inventoried parents can update metadata and SHA-256.
+LFI-043 retries transient sharing and storage contention with persisted backoff
+and a three-attempt limit. Permanent denials fail without automatic retry;
+redacted diagnostics distinguish scheduled retries from terminal failures.
 Files that consistently exceed the ten-second hash budget can remain unhashed.
 Coverage gaps and inconclusive lookups still queue root reconciliation, which is
 not dispatched yet. The first roots can have roughly five hours between scan

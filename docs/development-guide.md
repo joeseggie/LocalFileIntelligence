@@ -42,9 +42,10 @@ and inconclusive outcomes can queue a root marker, which remains undispatched.
 Startup and dispatcher claims recover expired leases.
 
 Windows tests use synthetic NTFS roots and exercise actual notifications, filtered
-lookup, disable/removal, and move/delete. Repository and processor tests cover
-restart, revocation, pacing, capacity, and shutdown with synthetic fixtures and
-an injected clock. See [durable file rechecks](technical-specification.md#durable-file-rechecks)
+lookup, disable/removal, move/delete, and retry across a foreground restart with
+a real conflicting file handle. Repository and processor tests use synthetic
+fixtures and an injected clock for contention, attempt exhaustion, cancellation,
+and denial pacing under queue pressure. See [durable file rechecks](technical-specification.md#durable-file-rechecks)
 for remaining limitations. Do not use personal folders, a physical device
 disconnect, or a live SCM registration for routine tests.
 

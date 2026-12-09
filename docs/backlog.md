@@ -36,7 +36,8 @@ rotation visible without changing scan or health semantics. LFI-064/093 own
 diagnostic views and support workflows. LFI-040 watches eligible roots after
 the startup pass. LFI-041 normalizes and debounces transient watcher hints.
 LFI-042 admits and processes bounded durable file rechecks and leaves root
-reconciliation markers queued. LFI-043 owns classified retries. LFI-044 owns
+reconciliation markers queued. LFI-043 classifies failures, persists bounded
+retry schedules, and exposes terminal failures service-locally. LFI-044 owns
 reconciliation scans after attachment and coordinates them with file rechecks.
 LFI-045 owns stale-row hiding and invalidation. The first product milestone is a
 working local index through Phases 1-6, not the engineering scaffold or an AI demo.

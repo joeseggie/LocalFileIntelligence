@@ -167,11 +167,13 @@ no link traversal, recall, or backup intent. The leaf shares delete; the watcher
 does not pin the ancestor chain after binding. Refresh checks the live handle and
 periodically verifies the current name and list access with a new relative open.
 LFI-041 delivers notification names only for bounded, in-process lexical checks and
-debounce against the current exclusion revision. LFI-042 admits normalized relative
-keys only for active rechecks in the guarded database. Raw names, stream names,
-alias-shaped keys and excluded keys are not persisted as job payloads. Terminal
-jobs retain only opaque IDs and allowlisted outcomes; payload retirement is logical,
-not secure erasure. Names and keys stay out of diagnostics, status, IPC and MCP.
+debounce against the current exclusion revision. The guarded database keeps normalized
+relative keys only in bounded active recheck slots, including pacing-only reservations
+with no pending demand. A terminal failure can reserve its key for 60 to 300 seconds;
+an available writer expires the reservation, and eviction or revocation can retire
+it earlier. Raw names, stream names, alias-shaped keys and excluded keys are not
+persisted as job payloads. The failed job itself retains no key; payload retirement is
+logical, not secure erasure. Names and keys stay out of diagnostics, status, IPC and MCP.
 No notification authorizes inventory changes or byte reads on its own.
 
 Disable/removal and access drift stop observation on detection, not instantaneously.

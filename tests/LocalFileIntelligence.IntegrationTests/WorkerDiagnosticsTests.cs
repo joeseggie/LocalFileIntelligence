@@ -62,6 +62,48 @@ public sealed class WorkerDiagnosticsTests
     }
 
     [Fact]
+    public void ACommittedFailureIsNotSuppressedByARetryOrConfusedWithAnUnsettledResult()
+    {
+        using RingFixture fixture = new();
+        using WorkerDiagnostics writer = fixture.Start();
+        WorkerPathJobDiagnostics reporter = new(writer, fixture.Clock);
+        PathJobObservation retry = new(1, 1, PathJobOutcome.HashBusy, PathJobDisposition.RetryScheduled);
+        reporter.Observe(retry);
+        reporter.Observe(retry with { Disposition = PathJobDisposition.Failed });
+        reporter.Observe(new(2, 1, PathJobOutcome.PathUnsafe, PathJobDisposition.Failed));
+        reporter.Observe(new(3, 1, PathJobOutcome.StorageBusy, PathJobDisposition.NotSettled));
+        reporter.Observe(new(null, 1, PathJobOutcome.RootAccessDenied));
+        reporter.Observe(new(null, null, PathJobOutcome.StorageBusy));
+
+        JsonElement[] records = Parse(fixture.Bytes(0)).Where(record => Code(record) == "PATH_JOB_RESULT").ToArray();
+        Assert.Collection(records,
+            record => Check(record, "hash_busy", "retry_scheduled", "info"),
+            record => Check(record, "hash_busy", "failed", "warning"),
+            record => Check(record, "path_unsafe", "failed", "info"),
+            record => Check(record, "storage_busy", "not_settled", "info"),
+            record => Check(record, "root_access_denied", null, "warning"),
+            record => Check(record, "storage_busy", null, "info"));
+
+        static void Check(JsonElement record, string outcome, string? disposition, string level)
+        {
+            Assert.Equal(1, record.GetProperty("v").GetInt32());
+            Assert.Equal(outcome, record.GetProperty("job_result").GetString());
+            Assert.Equal(level, record.GetProperty("level").GetString());
+            if (disposition is null)
+            {
+                Assert.False(record.TryGetProperty("job_disposition", out _));
+            }
+            else
+            {
+                Assert.Equal(disposition, record.GetProperty("job_disposition").GetString());
+            }
+
+            Assert.All(record.EnumerateObject(), property => Assert.Contains(property.Name,
+                new[] { "v", "utc", "code", "level", "worker_id", "correlation_id", "root_id", "job_id", "job_result", "job_disposition" }));
+        }
+    }
+
+    [Fact]
     public void RotationRetainsRecentCorrelatedRecordsAcrossStarts()
     {
         using RingFixture fixture = new();

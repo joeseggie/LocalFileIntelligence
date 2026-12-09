@@ -232,9 +232,15 @@ Current digests are reused. Recent file changes or a hash deadline can leave
 verified metadata without a new digest. Follow-up work is limited and paced;
 see the outcome matrix in [ADR-020](decisions/020-durable-path-rechecks.md).
 
-File publication and lease settlement commit together; a clean stop can release
-a current attempt only after its native I/O drains. A faulted attempt is left to
-expire. No root marker is dispatched. Events never establish deletion; new
+LFI-043 persists up to two retries after the initial claim for transient failures
+such as sharing violations and SQLite contention. Retry delays start at 30 and
+60 seconds and honor any longer path cooldown. Permanent denial fails the job;
+repeat hints respect terminal pacing, including under queue pressure. A terminal
+hash failure can still publish independently verified metadata without a digest.
+File publication and lease settlement commit together. Queued schedules survive
+restart; clean shutdown drains native I/O before handing off a current attempt
+without refunding previous failures. A faulted attempt is left to expire.
+No root marker is dispatched. Events never establish deletion; new
 subtrees and stale rename/delete rows still need a verified complete scan.
 
 ## Installed worker validation
@@ -325,7 +331,7 @@ are distinct records, including across worker starts.
 | `warning` | `ROOT_STORAGE_OVERLAP`, `SCAN_RECOVERY_CLOCK_SKEW` | JSONL and existing stdout |
 | `info` | `ROOT_WATCH_RESUMED`, `ROOT_WATCH_HINT_SATURATED` | JSONL |
 | `warning` | `ROOT_WATCH_SUSPENDED`, `ROOT_WATCH_OVERFLOW`, `ROOT_WATCH_HINT_REJECTED`, `ROOT_RECONCILE_SCHEDULE_FAILED`, `WATCH_ROOT_SNAPSHOT_FAILED` | JSONL |
-| `info` / `warning` | `PATH_JOB_RESULT` with optional numeric `root_id` and `job_id` and an allowlisted `job_result` | JSONL |
+| `info` / `warning` | `PATH_JOB_RESULT` with optional numeric `root_id` and `job_id`, an allowlisted `job_result`, and optional `job_disposition` | JSONL |
 | `info` / `warning` / `error` | Lowercase [scan reasons](database-design.md#transaction-invariants): cancelled / incomplete / failed, excluding `legacy` | JSONL and existing stdout |
 | `error` | `MIGRATION_FAILED`, `HOST_WORKER_FAILED` | JSONL if recorded under the lease; existing stderr for the selected failure; SCM ETW if not recorded |
 | `error` | `HOST_IDENTITY_UNSUPPORTED`, `DATA_DIRECTORY_INVALID`, `DATA_DIRECTORY_WORKING_DIRECTORY`, `DATA_DIRECTORY_UNAVAILABLE`, `HOST_LEASE_BUSY`, `HOST_LEASE_UNAVAILABLE`, `HOST_STOP_TIMEOUT` | Existing stderr and SCM ETW; not JSONL |
@@ -348,13 +354,16 @@ A rejected name does not imply native loss. Managed hint saturation is separate
 from `ROOT_WATCH_OVERFLOW`, which means native loss or an unusable completion.
 A healthy empty snapshot emits nothing.
 
-Path-job records also use the worker correlation ID. The first result for a
-tracked root and outcome is reported immediately, then at most once per five
-minutes; the next report includes any rate-limited repeats in `suppressed_count`.
+Path-job records also use the worker correlation ID. The optional `job_disposition`
+is additive to version 1: `completed`, `retry_scheduled`, `failed`, `cancelled`
+or `not_settled`. Probe and dispatch-only records omit it; an unsettled attempt
+does not claim that a retry or terminal failure committed. The first result per
+tracked root, outcome and disposition is reported immediately, then at most once
+per five minutes; the next report includes repeats in `suppressed_count`.
 Results without a root and storage guard denials use worker-wide limits.
-Unchanged held-root probe failures and uninterrupted guard denials do not
-produce new observations. Routine changes, deferrals, and busy results are
-informational; access, volume, and native failures can be warnings.
+Unchanged held-root probe failures and uninterrupted guard denials do not produce
+new observations. Scheduled retries and routine unsafe-path skips are informational;
+exhausted retries and terminal access, volume and native failures are warnings.
 
 Slots hold at most 1 MiB each, with 1 KiB per encoded record including LF. Use the
 `DIAGNOSTICS_SEGMENT` header's `segment` sequence to order files, not their slot number
@@ -426,7 +435,10 @@ Failures carry lifecycle, a code, and a correlation ID, not partial counts or
 an inferred health grade. Concurrent callers share one off-thread read without a
 cache or pending-read queue. Cancelling one caller cancels only its wait. See
 [index status snapshots](database-design.md#index-status-snapshots) for count
-semantics, health classification, and limits.
+semantics, health classification, and limits. The queued count includes
+nonclaimable path reservations with no demand. A terminal path failure counts
+even if verified metadata was published; the failure count does not change
+lifecycle readiness.
 
 ## Initial engineering limits
 
@@ -438,7 +450,7 @@ measured product guarantees from Phase 0.
 | Roots / crawl depth | 32 selected roots; depth 128, with visible incomplete-scan status at the limit |
 | Work ingestion | Queue 1,024; one extraction worker; 500 ms event debounce |
 | Reconciliation | Startup, overflow, reconnect, and every 30 minutes |
-| Retries | 1, 5, 30 seconds, then explicit failure; no hot loop for permanent denial |
+| Path recheck retries | Three attempts total; 30 and 60 seconds between attempts, or the existing cooldown if longer; terminal dispatch failures pace repeat hints for 60 to 300 seconds |
 | Extraction | 16 MiB source; 2 Mi UTF-16 text units; 10 seconds; 256 MiB worker budget |
 | Search | Query <=1,024 characters; limit 1-100; offset 0-10,000 |
 | Directory tree | Depth 1-8; 1-1,000 returned entries; explicit truncation |

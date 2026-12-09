@@ -342,15 +342,15 @@ require the current lease owner and attempt, with `started_at <= transition_time
 at the stored UTC millisecond precision. With a valid lease, both transitions recheck
 root state, policy and file revision, cancelling stale work even on its final attempt.
 
-A retry schedule must be at or after the failure time, even on the final attempt when
-it will not be used. An initial enqueue may specify an already-due time. The limit of
-three attempts applies per job row; expiry of the final attempt of current work marks
-it failed with `lease_expired`. A non-final expiry requeues current work without
-changing `error_message`. For legacy jobs the field stores the last recorded
-failure reason when available and is not cleared by successful completion. Path
-jobs record an allowlisted outcome. Re-enqueueing after failure creates a new
-row; LFI-043 owns classified retries. Explicit cancellation does not require a lease or an
-ordered timestamp, so clock skew does not prevent revocation.
+For legacy jobs the supplied retry time must be at or after the failure time,
+even when unused, and `error_message` stores the last recorded failure reason when
+available. Initial enqueue may specify an already-due time. For typed path jobs,
+LFI-043 records allowlisted outcomes and sets `next_attempt_at` to the settlement
+time plus 30 or 60 seconds after the first or second retryable failure, or the
+current path cooldown if longer. Three attempts include the initial claim.
+Non-final expiry counts the expired attempt and requeues current work at recovery
+time without changing `error_message`. Final expiry records `lease_expired`.
+Explicit cancellation does not require a lease or an ordered timestamp.
 
 Startup and dispatch claims share expiry recovery. The dispatcher claims only
 typed path rechecks. An active recheck is an opaque-key `reconcile` row with a
@@ -362,21 +362,29 @@ history has no path-derived key. Legacy claim, complete and retry do not settle
 typed jobs.
 
 Admit at most 32 path slots per root and 992 across roots. An admitted queued
-match keeps its due time; a running match records a durable successor. Terminal
-settlement or final expiry can replace the active slot with a fresh, zero-attempt
-successor even when root reconciliation is already queued. Non-final requeue
-merges demand into the same slot. Pause, revocation, policy changes, and explicit
-cancellation discard affected work. Pacing-only queued slots reserve a cooldown,
-can accept a new hint without shortening it, and expire without a claim or
-terminal row. See [ADR-020](decisions/020-durable-path-rechecks.md).
+match keeps its due time and attempt count; a running match records a durable
+successor. A non-final requeue merges demand into the same slot. Completion,
+failure, or final expiry can replace it with a fresh, zero-attempt successor
+even when a root marker is queued. A failed job's successor waits through the
+60-to-300-second failure cooldown. Without a successor, a committed dispatch
+failure creates a nonclaimable pacing-only slot tagged with its allowlisted
+reason; final expiry without a successor does not. Pacing-only slots can accept
+new demand without shortening the delay and expire without another terminal row.
+Admission can evict only unused failure reservations at least 60 seconds old,
+never batch matches or quiet-window reservations. Capacity deferral is atomic.
+Pause, revocation, policy changes and explicit cancellation discard affected work.
+See [ADR-020](decisions/020-durable-path-rechecks.md).
 
 File publication rechecks the owned, unexpired attempt, root state/policy,
 generation/no active scan, captured revision or absence, and inventoried
 ancestors. It stamps the current generation and binds a new digest to the written
 file revision. File, job and successor changes commit together. An identical
 same-generation replay with no digest change leaves both revisions and the
-last-seen timestamp unchanged. A fault leaves outstanding leases to expire;
-cooperative stop can replace a still-current attempt after native I/O drains.
+last-seen timestamp unchanged. A failed hash job can coexist with current verified
+metadata, but cannot publish a digest from the failed read. A fault leaves outstanding
+leases to expire. After a clean drain, cooperative stop cancels the owned row and
+replaces still-current work with a new ID, keeping the due time, cooldown, prior
+reason and charged attempts other than the interrupted attempt.
 
 Coverage gaps and inconclusive or unsafe-to-target hints can queue a path-free
 marker with dedupe key `root-reconcile`. This is the only new work admitted on
@@ -450,8 +458,10 @@ persisted lease, not active execution. Its lease is expired at or before the cap
 UTC time at stored millisecond precision. Expired running leases degrade health;
 historical terminal jobs do not. Failed rows distinguish `lease_expired` from
 other failures without returning error text. Reporting does not change any row.
-Queued counts include root markers, due or delayed path rechecks, and pacing-only
-reservations. Terminal path history can grow without retaining active payloads.
+Queued counts include root markers, due or delayed path rechecks and nonclaimable
+quiet-window and failure reservations with no demand. Both exhausted `hash_busy`
+and `hash_read_failed` increment `FailedOther` even if verified metadata was
+published. Terminal path history can grow without retaining active payloads.
 Before LFI-061 adds a polling consumer, bound retention or aggregate costs to
 avoid `INDEX_STATUS_DEADLINE` as history grows.
 Root `index_revision` is for later scoped metadata aggregation, not job or

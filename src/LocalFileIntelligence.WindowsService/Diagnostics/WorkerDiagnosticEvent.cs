@@ -86,7 +86,7 @@ internal readonly record struct WorkerDiagnosticEvent(
     bool? HashCoverageComplete = null, StartupIndexingSummary? Summary = null, ScanTerminalReason? ScanReason = null,
     WorkerFailure? HostFailure = null, DiagnosticFailure? Failure = null, ServicePhase? Phase = null, long? Sequence = null,
     RootWatchFailureReason? WatchFailure = null, int SuppressedCount = 0, WatchStorageFailureReason? StorageFailure = null,
-    long? JobId = null, PathJobOutcome? PathOutcome = null)
+    long? JobId = null, PathJobOutcome? PathOutcome = null, PathJobDisposition? JobDisposition = null)
 {
     internal const int Version = 1;
     internal const string SegmentCode = "DIAGNOSTICS_SEGMENT";
@@ -123,7 +123,7 @@ internal readonly record struct WorkerDiagnosticEvent(
 
     internal static WorkerDiagnosticEvent FromPathJob(PathJobObservation observation, int suppressedCount = 0) =>
         new(DiagnosticCode.PathJobResult, RootId: observation.RootId, JobId: observation.JobId,
-            PathOutcome: observation.Outcome, SuppressedCount: suppressedCount);
+            PathOutcome: observation.Outcome, JobDisposition: observation.Disposition, SuppressedCount: suppressedCount);
 
     internal (string? Code, DiagnosticLevel Level) Describe() => Code switch
     {
@@ -149,12 +149,23 @@ internal readonly record struct WorkerDiagnosticEvent(
         DiagnosticCode.RootReconcileScheduleFailed => ("ROOT_RECONCILE_SCHEDULE_FAILED", DiagnosticLevel.Warning),
         DiagnosticCode.WatchRootSnapshotFailed => ("WATCH_ROOT_SNAPSHOT_FAILED", DiagnosticLevel.Warning),
         DiagnosticCode.PathJobResult when PathOutcome is { } outcome && Enum.IsDefined(outcome) =>
-            ("PATH_JOB_RESULT", outcome is PathJobOutcome.HashReadFailed or PathJobOutcome.PathAccessDenied
-                or PathJobOutcome.PathInvalidMetadata or PathJobOutcome.RootUnavailable or PathJobOutcome.RootUnverified
-                or PathJobOutcome.NativeIoFailed or PathJobOutcome.NativeProtocolError or PathJobOutcome.StorageUnavailable
-                or PathJobOutcome.JobDeadline ? DiagnosticLevel.Warning : DiagnosticLevel.Info),
+            ("PATH_JOB_RESULT", DescribePathJob(outcome, JobDisposition)),
         _ => (null, default),
     };
+
+    private static DiagnosticLevel DescribePathJob(PathJobOutcome outcome, PathJobDisposition? disposition)
+    {
+        if (outcome == PathJobOutcome.PathUnsafe || disposition == PathJobDisposition.RetryScheduled)
+        {
+            return DiagnosticLevel.Info;
+        }
+
+        return disposition == PathJobDisposition.Failed || outcome is PathJobOutcome.HashReadFailed
+            or PathJobOutcome.PathAccessDenied or PathJobOutcome.PathInvalidMetadata or PathJobOutcome.RootAccessDenied
+            or PathJobOutcome.RootUnavailable or PathJobOutcome.RootUnverified or PathJobOutcome.NativeIoFailed
+            or PathJobOutcome.NativeProtocolError or PathJobOutcome.StorageUnavailable
+            ? DiagnosticLevel.Warning : DiagnosticLevel.Info;
+    }
 
     internal ReadOnlyMemory<byte> Encode(Guid workerId, DateTimeOffset now, long lostRecords = 0)
     {
@@ -171,6 +182,7 @@ internal readonly record struct WorkerDiagnosticEvent(
             _ => null,
         };
         if (code is null || (Phase.HasValue && phaseName is null) || (Failure.HasValue && Failure.Value.CategoryName is null)
+            || (JobDisposition is { } disposition && (Code != DiagnosticCode.PathJobResult || JobId is null || !Enum.IsDefined(disposition)))
             || PassId == Guid.Empty || ScanId == Guid.Empty || RootId is <= 0 || JobId is <= 0)
         {
             return default;
@@ -209,6 +221,11 @@ internal readonly record struct WorkerDiagnosticEvent(
             if (PathOutcome is { } outcome && Enum.IsDefined(outcome))
             {
                 json.WriteString("job_result", PathJobDiagnostics.Code(outcome));
+            }
+
+            if (JobDisposition is { } jobDisposition)
+            {
+                json.WriteString("job_disposition", PathJobDiagnostics.Code(jobDisposition));
             }
 
             if (HashCoverageComplete is { } hash)
