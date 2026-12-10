@@ -220,7 +220,7 @@ public sealed class SqliteScanRunRepository : IScanRunRepository
             else if (evidence is ScanFinishEvidence.BindingLoss binding && current.RootCurrent && current.PolicyCurrent
                 && !await SqliteRootCache.FenceAsync(transaction, binding.Proof, timestamp, cancellationToken).ConfigureAwait(false))
             {
-                return new(null, ScanTerminalReason.ScanContextStale);
+                throw new InvalidOperationException("The scan could not fence the root cache.");
             }
 
             cancellationToken.ThrowIfCancellationRequested();

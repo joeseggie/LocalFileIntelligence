@@ -37,16 +37,19 @@ volume. Verify it at runtime preflight or after a matching walk failure. Generic
 unavailability, denial, unsafe ancestry, and legacy diagnoses are not proof.
 Commit against the current registration, policy, generation, and marker or run.
 This changes status to `error` and persists a cache fence without sweeping or
-advancing the last successful scan. A replacement is never adopted.
+advancing the last successful scan. If the required fence update fails, the
+scan finish rolls back and reports a failure. A replacement is never adopted.
 
 The committed `pending` fence hides inventory, rejects file/content work, and
 cancels path slots. Root markers retain their retry history and wait for the drain.
 Clearing an entire root in the fence transaction would hold the writer for an
 unbounded amount of FTS work; hiding alone would leave cached content indefinitely.
 Instead the dispatcher advances bounded, restartable database-only batches, including
-on disabled roots. The drain retains metadata and exclusions, advances affected
-revisions, and clears cached digests, extracted text, and FTS terms. Pause and
-disable do not clear the fence. Unregistration does not wait for maintenance.
+on disabled roots. It rotates pending roots, giving ordinary dispatch a turn
+between batches without an idle wait after a successful batch. The drain retains
+metadata and exclusions, advances affected revisions, and clears cached digests,
+extracted text, and FTS terms. Pause and disable do not clear the fence.
+Unregistration does not wait for maintenance.
 
 Once `invalidated`, the original binding can reopen on a newer, reverified
 generation. Accept complete coverage or a native end with only expected gaps

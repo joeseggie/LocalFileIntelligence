@@ -336,8 +336,11 @@ Ordinary root markers and their pacing survive, and unregistration still
 cascades immediately. Existing error diagnoses are not proof on upgrade.
 
 The dispatcher rotates pending roots, clearing up to 128 cached rows and
-4,194,304 UTF-16 units per transaction. It can drain even while a root is
-disabled. After the drain, a newer walk on the original binding can reopen only
+4,194,304 UTF-16 units per transaction. Successful batches continue without the
+idle poll delay, interleaved with root and path work. Each batch has a
+cooperative two-second budget; contention, storage unavailability or a deadline
+defers cleanup to a later poll. A disabled root can still drain.
+After the drain, a newer walk on the original binding can reopen only
 observed inventory. It must reverify the binding and policy at native end.
 Expected gaps can reopen but remain incomplete without sweeping; denial,
 degrading gaps, interruption or cancellation cannot reopen. Unobserved rows

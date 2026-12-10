@@ -16,6 +16,23 @@ namespace LocalFileIntelligence.IntegrationTests;
 
 public sealed class WorkerDiagnosticsTests
 {
+    [Theory]
+    [InlineData(IndexMaintenanceIssue.StorageBusy, "INDEX_MAINTENANCE_BUSY")]
+    [InlineData(IndexMaintenanceIssue.StorageUnavailable, "INDEX_MAINTENANCE_UNAVAILABLE")]
+    [InlineData(IndexMaintenanceIssue.Deadline, "INDEX_MAINTENANCE_DEADLINE")]
+    public void MaintenanceDeferralsAreRedactedWarnings(IndexMaintenanceIssue issue, string code)
+    {
+        using RingFixture fixture = new();
+        using WorkerDiagnostics writer = fixture.Start();
+        writer.Write(new(DiagnosticCode.IndexMaintenanceDeferred, MaintenanceIssue: issue));
+
+        JsonElement record = Assert.Single(Parse(fixture.Bytes(0)), entry => Code(entry) == code);
+        Assert.Equal("warning", record.GetProperty("level").GetString());
+        Assert.Equal(record.GetProperty("worker_id").GetGuid(), record.GetProperty("correlation_id").GetGuid());
+        Assert.All(record.EnumerateObject(), property =>
+            Assert.Contains(property.Name, new[] { "v", "utc", "code", "level", "worker_id", "correlation_id" }));
+    }
+
     [Fact]
     public void ReconciliationFailureRepeatsAreLimitedWithoutHidingChangedReasonsOrDispositions()
     {

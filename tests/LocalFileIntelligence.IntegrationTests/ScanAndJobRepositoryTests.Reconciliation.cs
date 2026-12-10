@@ -11,6 +11,30 @@ namespace LocalFileIntelligence.IntegrationTests;
 public sealed partial class ScanAndJobRepositoryTests
 {
     [Fact]
+    public async Task RejectedCacheFenceFailsAndRollsBackScanFinish()
+    {
+        await using DatabaseFixture db = await DatabaseFixture.CreateAsync();
+        SqliteScanRunRepository scans = new(db.Factory);
+        SqliteIndexRootRepository roots = new(db.Factory);
+        ScanRun run = await scans.StartAsync(1, ScanType.Reconciliation, StartTime);
+        IndexRoot root = Assert.IsType<IndexRoot>(await roots.GetByIdAsync(1));
+        await db.ExecuteAsync(
+            """
+            CREATE TRIGGER lfi_test_reject_cache_fence BEFORE UPDATE OF cache_state ON index_roots
+            WHEN NEW.cache_state = 'pending'
+            BEGIN
+                SELECT RAISE(IGNORE);
+            END;
+            """);
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => scans.FinishAsync(
+            run, ScanTerminalReason.RootMissing, StartTime.AddSeconds(1),
+            evidence: new ScanFinishEvidence.BindingLoss(new(root, RootBindingLossKind.Missing))));
+        Assert.Equal(ScanStatus.Running, (await scans.GetLatestAsync(1))?.Status);
+        Assert.Equal(root, await roots.GetByIdAsync(1));
+    }
+
+    [Fact]
     public async Task BindingLossFencesBeforeBoundedDrainAndKeepsMarkerAttemptsAcrossRestart()
     {
         await using DatabaseFixture db = await DatabaseFixture.CreateAsync();

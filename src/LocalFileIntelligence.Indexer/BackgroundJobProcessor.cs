@@ -143,7 +143,7 @@ public sealed class BackgroundJobProcessor(
                 }
 
                 TimeSpan wait = reconciliation?.UntilNextCheck ?? PollInterval;
-                if (wait > TimeSpan.Zero)
+                if (wait > TimeSpan.Zero && (maintenance is null || Now < nextCacheCheck))
                 {
                     await WaitForWorkAsync(wait < PollInterval ? wait : PollInterval, stoppingToken).ConfigureAwait(false);
                 }
