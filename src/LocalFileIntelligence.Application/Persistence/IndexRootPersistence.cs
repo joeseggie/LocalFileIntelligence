@@ -14,6 +14,8 @@ public enum IndexRootStatus
     Error,
 }
 
+public enum RootCacheState { Current, Pending, Invalidated }
+
 public sealed record IndexRoot(
     long Id,
     string Path,
@@ -28,7 +30,11 @@ public sealed record IndexRoot(
     DateTimeOffset CreatedAt,
     DateTimeOffset UpdatedAt,
     DateTimeOffset? LastScanAt,
-    string? LastError);
+    string? LastError)
+{
+    public long ScanGeneration { get; init; }
+    public RootCacheState CacheState { get; init; }
+}
 
 public sealed record IndexRootRegistration(
     string Path,

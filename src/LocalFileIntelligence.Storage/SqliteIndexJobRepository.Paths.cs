@@ -11,9 +11,15 @@ public sealed partial class SqliteIndexJobRepository
     private const int InitialRetrySeconds = 30;
     private const int TerminalCooldownFloorSeconds = 60;
     private const int MaximumCooldownSeconds = 300;
+    private const int MaximumRetiredDescendants = 128;
+    internal static readonly string RetirementDescendants =
+        $"""
+        SELECT id FROM file_entries WHERE root_id = $root AND {SqliteExclusionPolicy.DescendantRange("path_key", "$key")}
+        ORDER BY path_key LIMIT {MaximumRetiredDescendants + 1}
+        """;
     private const string PathReady =
         """
-        r.status IN ('pending', 'ready')
+        r.status IN ('pending', 'ready') AND r.cache_state = 'current'
         AND NOT EXISTS (SELECT 1 FROM scan_runs AS scan WHERE scan.root_id = r.id AND scan.status = 'running')
         """;
     private static readonly string PathSlotColumns =
@@ -63,7 +69,7 @@ public sealed partial class SqliteIndexJobRepository
 
         RootExclusionRules rules = await SqliteIndexRootRepository.ReadExclusionsAsync(writer.Connection, tx, rootId, token)
             .ConfigureAwait(false);
-        if (root.Status == IndexRootStatus.Error || distinct.Any(key =>
+        if (root.Status == IndexRootStatus.Error || root.CacheState != RootCacheState.Current || distinct.Any(key =>
             IndexEntryPath.HasShortAliasComponent(key) || rules.MatchKey(key) != ExclusionMatch.None))
         {
             ReconcileEnqueueOutcome rootOutcome = await EnqueueRootMarkerAsync(tx, rootId, policyRevision, requestedAt, token)
@@ -245,9 +251,11 @@ public sealed partial class SqliteIndexJobRepository
     public async Task<PathJobSettlement> SettlePathAsync(
         PathRecheckLease lease, PathRecheckContext? context, PathRecheckResult result, CancellationToken token)
     {
-        if (!Enum.IsDefined(result.Outcome) || result.Outcome is PathJobOutcome.LeaseLost or PathJobOutcome.StorageUnavailable
+        if (!Enum.IsDefined(result.Outcome)
+            || result.Outcome is PathJobOutcome.LeaseLost or PathJobOutcome.StorageUnavailable or PathJobOutcome.PathAbsent
             || Publishes(result.Outcome) != (result.Observation is not null)
-            || (result.Outcome == PathJobOutcome.HashVerified) != (result.Sha256 is not null))
+            || (result.Outcome == PathJobOutcome.HashVerified) != (result.Sha256 is not null)
+            || (result.Outcome == PathJobOutcome.PathTombstoned) != (result.Absence is not null))
         {
             throw new ArgumentException("Invalid path job result.", nameof(result));
         }
@@ -288,6 +296,10 @@ public sealed partial class SqliteIndexJobRepository
                     .ConfigureAwait(false);
             }
         }
+        else if (outcome == PathJobOutcome.PathTombstoned && result.Absence is { } absence && context is not null)
+        {
+            outcome = await RetireAbsentPathAsync(tx, slot, context, absence, _clock.GetUtcNow(), token).ConfigureAwait(false);
+        }
 
         bool unstable = outcome is PathJobOutcome.HashRecent or PathJobOutcome.HashDeferred or PathJobOutcome.FileChanged;
         bool followUp = unstable && !slot.Automatic;
@@ -315,7 +327,7 @@ public sealed partial class SqliteIndexJobRepository
 
         int cooldown = outcome switch
         {
-            PathJobOutcome.HashVerified or PathJobOutcome.HashCurrent => 0,
+            PathJobOutcome.HashVerified or PathJobOutcome.HashCurrent or PathJobOutcome.PathTombstoned or PathJobOutcome.PathAbsent => 0,
             _ when unstable => slot.Cooldown == 0 ? 5 : Math.Min(slot.Cooldown * 2, MaximumCooldownSeconds),
             _ => slot.Cooldown,
         };
@@ -358,6 +370,12 @@ public sealed partial class SqliteIndexJobRepository
         }
 
         token.ThrowIfCancellationRequested();
+        string commitAt = UtcTimestamp.Format(_clock.GetUtcNow());
+        if (string.CompareOrdinal(commitAt, slot.StartedAt) < 0 || string.CompareOrdinal(commitAt, slot.LeaseUntil) >= 0)
+        {
+            return new(PathJobOutcome.LeaseLost, PathJobDisposition.NotSettled);
+        }
+
         await tx.CommitAsync(token).ConfigureAwait(false);
         return new(outcome, disposition);
     }
@@ -365,7 +383,8 @@ public sealed partial class SqliteIndexJobRepository
     private static PathJobDisposition GetDisposition(PathJobOutcome outcome, int attempts) => outcome switch
     {
         PathJobOutcome.HashVerified or PathJobOutcome.HashCurrent or PathJobOutcome.HashRecent or PathJobOutcome.HashDeferred
-            or PathJobOutcome.FileChanged or PathJobOutcome.RootRecheckRequired => PathJobDisposition.Completed,
+            or PathJobOutcome.FileChanged or PathJobOutcome.RootRecheckRequired
+            or PathJobOutcome.PathTombstoned or PathJobOutcome.PathAbsent => PathJobDisposition.Completed,
         PathJobOutcome.JobStale or PathJobOutcome.Stopped => PathJobDisposition.Cancelled,
         PathJobOutcome.PathBusy or PathJobOutcome.HashBusy or PathJobOutcome.RootUnavailable or PathJobOutcome.RootUnverified
             or PathJobOutcome.JobDeadline or PathJobOutcome.ReconciliationDeferred or PathJobOutcome.StorageBusy
@@ -397,37 +416,149 @@ public sealed partial class SqliteIndexJobRepository
             return PathObservationGate.Reconcile;
         }
 
-        int index = 0;
-        for (int separator = slot.Key.IndexOf('\\'); separator >= 0; separator = slot.Key.IndexOf('\\', separator + 1))
+        if (!await CheckAncestorsAsync(tx, slot.RootId, context.Exclusions, slot.Key, observation.Ancestors, token)
+            .ConfigureAwait(false))
         {
-            string ancestorKey = slot.Key[..separator];
-            if (index >= observation.Ancestors.Count || observation.Ancestors[index++] is not { } ancestor
-                || ancestor.PathKey != ancestorKey)
-            {
-                throw new ArgumentException("The verified observation has an invalid ancestor chain.", nameof(observation));
-            }
-
-            if (context.Exclusions.Rules.MatchOwnKey(ancestorKey) == ExclusionMatch.Exact)
-            {
-                continue;
-            }
-
-            FileEntry? row = await SqliteFileEntryRepository.GetByPathKeyAsync(PathConnection(tx), tx, slot.RootId, ancestorKey, token)
-                .ConfigureAwait(false);
-            if (row is not { EntryType: IndexEntryType.Directory, IsDeleted: false }
-                || row.IndexingStatus == FileEntryIndexingStatus.Excluded || row.VolumeFileIdentity != ancestor.VolumeFileIdentity)
-            {
-                return PathObservationGate.Reconcile;
-            }
-        }
-
-        if (observation.Ancestors.Count != index)
-        {
-            throw new ArgumentException("The verified observation has an invalid ancestor chain.", nameof(observation));
+            return PathObservationGate.Reconcile;
         }
 
         return context.Entry is { Sha256: not null } existing && SqliteFileEntryRepository.IsSamePathObservation(existing, file)
             ? PathObservationGate.CurrentDigest : PathObservationGate.Eligible;
+    }
+
+    private static async Task<bool> CheckAncestorsAsync(SqliteTransaction tx, long rootId, RootExclusionSnapshot exclusions,
+        string key, IReadOnlyList<VerifiedPathAncestor> ancestors, CancellationToken token)
+    {
+        int index = 0;
+        for (int separator = key.IndexOf('\\'); separator >= 0; separator = key.IndexOf('\\', separator + 1))
+        {
+            string ancestorKey = key[..separator];
+            if (index >= ancestors.Count || ancestors[index++] is not { } ancestor
+                || ancestor.PathKey != ancestorKey)
+            {
+                throw new ArgumentException("The verified ancestor chain does not match the path.", nameof(ancestors));
+            }
+
+            if (exclusions.Rules.MatchOwnKey(ancestorKey) == ExclusionMatch.Exact)
+            {
+                continue;
+            }
+
+            FileEntry? row = await SqliteFileEntryRepository.GetByPathKeyAsync(PathConnection(tx), tx, rootId, ancestorKey, token)
+                .ConfigureAwait(false);
+            if (row is not { EntryType: IndexEntryType.Directory, IsDeleted: false }
+                || row.IndexingStatus == FileEntryIndexingStatus.Excluded || row.VolumeFileIdentity != ancestor.VolumeFileIdentity)
+            {
+                return false;
+            }
+        }
+
+        if (ancestors.Count != index)
+        {
+            throw new ArgumentException("The verified ancestor chain does not match the path.", nameof(ancestors));
+        }
+
+        return true;
+    }
+
+    private static async Task<PathJobOutcome> RetireAbsentPathAsync(SqliteTransaction tx, PathSlot slot,
+        PathRecheckContext context, VerifiedPathAbsence absence, DateTimeOffset deletedAt, CancellationToken token)
+    {
+        if (absence.RootId != slot.RootId || absence.PolicyRevision != slot.Policy || absence.PathKey != slot.Key
+            || !IndexEntryPath.TryNormalizeKey(absence.MissingRelativePath, out string? missingKey)
+            || (missingKey != slot.Key && !slot.Key.StartsWith(missingKey + "\\", StringComparison.Ordinal)))
+        {
+            throw new ArgumentException("The verified absence does not match the leased key.", nameof(absence));
+        }
+
+        if (context.Entry is not { } entry
+            || context.Exclusions.Rules.MatchKey(missingKey) != ExclusionMatch.None
+            || !await CheckAncestorsAsync(tx, slot.RootId, context.Exclusions, missingKey, absence.Ancestors, token)
+                .ConfigureAwait(false))
+        {
+            return PathJobOutcome.RootRecheckRequired;
+        }
+
+        if (missingKey == slot.Key)
+        {
+            if (entry.RelativePath != absence.MissingRelativePath)
+            {
+                return PathJobOutcome.RootRecheckRequired;
+            }
+        }
+        else
+        {
+            FileEntry? missing = await SqliteFileEntryRepository.GetByPathKeyAsync(PathConnection(tx), tx, slot.RootId, missingKey, token)
+                .ConfigureAwait(false);
+            if (!entry.IsDeleted || missing is not { IsDeleted: true, EntryType: IndexEntryType.Directory }
+                || missing.RelativePath != absence.MissingRelativePath
+                || !entry.RelativePath.StartsWith(missing.RelativePath + "\\", StringComparison.Ordinal))
+            {
+                return PathJobOutcome.RootRecheckRequired;
+            }
+        }
+
+        string descendants = entry.EntryType == IndexEntryType.Directory || entry.IsDeleted
+            ? $"UNION ALL SELECT id FROM ({RetirementDescendants})" : "";
+        List<long> eligible = [];
+        int textUnits = 0;
+        int rows = 0;
+        await using (SqliteCommand command = PathCommand(tx,
+            $"""
+            WITH candidates AS MATERIALIZED (
+                SELECT id FROM file_entries WHERE root_id = $root AND path_key = $key
+                {descendants}
+            )
+            SELECT f.id, f.is_deleted, f.indexing_status <> 'excluded' AND NOT {SqliteExclusionPolicy.Matches("f.root_id", "f.path_key")},
+                   COALESCE(c.content_length, 0)
+            FROM candidates JOIN file_entries f ON f.id = candidates.id
+            LEFT JOIN file_contents c ON c.file_id = f.id;
+            """, ("$root", slot.RootId), ("$key", slot.Key)))
+        await using (SqliteDataReader reader = await command.ExecuteReaderAsync(token).ConfigureAwait(false))
+        {
+            while (await reader.ReadAsync(token).ConfigureAwait(false))
+            {
+                token.ThrowIfCancellationRequested();
+                if (++rows > MaximumRetiredDescendants + 1)
+                {
+                    return PathJobOutcome.RootRecheckRequired;
+                }
+
+                if (reader.GetBoolean(1))
+                {
+                    continue;
+                }
+
+                if (entry.IsDeleted)
+                {
+                    return PathJobOutcome.RootRecheckRequired;
+                }
+
+                if (reader.GetBoolean(2))
+                {
+                    textUnits += reader.GetInt32(3);
+                    if (textUnits > SqliteFileEntryRepository.MaximumRetirementText)
+                    {
+                        return PathJobOutcome.RootRecheckRequired;
+                    }
+
+                    eligible.Add(reader.GetInt64(0));
+                }
+            }
+        }
+
+        if (entry.IsDeleted)
+        {
+            return PathJobOutcome.PathAbsent;
+        }
+
+        if (eligible.Count == 0)
+        {
+            return PathJobOutcome.RootRecheckRequired;
+        }
+
+        await SqliteFileEntryRepository.TombstoneRowsAsync(tx, slot.RootId, eligible, deletedAt, token).ConfigureAwait(false);
+        return PathJobOutcome.PathTombstoned;
     }
 
     private static async Task<bool> ContextMatchesAsync(SqliteTransaction tx, PathSlot slot, PathRecheckContext context,

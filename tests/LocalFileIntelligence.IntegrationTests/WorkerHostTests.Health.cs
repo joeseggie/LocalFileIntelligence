@@ -163,7 +163,7 @@ public sealed partial class WorkerHostTests
             Assert.Equal(ScanCoverage.Verified, complete.Roots[0].MetadataCoverage);
             Assert.True(complete.Roots[0].HashCoverageComplete);
             Assert.Equal("root_replaced", complete.Roots[1].Index.LatestScan?.ReasonCode);
-            Assert.Equal(new RootInventory.NotCounted(InventoryOmission.Error), complete.Roots[1].Index.Inventory);
+            Assert.Equal(new RootInventory.NotCounted(InventoryOmission.CacheFenced), complete.Roots[1].Index.Inventory);
             Assert.DoesNotContain("sentinel", complete.ToString(), StringComparison.OrdinalIgnoreCase);
         }
         finally

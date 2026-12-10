@@ -17,6 +17,148 @@ public sealed partial class BackgroundJobProcessorTests
     private static readonly string Digest = new('b', 64);
 
     [Fact]
+    public async Task RetentionRunsAtStartupAndOnceAMinuteWithNoEligibleRoots()
+    {
+        await using Fixture fixture = await Fixture.CreateAsync(maintenance: static entries => entries);
+        DateTimeOffset cutoff = Start.AddDays(-7);
+        FileEntry first = await fixture.Entries.UpsertAsync(1, new(Key, IndexEntryType.File, 0, cutoff, cutoff, cutoff));
+        FileEntry second = await fixture.Entries.UpsertAsync(2, new(Other, IndexEntryType.File, 0, cutoff, cutoff, cutoff));
+        await fixture.Entries.TombstoneAsync(1, Key, cutoff);
+        await fixture.Entries.TombstoneAsync(2, Other, cutoff.AddSeconds(1));
+        await fixture.Roots.UpdateStateAsync(1, false, IndexRootStatus.Ready, Start);
+        await fixture.Roots.UpdateStateAsync(2, true, IndexRootStatus.Paused, Start);
+        fixture.Start();
+
+        await fixture.Polling.Reader.ReadAsync().AsTask().WaitAsync(Wait);
+        Assert.Null(await fixture.Entries.GetByIdAsync(1, first.Id));
+        Assert.NotNull(await fixture.Entries.GetByIdAsync(2, second.Id));
+        fixture.Clock.Advance(TimeSpan.FromSeconds(59));
+        await fixture.Polling.Reader.ReadAsync().AsTask().WaitAsync(Wait);
+        Assert.NotNull(await fixture.Entries.GetByIdAsync(2, second.Id));
+        fixture.Clock.Advance(TimeSpan.FromSeconds(1));
+        fixture.Signal();
+        await fixture.Polling.Reader.ReadAsync().AsTask().WaitAsync(Wait);
+        Assert.Null(await fixture.Entries.GetByIdAsync(2, second.Id));
+        Assert.Equal(0, await fixture.Database.ScalarAsync("SELECT count(*) FROM index_jobs;"));
+    }
+
+    [Fact]
+    public async Task CacheDrainRotatesPendingRootsWithoutIdleWaitsOrBlockingPaths()
+    {
+        List<RootCacheDrainResult> batches = [];
+        TaskCompletionSource<RootCacheDrainResult[]> finished = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using Fixture fixture = await Fixture.CreateAsync(maintenance: entries => new TestMaintenance(async (after, token) =>
+        {
+            RootCacheDrainResult? batch = await entries.DrainRootCacheAsync(after, token);
+            if (batch is { } drained)
+            {
+                batches.Add(drained);
+            }
+            else
+            {
+                finished.TrySetResult([.. batches]);
+            }
+
+            return batch;
+        }));
+        await fixture.Database.ExecuteAsync(
+            """
+            WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i < $count)
+            INSERT INTO file_entries (root_id, relative_path, path_key, parent_path_key, name, extension,
+                entry_type, created_at_fs, modified_at_fs, last_seen_at, extraction_status, indexing_status, sha256)
+            SELECT r.id, 'cached' || i, 'CACHED' || i, '', 'cached' || i, '', 'file',
+                $time, $time, $time, 'pending', 'pending', $digest FROM n CROSS JOIN index_roots r;
+            UPDATE index_roots SET status = 'error', cache_state = 'pending', cache_fence_generation = scan_generation;
+            """, ("$count", SqliteRootCache.BatchSize + 1), ("$time", UtcTimestamp.Format(Start)), ("$digest", Digest));
+        IndexRoot root = await fixture.Roots.AddAsync(new(@"C:\Synthetic3", "Synthetic root 3", "volume-1", "directory-3", Start));
+        root = Assert.IsType<IndexRoot>(await fixture.Roots.UpdateStateAsync(root.Id, true, IndexRootStatus.Ready, Start));
+        Assert.Equal(PathBatchOutcome.Queued,
+            await fixture.Jobs.TryEnqueuePathsAsync(root.Id, root.PolicyRevision, [Key], Start, default));
+        fixture.JobHooks.BeforeSettle = _ => Assert.Equal(new RootCacheDrainResult(1, false), Assert.Single(batches));
+        fixture.Start();
+
+        PathJobObservation path = await fixture.NextAsync();
+        Assert.Equal(root.Id, path.RootId);
+        Assert.Equal(PathJobOutcome.HashVerified, path.Outcome);
+        Assert.Equal(new RootCacheDrainResult[] { new(1, false), new(2, false), new(1, true), new(2, true) },
+            await finished.Task.WaitAsync(Wait));
+    }
+
+    [Theory]
+    [InlineData(IndexMaintenanceIssue.StorageBusy)]
+    [InlineData(IndexMaintenanceIssue.StorageUnavailable)]
+    [InlineData(IndexMaintenanceIssue.Deadline)]
+    public async Task DeferredCacheDrainReportsFailureAndRetriesWithoutBlockingPaths(IndexMaintenanceIssue expected)
+    {
+        TaskCompletionSource entered = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource retried = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using Fixture fixture = await Fixture.CreateAsync(maintenance: _ => new TestMaintenance(DrainAsync));
+        await fixture.HintAsync(1, Key);
+        fixture.Start();
+
+        await entered.Task.WaitAsync(Wait);
+        if (expected == IndexMaintenanceIssue.Deadline)
+        {
+            fixture.Clock.Advance(TimeSpan.FromSeconds(2));
+        }
+
+        Assert.Equal(expected, await fixture.MaintenanceIssues.Reader.ReadAsync().AsTask().WaitAsync(Wait));
+        Assert.Equal(PathJobOutcome.HashVerified, (await fixture.NextAsync()).Outcome);
+        await fixture.Polling.Reader.ReadAsync().AsTask().WaitAsync(Wait);
+        fixture.Clock.Advance(TimeSpan.FromSeconds(4));
+        fixture.Signal();
+        await fixture.Polling.Reader.ReadAsync().AsTask().WaitAsync(Wait);
+        Assert.False(retried.Task.IsCompleted);
+
+        fixture.Clock.Advance(TimeSpan.FromSeconds(1));
+        fixture.Signal();
+        await retried.Task.WaitAsync(Wait);
+        Assert.False(fixture.MaintenanceIssues.Reader.TryRead(out _));
+
+        async Task<RootCacheDrainResult?> DrainAsync(long _, CancellationToken token)
+        {
+            if (!entered.TrySetResult())
+            {
+                retried.TrySetResult();
+                return null;
+            }
+
+            switch (expected)
+            {
+                case IndexMaintenanceIssue.StorageBusy:
+                    throw new TestStorageFailure(PathJobOutcome.StorageBusy);
+                case IndexMaintenanceIssue.StorageUnavailable:
+                    throw new TestStorageFailure(PathJobOutcome.StorageUnavailable);
+                case IndexMaintenanceIssue.Deadline:
+                    await Task.Delay(Timeout.InfiniteTimeSpan, token);
+                    return null;
+                default:
+                    throw new ArgumentOutOfRangeException(nameof(expected));
+            }
+        }
+    }
+
+    [Fact]
+    public async Task StopDuringCacheDrainCancelsDispatcherWithoutReportingDeadline()
+    {
+        TaskCompletionSource entered = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using Fixture fixture = await Fixture.CreateAsync(maintenance: _ => new TestMaintenance(async (_, token) =>
+        {
+            entered.SetResult();
+            await Task.Delay(Timeout.InfiniteTimeSpan, token);
+            return null;
+        }));
+        await fixture.HintAsync(1, Key);
+        fixture.Start();
+
+        await entered.Task.WaitAsync(Wait);
+        await fixture.CancelAsync();
+        Assert.True(fixture.Run.IsCanceled);
+        Assert.False(fixture.MaintenanceIssues.Reader.TryRead(out _));
+        Assert.Equal(0, await fixture.AttemptsAsync(1));
+    }
+
+    [Fact]
     public async Task HashTimeoutsPaceHotHintsWithoutPrefetchingOrBlockingOtherWork()
     {
         await using Fixture fixture = await Fixture.CreateAsync();
@@ -588,14 +730,24 @@ public sealed partial class BackgroundJobProcessorTests
         internal Func<IndexRoot, string, CancellationToken, VerifiedPathLookup> Lookup { get; set; } =
             (root, key, _) => new VerifiedPathLookup.Opened(new TestFile(File(root, key)));
         internal Func<IndexRoot, CancellationToken, PathJobOutcome?> Probe { get; set; } = (_, _) => null;
-        public VerifiedPathLookup Open(IndexRoot root, RootExclusionSnapshot exclusions, string pathKey, CancellationToken token) =>
+        public VerifiedPathLookup Open(IndexRoot root, RootExclusionSnapshot exclusions, string pathKey, CancellationToken token,
+            IndexedPathEndpoint? indexed = null) =>
             Lookup(root, pathKey, token);
-        public PathJobOutcome? ProbeRoot(IndexRoot root, CancellationToken token) => Probe(root, token);
+        public VerifiedRootProbe ProbeRoot(IndexRoot root, CancellationToken token) => new(Probe(root, token));
     }
 
     private sealed class TestStorageFailure(PathJobOutcome outcome) : Exception
     {
         internal PathJobOutcome Outcome { get; } = outcome;
+    }
+
+    private sealed class TestMaintenance(Func<long, CancellationToken, Task<RootCacheDrainResult?>> drain) : IIndexMaintenance
+    {
+        public Task<RootCacheDrainResult?> DrainRootCacheAsync(long afterRootId, CancellationToken cancellationToken) =>
+            drain(afterRootId, cancellationToken);
+
+        public Task<int> PurgeExpiredTombstonesAsync(DateTimeOffset now, CancellationToken cancellationToken) =>
+            Task.FromResult(0);
     }
 
     private sealed class ProbedJobs(IPathRecheckJobRepository inner) : IPathRecheckJobRepository
@@ -641,7 +793,8 @@ public sealed partial class BackgroundJobProcessorTests
         private readonly CancellationTokenSource _stop = new(Wait + Wait);
         private readonly BackgroundJobProcessor _processor;
 
-        private Fixture(DatabaseFixture database, Action<TimeSpan>? observeTimer)
+        private Fixture(DatabaseFixture database, Action<TimeSpan>? observeTimer,
+            Func<IIndexMaintenance, IIndexMaintenance>? maintenance)
         {
             Database = database;
             Clock = new(BackgroundJobProcessorTests.Start)
@@ -664,7 +817,8 @@ public sealed partial class BackgroundJobProcessorTests
             Entries = new(database.Factory);
             JobHooks = new(Jobs);
             _processor = new(JobHooks, Roots, Reader, _ => false, new HashSet<long>(), error => (error as TestStorageFailure)?.Outcome,
-                observation => Observations.Writer.TryWrite(observation), Clock);
+                observation => Observations.Writer.TryWrite(observation), Clock, maintenance: maintenance?.Invoke(Entries),
+                observeMaintenance: issue => MaintenanceIssues.Writer.TryWrite(issue));
         }
 
         internal DatabaseFixture Database { get; }
@@ -675,12 +829,14 @@ public sealed partial class BackgroundJobProcessorTests
         internal ProbedJobs JobHooks { get; }
         internal TestReader Reader { get; } = new();
         internal Channel<PathJobObservation> Observations { get; } = Channel.CreateUnbounded<PathJobObservation>();
+        internal Channel<IndexMaintenanceIssue> MaintenanceIssues { get; } = Channel.CreateUnbounded<IndexMaintenanceIssue>();
         internal Channel<byte> Polling { get; } = Channel.CreateUnbounded<byte>();
         internal Channel<byte> PolicyTimers { get; } = Channel.CreateUnbounded<byte>();
         internal Task Run { get; private set; } = Task.CompletedTask;
 
-        internal static async Task<Fixture> CreateAsync(Action<TimeSpan>? observeTimer = null) =>
-            new(await DatabaseFixture.CreateAsync(), observeTimer);
+        internal static async Task<Fixture> CreateAsync(
+            Action<TimeSpan>? observeTimer = null, Func<IIndexMaintenance, IIndexMaintenance>? maintenance = null) =>
+            new(await DatabaseFixture.CreateAsync(), observeTimer, maintenance);
         internal void Start() => Run = _processor.RunAsync(_stop.Token);
         internal void Signal() => _processor.SignalWork();
         internal async Task HintAsync(long root, params string[] keys)

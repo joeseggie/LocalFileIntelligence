@@ -3,6 +3,7 @@ using System.Security.AccessControl;
 using System.Security.Principal;
 using LocalFileIntelligence.Application.Enrollment;
 using LocalFileIntelligence.Application.Persistence;
+using LocalFileIntelligence.Core.Configuration;
 using LocalFileIntelligence.Infrastructure.Enrollment;
 using LocalFileIntelligence.Storage;
 using Microsoft.Data.Sqlite;
@@ -179,13 +180,25 @@ public sealed class InstalledStorageTests
     public async Task OlderLedgerPrefixReadsRegisteredRootsWithoutMigratingOrCheckingUnrelatedContent()
     {
         using InstalledStorageFixture fixture = new();
-        IndexRoot root;
+        using IVerifiedRootDirectory directory = new WindowsRootDirectoryVerifier().Open(fixture.CreateFolder("selected"), default);
         using (WorkerStorageOwner worker = await fixture.OpenWorkerAsync())
         {
             await SqliteMigrationRunner.ApplyAsync(worker.Factory,
                 [await SqliteMigrationRunnerTests.LoadEmbeddedMigrationAsync(1, "initial_schema")]);
-            root = await RegisterAsync(fixture, worker, "selected");
             await using SqliteConnectionLease writer = await worker.Factory.OpenWriterAsync();
+            await using SqliteCommand register = writer.Connection.CreateCommand();
+            register.CommandText =
+                """
+                INSERT INTO index_roots (path, path_key, display_name, status, volume_identity,
+                    directory_identity, scan_generation, created_at, updated_at)
+                VALUES ($path, $key, 'selected', 'paused', $volume, $directory, 7, $now, $now);
+                """;
+            register.Parameters.AddWithValue("$path", directory.Path);
+            register.Parameters.AddWithValue("$key", SelectedFolderPath.NormalizeKey(directory.Path));
+            register.Parameters.AddWithValue("$volume", directory.VolumeIdentity);
+            register.Parameters.AddWithValue("$directory", directory.DirectoryIdentity);
+            register.Parameters.AddWithValue("$now", UtcTimestamp.Format(DateTimeOffset.UtcNow));
+            await register.ExecuteNonQueryAsync();
             await ExecuteAsync(writer.Connection,
                 """
                 PRAGMA ignore_check_constraints = ON;
@@ -194,7 +207,13 @@ public sealed class InstalledStorageTests
                 """);
         }
 
-        Assert.Equal(root, Assert.Single(await fixture.ReadSelectionAsync()));
+        IndexRoot root = Assert.Single(await fixture.ReadSelectionAsync());
+        Assert.Equal(directory.Path, root.Path);
+        Assert.Equal(directory.VolumeIdentity, root.VolumeIdentity);
+        Assert.Equal(directory.DirectoryIdentity, root.DirectoryIdentity);
+        Assert.Equal(IndexRootStatus.Paused, root.Status);
+        Assert.Equal(7, root.ScanGeneration);
+        Assert.Equal(RootCacheState.Current, root.CacheState);
         using WorkerStorageOwner reopened = await fixture.OpenWorkerAsync();
         await using SqliteConnectionLease reader = await reopened.Factory.OpenReaderAsync();
         await using SqliteCommand ledger = reader.Connection.CreateCommand();

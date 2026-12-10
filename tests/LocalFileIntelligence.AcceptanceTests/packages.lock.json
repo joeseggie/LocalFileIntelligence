@@ -464,7 +464,8 @@
           "LocalFileIntelligence.Infrastructure": "[1.0.0, )",
           "LocalFileIntelligence.Storage": "[1.0.0, )",
           "Microsoft.Extensions.Hosting": "[11.0.1, )",
-          "Microsoft.Extensions.Hosting.WindowsServices": "[11.0.1, )"
+          "Microsoft.Extensions.Hosting.WindowsServices": "[11.0.1, )",
+          "System.Text.Json": "[11.0.1, )"
         }
       },
       "Microsoft.Data.Sqlite": {
@@ -517,6 +518,16 @@
           "Microsoft.Extensions.Hosting": "11.0.1",
           "Microsoft.Extensions.Logging.EventLog": "11.0.1",
           "System.ServiceProcess.ServiceController": "11.0.1"
+        }
+      },
+      "System.Text.Json": {
+        "type": "CentralTransitive",
+        "requested": "[11.0.1, )",
+        "resolved": "11.0.1",
+        "contentHash": "kG6MwRvVAzYZyiGYddvC9vqL5FXJva0nGCW69oAsCmWh3zxipvz2QC78o+Z42wH8lSCI4E7vP4Hk9TvhcLmCwA==",
+        "dependencies": {
+          "System.IO.Pipelines": "11.0.1",
+          "System.Text.Encodings.Web": "11.0.1"
         }
       }
     }

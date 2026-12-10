@@ -179,6 +179,55 @@ public sealed partial class WindowsEnrolledTreeReaderTests
 
         Directory.Move(Selected, Path.Combine(Parent, "previous"));
         Directory.CreateDirectory(Selected);
-        Assert.Equal(PathJobOutcome.RootUnverified, reader.ProbeRoot(root, default));
+        VerifiedRootProbe probe = reader.ProbeRoot(root, default);
+        Assert.Equal(PathJobOutcome.RootUnverified, probe.Failure);
+        Assert.Equal(RootBindingLossKind.Replaced, probe.Loss?.Kind);
+    }
+
+    [WindowsTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void NamedMissRequiresStoredSpellingOnAFreshVerifiedParent(bool recreated)
+    {
+        string parent = Directory.CreateDirectory(Path.Combine(Selected, "Nested")).FullName;
+        string name = Path.Combine(parent, "Camel.txt");
+        IndexRoot root = OpenSyntheticRoot();
+        SafeFileHandle? firstMiss = null;
+        bool confirmed = false;
+        WindowsVerifiedPathReader reader = new(Query);
+
+        VerifiedPathLookup result = reader.Open(root, EmptyExclusions(root), @"NESTED\CAMEL.TXT", default,
+            new(@"Nested\Camel.txt", IndexEntryType.File, false));
+        Assert.True(confirmed);
+        if (recreated)
+        {
+            Assert.Equal(PathJobOutcome.RootRecheckRequired, Assert.IsType<VerifiedPathLookup.Rejected>(result).Outcome);
+        }
+        else
+        {
+            VerifiedPathAbsence evidence = Assert.IsType<VerifiedPathLookup.Absent>(result).Evidence;
+            Assert.Equal(@"Nested\Camel.txt", evidence.MissingRelativePath);
+            Assert.Equal("NESTED", Assert.Single(evidence.Ancestors).PathKey);
+        }
+
+        int Query(SafeFileHandle handle, Span<byte> buffer, string? filter, out nuint bytes)
+        {
+            if (filter == "CAMEL.TXT")
+            {
+                firstMiss = handle;
+            }
+            else if (filter == "Camel.txt")
+            {
+                Assert.NotNull(firstMiss);
+                Assert.NotEqual(firstMiss.DangerousGetHandle(), handle.DangerousGetHandle());
+                confirmed = true;
+                if (recreated)
+                {
+                    File.WriteAllText(name, "synthetic replacement");
+                }
+            }
+
+            return WindowsDirectoryCursor.QueryNamedPage(handle, buffer, filter, out bytes);
+        }
     }
 }

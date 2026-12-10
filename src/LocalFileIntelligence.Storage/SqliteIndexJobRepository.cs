@@ -108,13 +108,15 @@ public sealed partial class SqliteIndexJobRepository : IIndexJobRepository, IRoo
               AND r.enabled = 1
               AND (r.status IN ('pending', 'scanning', 'ready')
                    OR ($root_reconciliation AND r.status = 'error' AND $job_type = 'reconcile' AND $file_id IS NULL))
+              AND (r.cache_state <> 'pending' OR $root_reconciliation)
               AND r.policy_revision = $policy_revision
               AND (
                   $file_id IS NULL
-                  OR EXISTS (
+                  OR r.cache_state = 'current' AND EXISTS (
                       SELECT 1 FROM file_entries AS f
                       WHERE f.id = $file_id AND f.root_id = r.id
                         AND f.revision = $file_revision AND f.is_deleted = 0 AND f.entry_type = 'file'
+                        AND f.last_seen_generation >= r.visible_generation_floor
                         AND f.indexing_status <> 'excluded'
                         AND NOT {SqliteExclusionPolicy.Matches("f.root_id", "f.path_key")}
                   )
@@ -395,18 +397,20 @@ public sealed partial class SqliteIndexJobRepository : IIndexJobRepository, IRoo
                           AND NOT {HasPathPayload(job)})
                   )
                   AND r.policy_revision = {job}.expected_policy_revision
+                  AND (r.cache_state <> 'pending' OR ({IsRootMarker(job)} AND NOT {HasPathPayload(job)}))
                   AND NOT EXISTS (
                       SELECT 1 FROM path_recheck_jobs AS path WHERE path.job_id = {job}.id
-                        AND (r.status NOT IN ({ClaimableRootStatuses})
+                        AND (r.cache_state <> 'current' OR r.status NOT IN ({ClaimableRootStatuses})
                              OR {SqliteExclusionPolicy.Matches("path.root_id", "path.path_key")})
                   )
                   AND (
                       {job}.file_id IS NULL
-                      OR EXISTS (
+                      OR r.cache_state = 'current' AND EXISTS (
                           SELECT 1 FROM file_entries AS f
                           WHERE f.id = {job}.file_id AND f.root_id = {job}.root_id
                             AND f.revision = {job}.expected_file_revision
                             AND f.is_deleted = 0 AND f.entry_type = 'file'
+                            AND f.last_seen_generation >= r.visible_generation_floor
                             AND f.indexing_status <> 'excluded'
                             AND NOT {SqliteExclusionPolicy.Matches("f.root_id", "f.path_key")}
                       )

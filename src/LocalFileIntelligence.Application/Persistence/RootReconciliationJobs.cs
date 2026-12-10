@@ -1,3 +1,5 @@
+using LocalFileIntelligence.Application.Enumeration;
+
 namespace LocalFileIntelligence.Application.Persistence;
 
 public sealed record RootMarker(long Id, long RootId, long PolicyRevision, int Attempts, DateTimeOffset DueAt);
@@ -29,7 +31,7 @@ public enum RootReconciliationIssue { ClockRegression, FinishDeadline, WriteFail
 
 public readonly record struct RootMarkerOutcome(
     RootMarkerDisposition Disposition, ScanTerminalReason? ScanReason = null,
-    RootProbeFailure? ProbeFailure = null, RootReconciliationIssue? Issue = null)
+    RootProbeFailure? ProbeFailure = null, RootReconciliationIssue? Issue = null, RootBindingLoss? BindingLoss = null)
 {
     public string ReasonCode => (ScanReason, ProbeFailure, Issue) switch
     {

@@ -5,6 +5,7 @@ using LocalFileIntelligence.Application.Health;
 using LocalFileIntelligence.Application.Persistence;
 using LocalFileIntelligence.Application.Watching;
 using LocalFileIntelligence.Indexer;
+using LocalFileIntelligence.Infrastructure.Enrollment;
 using LocalFileIntelligence.Infrastructure.Enumeration;
 using LocalFileIntelligence.Infrastructure.Identity;
 using LocalFileIntelligence.Infrastructure.Watching;
@@ -257,7 +258,7 @@ internal sealed class IndexingWorker(
             reader = decorate(reader);
         }
 
-        RootScanRunner runner = new(scans, new(new(roots, reader, clock), entries, clock), clock);
+        RootScanRunner runner = new(scans, new(new(roots, reader, clock, WindowsRootDirectoryVerifier.ProbeBinding), entries, clock), clock);
         WorkerReconciliationDiagnostics reconciliationDiagnostics = new(diagnostics, clock);
         StartupIndexingPass pass = new(roots, scans, jobs, runner, clock, storage.Overlaps,
             error => installed is not null && error is InstalledStorageGuardException, ResetStartupPacingAsync);
@@ -291,7 +292,8 @@ internal sealed class IndexingWorker(
             {
                 pathDiagnostics.Observe(observation);
                 pathHooks?.Observe?.Invoke(observation);
-            }, clock, reconciliation);
+            }, clock, reconciliation, entries,
+            issue => diagnostics.Write(new(DiagnosticCode.IndexMaintenanceDeferred, MaintenanceIssue: issue)));
         coordinator = new(roots, watchHooks?.DecorateScheduler?.Invoke(jobs) ?? jobs,
             watchHooks?.DecorateFactory?.Invoke(factory) ?? factory, storage.Overlaps,
             error => WorkerCommand.ClassifyWatchStorageFailure(error, installed is not null),

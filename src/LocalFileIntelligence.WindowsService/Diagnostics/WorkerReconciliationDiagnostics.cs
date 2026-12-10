@@ -1,3 +1,4 @@
+using LocalFileIntelligence.Application.Enumeration;
 using LocalFileIntelligence.Application.Persistence;
 using LocalFileIntelligence.Core.Configuration;
 using LocalFileIntelligence.Indexer;
@@ -31,12 +32,14 @@ internal sealed class WorkerReconciliationDiagnostics(WorkerDiagnostics diagnost
         }
 
         root.LastObserved = now;
-        var key = (observation.Event, observation.Outcome, observation.Issue);
-        if (observation.Event == RootReconciliationEvent.Result && observation.Outcome?.Disposition is
+        OutcomeKey? outcome = observation.Outcome is { } result
+            ? new(result.Disposition, result.ScanReason, result.ProbeFailure, result.Issue, result.BindingLoss?.Kind)
+            : null;
+        if (observation.Event == RootReconciliationEvent.Result && outcome?.Disposition is
             RootMarkerDisposition.Completed or RootMarkerDisposition.CoverageOnly or RootMarkerDisposition.Superseded
             or RootMarkerDisposition.Stopped)
         {
-            var routine = (observation.PolicyRevision, observation.Outcome, observation.HashCoverageComplete);
+            var routine = (observation.PolicyRevision, outcome, observation.HashCoverageComplete);
             if (root.Routine == routine)
             {
                 return;
@@ -47,6 +50,7 @@ internal sealed class WorkerReconciliationDiagnostics(WorkerDiagnostics diagnost
         else
         {
             root.Routine = null;
+            var key = (observation.Event, outcome, observation.Issue);
             if (root.Failures.TryGetValue(key, out TimeSpan due) && now < due)
             {
                 return;
@@ -58,10 +62,14 @@ internal sealed class WorkerReconciliationDiagnostics(WorkerDiagnostics diagnost
         diagnostics.Write(WorkerDiagnosticEvent.FromReconciliation(observation));
     }
 
+    private readonly record struct OutcomeKey(
+        RootMarkerDisposition Disposition, ScanTerminalReason? ScanReason, RootProbeFailure? ProbeFailure,
+        RootReconciliationIssue? Issue, RootBindingLossKind? LossKind);
+
     private sealed class RootNotices
     {
         internal TimeSpan LastObserved { get; set; }
-        internal (long Policy, RootMarkerOutcome? Outcome, bool? HashCoverage)? Routine { get; set; }
-        internal Dictionary<(RootReconciliationEvent Event, RootMarkerOutcome? Outcome, RootReconciliationIssue? Issue), TimeSpan> Failures { get; } = [];
+        internal (long Policy, OutcomeKey? Outcome, bool? HashCoverage)? Routine { get; set; }
+        internal Dictionary<(RootReconciliationEvent Event, OutcomeKey? Outcome, RootReconciliationIssue? Issue), TimeSpan> Failures { get; } = [];
     }
 }

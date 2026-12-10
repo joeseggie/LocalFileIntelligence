@@ -11,11 +11,12 @@ public sealed class SqliteIndexRootRepository : IIndexRootRepository
     private static readonly UTF8Encoding StrictUtf8 = new(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
     private readonly SqliteConnectionFactory _connectionFactory;
 
-    private const string SelectColumns =
+    private const string RegistrationColumns =
         """
         id, path, path_key, display_name, enabled, status, volume_identity, directory_identity,
-        policy_revision, index_revision, created_at, updated_at, last_scan_at, last_error
+        policy_revision, index_revision, created_at, updated_at, last_scan_at, last_error, scan_generation
         """;
+    private const string SelectColumns = RegistrationColumns + ", cache_state";
 
     public SqliteIndexRootRepository(SqliteConnectionFactory connectionFactory)
     {
@@ -214,11 +215,12 @@ public sealed class SqliteIndexRootRepository : IIndexRootRepository
     }
 
     internal static async Task<IReadOnlyList<IndexRoot>> ReadRootsAsync(
-        SqliteConnection connection, SqliteTransaction? transaction, CancellationToken cancellationToken)
+        SqliteConnection connection, SqliteTransaction? transaction, CancellationToken cancellationToken, bool hasCacheState = true)
     {
         await using SqliteCommand command = connection.CreateCommand();
         command.Transaction = transaction;
-        command.CommandText = $"SELECT {SelectColumns} FROM index_roots ORDER BY id LIMIT $limit;";
+        string projection = hasCacheState ? SelectColumns : RegistrationColumns + ", 'current'";
+        command.CommandText = $"SELECT {projection} FROM index_roots ORDER BY id LIMIT $limit;";
         command.Parameters.AddWithValue("$limit", IndexingConfiguration.MaximumSelectedFolders + 1);
         await using SqliteDataReader reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
         List<IndexRoot> roots = [];
@@ -570,7 +572,17 @@ public sealed class SqliteIndexRootRepository : IIndexRootRepository
             UtcTimestamp.Parse(reader.GetString(10)),
             UtcTimestamp.Parse(reader.GetString(11)),
             reader.IsDBNull(12) ? null : UtcTimestamp.Parse(reader.GetString(12)),
-            reader.IsDBNull(13) ? null : ReadLastError(reader.GetString(13)));
+            reader.IsDBNull(13) ? null : ReadLastError(reader.GetString(13)))
+        {
+            ScanGeneration = reader.GetInt64(14),
+            CacheState = reader.GetString(15) switch
+            {
+                "current" => RootCacheState.Current,
+                "pending" => RootCacheState.Pending,
+                "invalidated" => RootCacheState.Invalidated,
+                _ => throw new InvalidDataException("The root cache has an invalid state."),
+            },
+        };
     }
 
     private static string ReadLastError(string code) =>
