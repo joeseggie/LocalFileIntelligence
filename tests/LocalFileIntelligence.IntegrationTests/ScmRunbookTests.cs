@@ -6,8 +6,14 @@ using LocalFileIntelligence.WindowsService;
 
 namespace LocalFileIntelligence.IntegrationTests;
 
+[CollectionDefinition(nameof(ScmRunbookCollection), DisableParallelization = true)]
+public sealed class ScmRunbookCollection;
+
+[Collection(nameof(ScmRunbookCollection))]
 public sealed class ScmRunbookTests
 {
+    // This verifies the scripts, not PowerShell startup speed on a hosted runner.
+    private static readonly TimeSpan FixtureBudget = TimeSpan.FromSeconds(30);
     private const string Exe = @"C:\Program Files\LocalFileIntelligence\LocalFileIntelligence.WindowsService.exe";
     private const string Data = @"C:\Fixture Owner\AppData\Local\Local File Intelligence Data";
     private const string Sid = "S-1-5-21-111-222-333-1001";
@@ -95,7 +101,7 @@ public sealed class ScmRunbookTests
         }
 
         using Process process = Process.Start(start) ?? throw new InvalidOperationException("Could not launch the script test.");
-        using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(15));
+        using CancellationTokenSource deadline = new(FixtureBudget);
         try
         {
             Task<string> output = process.StandardOutput.ReadToEndAsync(deadline.Token);
@@ -103,11 +109,16 @@ public sealed class ScmRunbookTests
             await process.WaitForExitAsync(deadline.Token);
             return (process.ExitCode, await output, await error);
         }
+        catch (OperationCanceledException error) when (deadline.IsCancellationRequested)
+        {
+            throw new TimeoutException($"Windows PowerShell did not finish the runbook fixture within {FixtureBudget}.", error);
+        }
         finally
         {
             if (!process.HasExited)
             {
                 process.Kill();
+                await process.WaitForExitAsync().WaitAsync(FixtureBudget);
             }
         }
     }
