@@ -90,16 +90,22 @@ already running as that owner. See `security.md` and ADR-003/016.
    watch keeps admitting work independently, including a durable successor for
    loss during the scan. Periodic admission does not require a watch.
 
-Watchers are hints, never the source of truth. Only a complete successful scan may
-tombstone unseen entries. Inaccessible subtrees, offline roots, cancellation, and
-partial enumeration must not become false mass deletion. Directory metadata is indexed
-as well as files, enabling `list_directory` and bounded trees.
+Watchers are hints, never the source of truth. Only a verified complete scan may
+sweep unseen entries. A confirmed NTFS name miss can retire a known path or small
+subtree atomically, removing its cached content and FTS terms. Proven loss of the
+enrolled directory binding instead fences the root and drains derived data in
+bounded batches. A verified rescan of the original binding can reopen only rows
+seen at or after its generation. Inaccessible subtrees, offline volumes, cancellation,
+and partial coverage are not evidence of deletion. Tombstone retention only deletes
+database rows. Directory metadata is indexed as well as files, for later bounded
+directory tools.
 
 See [ADR-018](decisions/018-verified-windows-root-watches.md) for watcher admission
 and handle ownership, [ADR-019](decisions/019-bounded-watcher-hints.md) for hint
 normalization, [ADR-020](decisions/020-durable-path-rechecks.md) for file rechecks,
-and [ADR-021](decisions/021-root-reconciliation-dispatch.md) for root dispatch,
-cadence and recovery.
+[ADR-021](decisions/021-root-reconciliation-dispatch.md) for root dispatch,
+cadence and recovery, and [ADR-022](decisions/022-stale-record-retirement.md) for
+retirement and cache fencing.
 
 ## Identity, consent, and query boundary
 

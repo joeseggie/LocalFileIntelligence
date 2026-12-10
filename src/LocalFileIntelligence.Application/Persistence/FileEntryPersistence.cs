@@ -170,10 +170,12 @@ public interface IFileEntryRepository
         string oldRelativePath,
         FileEntryObservation observation,
         CancellationToken cancellationToken = default);
-
-    Task<FileEntry?> TombstoneAsync(
-        long rootId,
-        string relativePath,
-        DateTimeOffset deletedAt,
-        CancellationToken cancellationToken = default);
 }
+
+public interface IIndexMaintenance
+{
+    Task<int> PurgeExpiredTombstonesAsync(DateTimeOffset now, CancellationToken cancellationToken);
+    Task<RootCacheDrainResult?> DrainRootCacheAsync(long afterRootId, CancellationToken cancellationToken);
+}
+
+public readonly record struct RootCacheDrainResult(long RootId, bool Finished);

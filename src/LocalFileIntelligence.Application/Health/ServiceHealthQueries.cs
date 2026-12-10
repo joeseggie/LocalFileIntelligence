@@ -98,6 +98,7 @@ public enum InventoryOmission
     Offline,
     AccessDenied,
     Error,
+    CacheFenced,
 }
 
 public abstract record RootInventory

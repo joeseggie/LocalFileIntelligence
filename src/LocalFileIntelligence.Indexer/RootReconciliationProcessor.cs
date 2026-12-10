@@ -66,7 +66,7 @@ public sealed class RootReconciliationProcessor(
         observe(new(RootReconciliationEvent.AccessVerified, root.Id, root.PolicyRevision));
 
     internal async Task<bool> TryRunTurnAsync(
-        bool signalled, Func<IndexRoot, CancellationToken, Task<PathJobOutcome?>> probeRoot,
+        bool signalled, Func<IndexRoot, CancellationToken, Task<VerifiedRootProbe>> probeRoot,
         Action<IndexRoot, PathJobOutcome?> pathProbeResult, CancellationToken token)
     {
         if (!signalled && UntilNextCheck > TimeSpan.Zero)
@@ -193,14 +193,14 @@ public sealed class RootReconciliationProcessor(
 
         RootMarker request = candidate.Marker;
         IndexRoot root = eligible[request.RootId];
-        PathJobOutcome? preflight = await probeRoot(root, token).ConfigureAwait(false);
+        VerifiedRootProbe preflight = await probeRoot(root, token).ConfigureAwait(false);
         if (overlapsStorage(root))
         {
             return false;
         }
 
-        pathProbeResult(root, preflight);
-        if (preflight is { } probe)
+        pathProbeResult(root, preflight.Failure);
+        if (preflight.Failure is { } probe)
         {
             RootProbeFailure failure = probe switch
             {
@@ -210,7 +210,8 @@ public sealed class RootReconciliationProcessor(
                 _ => throw new InvalidOperationException("The root preflight returned an invalid outcome."),
             };
             RootMarkerOutcome outcome = new(failure == RootProbeFailure.Unavailable && CanRetry(request, candidate.Expedite)
-                ? RootMarkerDisposition.RetryScheduled : RootMarkerDisposition.Failed, ProbeFailure: failure);
+                ? RootMarkerDisposition.RetryScheduled : RootMarkerDisposition.Failed,
+                ProbeFailure: failure, BindingLoss: preflight.Loss);
             if (!await jobs.RecordRootOutcomeAsync(request, null, candidate.Expedite, outcome, token).ConfigureAwait(false))
             {
                 return false;
@@ -301,7 +302,7 @@ public sealed class RootReconciliationProcessor(
         }
 
         bool gaps = reason == ScanTerminalReason.CoverageGaps && result.Collection.Enumeration.GapCounts.Count != 0;
-        if (gaps && !result.Collection.Enumeration.GapCounts.Keys.Any(ScanHealthClassifier.IsDegradingGap))
+        if (gaps && ScanHealthClassifier.HasVerifiedExpectedCoverage(result.Collection.Enumeration))
         {
             return new(RootMarkerDisposition.CoverageOnly, reason);
         }

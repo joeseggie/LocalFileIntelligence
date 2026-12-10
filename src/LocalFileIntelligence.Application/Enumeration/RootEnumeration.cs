@@ -55,6 +55,20 @@ public enum RootEnumerationFailure
     CheckpointWriteFailed,
 }
 
+public enum RootBindingLossKind { Missing, Replaced }
+
+public sealed record RootBindingLoss(IndexRoot Root, RootBindingLossKind Kind)
+{
+    public ScanTerminalReason Reason => Kind switch
+    {
+        RootBindingLossKind.Missing => ScanTerminalReason.RootMissing,
+        RootBindingLossKind.Replaced => ScanTerminalReason.RootReplaced,
+        _ => throw new ArgumentOutOfRangeException(nameof(Kind)),
+    };
+}
+
+public readonly record struct VerifiedRootProbe(PathJobOutcome? Failure, RootBindingLoss? Loss = null);
+
 public sealed record RootEnumerationEntry(
     long RootId,
     long PolicyRevision,
@@ -132,6 +146,8 @@ public sealed record RootEnumerationResult(
     bool VerifiedEnd)
 {
     internal Exception? FailureCause { get; init; }
+    internal bool BindingVerifiedAtEnd { get; init; }
+    internal RootBindingLoss? BindingLoss { get; init; }
 
     public bool Exhausted => VerifiedEnd && Failure is null && GapCounts.Count == 0;
 

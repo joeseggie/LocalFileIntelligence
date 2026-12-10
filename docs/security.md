@@ -203,16 +203,23 @@ Reject unsupported/offline/reparse paths rather than hydrating or following them
 Revalidate live access and content consent at query time; never expose cached
 content or digests simply because indexing used to be allowed. Disabling a root
 or marking it offline or access denied clears cached digests and extracted content.
-Root removal gates queries first, then cancels work and purges dependent records.
+Root removal gates queries and cascades dependent records in one transaction.
 Revocation is not delayed until the next scan.
 
 A non-success scan diagnosis (including `root_access_denied`) does not itself
-purge cached rows or authorize their use. Unseen entries in a partially covered
-subtree stay intact. Revocation still relies on the explicit state and grant
-guards, service identity checks (LFI-034), stale-row hiding and invalidation
-(LFI-045), and live access checks at the query boundaries (LFI-063/075). Scan status
-exposes only stable reasons, counts and a correlation ID, not path or exception
-details. This adds no serving path.
+purge cached rows or authorize their use. Independently proven loss of the
+registered directory on its bound fixed NTFS volume immediately fences filtered
+reads and file writes at commit, then clears cached data in bounded transactions.
+Do not treat an unverified replacement as enrollment. A verified newer scan can
+reopen the original binding; retained rows below its visible generation stay
+hidden. Partial coverage alone never sweeps unseen entries.
+
+Revocation still relies on explicit state and grant guards, service identity
+checks (LFI-034), and live access checks at the query boundaries (LFI-063/075).
+Future serving code must enforce the cache fence and the generation floor in
+addition to grant, policy and revision checks. Neither raw repository lookups nor
+FTS matches are authorization. Diagnostics expose stable reasons, counts and
+correlation IDs, not paths or exception details. This adds no serving path.
 
 Logical deletion does not guarantee physical erasure from SQLite free pages, WAL,
 backups, storage snapshots, or an SSD. Provide an explicit purge/checkpoint procedure,

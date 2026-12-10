@@ -447,8 +447,8 @@ public sealed partial class ScanAndJobRepositoryTests
                     ("$id", evidence.Run.Id));
                 return await FailFirstWriteAsync(() => scans.CompleteAsync(evidence, time, token));
             },
-            Finish = (run, diagnosis, time, gaps, token) =>
-                FailFirstWriteAsync(() => scans.FinishAsync(run, diagnosis, time, gaps, token)),
+            Finish = (run, diagnosis, time, gaps, token, evidence) =>
+                FailFirstWriteAsync(() => scans.FinishAsync(run, diagnosis, time, gaps, token, evidence)),
         };
         TestReader reader = new(_ => rejectCompletion ? null : new RootEnumerationRecord.Fatal(RootEnumerationFailure.RootAccessDenied));
 
@@ -505,10 +505,10 @@ public sealed partial class ScanAndJobRepositoryTests
         List<ScanTerminalReason> attempts = [];
         ScanRepositoryProbe probe = new(scans)
         {
-            Finish = (run, reason, time, gaps, token) =>
+            Finish = (run, reason, time, gaps, token, evidence) =>
             {
                 attempts.Add(reason);
-                return scans.FinishAsync(run, reason, time, gaps, token);
+                return scans.FinishAsync(run, reason, time, gaps, token, evidence);
             },
         };
         RootScanRunner runner = CreateRunner(fixture.Factory, reader, probe);
@@ -1800,7 +1800,7 @@ public sealed partial class ScanAndJobRepositoryTests
         internal Func<ScanCompletionEvidence, DateTimeOffset, CancellationToken, Task<ScanFinishResult>>? Complete { get; init; }
         internal Func<ScanRun, IReadOnlyDictionary<RootEnumerationGap, long>, CancellationToken, Task<ScanCheckpointOutcome>>? Checkpoint { get; init; }
         internal Func<ScanRun, ScanTerminalReason, DateTimeOffset, IReadOnlyDictionary<RootEnumerationGap, long>?,
-            CancellationToken, Task<ScanFinishResult>>? Finish
+            CancellationToken, ScanFinishEvidence?, Task<ScanFinishResult>>? Finish
         { get; init; }
         internal Func<long, DateTimeOffset, CancellationToken, Task<ScanRecoveryOutcome>>? TryRecover { get; init; }
 
@@ -1814,8 +1814,9 @@ public sealed partial class ScanAndJobRepositoryTests
 
         public Task<ScanFinishResult> FinishAsync(
             ScanRun run, ScanTerminalReason reason, DateTimeOffset completedAt,
-            IReadOnlyDictionary<RootEnumerationGap, long>? gaps, CancellationToken cancellationToken) =>
-            Finish is null ? inner.FinishAsync(run, reason, completedAt, gaps, cancellationToken) : Finish(run, reason, completedAt, gaps, cancellationToken);
+            IReadOnlyDictionary<RootEnumerationGap, long>? gaps, CancellationToken cancellationToken, ScanFinishEvidence? evidence) =>
+            Finish is null ? inner.FinishAsync(run, reason, completedAt, gaps, cancellationToken, evidence)
+                : Finish(run, reason, completedAt, gaps, cancellationToken, evidence);
 
         public Task<ScanFinishResult> CompleteAsync(
             ScanCompletionEvidence evidence, DateTimeOffset completedAt, CancellationToken cancellationToken) =>

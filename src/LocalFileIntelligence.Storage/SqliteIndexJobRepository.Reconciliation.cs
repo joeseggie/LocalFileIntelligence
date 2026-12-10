@@ -1,3 +1,4 @@
+using LocalFileIntelligence.Application.Enumeration;
 using LocalFileIntelligence.Application.Persistence;
 using LocalFileIntelligence.Core.Configuration;
 using Microsoft.Data.Sqlite;
@@ -37,7 +38,8 @@ public sealed partial class SqliteIndexJobRepository
         )
         LEFT JOIN index_jobs j INDEXED BY jobs_active_dedupe ON j.root_id = r.id AND j.status IN ('queued', 'running')
             AND {IsRootMarker("j")} AND NOT {HasPathPayload("j")} AND j.expected_policy_revision = r.policy_revision
-        WHERE r.id = $root AND r.enabled = 1 AND r.status IN ('pending', 'ready', 'scanning', 'error');
+        WHERE r.id = $root AND r.enabled = 1 AND r.cache_state <> 'pending'
+          AND r.status IN ('pending', 'ready', 'scanning', 'error');
         """;
     internal static readonly string RootPacingQuery =
         $"""
@@ -164,6 +166,15 @@ public sealed partial class SqliteIndexJobRepository
             return false;
         }
 
+        if (outcome.BindingLoss is { } loss
+            && (run is not null || loss.Root.Id != marker.RootId || loss.Root.PolicyRevision != marker.PolicyRevision
+                || outcome.ProbeFailure != (loss.Kind == RootBindingLossKind.Missing
+                    ? RootProbeFailure.Unavailable : RootProbeFailure.Unverified)
+                || outcome.Disposition is not (RootMarkerDisposition.Failed or RootMarkerDisposition.RetryScheduled)))
+        {
+            throw new ArgumentException("The binding loss does not match the root probe outcome.", nameof(outcome));
+        }
+
         DateTimeOffset finishedAt = instant;
         if (run is { } finished)
         {
@@ -242,6 +253,13 @@ public sealed partial class SqliteIndexJobRepository
             await RequirePathTransitionAsync(pace, cancellationToken).ConfigureAwait(false);
         }
 
+        if (outcome.BindingLoss is { } binding
+            && !await SqliteRootCache.FenceAsync(tx, binding, now, cancellationToken).ConfigureAwait(false))
+        {
+            return false;
+        }
+
+        cancellationToken.ThrowIfCancellationRequested();
         await tx.CommitAsync(cancellationToken).ConfigureAwait(false);
         return true;
     }

@@ -58,6 +58,24 @@ public sealed class ScanCompletionEvidence
     public long FirstObservations { get; }
 }
 
+public abstract record ScanFinishEvidence
+{
+    private ScanFinishEvidence() { }
+
+    public sealed record BindingLoss(RootBindingLoss Proof) : ScanFinishEvidence;
+
+    public sealed record ExpectedCoverage : ScanFinishEvidence
+    {
+        internal ExpectedCoverage(long firstObservations)
+        {
+            ArgumentOutOfRangeException.ThrowIfNegative(firstObservations);
+            FirstObservations = firstObservations;
+        }
+
+        public long FirstObservations { get; }
+    }
+}
+
 public enum ScanCheckpointOutcome
 {
     Recorded,
@@ -101,7 +119,8 @@ public interface IScanRunRepository
         ScanTerminalReason reason,
         DateTimeOffset completedAt,
         IReadOnlyDictionary<RootEnumerationGap, long>? gaps = null,
-        CancellationToken cancellationToken = default);
+        CancellationToken cancellationToken = default,
+        ScanFinishEvidence? evidence = null);
 
     Task<ScanFinishResult> CompleteAsync(
         ScanCompletionEvidence evidence,

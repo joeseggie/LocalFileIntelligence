@@ -16,13 +16,13 @@ public sealed class SqliteIndexStatusReader(
     private static readonly string EntryCountsSql =
         $"""
         WITH batch AS MATERIALIZED (
-            SELECT id, entry_type, indexing_status, is_deleted, path_key
+            SELECT id, entry_type, indexing_status, is_deleted, path_key, last_seen_generation
             FROM file_entries WHERE root_id = $root_id AND id >= $start ORDER BY id LIMIT $batch_size
         ), classified AS MATERIALIZED (
             SELECT id, entry_type, CASE
                 WHEN id <= 0 OR entry_type NOT IN ('file', 'directory') OR is_deleted NOT IN (0, 1)
                     OR indexing_status NOT IN ('pending', 'indexed', 'failed', 'inaccessible', 'excluded') THEN 'invalid'
-                WHEN is_deleted = 0 AND indexing_status <> 'excluded'
+                WHEN is_deleted = 0 AND indexing_status <> 'excluded' AND last_seen_generation >= $floor
                     AND NOT {SqliteExclusionPolicy.Matches("$root_id", "batch.path_key")} THEN indexing_status
                 END AS state
             FROM batch
@@ -66,7 +66,7 @@ public sealed class SqliteIndexStatusReader(
             cancellationToken.ThrowIfCancellationRequested();
             RootInventory inventory = root.Omission is { } reason
                 ? new RootInventory.NotCounted(reason)
-                : await ReadInventoryAsync(connection, transaction, root.Id, cancellationToken).ConfigureAwait(false);
+                : await ReadInventoryAsync(connection, transaction, root.Id, root.GenerationFloor, cancellationToken).ConfigureAwait(false);
             result.Add(new(root.Id, root.Enabled, root.Status, root.IndexRevision, inventory, root.Latest, root.Jobs, root.PolicyRevision));
         }
 
@@ -82,7 +82,7 @@ public sealed class SqliteIndexStatusReader(
         command.CommandText =
             $"""
             SELECT id, enabled, status, index_revision, status IN ({SqliteIndexJobRepository.RetainedRootStatuses}),
-                   policy_revision
+                   policy_revision, cache_state <> 'current', visible_generation_floor
             FROM index_roots ORDER BY id LIMIT $limit;
             """;
         command.Parameters.AddWithValue("$limit", IndexingConfiguration.MaximumSelectedFolders + 1);
@@ -105,21 +105,23 @@ public sealed class SqliteIndexStatusReader(
                 throw new InvalidDataException("A root contains invalid index state.");
             }
 
-            InventoryOmission? omission = enabled == 0 ? InventoryOmission.Disabled : reader.GetBoolean(4) ? null : status switch
-            {
-                IndexRootStatus.Offline => InventoryOmission.Offline,
-                IndexRootStatus.AccessDenied => InventoryOmission.AccessDenied,
-                IndexRootStatus.Error => InventoryOmission.Error,
-                _ => throw new InvalidDataException("A root has no inventory classification."),
-            };
-            roots.Add(id, new(id, enabled == 1, status, revision, policyRevision, omission));
+            InventoryOmission? omission = enabled == 0 ? InventoryOmission.Disabled
+                : reader.GetBoolean(6) ? InventoryOmission.CacheFenced
+                : reader.GetBoolean(4) ? null : status switch
+                {
+                    IndexRootStatus.Offline => InventoryOmission.Offline,
+                    IndexRootStatus.AccessDenied => InventoryOmission.AccessDenied,
+                    IndexRootStatus.Error => InventoryOmission.Error,
+                    _ => throw new InvalidDataException("A root has no inventory classification."),
+                };
+            roots.Add(id, new(id, enabled == 1, status, revision, policyRevision, reader.GetInt64(7), omission));
         }
 
         return roots;
     }
 
     private async Task<RootInventory.Counted> ReadInventoryAsync(
-        SqliteConnection connection, SqliteTransaction transaction, long rootId, CancellationToken cancellationToken)
+        SqliteConnection connection, SqliteTransaction transaction, long rootId, long generationFloor, CancellationToken cancellationToken)
     {
         _ = await SqliteIndexRootRepository.ReadExclusionsAsync(connection, transaction, rootId, cancellationToken)
             .ConfigureAwait(false);
@@ -127,6 +129,7 @@ public sealed class SqliteIndexStatusReader(
         command.Transaction = transaction;
         command.CommandText = EntryCountsSql;
         command.Parameters.AddWithValue("$root_id", rootId);
+        command.Parameters.AddWithValue("$floor", generationFloor);
         command.Parameters.AddWithValue("$batch_size", BatchSize);
         SqliteParameter start = command.Parameters.AddWithValue("$start", long.MinValue);
         IndexEntryCounts files = default;
@@ -278,12 +281,14 @@ public sealed class SqliteIndexStatusReader(
     }
 
     private sealed class RootProjection(
-        long id, bool enabled, IndexRootStatus status, long indexRevision, long policyRevision, InventoryOmission? omission)
+        long id, bool enabled, IndexRootStatus status, long indexRevision, long policyRevision,
+        long generationFloor, InventoryOmission? omission)
     {
         internal long PolicyRevision { get; } = policyRevision;
         public long Id { get; } = id;
         public bool Enabled { get; } = enabled;
         public IndexRootStatus Status { get; } = status;
+        public long GenerationFloor { get; } = generationFloor;
         public long IndexRevision { get; } = indexRevision;
         public InventoryOmission? Omission { get; } = omission;
         public ScanRunSnapshot? Latest { get; set; }
