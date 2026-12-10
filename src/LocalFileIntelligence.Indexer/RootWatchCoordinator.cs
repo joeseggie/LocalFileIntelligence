@@ -170,7 +170,7 @@ public sealed class RootWatchCoordinator(
     }
 
     private bool IsEligible([NotNullWhen(true)] IndexRoot? root) =>
-        StartupIndexingPass.CanStartScan(root) && !overlapsStorage(root) && isRecoveryHeld?.Invoke(root.Id) != true;
+        StartupIndexingPass.CanAcceptRootWork(root) && !overlapsStorage(root) && isRecoveryHeld?.Invoke(root.Id) != true;
 
     private void ApplyRegistration(Slot slot, IndexRoot? root)
     {

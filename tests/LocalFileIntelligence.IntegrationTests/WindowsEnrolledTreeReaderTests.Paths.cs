@@ -179,7 +179,9 @@ public sealed partial class WindowsEnrolledTreeReaderTests
 
         Directory.Move(Selected, Path.Combine(Parent, "previous"));
         Directory.CreateDirectory(Selected);
-        Assert.Equal(PathJobOutcome.RootUnverified, reader.ProbeRoot(root, default));
+        VerifiedRootProbe probe = reader.ProbeRoot(root, default);
+        Assert.Equal(PathJobOutcome.RootUnverified, probe.Failure);
+        Assert.Equal(RootBindingLossKind.Replaced, probe.Loss?.Kind);
     }
 
     [WindowsTheory]

@@ -149,7 +149,7 @@ version gaps, checksum mismatch, unknown schema objects, corruption, and unsuppo
 newer versions fail without resetting the database. Backups are retained; cleanup and
 retention policy are not implemented.
 
-The design snapshot matches the cumulative schema from embedded migrations 0001-0010
+The design snapshot matches the cumulative schema from embedded migrations 0001-0011
 plus the runner-created ledger table. Integration tests compare normalized SQL for
 each object and exercise fresh/repeat/upgrade/rollback/reopen/concurrent-lock cases
 on actual temporary files. In-memory design tests do not prove WAL or production
@@ -182,7 +182,7 @@ lose the uncommitted gap tail, but committed counts survive and
 `discovered = processed + failed` for new runs. Gap checkpoints do not bump
 `index_revision`.
 
-The collector cannot finalize or sweep. Only `RootScanRunner` issues evidence
+The collector cannot finalize or sweep. Only `RootScanRunner` issues sweep evidence
 after a gap-free native end with root identity, policy, and context rechecked.
 `CompleteAsync` matches the running binding, enabled `scanning` state, current
 generation and policy, zero failures/gaps, and durable discovered/processed counts
@@ -198,8 +198,8 @@ The counters describe observations, not live-row cardinality or a filesystem
 snapshot. Non-scan mutations do not adjust them. File rechecks publish only in
 the captured generation and never while a scan of that root is running. Partial
 coverage retains prior rows without asserting that particular descendants are
-accessible. LFI-045 owns stale-row hiding/invalidation; LFI-063/075 must check live
-access and grants before exposure.
+accessible. LFI-063/075 must check live access, visibility, revisions and grants
+before exposure.
 
 Hash-only busy, changed, failed, or deferred attempts do not block metadata
 completion and are not persisted as scan gaps. `HashCoverageComplete` is
@@ -241,13 +241,14 @@ at that generation. In the table, `ready/pending` means `ready` after an earlier
 success, otherwise `pending`. Transient failures leave otherwise-current queued
 work eligible; on an `error` root only root-level scan/reconcile work is eligible.
 No non-success result advances `last_scan_at` or triggers the purge associated with
-an explicit disable, offline, or access-denied state.
+an explicit disable, offline, or access-denied state. A typed binding loss can
+fence the cache as described below.
 
 | Trigger | Stored reason code | Scan status | Root effect |
 | --- | --- | --- | --- |
 | Verified exhaustion and successful commit | None | `Completed` | `ready` |
 | Registration absent | `root_not_found` (reported, not persisted) | No run | None |
-| Verified folder missing, renamed, or delete-pending | `root_missing` | `Failed` | `error` |
+| Registered folder missing, renamed, or delete-pending | `root_missing` | `Failed` | `error`; cache fenced only with confirmed binding loss |
 | Root access, identity, safety, volume, or filesystem failure | `root_access_denied`, `root_replaced`, `root_unsafe`, `volume_unavailable`, `unsupported_file_system` | `Failed` | `error` |
 | Durable counts or gaps disagree with evidence | `progress_mismatch` | `Failed` | `error` |
 | Caller cancellation | `cancelled` | `Cancelled` | `pending` |
@@ -436,12 +437,13 @@ dedupe keys, lease owners, or stored error text.
 
 At most 32 registered roots are reported. Inventory counts 64-bit persisted file
 and descendant-directory rows by `pending`, `indexed`, `failed`, and `inaccessible`;
-it omits tombstones, marked exclusions, and matches under the current exclusion
-rules. Enabled `pending`, `scanning`, `ready`, and `paused` roots are counted.
+it omits tombstones, exclusions, and rows below the visible generation floor.
+Enabled `pending`, `scanning`, `ready`, and `paused` roots are counted only with a
+current cache. A fenced root reports `CacheFenced` while enabled.
 Disabled roots (even if paused) and enabled `offline`, `access_denied`, or `error`
 roots report `NotCounted` with the reason and no numbers. This does not imply a
-purge: error roots retain rows and FTS content and remain eligible for a later
-root scan. The owner inventory subtotal includes only counted roots. A real
+purge: an ordinary error retains rows and FTS content and allows a later root
+scan. The owner inventory subtotal includes only counted roots. A real
 empty store reports zero, not missing data.
 
 Each root reports its latest committed scan generation and bounded gap counts.
@@ -459,8 +461,8 @@ coverage is separate and reported only for the matching in-process attempt. If
 clock skew defers recovery after an uncommitted finish, the matching running row
 still reports that attempt's reason and hash coverage when known. A terminal
 runtime root preflight can degrade health with a typed reason under the current
-policy until verified access or revocation; it does not change the committed
-scan, root status or inventory.
+policy until verified access or revocation. A proven binding loss changes root
+status and inventory but does not commit a scan at preflight.
 
 | Scan reason classification | Codes |
 | --- | --- |
@@ -475,8 +477,8 @@ scan, root status or inventory.
 | Degrades enabled-root health | `child_denied`, `child_busy`, `child_replaced`, `directory_vanished`, `file_vanished`, `invalid_metadata`, `normalized_path_conflict` |
 
 A failed scan status independently degrades an enabled root. Enabled roots also
-degrade for offline, access-denied or error state, storage overlap, and stranded
-or clock-skewed runs. Degradation takes precedence over unknown health, such as a
+degrade for a cache fence, offline, access-denied or error state, storage overlap,
+and stranded or clock-skewed runs. Degradation takes precedence over unknown health, such as a
 root not yet evaluated by startup or a legacy terminal result. Pause, disabled
 state, expected coverage gaps, incomplete hashing alone, and cancellation do not
 by themselves degrade health.
@@ -514,6 +516,29 @@ and 100,000 completed scans added to the same root. Each read traverses both
 histories, so growth can exhaust the deadline despite bounded batches. These are
 single-run timings, not latency or polling CPU guarantees.
 
+## Root cache fencing
+
+`cache_state` is `current`, `pending`, or `invalidated`. The fence and its scan
+generation are set atomically with the typed loss outcome and cancellation of
+active path slots. Pending roots cannot dispatch or publish file work. Error
+and fenced roots are hidden from direct-child listing and owner inventory; ID
+and path lookups used internally by the worker remain raw.
+
+While pending, the dispatcher seeks by `(root_id, id)` in a partial index of
+entries with a digest, index time, or indexed/extracted state. Batches revise up
+to 128 rows subject to the 4,194,304 UTF-16-unit text limit. Revision triggers remove
+content and FTS in the same transaction. The batch that finds no remaining
+candidates commits `invalidated` and allows scan dispatch again, without
+resetting root pacing. Repeated proof at the same generation does not restart
+an empty drain. Explicit disable/re-enable does not clear a fence.
+
+A newer verified scan of the same binding and policy updates the cache to
+`current` and sets `visible_generation_floor` to the scan generation. A scan
+with expected gaps can do this only after revalidating native end and matching
+durable progress and gaps. It stays incomplete and does not sweep.
+Both content-write guards and inventory queries enforce the floor; verified
+observations can advance it for individual rows via `last_seen_generation`.
+
 ## FTS5
 
 `file_contents_fts` is an external-content FTS5 index over `file_contents.extracted_text`,
@@ -524,8 +549,9 @@ revision changes, and root revocation or removal. The external-content `rank = 1
 integrity check verifies the index against the base table.
 
 LFI-075 must join MATCH rowids through `file_contents`, `file_entries`, `index_roots`,
-and `client_root_grants`, filtering on current revision, eligibility, and per-client
-content grants before returning matches or excerpts. Do not rely on UI-only filtering.
+and `client_root_grants`, filtering on current revision, eligibility, cache state,
+visible generation, and per-client content grants before returning matches or
+excerpts. Revalidate live access before release. Do not rely on UI-only filtering.
 Bind SQL parameters and escape/parse literal FTS terms; parameters alone do not
 disable FTS syntax.
 Use bounded BM25 ranking, stable ID tie-breaks, plain-text excerpts, and explicit

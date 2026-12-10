@@ -98,6 +98,25 @@ public sealed partial class WorkerHostTests
             Assert.Equal(0, await SyntheticFtsCountAsync(factory));
 
             await SeedUnseenContentAsync(factory, root.Id, renamed, jobClock.GetUtcNow());
+            string saveAs = Path.Combine(selected, "synthetic-save.tmp");
+            const string savedText = "synthetic replacement bytes";
+            await File.WriteAllTextAsync(saveAs, savedText);
+            File.Move(saveAs, Path.Combine(selected, renamed), overwrite: true);
+            snapshots.Capture(Path.Combine(selected, renamed));
+            watch.Inject(RootWatchNotification.ForRecords(new RootWatchRecord[] { new(RootWatchAction.Changed, renamed) }));
+            await ExpectAsync(renamed, PathJobOutcome.HashVerified);
+            FileEntry saved = Assert.IsType<FileEntry>(await files.GetByPathAsync(root.Id, renamed));
+            Assert.Equal(moved.Id, saved.Id);
+            Assert.Equal(moved.Revision + 1, saved.Revision);
+            Assert.Equal(Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(savedText))), saved.Sha256);
+            Assert.Equal(0, await SyntheticFtsCountAsync(factory));
+
+            await SeedUnseenContentAsync(factory, root.Id, renamed, jobClock.GetUtcNow());
+            FileEntry withContent = Assert.IsType<FileEntry>(await files.GetByPathAsync(root.Id, renamed));
+            watch.Inject(RootWatchNotification.ForRecords(new RootWatchRecord[] { new(RootWatchAction.Changed, renamed) }));
+            await ExpectAsync(renamed, PathJobOutcome.HashCurrent);
+            Assert.Equal(withContent, await files.GetByPathAsync(root.Id, renamed));
+            Assert.Equal(1, await SyntheticFtsCountAsync(factory));
             File.Delete(Path.Combine(selected, renamed));
             await watch.WaitForRecordAsync(RootWatchAction.Deleted, renamed);
             await ExpectAsync(renamed, PathJobOutcome.PathTombstoned);
@@ -165,6 +184,87 @@ public sealed partial class WorkerHostTests
         Assert.True((await inventory.GetByPathAsync(root.Id, original))?.IsDeleted);
         Assert.True((await inventory.GetByPathAsync(root.Id, renamed))?.IsDeleted);
         Assert.Equal(Encoding.UTF8.GetByteCount(contents), (await inventory.GetByPathAsync(root.Id, child))?.SizeBytes);
+    }
+
+    [WindowsTheory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ForegroundRecursiveDeleteRetiresParentAndSettlesRetainedChildHints(bool parentFirst)
+    {
+        IndexRoot root = await EnrollEmptyRuntimeRootAsync();
+        const string directory = "A";
+        const string nested = @"A\B";
+        const string leaf = @"A\B\leaf.txt";
+        const string sibling = "sibling.txt";
+        Directory.CreateDirectory(Path.Combine(root.Path, nested));
+        string removedPath = Path.Combine(root.Path, leaf);
+        string keptPath = Path.Combine(root.Path, sibling);
+        File.WriteAllText(removedPath, "synthetic removed");
+        File.WriteAllText(keptPath, "synthetic kept");
+        WindowsEnrolledTreeReaderTests.PrimeHashFixture(removedPath);
+        WindowsEnrolledTreeReaderTests.StableFileChangeTimes snapshots = new(removedPath);
+        TestClock clock = new(DateTimeOffset.UtcNow);
+        WatchingProbe watch = new() { RejectArm = true };
+        TaskCompletionSource<SqliteConnectionFactory> opened = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource<Action> wake = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        Channel<PathJobObservation> results = Channel.CreateUnbounded<PathJobObservation>();
+        using CancellationTokenSource stop = new(TestTimeout);
+        using StartupOutput output = new();
+        using StringWriter error = new(CultureInfo.InvariantCulture);
+        Task<int> run = RunForegroundAsync(Data, output, error, stop.Token, new(
+            BeforeMigration: (factory, _) => { opened.SetResult(factory); return Task.CompletedTask; },
+            Watching: new(DecorateFactory: watch.Decorate), IndexingClock: clock,
+            DecorateReader: _ => new WindowsEnrolledTreeReader(WindowsDirectoryCursor.QueryPage, readBasicInfo: snapshots.Read),
+            Reconciliation: new(Disabled: true, CaptureWake: wake.SetResult),
+            PathJobs: new(Observe: observation => results.Writer.TryWrite(observation))));
+        try
+        {
+            Action signal = await wake.Task.WaitAsync(TestTimeout);
+            SqliteConnectionFactory factory = await opened.Task.WaitAsync(TestTimeout);
+            SqliteFileEntryRepository entries = new(factory);
+            SqliteIndexJobRepository jobs = new(factory, clock);
+            await SeedUnseenContentAsync(factory, root.Id, leaf, clock.GetUtcNow());
+            File.Delete(removedPath);
+            Directory.Delete(Path.Combine(root.Path, nested));
+            Directory.Delete(Path.Combine(root.Path, directory));
+
+            if (!parentFirst)
+            {
+                await HintAsync(leaf, PathJobOutcome.RootRecheckRequired);
+                Assert.Equal(1, await SyntheticFtsCountAsync(factory));
+                Assert.False((await entries.GetByPathAsync(root.Id, leaf))?.IsDeleted);
+            }
+
+            await HintAsync(directory, PathJobOutcome.PathTombstoned);
+            FileEntry tombstone = Assert.IsType<FileEntry>(await entries.GetByPathAsync(root.Id, leaf));
+            Assert.True(tombstone.IsDeleted);
+            Assert.Equal(0, await SyntheticFtsCountAsync(factory));
+            await HintAsync(nested, PathJobOutcome.PathAbsent);
+            await HintAsync(leaf, PathJobOutcome.PathAbsent);
+            Assert.Equal(tombstone, await entries.GetByPathAsync(root.Id, leaf));
+            Assert.Equal(sibling, Assert.Single(await entries.ListChildrenAsync(root.Id, "", null, 10)).RelativePath);
+            Assert.Equal("synthetic kept", File.ReadAllText(keptPath));
+            Assert.Equal(parentFirst ? 0 : 1, await ScalarAsync<long>(factory,
+                "SELECT count(*) FROM index_jobs WHERE dedupe_key = 'root-reconcile' AND status = 'queued';"));
+
+            async Task HintAsync(string relativePath, PathJobOutcome expected)
+            {
+                Assert.Equal(PathBatchOutcome.Queued, await jobs.TryEnqueuePathsAsync(root.Id, root.PolicyRevision,
+                    [relativePath.ToUpperInvariant()], clock.GetUtcNow(), default));
+                signal();
+                PathJobObservation result = await results.Reader.ReadAsync(stop.Token);
+                Assert.Equal(root.Id, result.RootId);
+                Assert.Equal(expected, result.Outcome);
+            }
+        }
+        finally
+        {
+            await stop.CancelAsync();
+            await run.WaitAsync(TestTimeout);
+        }
+
+        Assert.Equal(0, await run);
+        Assert.Empty(error.ToString());
     }
 
     [WindowsFact]
@@ -569,7 +669,8 @@ public sealed partial class WorkerHostTests
     private sealed class ObservingPathReader(IVerifiedPathReader inner, Action<string> inspect,
         Func<IndexRoot, PathJobOutcome?>? probe = null) : IVerifiedPathReader
     {
-        public PathJobOutcome? ProbeRoot(IndexRoot root, CancellationToken token) => probe?.Invoke(root) ?? inner.ProbeRoot(root, token);
+        public VerifiedRootProbe ProbeRoot(IndexRoot root, CancellationToken token) =>
+            probe?.Invoke(root) is { } failure ? new(failure) : inner.ProbeRoot(root, token);
         public VerifiedPathLookup Open(IndexRoot root, RootExclusionSnapshot exclusions, string pathKey, CancellationToken token,
             IndexedPathEndpoint? indexed = null)
         {
@@ -581,7 +682,7 @@ public sealed partial class WorkerHostTests
     private sealed class BlockingPathReader(IVerifiedPathReader inner, TaskCompletionSource entered,
         TaskCompletionSource cancelled, Task drain) : IVerifiedPathReader
     {
-        public PathJobOutcome? ProbeRoot(IndexRoot root, CancellationToken token) => inner.ProbeRoot(root, token);
+        public VerifiedRootProbe ProbeRoot(IndexRoot root, CancellationToken token) => inner.ProbeRoot(root, token);
         public VerifiedPathLookup Open(IndexRoot root, RootExclusionSnapshot exclusions, string pathKey, CancellationToken token,
             IndexedPathEndpoint? indexed = null)
         {

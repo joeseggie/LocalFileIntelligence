@@ -17,6 +17,32 @@ public sealed partial class BackgroundJobProcessorTests
     private static readonly string Digest = new('b', 64);
 
     [Fact]
+    public async Task RetentionRunsAtStartupAndOnceAMinuteWithNoEligibleRoots()
+    {
+        await using Fixture fixture = await Fixture.CreateAsync(runMaintenance: true);
+        DateTimeOffset cutoff = Start.AddDays(-7);
+        FileEntry first = await fixture.Entries.UpsertAsync(1, new(Key, IndexEntryType.File, 0, cutoff, cutoff, cutoff));
+        FileEntry second = await fixture.Entries.UpsertAsync(2, new(Other, IndexEntryType.File, 0, cutoff, cutoff, cutoff));
+        await fixture.Entries.TombstoneAsync(1, Key, cutoff);
+        await fixture.Entries.TombstoneAsync(2, Other, cutoff.AddSeconds(1));
+        await fixture.Roots.UpdateStateAsync(1, false, IndexRootStatus.Ready, Start);
+        await fixture.Roots.UpdateStateAsync(2, true, IndexRootStatus.Paused, Start);
+        fixture.Start();
+
+        await fixture.Polling.Reader.ReadAsync().AsTask().WaitAsync(Wait);
+        Assert.Null(await fixture.Entries.GetByIdAsync(1, first.Id));
+        Assert.NotNull(await fixture.Entries.GetByIdAsync(2, second.Id));
+        fixture.Clock.Advance(TimeSpan.FromSeconds(59));
+        await fixture.Polling.Reader.ReadAsync().AsTask().WaitAsync(Wait);
+        Assert.NotNull(await fixture.Entries.GetByIdAsync(2, second.Id));
+        fixture.Clock.Advance(TimeSpan.FromSeconds(1));
+        fixture.Signal();
+        await fixture.Polling.Reader.ReadAsync().AsTask().WaitAsync(Wait);
+        Assert.Null(await fixture.Entries.GetByIdAsync(2, second.Id));
+        Assert.Equal(0, await fixture.Database.ScalarAsync("SELECT count(*) FROM index_jobs;"));
+    }
+
+    [Fact]
     public async Task HashTimeoutsPaceHotHintsWithoutPrefetchingOrBlockingOtherWork()
     {
         await using Fixture fixture = await Fixture.CreateAsync();
@@ -591,7 +617,7 @@ public sealed partial class BackgroundJobProcessorTests
         public VerifiedPathLookup Open(IndexRoot root, RootExclusionSnapshot exclusions, string pathKey, CancellationToken token,
             IndexedPathEndpoint? indexed = null) =>
             Lookup(root, pathKey, token);
-        public PathJobOutcome? ProbeRoot(IndexRoot root, CancellationToken token) => Probe(root, token);
+        public VerifiedRootProbe ProbeRoot(IndexRoot root, CancellationToken token) => new(Probe(root, token));
     }
 
     private sealed class TestStorageFailure(PathJobOutcome outcome) : Exception
@@ -642,7 +668,7 @@ public sealed partial class BackgroundJobProcessorTests
         private readonly CancellationTokenSource _stop = new(Wait + Wait);
         private readonly BackgroundJobProcessor _processor;
 
-        private Fixture(DatabaseFixture database, Action<TimeSpan>? observeTimer)
+        private Fixture(DatabaseFixture database, Action<TimeSpan>? observeTimer, bool runMaintenance)
         {
             Database = database;
             Clock = new(BackgroundJobProcessorTests.Start)
@@ -665,7 +691,7 @@ public sealed partial class BackgroundJobProcessorTests
             Entries = new(database.Factory);
             JobHooks = new(Jobs);
             _processor = new(JobHooks, Roots, Reader, _ => false, new HashSet<long>(), error => (error as TestStorageFailure)?.Outcome,
-                observation => Observations.Writer.TryWrite(observation), Clock);
+                observation => Observations.Writer.TryWrite(observation), Clock, maintenance: runMaintenance ? Entries : null);
         }
 
         internal DatabaseFixture Database { get; }
@@ -680,8 +706,8 @@ public sealed partial class BackgroundJobProcessorTests
         internal Channel<byte> PolicyTimers { get; } = Channel.CreateUnbounded<byte>();
         internal Task Run { get; private set; } = Task.CompletedTask;
 
-        internal static async Task<Fixture> CreateAsync(Action<TimeSpan>? observeTimer = null) =>
-            new(await DatabaseFixture.CreateAsync(), observeTimer);
+        internal static async Task<Fixture> CreateAsync(Action<TimeSpan>? observeTimer = null, bool runMaintenance = false) =>
+            new(await DatabaseFixture.CreateAsync(), observeTimer, runMaintenance);
         internal void Start() => Run = _processor.RunAsync(_stop.Token);
         internal void Signal() => _processor.SignalWork();
         internal async Task HintAsync(long root, params string[] keys)

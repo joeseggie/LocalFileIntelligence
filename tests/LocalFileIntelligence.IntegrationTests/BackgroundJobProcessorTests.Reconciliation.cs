@@ -108,7 +108,7 @@ public sealed partial class BackgroundJobProcessorTests
         Assert.Equal(prior.Generation + 1, (await scans.GetLatestAsync(1))?.Generation);
         Assert.False(await TurnAsync());
 
-        Task<bool> TurnAsync() => processor.TryRunTurnAsync(false, (_, _) => Task.FromResult<PathJobOutcome?>(null),
+        Task<bool> TurnAsync() => processor.TryRunTurnAsync(false, (_, _) => Task.FromResult<VerifiedRootProbe>(default),
             (_, _) => { }, default);
     }
 
@@ -166,7 +166,7 @@ public sealed partial class BackgroundJobProcessorTests
         Task<bool> TurnAsync(bool signalled = false) => processor.TryRunTurnAsync(signalled, (_, _) =>
         {
             probes++;
-            return Task.FromResult<PathJobOutcome?>(preflight && denied ? PathJobOutcome.RootAccessDenied : null);
+            return Task.FromResult(new VerifiedRootProbe(preflight && denied ? PathJobOutcome.RootAccessDenied : null));
         }, (_, _) => { }, default);
     }
 
@@ -264,7 +264,7 @@ public sealed partial class BackgroundJobProcessorTests
         Assert.Equal(interrupted.Generation + 1, completed.Generation);
         Assert.True(completed.VerifiedEnd);
 
-        Task<bool> TurnAsync() => processor.TryRunTurnAsync(true, (_, _) => Task.FromResult<PathJobOutcome?>(null),
+        Task<bool> TurnAsync() => processor.TryRunTurnAsync(true, (_, _) => Task.FromResult<VerifiedRootProbe>(default),
             (_, _) => { }, default);
     }
 
@@ -308,7 +308,7 @@ public sealed partial class BackgroundJobProcessorTests
         Task<bool> TurnAsync() => processor.TryRunTurnAsync(true, (root, _) =>
         {
             Assert.Equal(1, root.Id);
-            return Task.FromResult<PathJobOutcome?>(null);
+            return Task.FromResult<VerifiedRootProbe>(default);
         }, (_, _) => { }, default);
     }
 
@@ -331,7 +331,7 @@ public sealed partial class BackgroundJobProcessorTests
             error => error is SqliteException { SqliteErrorCode: 5 } ? PathJobOutcome.StorageBusy : null,
             clock, [], observed.Add, () => { });
         await jobs.TryEnqueueAsync(1, 1, Start, default);
-        Assert.True(await processor.TryRunTurnAsync(false, (_, _) => Task.FromResult<PathJobOutcome?>(null), (_, _) => { }, default));
+        Assert.True(await processor.TryRunTurnAsync(false, (_, _) => Task.FromResult<VerifiedRootProbe>(default), (_, _) => { }, default));
         Assert.Equal(disposition, Assert.Single(observed, item => item.Event == RootReconciliationEvent.Result).Outcome?.Disposition);
         Assert.Equal(ScanTerminalReason.ScanContextReadFailed, (await scans.GetLatestAsync(1))?.Reason);
         RootReconciliationState state = Assert.Single(await jobs.ReadRootWorkAsync([1], default));

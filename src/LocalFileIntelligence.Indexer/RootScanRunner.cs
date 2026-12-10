@@ -1,4 +1,5 @@
 using LocalFileIntelligence.Application.Enumeration;
+using LocalFileIntelligence.Application.Health;
 using LocalFileIntelligence.Application.Persistence;
 
 namespace LocalFileIntelligence.Indexer;
@@ -57,11 +58,15 @@ public sealed class RootScanRunner
             run, perRootBudget, perFileHashBudget, CheckpointAsync, cancellationToken).ConfigureAwait(false);
 
         ScanTerminalReason? walkReason = collection.Enumeration.ToTerminalReason();
+        ScanFinishEvidence? evidence = collection.Enumeration.BindingLoss is { } binding
+            ? new ScanFinishEvidence.BindingLoss(binding)
+            : ScanHealthClassifier.HasVerifiedExpectedCoverage(collection.Enumeration)
+                ? new ScanFinishEvidence.ExpectedCoverage(collection.FirstObservations) : null;
         ScanFinishResult finish;
         try
         {
             finish = walkReason is { } reason
-                ? await FinishNonSuccessAsync(reason).ConfigureAwait(false)
+                ? await FinishNonSuccessAsync(reason, evidence).ConfigureAwait(false)
                 : await CompleteAsync().ConfigureAwait(false);
         }
         catch (ScanRunWriteException error)
@@ -116,15 +121,23 @@ public sealed class RootScanRunner
             }
         }
 
-        async Task<ScanFinishResult> FinishNonSuccessAsync(ScanTerminalReason reason)
+        async Task<ScanFinishResult> FinishNonSuccessAsync(ScanTerminalReason reason, ScanFinishEvidence? proof = null)
         {
             using CancellationTokenSource cleanup = new(FinishBudget, _clock);
+            using CancellationTokenSource? verified = proof is null ? null
+                : CancellationTokenSource.CreateLinkedTokenSource(cleanup.Token, cancellationToken);
+            CancellationToken token = verified?.Token ?? cleanup.Token;
             try
             {
                 return await _runs.FinishAsync(run, reason, _clock.GetUtcNow(), collection.Enumeration.GapCounts,
-                    cleanup.Token).ConfigureAwait(false);
+                    token, proof).ConfigureAwait(false);
             }
-            catch (OperationCanceledException error) when (BackgroundJobProcessor.IsOwnedCancellation(error, cleanup.Token))
+            catch (OperationCanceledException error) when (verified is not null && cancellationToken.IsCancellationRequested
+                && BackgroundJobProcessor.IsOwnedCancellation(error, token))
+            {
+                return await FinishNonSuccessAsync(ScanTerminalReason.Cancelled).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException error) when (BackgroundJobProcessor.IsOwnedCancellation(error, token))
             {
                 throw new ScanFinishDeadlineException(error);
             }

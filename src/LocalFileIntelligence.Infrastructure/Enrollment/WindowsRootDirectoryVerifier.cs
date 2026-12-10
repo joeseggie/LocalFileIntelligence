@@ -64,6 +64,28 @@ public sealed class WindowsRootDirectoryVerifier : IRootDirectoryVerifier
         }
     }
 
+    internal static VerifiedRootProbe ProbeBinding(IndexRoot root, CancellationToken token)
+    {
+        try
+        {
+            using VerifiedDirectory directory = OpenVerified(root.Path, forScan: true, token, bindingProbe: root);
+            RequireMatchingRegistration(root, directory.Path, directory.VolumeIdentity, directory.Identity);
+            token.ThrowIfCancellationRequested();
+            return default;
+        }
+        catch (BindingLossException error)
+        {
+            token.ThrowIfCancellationRequested();
+            return new(error.Kind == RootBindingLossKind.Missing ? PathJobOutcome.RootUnavailable : PathJobOutcome.RootUnverified,
+                new(root, error.Kind));
+        }
+        catch (Exception error) when (WindowsDirectoryErrors.IsVerificationFailure(error))
+        {
+            token.ThrowIfCancellationRequested();
+            return new(WindowsDirectoryErrors.ForPathRoot(error));
+        }
+    }
+
     internal static void RecheckForScan(
         IndexRoot root, SafeFileHandle handle, ulong volumeSerial, CancellationToken cancellationToken)
     {
@@ -113,7 +135,8 @@ public sealed class WindowsRootDirectoryVerifier : IRootDirectoryVerifier
     }
 
     private static VerifiedDirectory OpenVerified(
-        string selectedPath, bool forScan, CancellationToken cancellationToken, bool forWatch = false)
+        string selectedPath, bool forScan, CancellationToken cancellationToken, bool forWatch = false,
+        IndexRoot? bindingProbe = null)
     {
         cancellationToken.ThrowIfCancellationRequested();
         string path = SelectedFolderPath.Normalize(selectedPath);
@@ -131,6 +154,11 @@ public sealed class WindowsRootDirectoryVerifier : IRootDirectoryVerifier
         }
 
         string volume = RootDirectoryHandles.GetFixedVolume(path[..3]);
+        if (bindingProbe is not null && !string.Equals(volume, bindingProbe.VolumeIdentity, StringComparison.OrdinalIgnoreCase))
+        {
+            throw UnavailableBindingVolume();
+        }
+
         List<SafeFileHandle> handles = new(components.Length + 1);
         try
         {
@@ -145,11 +173,39 @@ public sealed class WindowsRootDirectoryVerifier : IRootDirectoryVerifier
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 bool leaf = i == components.Length - 1;
-                current = leaf && forWatch
-                    ? RootDirectoryHandles.OpenDirectoryForWatch(components[i], current)
-                    : RootDirectoryHandles.OpenDirectory(components[i], current, list: leaf, forScan);
+                try
+                {
+                    current = leaf && forWatch
+                        ? RootDirectoryHandles.OpenDirectoryForWatch(components[i], current)
+                        : RootDirectoryHandles.OpenDirectory(components[i], current, list: leaf, forScan);
+                }
+                catch (DirectoryNativeException error) when (bindingProbe is not null && WindowsDirectoryErrors.IsExactOpenMiss(error))
+                {
+                    throw ConfirmBindingLoss(RootBindingLossKind.Missing);
+                }
+
                 handles.Add(current);
                 cancellationToken.ThrowIfCancellationRequested();
+                if (bindingProbe is not null)
+                {
+                    FileAttributes attributes = RootDirectoryHandles.GetAttributes(current);
+                    RootDirectoryHandles.StandardInfo info = RootDirectoryHandles.GetStandardInfo(current);
+                    if (info.DeletePending != 0)
+                    {
+                        throw new DirectoryNativeException(303); // Ambiguous delete-pending, not an exact open miss.
+                    }
+
+                    if (info.Directory == 0 && (attributes & (FileAttributes.Directory | FileAttributes.ReparsePoint | FileAttributes.Device)) == 0
+                        && !RootDirectoryHandles.IsOffline(attributes))
+                    {
+                        string componentPath = path[..3] + string.Join('\\', components, 0, i + 1);
+                        if (string.Equals(componentPath, RootDirectoryHandles.GetDrivePath(current), StringComparison.OrdinalIgnoreCase))
+                        {
+                            throw ConfirmBindingLoss(RootBindingLossKind.Replaced);
+                        }
+                    }
+                }
+
                 RootDirectoryHandles.CheckDirectory(current);
                 if (leaf && forWatch)
                 {
@@ -166,13 +222,48 @@ public sealed class WindowsRootDirectoryVerifier : IRootDirectoryVerifier
             }
 
             cancellationToken.ThrowIfCancellationRequested();
-            return new VerifiedDirectory(canonicalPath, volume, RootDirectoryHandles.GetIdentity(current), handles);
+            RootDirectoryHandles.FileIdentity actual = RootDirectoryHandles.GetIdentity(current);
+            if (bindingProbe is not null)
+            {
+                if (actual.VolumeSerial != RootDirectoryHandles.GetIdentity(handles[0]).VolumeSerial)
+                {
+                    throw UnavailableBindingVolume();
+                }
+
+                if (bindingProbe.DirectoryIdentity != RootDirectoryHandles.FormatFileId(actual.Id))
+                {
+                    throw ConfirmBindingLoss(RootBindingLossKind.Replaced);
+                }
+            }
+
+            return new VerifiedDirectory(canonicalPath, volume, actual, handles);
         }
         catch
         {
             Close(handles);
             throw;
         }
+
+        BindingLossException ConfirmBindingLoss(RootBindingLossKind kind)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            RootDirectoryHandles.RequireNtfs(handles[0]);
+            if (!string.Equals(volume, RootDirectoryHandles.GetFixedVolume(path[..3]), StringComparison.OrdinalIgnoreCase))
+            {
+                throw UnavailableBindingVolume();
+            }
+
+            cancellationToken.ThrowIfCancellationRequested();
+            return new BindingLossException(kind);
+        }
+    }
+
+    private static DirectoryVerificationException UnavailableBindingVolume() =>
+        new(DirectoryVerificationIssue.Unavailable, "The registered fixed volume is not currently bound to this drive.");
+
+    private sealed class BindingLossException(RootBindingLossKind kind) : IOException("The registered directory binding was lost.")
+    {
+        internal RootBindingLossKind Kind { get; } = kind;
     }
 
     private static void Close(List<SafeFileHandle> handles)

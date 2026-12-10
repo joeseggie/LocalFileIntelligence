@@ -6,6 +6,7 @@ using LocalFileIntelligence.Application.Enumeration;
 using LocalFileIntelligence.Application.Persistence;
 using LocalFileIntelligence.Application.Watching;
 using LocalFileIntelligence.Indexer;
+using LocalFileIntelligence.Infrastructure.Enumeration;
 using LocalFileIntelligence.Infrastructure.Watching;
 using LocalFileIntelligence.Storage;
 using LocalFileIntelligence.WindowsService;
@@ -25,6 +26,12 @@ public sealed partial class WorkerHostTests
         string sentinel = Path.Combine(nested, "sentinel.txt");
         await File.WriteAllTextAsync(sentinel, "synthetic");
         string outside = CreateDirectory("outside");
+        string removableFolder = CreateDirectory("removable");
+        const string retained = "synthetic-retained.txt";
+        string retainedPath = Path.Combine(removableFolder, retained);
+        await File.WriteAllTextAsync(retainedPath, "synthetic to keep");
+        WindowsEnrolledTreeReaderTests.PrimeHashFixture(retainedPath);
+        WindowsEnrolledTreeReaderTests.StableFileChangeTimes snapshots = new(retainedPath);
         IndexRoot root, removable;
         using (SqliteConnectionFactory seed = await CreateMigratedAsync(Data))
         {
@@ -33,7 +40,7 @@ public sealed partial class WorkerHostTests
             await EnrollAsync(roots, Data);
             root = await EnrollAsync(roots, selected);
             root = await roots.ReplaceExclusionsAsync(root.Id, root.PolicyRevision, [new("junction", true)], DateTimeOffset.UtcNow);
-            removable = await EnrollAsync(roots, CreateDirectory("removable"));
+            removable = await EnrollAsync(roots, removableFolder);
         }
 
         TaskCompletionSource<SqliteConnectionFactory> opened = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -50,6 +57,7 @@ public sealed partial class WorkerHostTests
         WindowsEnrolledTreeReaderTests.CreateFixtureJunction(Fixture, relativeJunction, "outside");
         Task<int> run = RunForegroundAsync(Data, output, error, stop.Token, new(
             BeforeMigration: (factory, _) => { opened.SetResult(factory); return Task.CompletedTask; },
+            DecorateReader: _ => new WindowsEnrolledTreeReader(WindowsDirectoryCursor.QueryPage, readBasicInfo: snapshots.Read),
             Reconciliation: new(Disabled: true),
             Watching: new(DecorateFactory: probe.Decorate, CaptureRefresh: refresh.SetResult, RootMarkersOnly: true,
                 DecorateScheduler: inner => new WatchScheduler(async (id, policy, utc, token) =>
@@ -113,7 +121,11 @@ public sealed partial class WorkerHostTests
             Assert.Equal(beforeChange, await current.GetByIdAsync(root.Id));
 
             await current.UpdateStateAsync(root.Id, false, IndexRootStatus.Ready, DateTimeOffset.UtcNow);
+            await SeedUnseenContentAsync(factory, removable.Id, retained, DateTimeOffset.UtcNow);
+            Assert.Equal(1, await SyntheticFtsCountAsync(factory));
             Assert.True(await current.RemoveAsync(removable.Id));
+            Assert.Equal(0, await SyntheticFtsCountAsync(factory));
+            Assert.Equal("synthetic to keep", await File.ReadAllTextAsync(retainedPath));
             (await refresh.Task.WaitAsync(TestTimeout))();
             await Task.WhenAll(watch.Drained.Task, second.Drained.Task).WaitAsync(TestTimeout);
         }

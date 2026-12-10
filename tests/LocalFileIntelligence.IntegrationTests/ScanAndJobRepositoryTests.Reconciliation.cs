@@ -1,4 +1,7 @@
+using LocalFileIntelligence.Application.Enumeration;
+using LocalFileIntelligence.Application.Health;
 using LocalFileIntelligence.Application.Persistence;
+using LocalFileIntelligence.Indexer;
 using LocalFileIntelligence.Storage;
 using Microsoft.Data.Sqlite;
 using static LocalFileIntelligence.IntegrationTests.RootTreeEnumeratorTests;
@@ -7,6 +10,188 @@ namespace LocalFileIntelligence.IntegrationTests;
 
 public sealed partial class ScanAndJobRepositoryTests
 {
+    [Fact]
+    public async Task BindingLossFencesBeforeBoundedDrainAndKeepsMarkerAttemptsAcrossRestart()
+    {
+        await using DatabaseFixture db = await DatabaseFixture.CreateAsync();
+        TestClock clock = new(StartTime);
+        SqliteIndexRootRepository roots = new(db.Factory);
+        SqliteIndexJobRepository jobs = new(db.Factory, clock);
+        SqliteFileEntryRepository files = new(db.Factory);
+        const string seen = "observed.txt", unseen = "retained.txt";
+        FileEntry observed = await files.UpsertAsync(1, Observation(seen, 0));
+        FileEntry retained = await files.UpsertAsync(1, Observation(unseen, 0));
+        FileEntry other = await files.UpsertAsync(2, Observation(unseen, 0));
+        await db.SeedContentAsync(observed.Id, "stalerootterm");
+        await db.SeedContentAsync(retained.Id, "stalerootterm");
+        await db.SeedContentAsync(other.Id, "isolatedrootterm");
+        await db.ExecuteAsync(
+            """
+            WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i < 128)
+            INSERT INTO file_entries (root_id, relative_path, path_key, parent_path_key, name, extension,
+                entry_type, created_at_fs, modified_at_fs, last_seen_at, extraction_status, indexing_status, sha256)
+            SELECT 1, 'cached' || i, 'CACHED' || i, '', 'cached' || i, '', 'file', $time, $time, $time,
+                'pending', 'pending', lower(hex(zeroblob(32))) FROM n;
+            """, ("$time", UtcTimestamp.Format(StartTime)));
+        await jobs.TryEnqueueAsync(1, 1, clock.GetUtcNow(), default);
+        RootMarker marker = await PendingRootAsync(jobs);
+        await jobs.TryEnqueuePathsAsync(1, 1, ["OBSERVED.TXT"], clock.GetUtcNow(), default);
+        PathRecheckLease lease = Assert.IsType<PathRecheckLease>(await Claim(jobs));
+        PathRecheckContext context = Assert.IsType<PathRecheckContext>(await jobs.ReadPathContextAsync(lease, default));
+        IndexRoot root = Assert.IsType<IndexRoot>(await roots.GetByIdAsync(1));
+        RootMarkerOutcome result = new(RootMarkerDisposition.RetryScheduled, ProbeFailure: RootProbeFailure.Unavailable,
+            BindingLoss: new(root, RootBindingLossKind.Missing));
+        using CancellationTokenSource stop = new();
+        await stop.CancelAsync();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => jobs.RecordRootOutcomeAsync(marker, null, false, result, stop.Token));
+        Assert.False(await jobs.RecordRootOutcomeAsync(marker, null, false,
+            result with { BindingLoss = new(root with { ScanGeneration = root.ScanGeneration + 1 }, RootBindingLossKind.Missing) }, default));
+        Assert.Equal(marker, await PendingRootAsync(jobs));
+        Assert.Equal(2, await db.FtsMatchesAsync("stalerootterm"));
+
+        await jobs.EnqueueAsync(FileJobRequest(observed.Revision) with { FileId = observed.Id });
+        Assert.True(await jobs.RecordRootOutcomeAsync(marker, null, false, result, default));
+        Assert.Equal(RootCacheState.Pending, (await roots.GetByIdAsync(1))?.CacheState);
+        Assert.Equal("cancelled", await db.ScalarTextAsync(JobStatus, lease.Id));
+        Assert.Null(await jobs.ClaimNextAsync("synthetic-worker", clock.GetUtcNow(), TimeSpan.FromMinutes(1)));
+        Assert.Equal(new(PathJobOutcome.LeaseLost, PathJobDisposition.NotSettled),
+            await jobs.SettlePathAsync(lease, context, new(PathJobOutcome.HashVerified, Sample(), PathDigest), default));
+        Assert.Equal(PathBatchOutcome.RootQueued, await jobs.TryEnqueuePathsAsync(1, 1, ["RETAINED.TXT"], clock.GetUtcNow(), default));
+        Assert.Empty(await files.ListChildrenAsync(1, "", null, 10));
+        Assert.Equal(new RootInventory.NotCounted(InventoryOmission.CacheFenced),
+            (await new SqliteIndexStatusReader(db.Factory).ReadAsync(clock.GetUtcNow(), default))[0].Inventory);
+        Assert.Equal(2, await db.FtsMatchesAsync("stalerootterm"));
+        Assert.Empty(await jobs.ReadRootWorkAsync([1], default));
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            new SqliteScanRunRepository(db.Factory).StartAsync(1, ScanType.Reconciliation, clock.GetUtcNow()));
+        object[][] plan = await db.ReadRowsAsync("EXPLAIN QUERY PLAN " + SqliteRootCache.Candidates, ("$root", 1));
+        Assert.Contains(plan, row => row[3] is string detail && detail.Contains("entries_with_cached_data", StringComparison.Ordinal));
+        Assert.Equal(new RootCacheDrainResult(1, false), await files.DrainRootCacheAsync(0, default));
+        Assert.Equal(2, await db.ScalarAsync("SELECT count(*) FROM file_entries WHERE root_id = 1 AND sha256 IS NOT NULL;"));
+        Assert.Equal(0, await db.FtsMatchesAsync("stalerootterm"));
+
+        await db.ReopenAsync();
+        roots = new(db.Factory);
+        jobs = new(db.Factory, clock);
+        files = new(db.Factory);
+        clock.Advance(TimeSpan.FromSeconds(30));
+        Assert.Empty(await jobs.ReadRootWorkAsync([1], default));
+        Assert.Equal(1, await db.ScalarAsync("SELECT attempts FROM index_jobs WHERE id = $id;", marker.Id));
+        Assert.Equal(new RootCacheDrainResult(1, true), await files.DrainRootCacheAsync(0, default));
+        Assert.Null(await files.DrainRootCacheAsync(1, default));
+        Assert.Equal(RootCacheState.Invalidated, (await roots.GetByIdAsync(1))?.CacheState);
+        Assert.Equal(1, await db.FtsMatchesAsync("isolatedrootterm"));
+
+        RootMarker retry = await PendingRootAsync(jobs);
+        Assert.Equal(marker.Id, retry.Id);
+        Assert.Equal(1, retry.Attempts);
+        SqliteScanRunRepository scans = new(db.Factory);
+        ScanRun run = Assert.IsType<ScanRun>(await jobs.TryStartRootScanAsync(retry, false, default));
+        TestReader limited = new(i => i switch
+        {
+            0 => Verified(root, seen),
+            1 => new RootEnumerationRecord.Gap(RootEnumerationGap.DepthLimit),
+            _ => null,
+        });
+        Assert.Equal(new ScanFinishResult(ScanStatus.Incomplete, ScanTerminalReason.CoverageGaps),
+            (await CreateRunner(db.Factory, limited, clock: clock).RunStartedAsync(run, TestTimeout, null, default)).Finish);
+        Assert.Equal(1, limited.Rechecks);
+        Assert.False((await scans.GetLatestAsync(1))?.VerifiedEnd);
+        Assert.Equal(RootCacheState.Current, (await roots.GetByIdAsync(1))?.CacheState);
+        Assert.Equal(run.Generation, await db.ScalarAsync("SELECT visible_generation_floor FROM index_roots WHERE id = 1;"));
+        Assert.Equal(observed.Id, Assert.Single(await files.ListChildrenAsync(1, "", null, 10)).Id);
+        Assert.Equal(new RootInventory.Counted(new(1, 0, 0, 0), default),
+            (await new SqliteIndexStatusReader(db.Factory).ReadAsync(clock.GetUtcNow(), default))[0].Inventory);
+        FileEntry hidden = Assert.IsType<FileEntry>(await files.GetByIdAsync(1, retained.Id));
+        Assert.False(hidden.IsDeleted);
+        Assert.Null(hidden.Sha256);
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            jobs.EnqueueAsync(FileJobRequest(hidden.Revision) with { FileId = hidden.Id }));
+
+        await jobs.TryEnqueuePathsAsync(1, 1, ["RETAINED.TXT"], clock.GetUtcNow(), default);
+        lease = Assert.IsType<PathRecheckLease>(await Claim(jobs));
+        context = Assert.IsType<PathRecheckContext>(await jobs.ReadPathContextAsync(lease, default));
+        VerifiedPathObservation positive = Sample() with { File = Sample().File with { RelativePath = unseen } };
+        Assert.Equal(new(PathJobOutcome.HashVerified, PathJobDisposition.Completed),
+            await jobs.SettlePathAsync(lease, context, new(PathJobOutcome.HashVerified, positive, PathDigest), default));
+        Assert.Contains(await files.ListChildrenAsync(1, "", null, 10), entry => entry.Id == retained.Id);
+        await FtsAssertions.AssertFtsIntegrityAsync(db.Factory);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task AdminChangesDoNotReopenCacheAndRemovalDoesNotWaitForDrain(bool toggle)
+    {
+        await using DatabaseFixture db = await DatabaseFixture.CreateAsync();
+        SqliteIndexRootRepository roots = new(db.Factory);
+        SqliteFileEntryRepository files = new(db.Factory);
+        SqliteIndexJobRepository jobs = new(db.Factory, new TestClock(StartTime));
+        FileEntry target = await files.UpsertAsync(1, Observation("target.txt", 0));
+        FileEntry control = await files.UpsertAsync(2, Observation("control.txt", 0));
+        await db.SeedContentAsync(target.Id, "targetterm");
+        await db.SeedContentAsync(control.Id, "controlterm");
+        await jobs.TryEnqueueAsync(1, 1, StartTime, default);
+        RootMarker marker = await PendingRootAsync(jobs);
+        IndexRoot root = Assert.IsType<IndexRoot>(await roots.GetByIdAsync(1));
+        Assert.True(await jobs.RecordRootOutcomeAsync(marker, null, false,
+            new(RootMarkerDisposition.Failed, ProbeFailure: RootProbeFailure.Unverified,
+                BindingLoss: new(root, RootBindingLossKind.Replaced)), default));
+
+        if (toggle)
+        {
+            Assert.Equal(RootCacheState.Pending, (await roots.UpdateStateAsync(1, true, IndexRootStatus.Paused, StartTime))?.CacheState);
+            Assert.Equal(RootCacheState.Pending, (await roots.UpdateStateAsync(1, false, IndexRootStatus.Paused, StartTime))?.CacheState);
+            Assert.Equal(RootCacheState.Pending, (await roots.UpdateStateAsync(1, true, IndexRootStatus.Ready, StartTime))?.CacheState);
+            Assert.Empty(await files.ListChildrenAsync(1, "", null, 10));
+        }
+        else
+        {
+            Assert.Equal(1, await db.FtsMatchesAsync("targetterm"));
+        }
+
+        Assert.True(await roots.RemoveAsync(1));
+        Assert.Null(await files.GetByIdAsync(1, target.Id));
+        Assert.Null(await files.DrainRootCacheAsync(0, default));
+        Assert.Equal(0, await db.FtsMatchesAsync("targetterm"));
+        Assert.Equal(1, await db.FtsMatchesAsync("controlterm"));
+        await FtsAssertions.AssertFtsIntegrityAsync(db.Factory);
+    }
+
+    [Theory]
+    [InlineData(RootEnumerationGap.ChildDenied, null, false, ScanTerminalReason.CoverageGaps)]
+    [InlineData(RootEnumerationGap.DepthLimit, RootEnumerationFailure.RootReplaced, false, ScanTerminalReason.RootReplaced)]
+    [InlineData(RootEnumerationGap.DepthLimit, null, true, ScanTerminalReason.Cancelled)]
+    public async Task UnprovedRecoveryEndDoesNotExposePreFenceEntries(RootEnumerationGap gap, RootEnumerationFailure? endFailure,
+        bool cancel, ScanTerminalReason reason)
+    {
+        await using DatabaseFixture db = await DatabaseFixture.CreateAsync();
+        TestClock clock = new(StartTime);
+        SqliteIndexRootRepository roots = new(db.Factory);
+        SqliteFileEntryRepository files = new(db.Factory);
+        FileEntry old = await files.UpsertAsync(1, Observation("retained.txt", 0));
+        await db.ExecuteAsync("UPDATE index_roots SET cache_state = 'invalidated', cache_fence_generation = 0 WHERE id = 1;");
+        using CancellationTokenSource stop = new();
+        TestReader cursor = new(i => i == 0 ? new RootEnumerationRecord.Gap(gap) : null)
+        {
+            EndRecheck = () =>
+            {
+                if (cancel)
+                {
+                    stop.Cancel();
+                }
+
+                return endFailure;
+            },
+        };
+        RootScanResult failed = await CreateRunner(db.Factory, cursor, clock: clock)
+            .RunAsync(1, ScanType.Reconciliation, TestTimeout, cancellationToken: stop.Token);
+        Assert.Equal(reason, failed.Finish.Reason);
+        Assert.Equal(RootCacheState.Invalidated, (await roots.GetByIdAsync(1))?.CacheState);
+        Assert.Empty(await files.ListChildrenAsync(1, "", null, 10));
+        Assert.Equal(old, await files.GetByIdAsync(1, old.Id));
+    }
+
     [Fact]
     public async Task RootMarkerAndScanStartCommitTogetherAndLeaveRoomForADurableSuccessor()
     {

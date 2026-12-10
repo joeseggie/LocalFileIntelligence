@@ -33,19 +33,8 @@ public sealed class WindowsVerifiedPathReader : IVerifiedPathReader
         _readStandard = readStandard ?? RootDirectoryHandles.GetStandardInfo;
     }
 
-    public PathJobOutcome? ProbeRoot(IndexRoot root, CancellationToken token)
-    {
-        try
-        {
-            using SafeFileHandle handle = WindowsRootDirectoryVerifier.OpenForScan(root, out _, token);
-            return null;
-        }
-        catch (Exception error) when (WindowsDirectoryErrors.IsVerificationFailure(error))
-        {
-            token.ThrowIfCancellationRequested();
-            return WindowsDirectoryErrors.ForPathRoot(error);
-        }
-    }
+    public VerifiedRootProbe ProbeRoot(IndexRoot root, CancellationToken token) =>
+        WindowsRootDirectoryVerifier.ProbeBinding(root, token);
 
     public VerifiedPathLookup Open(IndexRoot root, RootExclusionSnapshot exclusions, string pathKey, CancellationToken token,
         IndexedPathEndpoint? indexed = null)

@@ -51,7 +51,7 @@ bounded retirement from an independently verified absence, not ambiguity,
 unsupported paths, or an unindexed parent. A new subtree and unresolved
 rename/delete paths still need reconciliation.
 [ADR-021](021-root-reconciliation-dispatch.md) implements dispatch of the root
-markers and periodic scans. LFI-045 owns subsequent stale-row handling.
+markers and periodic scans.
 No CLI, IPC or MCP changes.
 
 ## Outcomes
@@ -67,8 +67,9 @@ poll without writing through the guard.
 
 Metadata-only publication requires an independently reverified matching
 observation. It never clears a valid digest for an unchanged revision. A
-missing result without the proof in ADR-022 is not evidence for deletion. The disposition is confirmed only
-when the owned attempt passes the applicable fences and settlement commits.
+missing result without the proof in ADR-022 is not evidence for deletion. The
+disposition is confirmed only when the owned attempt passes the applicable fences
+and settlement commits.
 
 | Result | Publication and disposition | Root hold | Level |
 | --- | --- | --- | --- |

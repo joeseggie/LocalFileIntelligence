@@ -1,5 +1,6 @@
 using System.Collections.Frozen;
 using LocalFileIntelligence.Application.Enumeration;
+using LocalFileIntelligence.Application.Health;
 using LocalFileIntelligence.Application.Persistence;
 using LocalFileIntelligence.Core.Configuration;
 
@@ -11,11 +12,13 @@ internal delegate ValueTask<RootMetadataOutcome> MetadataGapCheckpoint(
 public sealed class RootTreeEnumerator
 {
     private static readonly TimeSpan PolicyInterval = TimeSpan.FromMilliseconds(250);
+    private static readonly TimeSpan BindingProbeBudget = TimeSpan.FromSeconds(5);
 
     private readonly IIndexRootRepository _roots;
     private readonly IEnrolledTreeReader _reader;
     private readonly TimeProvider _clock;
     private readonly int _maximumDepth;
+    private readonly Func<IndexRoot, CancellationToken, VerifiedRootProbe>? _probeBinding;
 
     public RootTreeEnumerator(IIndexRootRepository roots, IEnrolledTreeReader reader)
         : this(roots, reader, TimeProvider.System, RootEnumerationLimits.MaximumDepth) { }
@@ -23,8 +26,13 @@ public sealed class RootTreeEnumerator
     public RootTreeEnumerator(IIndexRootRepository roots, IEnrolledTreeReader reader, TimeProvider clock)
         : this(roots, reader, clock, RootEnumerationLimits.MaximumDepth) { }
 
+    public RootTreeEnumerator(IIndexRootRepository roots, IEnrolledTreeReader reader, TimeProvider clock,
+        Func<IndexRoot, CancellationToken, VerifiedRootProbe> probeBinding)
+        : this(roots, reader, clock, RootEnumerationLimits.MaximumDepth, probeBinding) { }
+
     internal RootTreeEnumerator(
-        IIndexRootRepository roots, IEnrolledTreeReader reader, TimeProvider clock, int maximumDepth)
+        IIndexRootRepository roots, IEnrolledTreeReader reader, TimeProvider clock, int maximumDepth,
+        Func<IndexRoot, CancellationToken, VerifiedRootProbe>? probeBinding = null)
     {
         ArgumentOutOfRangeException.ThrowIfLessThan(maximumDepth, 1);
         ArgumentOutOfRangeException.ThrowIfGreaterThan(maximumDepth, RootEnumerationLimits.MaximumDepth);
@@ -32,6 +40,7 @@ public sealed class RootTreeEnumerator
         _reader = reader ?? throw new ArgumentNullException(nameof(reader));
         _clock = clock ?? throw new ArgumentNullException(nameof(clock));
         _maximumDepth = maximumDepth;
+        _probeBinding = probeBinding;
     }
 
     public async Task<IReadOnlyList<RootEnumerationResult>> EnumerateSelectedAsync(
@@ -207,7 +216,7 @@ public sealed class RootTreeEnumerator
 
                         continue;
                     case RootEnumerationRecord.Fatal fatal:
-                        return Result(fatal.Reason);
+                        return Result(fatal.Reason) with { BindingLoss = ConfirmBindingLoss(root, fatal.Reason) };
                 }
 
                 Func<ValueTask<RootMetadataOutcome>> invoke = record switch
@@ -261,9 +270,10 @@ public sealed class RootTreeEnumerator
             }
 
             bool gapFree = gaps.Count == 0;
+            bool recheckBinding = gapFree || ScanHealthClassifier.HasOnlyExpectedGaps(gaps);
             RootEnumerationFailure? rootFailure = null;
             Exception? rootCause = null;
-            if (gapFree)
+            if (recheckBinding)
             {
                 rootFailure = cursor.RecheckRoot(token);
                 if (rootFailure is null)
@@ -279,7 +289,11 @@ public sealed class RootTreeEnumerator
             }
 
             CheckStop();
-            return Result(rootFailure, verifiedEnd: gapFree && rootFailure is null, cause: rootCause);
+            return Result(rootFailure, verifiedEnd: gapFree && rootFailure is null, cause: rootCause) with
+            {
+                BindingVerifiedAtEnd = recheckBinding && rootFailure is null,
+                BindingLoss = ConfirmBindingLoss(root, rootFailure),
+            };
 
             async Task<ConsumerResult> DispatchAsync(Func<ValueTask<RootMetadataOutcome>> consumer)
             {
@@ -312,6 +326,31 @@ public sealed class RootTreeEnumerator
         {
             return Result(callerToken.IsCancellationRequested
                 ? RootEnumerationFailure.Cancelled : RootEnumerationFailure.Deadline);
+        }
+
+        RootBindingLoss? ConfirmBindingLoss(IndexRoot root, RootEnumerationFailure? failure)
+        {
+            if (metadata is null || _probeBinding is null
+                || failure is not (RootEnumerationFailure.RootMissing or RootEnumerationFailure.RootReplaced))
+            {
+                return null;
+            }
+
+            long probeStarted = _clock.GetTimestamp();
+            using CancellationTokenSource probeDeadline = new(BindingProbeBudget, _clock);
+            using CancellationTokenSource probe = CancellationTokenSource.CreateLinkedTokenSource(probeDeadline.Token, token);
+            try
+            {
+                RootBindingLoss? proof = _probeBinding(root, probe.Token).Loss;
+                CheckStop();
+                return !probeDeadline.IsCancellationRequested && _clock.GetElapsedTime(probeStarted) < BindingProbeBudget
+                    && proof?.Reason == ScanDiagnostics.FromWalkFailure(failure.Value) ? proof : null;
+            }
+            catch (OperationCanceledException error) when (BackgroundJobProcessor.IsOwnedCancellation(error, probe.Token))
+            {
+                CheckStop();
+                return null;
+            }
         }
     }
 
@@ -429,7 +468,7 @@ public sealed class RootTreeEnumerator
     private readonly record struct ConsumerResult(RootMetadataOutcome Outcome, RootEnumerationFailure? Failure, Exception? Error = null);
 
     private static bool IsEligible(IndexRoot root) =>
-        root.Enabled && root.Status is IndexRootStatus.Pending or IndexRootStatus.Ready
+        root.Enabled && root.CacheState != RootCacheState.Pending && root.Status is IndexRootStatus.Pending or IndexRootStatus.Ready
             or IndexRootStatus.Scanning or IndexRootStatus.Error;
 
     private static async Task<(IndexRoot? Root, RootEnumerationFailure? Failure, Exception? Cause)> ReadRootAsync(

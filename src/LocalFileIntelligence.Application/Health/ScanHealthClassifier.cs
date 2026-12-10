@@ -13,6 +13,12 @@ public enum ScanReasonHealth
 
 public static class ScanHealthClassifier
 {
+    public static bool HasOnlyExpectedGaps(IReadOnlyDictionary<RootEnumerationGap, long> gaps) =>
+        gaps.Count > 0 && !gaps.Keys.Any(IsDegradingGap);
+
+    internal static bool HasVerifiedExpectedCoverage(RootEnumerationResult result) =>
+        result.Failure is null && result.BindingVerifiedAtEnd && HasOnlyExpectedGaps(result.GapCounts);
+
     public static ScanReasonHealth ClassifyReason(ScanTerminalReason reason) => reason switch
     {
         ScanTerminalReason.RootMissing or ScanTerminalReason.RootAccessDenied or ScanTerminalReason.RootReplaced

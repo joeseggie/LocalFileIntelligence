@@ -38,10 +38,11 @@ the startup pass. LFI-041 normalizes and debounces transient watcher hints.
 LFI-042 admits and processes bounded durable file rechecks. LFI-043 classifies
 failures, persists bounded retry schedules, and exposes terminal failures
 service-locally. LFI-044 dispatches complete root reconciliation after attachment,
-loss, reconnect and on an interval, coordinated with file rechecks. LFI-045 owns
-stale-row hiding and invalidation; any change to sweep safety for persistently
-expected gaps needs a separate ADR. The first product milestone is a
-working local index through Phases 1-6, not the engineering scaffold or an AI demo.
+loss, reconnect and on an interval, coordinated with file rechecks. LFI-045 adds
+bounded path retirement, root cache fencing and tombstone retention. Any change
+to sweep safety for persistently expected gaps needs a separate ADR. The first
+product milestone is a working local index through Phases 1-6, not the engineering
+scaffold or an AI demo.
 
 Before adding an IPC or polling consumer for index status (including LFI-061),
 bound read costs as job and scan histories grow. Define bounded history retention
@@ -50,7 +51,10 @@ in a new migration; see [index status snapshots](database-design.md#index-status
 LFI-084/086 should measure repeat observation writes and revision churn before
 relying on Phase 8 pagination stability during no-change reconciliation. LFI-094
 should measure no-change scan throughput and repeated-deadline duty cycle on
-larger synthetic roots, and identify any bounded follow-up needed for convergence.
+larger synthetic roots. Track bounded recovery for oversized deletions and
+deletes missed during downtime on persistently gapped unfenced roots: old rows
+and raw FTS terms can remain until targeted verification, a complete scan or
+unregistration.
 
 | Phase | Deliverable | LFI issues | Done when |
 | --- | --- | --- | --- |

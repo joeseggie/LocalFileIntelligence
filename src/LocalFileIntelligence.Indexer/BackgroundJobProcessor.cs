@@ -52,9 +52,27 @@ public sealed class BackgroundJobProcessor(
         int pathTurnRemaining = 0;
         bool refreshRoots = false;
         TimeSpan nextRetention = default;
+        TimeSpan nextCacheCheck = default;
+        long lastDrainedRoot = 0;
         while (true)
         {
             stoppingToken.ThrowIfCancellationRequested();
+            if (maintenance is not null && Now >= nextCacheCheck)
+            {
+                RootCacheDrainResult? batch = null;
+                await RunMaintenanceAsync(async token =>
+                {
+                    batch = await maintenance.DrainRootCacheAsync(lastDrainedRoot, token).ConfigureAwait(false);
+                }, stoppingToken).ConfigureAwait(false);
+                if (batch is { } drained)
+                {
+                    lastDrainedRoot = drained.RootId;
+                    refreshRoots |= drained.Finished;
+                }
+
+                nextCacheCheck = batch is null ? Now + PollInterval : Now;
+            }
+
             if (maintenance is not null && Now >= nextRetention)
             {
                 nextRetention = Now + RetentionInterval;
@@ -188,8 +206,8 @@ public sealed class BackgroundJobProcessor(
         if (next.Key != 0)
         {
             IndexRoot root = eligible[next.Key];
-            PathJobOutcome? failure = await ProbeRootAsync(root, token).ConfigureAwait(false);
-            if (failure is not { } reason)
+            VerifiedRootProbe result = await ProbeRootAsync(root, token).ConfigureAwait(false);
+            if (result.Failure is not { } reason)
             {
                 _held.Remove(root.Id);
                 reconciliation?.ObserveVerifiedAccess(root);
@@ -210,20 +228,20 @@ public sealed class BackgroundJobProcessor(
 
     private bool IsRecoveryHeld(long id) => reconciliation?.IsRecoveryHeld(id) ?? deferredStartupRoots.Contains(id);
 
-    private async Task<PathJobOutcome?> ProbeRootAsync(IndexRoot root, CancellationToken token)
+    private async Task<VerifiedRootProbe> ProbeRootAsync(IndexRoot root, CancellationToken token)
     {
         using CancellationTokenSource deadline = new(ProbeBudget, clock);
         using CancellationTokenSource probe = CancellationTokenSource.CreateLinkedTokenSource(deadline.Token, token);
         try
         {
-            PathJobOutcome? failure = await Task.Run(() => reader.ProbeRoot(root, probe.Token), probe.Token).ConfigureAwait(false);
+            VerifiedRootProbe result = await Task.Run(() => reader.ProbeRoot(root, probe.Token), probe.Token).ConfigureAwait(false);
             probe.Token.ThrowIfCancellationRequested();
-            return failure;
+            return result;
         }
         catch (OperationCanceledException error) when (IsOwnedCancellation(error, probe.Token))
         {
             token.ThrowIfCancellationRequested();
-            return PathJobOutcome.RootUnverified;
+            return new(PathJobOutcome.RootUnverified);
         }
     }
 
@@ -240,7 +258,11 @@ public sealed class BackgroundJobProcessor(
     }
 
     private static bool CanRetainPathWork(IndexRoot root) =>
-        root is { Enabled: true, Status: IndexRootStatus.Pending or IndexRootStatus.Ready or IndexRootStatus.Scanning };
+        root is
+        {
+            Enabled: true, CacheState: RootCacheState.Current,
+            Status: IndexRootStatus.Pending or IndexRootStatus.Ready or IndexRootStatus.Scanning,
+        };
 
     private async Task ProcessAsync(PathRecheckLease lease, CancellationToken stoppingToken)
     {

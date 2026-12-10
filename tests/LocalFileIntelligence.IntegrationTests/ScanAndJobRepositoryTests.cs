@@ -1814,8 +1814,9 @@ public sealed partial class ScanAndJobRepositoryTests
 
         public Task<ScanFinishResult> FinishAsync(
             ScanRun run, ScanTerminalReason reason, DateTimeOffset completedAt,
-            IReadOnlyDictionary<RootEnumerationGap, long>? gaps, CancellationToken cancellationToken) =>
-            Finish is null ? inner.FinishAsync(run, reason, completedAt, gaps, cancellationToken) : Finish(run, reason, completedAt, gaps, cancellationToken);
+            IReadOnlyDictionary<RootEnumerationGap, long>? gaps, CancellationToken cancellationToken, ScanFinishEvidence? evidence) =>
+            Finish is null ? inner.FinishAsync(run, reason, completedAt, gaps, cancellationToken, evidence)
+                : Finish(run, reason, completedAt, gaps, cancellationToken);
 
         public Task<ScanFinishResult> CompleteAsync(
             ScanCompletionEvidence evidence, DateTimeOffset completedAt, CancellationToken cancellationToken) =>

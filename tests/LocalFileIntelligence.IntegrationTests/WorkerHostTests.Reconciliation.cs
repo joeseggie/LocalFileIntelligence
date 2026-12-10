@@ -291,7 +291,18 @@ public sealed partial class WorkerHostTests
             Assert.Equal(committed, current.LastScanAt);
             Assert.Equal(root.DirectoryIdentity, current.DirectoryIdentity);
             Assert.False((await new SqliteFileEntryRepository(storage).GetByPathAsync(root.Id, unseen))?.IsDeleted);
-            Assert.Equal(1, await SyntheticFtsCountAsync(storage));
+            if (failure == "replaced")
+            {
+                Assert.NotEqual(RootCacheState.Current, current.CacheState);
+                Assert.Empty(await entries.ListChildrenAsync(root.Id, "", null, 10));
+                Assert.Equal(new RootInventory.NotCounted(InventoryOmission.CacheFenced),
+                    Assert.Single((await ReadHealthAsync(await host.Health)).Roots).Index.Inventory);
+            }
+            else
+            {
+                Assert.Equal(RootCacheState.Current, current.CacheState);
+                Assert.Equal(1, await SyntheticFtsCountAsync(storage));
+            }
         }
     }
 
@@ -422,16 +433,21 @@ public sealed partial class WorkerHostTests
     {
         IndexRoot root = await EnrollEmptyRuntimeRootAsync();
         const string prior = "previous.txt", replacement = "current.txt";
-        File.WriteAllText(Path.Combine(root.Path, prior), "synthetic before rename");
+        string file = Path.Combine(root.Path, prior);
+        File.WriteAllText(file, "synthetic before rename");
+        WindowsEnrolledTreeReaderTests.PrimeHashFixture(file);
+        WindowsEnrolledTreeReaderTests.StableFileChangeTimes snapshots = new(file);
         TestClock clock = new(DateTimeOffset.UtcNow);
         WatchingProbe watch = new() { RejectArm = true };
-        await using RuntimeHost host = new(Data, clock, new(DecorateFactory: watch.Decorate));
+        await using RuntimeHost host = new(Data, clock, new(DecorateFactory: watch.Decorate),
+            decorateReader: _ => new WindowsEnrolledTreeReader(WindowsDirectoryCursor.QueryPage, readBasicInfo: snapshots.Read));
         await host.Started.WaitAsync(TestTimeout);
         SqliteConnectionFactory factory = await host.Storage;
         SqliteScanRunRepository scans = new(factory);
-        SqliteIndexJobRepository jobs = new(factory, clock);
         SqliteFileEntryRepository files = new(factory);
         ScanRunSnapshot initial = Assert.IsType<ScanRunSnapshot>(await scans.GetLatestAsync(root.Id));
+        await SeedUnseenContentAsync(factory, root.Id, prior, clock.GetUtcNow());
+        Assert.Equal(1, await SyntheticFtsCountAsync(factory));
         string moved = root.Path + "-away";
         Directory.Move(root.Path, moved);
         File.Move(Path.Combine(moved, prior), Path.Combine(moved, replacement));
@@ -440,19 +456,26 @@ public sealed partial class WorkerHostTests
         for (int attempt = 1; attempt <= 2; attempt++)
         {
             RootReconciliationObservation failure = await host.AdvanceAndReadAsync(advance, RootReconciliationEvent.ProbeFailed);
-            Assert.Equal(new RootMarkerOutcome(RootMarkerDisposition.RetryScheduled, ProbeFailure: RootProbeFailure.Unavailable),
-                failure.Outcome);
+            Assert.Equal(RootMarkerDisposition.RetryScheduled, failure.Outcome?.Disposition);
+            Assert.Equal(RootProbeFailure.Unavailable, failure.Outcome?.ProbeFailure);
+            Assert.Equal(RootBindingLossKind.Missing, failure.Outcome?.BindingLoss?.Kind);
             Assert.Null(failure.CorrelationId);
             Assert.Equal(initial.Id, (await scans.GetLatestAsync(root.Id))?.Id);
             Assert.False((await files.GetByPathAsync(root.Id, prior))?.IsDeleted);
             Assert.Null(await files.GetByPathAsync(root.Id, replacement));
-            RootReconciliationState state = Assert.Single(await jobs.ReadRootWorkAsync([root.Id], default));
-            RootMarker retry = Assert.IsType<RootMarker>(state.Marker);
-            Assert.Equal(attempt, retry.Attempts);
-            Assert.Equal(UtcTimestamp.Parse(UtcTimestamp.Format(clock.GetUtcNow().AddSeconds(30 * attempt))), retry.DueAt);
-            advance = retry.DueAt - clock.GetUtcNow();
+            Assert.Empty(await files.ListChildrenAsync(root.Id, "", null, 10));
+            RootIndexHealth health = Assert.Single((await ReadHealthAsync(await host.Health)).Roots);
+            Assert.Equal(IndexHealth.Degraded, health.Health);
+            Assert.Equal(new RootInventory.NotCounted(InventoryOmission.CacheFenced), health.Index.Inventory);
+            const string retry = "FROM index_jobs WHERE dedupe_key = 'root-reconcile' AND status = 'queued';";
+            Assert.Equal(attempt, await ScalarAsync<long>(factory, "SELECT attempts " + retry));
+            DateTimeOffset due = UtcTimestamp.Parse(await ScalarAsync<string>(factory, "SELECT next_attempt_at " + retry));
+            Assert.Equal(UtcTimestamp.Parse(UtcTimestamp.Format(clock.GetUtcNow().AddSeconds(30 * attempt))), due);
+            advance = due - clock.GetUtcNow();
         }
 
+        Assert.Equal(0, await SyntheticFtsCountAsync(factory));
+        Assert.Null((await files.GetByPathAsync(root.Id, prior))?.Sha256);
         Directory.Move(moved, root.Path);
         RootReconciliationObservation restored = await host.AdvanceAndReadAsync(advance, RootReconciliationEvent.Result);
         Assert.Equal(RootMarkerDisposition.Completed, restored.Outcome?.Disposition);
@@ -461,6 +484,82 @@ public sealed partial class WorkerHostTests
         Assert.True(verified.VerifiedEnd);
         Assert.True((await files.GetByPathAsync(root.Id, prior))?.IsDeleted);
         Assert.Equal(verified.Generation, (await files.GetByPathAsync(root.Id, replacement))?.LastSeenGeneration);
+    }
+
+    [WindowsFact]
+    public async Task StartupReprobesLegacyErrorAndDrainsBeforeReopeningExpectedCoverage()
+    {
+        IndexRoot root = await EnrollEmptyRuntimeRootAsync();
+        const string nested = @"deep\retained.txt";
+        const string top = "observed.txt";
+        Directory.CreateDirectory(Path.Combine(root.Path, "deep"));
+        string retainedPath = Path.Combine(root.Path, nested);
+        string observedPath = Path.Combine(root.Path, top);
+        File.WriteAllText(retainedPath, "synthetic to retain");
+        File.WriteAllText(Path.Combine(root.Path, "deep", "sibling.txt"), "synthetic sibling");
+        File.WriteAllText(observedPath, "synthetic to observe");
+        WindowsEnrolledTreeReaderTests.PrimeHashFixture(retainedPath);
+        WindowsEnrolledTreeReaderTests.PrimeHashFixture(observedPath);
+        WindowsEnrolledTreeReaderTests.StableFileChangeTimes snapshots = new(retainedPath, observedPath);
+        TestClock clock = new(DateTimeOffset.UtcNow);
+        Assert.Equal(0, (await RunSinglePassAsync(Data, new(IndexingClock: clock, DecorateReader: NativeReader))).Exit);
+
+        using SqliteConnectionFactory store = await SqliteConnectionFactory.CreateAsync(Data);
+        SqliteIndexRootRepository roots = new(store);
+        SqliteScanRunRepository scans = new(store);
+        SqliteFileEntryRepository files = new(store);
+        ScanRunSnapshot initial = Assert.IsType<ScanRunSnapshot>(await scans.GetLatestAsync(root.Id));
+        FileEntry prior = Assert.IsType<FileEntry>(await files.GetByPathAsync(root.Id, nested));
+        FileEntry observed = Assert.IsType<FileEntry>(await files.GetByPathAsync(root.Id, top));
+        await SeedUnseenContentAsync(store, root.Id, nested, clock.GetUtcNow());
+
+        File.Delete(retainedPath);
+        clock.Advance(TimeSpan.FromSeconds(1));
+        Assert.Equal(0, (await RunSinglePassAsync(Data, new(IndexingClock: clock, DecorateReader: LimitedReader))).Exit);
+        Assert.Equal(ScanTerminalReason.CoverageGaps, (await scans.GetLatestAsync(root.Id))?.Reason);
+        Assert.Contains(await files.ListChildrenAsync(root.Id, "deep", null, 10), entry => entry.Id == prior.Id);
+        Assert.Equal(1, await SyntheticFtsCountAsync(store));
+
+        await ExecuteAsync(store,
+            "UPDATE index_roots SET status = 'error', last_error = 'root_missing' WHERE id = $id;", ("$id", root.Id));
+        Assert.Equal(RootCacheState.Current, (await roots.GetByIdAsync(root.Id))?.CacheState);
+        string moved = root.Path + "-away";
+        Directory.Move(root.Path, moved);
+        clock.Advance(TimeSpan.FromSeconds(1));
+        Assert.Equal(0, (await RunSinglePassAsync(Data, new(IndexingClock: clock))).Exit);
+        Assert.Equal(ScanTerminalReason.RootMissing, (await scans.GetLatestAsync(root.Id))?.Reason);
+        Assert.Equal(RootCacheState.Pending, (await roots.GetByIdAsync(root.Id))?.CacheState);
+        Assert.Equal(initial.CompletedAt, (await roots.GetByIdAsync(root.Id))?.LastScanAt);
+        Assert.Empty(await files.ListChildrenAsync(root.Id, "", null, 10));
+        Assert.Equal(1, await SyntheticFtsCountAsync(store));
+
+        Directory.Move(moved, root.Path);
+        await new SqliteIndexJobRepository(store, clock).TryEnqueueAsync(root.Id, root.PolicyRevision, clock.GetUtcNow(), default);
+        WatchingProbe watch = new() { RejectArm = true };
+        await using RuntimeHost host = new(Data, clock, new(DecorateFactory: watch.Decorate),
+            decorateReader: LimitedReader);
+        Assert.Equal(RootMarkerDisposition.CoverageOnly, (await host.NextAsync(RootReconciliationEvent.Result)).Outcome?.Disposition);
+        SqliteConnectionFactory active = await host.Storage;
+        scans = new(active);
+        files = new(active);
+        ScanRunSnapshot reopened = Assert.IsType<ScanRunSnapshot>(await scans.GetLatestAsync(root.Id));
+        Assert.Equal(initial.Generation + 3, reopened.Generation);
+        Assert.False(reopened.VerifiedEnd);
+        Assert.Equal(1, reopened.GapCounts?[RootEnumerationGap.DepthLimit]);
+        Assert.Equal(RootCacheState.Current, (await new SqliteIndexRootRepository(active).GetByIdAsync(root.Id))?.CacheState);
+        Assert.Contains(await files.ListChildrenAsync(root.Id, "", null, 10), entry => entry.Id == observed.Id);
+        Assert.Empty(await files.ListChildrenAsync(root.Id, "deep", null, 10));
+        FileEntry hidden = Assert.IsType<FileEntry>(await files.GetByPathAsync(root.Id, nested));
+        Assert.Equal(prior.Id, hidden.Id);
+        Assert.False(hidden.IsDeleted);
+        Assert.Null(hidden.Sha256);
+        Assert.Equal(0, await SyntheticFtsCountAsync(active));
+        Assert.Equal("synthetic to observe", File.ReadAllText(observedPath));
+
+        IEnrolledTreeReader NativeReader(IEnrolledTreeReader _) =>
+            new WindowsEnrolledTreeReader(WindowsDirectoryCursor.QueryPage, readBasicInfo: snapshots.Read);
+
+        IEnrolledTreeReader LimitedReader(IEnrolledTreeReader reader) => new DepthLimitedTreeReader(NativeReader(reader));
     }
 
     [WindowsFact]
@@ -625,6 +724,12 @@ public sealed partial class WorkerHostTests
         public IEnrolledTreeCursor Open(IndexRoot root, RootExclusionSnapshot exclusions, int maximumDepth, RootEnumerationMode mode) =>
             inject() is { } record ? new TestReader(i => i == 0 ? record : null).Open(root, exclusions, maximumDepth, mode)
                 : inner.Open(root, exclusions, maximumDepth, mode);
+    }
+
+    private sealed class DepthLimitedTreeReader(IEnrolledTreeReader inner) : IEnrolledTreeReader
+    {
+        public IEnrolledTreeCursor Open(IndexRoot root, RootExclusionSnapshot exclusions, int maximumDepth, RootEnumerationMode mode) =>
+            inner.Open(root, exclusions, Math.Min(1, maximumDepth), mode);
     }
 
     private sealed class RuntimeHost : IAsyncDisposable

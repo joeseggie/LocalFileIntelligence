@@ -1,7 +1,8 @@
 # ADR-022: Verified stale-record retirement
 
 Status: LFI-045 ([#31](https://github.com/joeseggie/LocalFileIntelligence/issues/31)).
-Amends [ADR-011](011-reconciliation.md) and [ADR-020](020-durable-path-rechecks.md).
+Amends [ADR-011](011-reconciliation.md), [ADR-020](020-durable-path-rechecks.md),
+and [ADR-021](021-root-reconciliation-dispatch.md).
 
 ## Decision
 
@@ -30,13 +31,44 @@ retirement under one old proof could race recreation and expose mixed subtree
 state. Oversized or missed deletes on a persistently gapped root remain a
 convergence limitation (LFI-094).
 
+Unregistration remains an atomic database cascade. Physical loss instead requires
+typed proof of a missing or replaced directory on the matching, present fixed NTFS
+volume. Verify it at runtime preflight or after a matching walk failure. Generic
+unavailability, denial, unsafe ancestry, and legacy diagnoses are not proof.
+Commit against the current registration, policy, generation, and marker or run.
+This changes status to `error` and persists a cache fence without sweeping or
+advancing the last successful scan. A replacement is never adopted.
+
+The committed `pending` fence hides inventory, rejects file/content work, and
+cancels path slots. Root markers retain their retry history and wait for the drain.
+Clearing an entire root in the fence transaction would hold the writer for an
+unbounded amount of FTS work; hiding alone would leave cached content indefinitely.
+Instead the dispatcher advances bounded, restartable database-only batches, including
+on disabled roots. The drain retains metadata and exclusions, advances affected
+revisions, and clears cached digests, extracted text, and FTS terms. Pause and
+disable do not clear the fence. Unregistration does not wait for maintenance.
+
+Once `invalidated`, the original binding can reopen on a newer, reverified
+generation. Accept complete coverage or a native end with only expected gaps
+and revalidated binding, policy, context, and durable progress. The latter is
+still incomplete, does not mark verified coverage, and never sweeps. Atomically
+set the visible generation floor so unobserved older rows stay hidden; later
+verified observations can restore them by ID. Failures, degrading gaps, and
+cancelled or interrupted attempts do not reopen the root. This is a gate for new
+reads, not a shared NTFS/SQLite snapshot. Future serving code must also check live
+access, grants, and revisions.
+
 Retain tombstones for seven days, then let the dispatcher prune in bounded
 database-only batches. No purge job or source-file mutation is needed.
 Logical invalidation is not secure erasure; WAL and backup policy is LFI-092.
 
 ## Compatibility and validation
 
-Migrations are additive and preserve the existing checksum ledger. There are
-no CLI, IPC or MCP changes. Verify SQLite triggers and actual FTS matches,
-stale leases and rollback, and foreground synthetic deletion and rename on
-fixed NTFS; schema checks alone cannot establish the native proof.
+Migrations 0010 and 0011 upgrade 0009 without rewriting prior migrations or the
+checksum ledger. Existing roots start with cache state `current` and floor zero;
+legacy errors must be re-probed. Read-only installation validation still accepts
+known, checksummed schema prefixes without migrating them. There are no CLI, IPC
+or MCP changes. Verify
+SQLite triggers and actual FTS matches, stale leases and rollback, batch restart,
+and foreground synthetic deletion, rename, and binding loss on fixed NTFS.
+Schema checks alone cannot establish native proof or live access controls.

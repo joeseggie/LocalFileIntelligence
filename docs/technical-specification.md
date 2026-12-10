@@ -251,8 +251,8 @@ a digest.
 File publication and lease settlement commit together. Queued schedules survive
 restart; clean shutdown drains native I/O before handing off a current attempt
 without refunding previous failures. A faulted attempt is left to expire.
-Events never establish deletion; new
-subtrees and stale rename/delete rows still need a verified complete scan.
+Events never establish deletion. New subtrees and missed or inconclusive retirements
+still need reconciliation unless a later targeted check resolves them.
 
 ## Runtime root reconciliation
 
@@ -272,7 +272,8 @@ overlapping and recovery-held roots are excluded. An enabled `error` root can
 still reconcile. Each attempt probes the registered root for up to five seconds
 before consuming its request, then independently verifies access and policy in
 the walk. A failed probe holds file work for a fresh probe after 30 seconds and
-does not open a scan or modify the committed root state. Scan and hash budgets
+does not open a scan. Only typed proof of binding loss changes committed root
+state at preflight. Scan and hash budgets
 are the same as startup (ten minutes and ten seconds, cooperatively).
 
 | Result | Handling |
@@ -323,6 +324,30 @@ cannot reconcile missed deletions until a walk can finish. These measurements do
 not establish a universal file-count threshold or a latency guarantee. LFI-094
 tracks no-change scan throughput and deadline duty cycle. See the
 [development guide](development-guide.md#foreground-worker) for the opt-in command.
+
+## Stale inventory and cache fences
+
+On the matching, present fixed NTFS volume, a confirmed missing or replaced
+enrolled directory commits a durable cache fence under the current marker or
+scan. A path hint, ordinary probe failure, or partial walk alone cannot fence it.
+The commit hides inventory, cancels path slots and holds scan dispatch without
+charging attempts. It leaves registered metadata and `last_scan_at` intact.
+Ordinary root markers and their pacing survive, and unregistration still
+cascades immediately. Existing error diagnoses are not proof on upgrade.
+
+The dispatcher rotates pending roots, clearing up to 128 cached rows and
+4,194,304 UTF-16 units per transaction. It can drain even while a root is
+disabled. After the drain, a newer walk on the original binding can reopen only
+observed inventory. It must reverify the binding and policy at native end.
+Expected gaps can reopen but remain incomplete without sweeping; denial,
+degrading gaps, interruption or cancellation cannot reopen. Unobserved rows
+below the visibility floor remain hidden until positively reverified.
+
+Above-cap subtree retirement and deletes missed during downtime can leave live
+rows and raw FTS terms on an otherwise unfenced root with persistent gaps.
+Targeted proof, a complete scan or unregistration is still needed; LFI-094
+tracks bounded convergence work. No filesystem content is deleted. This adds
+no IPC, Desktop or MCP serving capability. See [ADR-022](decisions/022-stale-record-retirement.md).
 
 ## Installed worker validation
 
@@ -412,7 +437,7 @@ are distinct records, including across worker starts.
 | `warning` | `ROOT_STORAGE_OVERLAP`, `SCAN_RECOVERY_CLOCK_SKEW` | JSONL and existing stdout |
 | `info` | `ROOT_WATCH_RESUMED`, `ROOT_WATCH_HINT_SATURATED` | JSONL |
 | `warning` | `ROOT_WATCH_SUSPENDED`, `ROOT_WATCH_OVERFLOW`, `ROOT_WATCH_HINT_REJECTED`, `ROOT_RECONCILE_SCHEDULE_FAILED`, `WATCH_ROOT_SNAPSHOT_FAILED` | JSONL |
-| `info` / `warning` | `PATH_JOB_RESULT` with optional numeric `root_id` and `job_id`, an allowlisted `job_result`, and optional `job_disposition` | JSONL |
+| `info` / `warning` | `PATH_JOB_RESULT` with optional numeric `root_id` and `job_id`, an allowlisted `job_result` (including `path_tombstoned` and `path_absent`), and optional `job_disposition` | JSONL |
 | `warning` | `INDEX_MAINTENANCE_BUSY`, `INDEX_MAINTENANCE_UNAVAILABLE`, `INDEX_MAINTENANCE_DEADLINE` | JSONL |
 | `info` / `warning` | `ROOT_RECONCILE_RESULT`, `ROOT_RECONCILE_PROBE_FAILED`, `ROOT_RECONCILE_UNCOMMITTED` with fixed reasons and dispositions | JSONL |
 | `info` / `warning` / `error` | Lowercase [scan reasons](database-design.md#transaction-invariants): cancelled / incomplete / failed, excluding `legacy` | JSONL and existing stdout |

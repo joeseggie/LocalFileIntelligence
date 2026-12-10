@@ -139,6 +139,11 @@ public sealed partial class ScanAndJobRepositoryTests
         Assert.Equal(0, await fixture.ScalarAsync("SELECT count(*) FROM file_entries WHERE is_deleted = 1;"));
         Assert.Equal(1, await fixture.FtsMatchesAsync("boundedterm"));
         Assert.Equal(1, await fixture.ScalarAsync("SELECT count(*) FROM index_jobs WHERE dedupe_key = 'root-reconcile';"));
+        TestReader gapped = new(i => i == 0 ? new RootEnumerationRecord.Gap(RootEnumerationGap.DepthLimit) : null);
+        Assert.Equal(new ScanFinishResult(ScanStatus.Incomplete, ScanTerminalReason.CoverageGaps),
+            (await CreateRunner(fixture.Factory, gapped).RunAsync(1, ScanType.Reconciliation, TestTimeout)).Finish);
+        Assert.False((await files.GetByIdAsync(1, leaf.Id))?.IsDeleted);
+        Assert.Equal(1, await fixture.FtsMatchesAsync("boundedterm"));
         object[][] plan = await fixture.ReadRowsAsync("EXPLAIN QUERY PLAN " + SqliteIndexJobRepository.RetirementDescendants,
             ("$root", 1), ("$key", "A"));
         Assert.Contains(plan, row => row[3] is string detail && detail.Contains("path_key>? AND path_key<?", StringComparison.Ordinal));

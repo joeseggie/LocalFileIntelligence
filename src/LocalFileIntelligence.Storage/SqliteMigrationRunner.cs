@@ -9,6 +9,7 @@ namespace LocalFileIntelligence.Storage;
 
 public static class SqliteMigrationRunner
 {
+    internal const int RootCacheFenceVersion = 11;
     private const string LedgerTable = "schema_migrations";
     private const string LedgerSchema =
         """
@@ -119,7 +120,7 @@ public static class SqliteMigrationRunner
         await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
     }
 
-    internal static async Task<bool> HasCompatibleInstalledSchemaAsync(
+    internal static async Task<int> ReadCompatibleInstalledVersionAsync(
         SqliteConnection connection, SqliteTransaction transaction, CancellationToken cancellationToken)
     {
         if (!await LedgerExistsAsync(connection, transaction, cancellationToken).ConfigureAwait(false))
@@ -129,7 +130,7 @@ public static class SqliteMigrationRunner
                 throw new InvalidDataException("The stored index has schema objects without a migration ledger.");
             }
 
-            return false;
+            return 0;
         }
 
         IReadOnlyList<SqliteMigrationDefinition> migrations = LoadMigrations();
@@ -143,7 +144,7 @@ public static class SqliteMigrationRunner
             throw new InvalidDataException("The stored index has schema objects without applied migrations.");
         }
 
-        return applied.Count != 0;
+        return applied.Count == 0 ? 0 : applied[^1].Version;
     }
 
     private static MigrationLease AcquireMigrationLease(
@@ -174,6 +175,7 @@ public static class SqliteMigrationRunner
             LoadMigration(8, "path_recheck_jobs"),
             LoadMigration(9, "root_reconciliation_pacing"),
             LoadMigration(10, "tombstone_retention"),
+            LoadMigration(RootCacheFenceVersion, "root_cache_fence"),
         ];
     }
 

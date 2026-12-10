@@ -106,6 +106,7 @@ public sealed class SqliteFileEntryRepository : IFileEntryRepository, IScanFileE
               AND EXISTS (
                   SELECT 1 FROM index_roots AS r WHERE r.id = f.root_id AND r.enabled = 1
                     AND r.status IN ({SqliteIndexJobRepository.RetainedRootStatuses})
+                    AND r.cache_state = 'current' AND f.last_seen_generation >= r.visible_generation_floor
               )
               AND NOT {SqliteExclusionPolicy.Matches("f.root_id", "f.path_key")}
               {continuationPredicate}
@@ -130,6 +131,9 @@ public sealed class SqliteFileEntryRepository : IFileEntryRepository, IScanFileE
 
         return entries;
     }
+
+    public Task<RootCacheDrainResult?> DrainRootCacheAsync(long afterRootId, CancellationToken cancellationToken) =>
+        SqliteRootCache.DrainAsync(_connectionFactory, afterRootId, cancellationToken);
 
     public async Task<int> PurgeExpiredTombstonesAsync(DateTimeOffset now, CancellationToken cancellationToken)
     {
@@ -710,7 +714,7 @@ public sealed class SqliteFileEntryRepository : IFileEntryRepository, IScanFileE
             FROM index_roots AS root
             JOIN scan_runs AS scan ON scan.root_id = root.id
             WHERE {SqliteScanRunRepository.BoundRunningRun}
-              AND root.enabled = 1 AND root.status = 'scanning'
+              AND root.enabled = 1 AND root.status = 'scanning' AND root.cache_state <> 'pending'
               AND root.policy_revision = scan.expected_policy_revision AND root.scan_generation = scan.generation;
             """;
         SqliteScanRunRepository.AddRunParameters(command, context.Run);

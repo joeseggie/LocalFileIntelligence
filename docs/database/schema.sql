@@ -25,7 +25,12 @@ CREATE TABLE index_roots (
     updated_at TEXT NOT NULL CHECK (updated_at GLOB '????-??-??T??:??:??.???Z'),
     last_scan_at TEXT CHECK (last_scan_at GLOB '????-??-??T??:??:??.???Z'),
     last_error TEXT
-) STRICT;
+, cache_state TEXT NOT NULL DEFAULT 'current'
+    CHECK (cache_state IN ('current', 'pending', 'invalidated')), cache_fence_generation INTEGER
+    CHECK ((cache_state = 'current' AND cache_fence_generation IS NULL)
+        OR (cache_state <> 'current' AND cache_fence_generation IS NOT NULL
+            AND cache_fence_generation BETWEEN 0 AND scan_generation)), visible_generation_floor INTEGER NOT NULL DEFAULT 0
+    CHECK (visible_generation_floor BETWEEN 0 AND scan_generation)) STRICT;
 
 CREATE TABLE file_entries (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -64,6 +69,9 @@ CREATE INDEX entries_by_extension ON file_entries(root_id, extension, is_deleted
 CREATE INDEX entries_by_hash ON file_entries(sha256, size_bytes)
 WHERE sha256 IS NOT NULL AND is_deleted = 0 AND entry_type = 'file';
 CREATE INDEX entries_by_tombstone_age ON file_entries(deleted_at, id) WHERE is_deleted = 1;
+CREATE INDEX entries_with_cached_data ON file_entries(root_id, id)
+WHERE sha256 IS NOT NULL OR last_indexed_at IS NOT NULL
+    OR (indexing_status = 'indexed' AND extraction_status = 'extracted');
 
 CREATE TABLE file_contents (
     file_id INTEGER PRIMARY KEY,
@@ -84,6 +92,7 @@ WHEN NOT EXISTS (
       AND f.entry_type = 'file' AND f.is_deleted = 0
       AND f.indexing_status = 'indexed' AND f.extraction_status = 'extracted'
       AND r.enabled = 1 AND r.status NOT IN ('offline', 'access_denied')
+      AND r.cache_state = 'current' AND f.last_seen_generation >= r.visible_generation_floor
 )
 BEGIN
     SELECT RAISE(ABORT, 'content requires a current authorized file revision');
@@ -97,6 +106,7 @@ WHEN NOT EXISTS (
       AND f.entry_type = 'file' AND f.is_deleted = 0
       AND f.indexing_status = 'indexed' AND f.extraction_status = 'extracted'
       AND r.enabled = 1 AND r.status NOT IN ('offline', 'access_denied')
+      AND r.cache_state = 'current' AND f.last_seen_generation >= r.visible_generation_floor
 )
 BEGIN
     SELECT RAISE(ABORT, 'content requires a current authorized file revision');

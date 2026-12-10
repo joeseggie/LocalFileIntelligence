@@ -21,8 +21,10 @@ lease to expire. Path leases and their recovery are unchanged.
 
 Check current eligibility and storage overlap, probe the verified enrollment before
 dispatch, and independently verify it and its policy while walking. Enabled `error`
-roots admit only root work. A failed preflight does not change root status or sweep.
-A terminal preflight degrades in-process health without purging inventory. Only
+roots admit only root work. Ordinary failed preflights do not change committed root
+status. [ADR-022](022-stale-record-retirement.md) adds an exception for proven loss
+of the enrolled binding: fence the cache and defer dispatch without sweeping. A
+terminal preflight can also degrade in-process health. Only
 the existing verified-completion transaction may sweep, with current generation,
 policy, durable counts and gap-free exhaustion. Hash coverage is separate. No
 source file is changed or deleted.

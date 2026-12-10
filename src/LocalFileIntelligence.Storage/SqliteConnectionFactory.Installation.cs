@@ -65,20 +65,21 @@ public sealed partial class SqliteConnectionFactory
         {
             await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
             await using SqliteTransaction read = connection.BeginTransaction(deferred: true);
-            bool migrated = await SqliteMigrationRunner.HasCompatibleInstalledSchemaAsync(connection, read, cancellationToken)
+            int version = await SqliteMigrationRunner.ReadCompatibleInstalledVersionAsync(connection, read, cancellationToken)
                 .ConfigureAwait(false);
             await using SqliteCommand journal = connection.CreateCommand();
             journal.Transaction = read;
             journal.CommandText = "PRAGMA journal_mode;";
             string? mode = await journal.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) as string;
-            if (mode is null || (migrated && !string.Equals(mode, "wal", StringComparison.OrdinalIgnoreCase)
+            if (mode is null || (version > 0 && !string.Equals(mode, "wal", StringComparison.OrdinalIgnoreCase)
                 && !string.Equals(mode, "delete", StringComparison.OrdinalIgnoreCase)))
             {
                 throw new InvalidDataException("The existing index is not in the expected journal mode.");
             }
 
-            roots = migrated
-                ? await SqliteIndexRootRepository.ReadRootsAsync(connection, read, cancellationToken).ConfigureAwait(false)
+            roots = version > 0
+                ? await SqliteIndexRootRepository.ReadRootsAsync(connection, read, cancellationToken,
+                    hasCacheState: version >= SqliteMigrationRunner.RootCacheFenceVersion).ConfigureAwait(false)
                 : [];
         }
 

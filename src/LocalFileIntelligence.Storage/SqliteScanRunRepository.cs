@@ -1,6 +1,7 @@
 using System.Collections.Frozen;
 using System.Globalization;
 using LocalFileIntelligence.Application.Enumeration;
+using LocalFileIntelligence.Application.Health;
 using LocalFileIntelligence.Application.Persistence;
 using Microsoft.Data.Sqlite;
 
@@ -56,6 +57,7 @@ public sealed class SqliteScanRunRepository : IScanRunRepository
             WHERE id = $root_id
               AND enabled = 1
               AND status IN ('pending', 'ready', 'scanning', 'error')
+              AND cache_state <> 'pending'
               AND NOT EXISTS (
                   SELECT 1 FROM scan_runs WHERE root_id = $root_id AND status = 'running'
               )
@@ -128,22 +130,33 @@ public sealed class SqliteScanRunRepository : IScanRunRepository
 
     public Task<ScanFinishResult> FinishAsync(
         ScanRun run, ScanTerminalReason reason, DateTimeOffset completedAt,
-        IReadOnlyDictionary<RootEnumerationGap, long>? gaps = null, CancellationToken cancellationToken = default)
+        IReadOnlyDictionary<RootEnumerationGap, long>? gaps = null, CancellationToken cancellationToken = default,
+        ScanFinishEvidence? evidence = null)
     {
         _ = ScanDiagnostics.Describe(reason);
-        return FinishCoreAsync(run, completedAt, reason, firstObservations: null, gaps, cancellationToken);
+        if (evidence is ScanFinishEvidence.BindingLoss binding
+                && (binding.Proof.Reason != reason || binding.Proof.Root.Id != run.RootId
+                    || binding.Proof.Root.PolicyRevision != run.ExpectedPolicyRevision || binding.Proof.Root.ScanGeneration != run.Generation)
+            || evidence is ScanFinishEvidence.ExpectedCoverage && (reason != ScanTerminalReason.CoverageGaps
+                || gaps is null || !ScanHealthClassifier.HasOnlyExpectedGaps(gaps)))
+        {
+            throw new ArgumentException("The terminal evidence does not match the scan.", nameof(evidence));
+        }
+
+        return FinishCoreAsync(run, completedAt, reason, firstObservations: null, gaps, evidence, cancellationToken);
     }
 
     public Task<ScanFinishResult> CompleteAsync(
         ScanCompletionEvidence evidence, DateTimeOffset completedAt, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(evidence);
-        return FinishCoreAsync(evidence.Run, completedAt, reason: null, evidence.FirstObservations, gaps: null, cancellationToken);
+        return FinishCoreAsync(evidence.Run, completedAt, reason: null, evidence.FirstObservations,
+            gaps: null, evidence: null, cancellationToken);
     }
 
     private async Task<ScanFinishResult> FinishCoreAsync(
         ScanRun run, DateTimeOffset completedAt, ScanTerminalReason? reason, long? firstObservations,
-        IReadOnlyDictionary<RootEnumerationGap, long>? gaps, CancellationToken cancellationToken)
+        IReadOnlyDictionary<RootEnumerationGap, long>? gaps, ScanFinishEvidence? evidence, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(run);
         string timestamp = UtcTimestamp.Format(completedAt);
@@ -169,6 +182,7 @@ public sealed class SqliteScanRunRepository : IScanRunRepository
                 throw new InvalidOperationException("A registered root cannot finish as an absent registration.");
             }
 
+            bool reopen = false;
             if (firstObservations is { } count)
             {
                 reason = GetCompletionRejection(current, count);
@@ -176,15 +190,39 @@ public sealed class SqliteScanRunRepository : IScanRunRepository
                 {
                     cancellationToken.ThrowIfCancellationRequested();
                     await SweepUnseenAsync(connection, transaction, run, timestamp, cancellationToken).ConfigureAwait(false);
+                    reopen = current.CacheCanReopen;
                 }
             }
             else if (gaps is not null)
             {
                 await ApplyGapsAsync(connection, transaction, run.Id, gaps, cancellationToken).ConfigureAwait(false);
+                if (evidence is ScanFinishEvidence.ExpectedCoverage coverage && current.CacheCanReopen
+                    && current.RootCurrent && current.PolicyCurrent)
+                {
+                    if (!await CoveredProgressMatchesAsync(connection, transaction, run, gaps, coverage, cancellationToken)
+                        .ConfigureAwait(false))
+                    {
+                        reason = ScanTerminalReason.ProgressMismatch;
+                    }
+                    else
+                    {
+                        reopen = true;
+                    }
+                }
             }
 
             ScanStatus status = await WriteTerminalStateAsync(connection, transaction, run.Id, run.RootId, run.Generation,
                 timestamp, reason, cancellationToken).ConfigureAwait(false);
+            if (reopen)
+            {
+                await SqliteRootCache.ReopenAsync(transaction, run, cancellationToken).ConfigureAwait(false);
+            }
+            else if (evidence is ScanFinishEvidence.BindingLoss binding && current.RootCurrent && current.PolicyCurrent
+                && !await SqliteRootCache.FenceAsync(transaction, binding.Proof, timestamp, cancellationToken).ConfigureAwait(false))
+            {
+                return new(null, ScanTerminalReason.ScanContextStale);
+            }
+
             cancellationToken.ThrowIfCancellationRequested();
             await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
             return new(status, reason);
@@ -349,9 +387,11 @@ public sealed class SqliteScanRunRepository : IScanRunRepository
         command.CommandText =
             $"""
             SELECT scan.started_at, scan.files_discovered, scan.files_processed, scan.files_failed,
-                   root.enabled = 1 AND root.status = 'scanning' AND root.scan_generation = scan.generation,
+                   root.enabled = 1 AND root.status = 'scanning' AND root.scan_generation = scan.generation
+                       AND root.cache_state <> 'pending',
                    root.policy_revision = scan.expected_policy_revision,
-                   EXISTS (SELECT 1 FROM scan_run_gaps AS gap WHERE gap.scan_run_id = scan.id)
+                   EXISTS (SELECT 1 FROM scan_run_gaps AS gap WHERE gap.scan_run_id = scan.id),
+                   CASE WHEN root.cache_state = 'invalidated' AND root.cache_fence_generation < scan.generation THEN 1 ELSE 0 END
             FROM scan_runs AS scan JOIN index_roots AS root ON root.id = scan.root_id
             WHERE {BoundRunningRun};
             """;
@@ -359,7 +399,7 @@ public sealed class SqliteScanRunRepository : IScanRunRepository
         await using SqliteDataReader reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
         return await reader.ReadAsync(cancellationToken).ConfigureAwait(false)
             ? new(reader.GetString(0), new(reader.GetInt64(1), reader.GetInt64(2), reader.GetInt64(3)),
-                reader.GetBoolean(4), reader.GetBoolean(5), reader.GetBoolean(6))
+                reader.GetBoolean(4), reader.GetBoolean(5), reader.GetBoolean(6), reader.GetBoolean(7))
             : null;
     }
 
@@ -565,6 +605,24 @@ public sealed class SqliteScanRunRepository : IScanRunRepository
             ? ScanTerminalReason.ProgressMismatch : null;
     }
 
+    private static async Task<bool> CoveredProgressMatchesAsync(SqliteConnection connection, SqliteTransaction transaction,
+        ScanRun run, IReadOnlyDictionary<RootEnumerationGap, long> gaps, ScanFinishEvidence.ExpectedCoverage evidence,
+        CancellationToken token)
+    {
+        RunningScan? scan = await ReadRunningAsync(connection, transaction, run, token).ConfigureAwait(false);
+        long missed = gaps.Values.Sum();
+        if (scan is not { RootCurrent: true, PolicyCurrent: true, HasGaps: true, CacheCanReopen: true }
+            || scan.Progress.FilesProcessed != evidence.FirstObservations || scan.Progress.FilesFailed != missed
+            || scan.Progress.FilesDiscovered != checked(evidence.FirstObservations + missed))
+        {
+            return false;
+        }
+
+        FrozenDictionary<RootEnumerationGap, long> recorded = await ReadGapsAsync(connection, transaction, run.Id, token)
+            .ConfigureAwait(false);
+        return recorded.Count == gaps.Count && recorded.All(pair => gaps.TryGetValue(pair.Key, out long count) && pair.Value == count);
+    }
+
     private static Guid ParseCorrelationId(string value)
     {
         if (!Guid.TryParseExact(value, "D", out Guid id) || id == Guid.Empty || id.ToString("D") != value)
@@ -576,5 +634,5 @@ public sealed class SqliteScanRunRepository : IScanRunRepository
     }
 
     private sealed record RunningScan(
-        string StartedAt, ScanProgress Progress, bool RootCurrent, bool PolicyCurrent, bool HasGaps);
+        string StartedAt, ScanProgress Progress, bool RootCurrent, bool PolicyCurrent, bool HasGaps, bool CacheCanReopen);
 }

@@ -620,6 +620,7 @@ public sealed class RootTreeEnumeratorTests
         internal int Rechecks { get; private set; }
         internal int Skips { get; private set; }
         internal bool Disposed { get; private set; }
+        internal Func<RootEnumerationFailure?>? EndRecheck { get; init; }
 
         public IEnrolledTreeCursor Open(IndexRoot root, RootExclusionSnapshot exclusions, int maximumDepth, RootEnumerationMode mode)
         {
@@ -644,7 +645,7 @@ public sealed class RootTreeEnumeratorTests
         public RootEnumerationFailure? RecheckRoot(CancellationToken cancellationToken)
         {
             Rechecks++;
-            return null;
+            return EndRecheck?.Invoke();
         }
 
         public void Dispose() => Disposed = true;

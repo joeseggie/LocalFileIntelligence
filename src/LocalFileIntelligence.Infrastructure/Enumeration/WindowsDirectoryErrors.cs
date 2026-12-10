@@ -10,6 +10,9 @@ internal static class WindowsDirectoryErrors
     internal static bool IsVerificationFailure(Exception error) =>
         error is DirectoryNativeException or DirectoryVerificationException or UnauthorizedAccessException or FormatException;
 
+    internal static bool IsExactOpenMiss(DirectoryNativeException error) => error.IsNtStatus
+        && unchecked((NtStatus)error.Code) is NtStatus.NoSuchFile or NtStatus.ObjectNameNotFound;
+
     internal static RootEnumerationFailure ForRoot(Exception error) => error switch
     {
         DirectoryNativeException native => Classify(native) switch

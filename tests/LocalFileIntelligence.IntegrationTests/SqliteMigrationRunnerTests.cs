@@ -33,9 +33,9 @@ public sealed class SqliteMigrationRunnerTests
         await ExecuteAsync(
             snapshot,
             File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "Fixtures", "schema.sql")));
-        Assert.Equal(10, await ScalarAsync<long>(lease.Connection, "SELECT count(*) FROM schema_migrations;"));
+        Assert.Equal(11, await ScalarAsync<long>(lease.Connection, "SELECT count(*) FROM schema_migrations;"));
         (string Type, string Name, string? Sql)[] migrated = await GetSchemaObjectsAsync(lease.Connection);
-        Assert.Equal(43, migrated.Length);
+        Assert.Equal(44, migrated.Length);
         Assert.Equal(await GetSchemaObjectsAsync(snapshot), migrated);
     }
 
@@ -66,7 +66,7 @@ public sealed class SqliteMigrationRunnerTests
         await SqliteMigrationRunner.ApplyAsync(factory);
 
         await using SqliteConnectionLease lease = await factory.OpenReaderAsync();
-        Assert.Equal(10, await ScalarAsync<long>(lease.Connection, "SELECT count(*) FROM schema_migrations;"));
+        Assert.Equal(11, await ScalarAsync<long>(lease.Connection, "SELECT count(*) FROM schema_migrations;"));
         Assert.Empty(await FtsRowIdsAsync(lease.Connection, "former"));
         Assert.Equal(new[] { 2L }, await FtsRowIdsAsync(lease.Connection, "current"));
         Assert.Equal("pending", await ScalarAsync<string>(lease.Connection, "SELECT extraction_status FROM file_entries WHERE id = 1;"));
@@ -80,6 +80,61 @@ public sealed class SqliteMigrationRunnerTests
             await ScalarAsync<long>(
                 lease.Connection,
                 "SELECT count(*) FROM sqlite_master WHERE type = 'index' AND name = 'entries_by_parent';"));
+    }
+
+    [Fact]
+    public async Task UpgradeFromRootPacingPreservesLegacyContentAndGuardsBothWrites()
+    {
+        using TemporaryDirectory directory = new();
+        using SqliteConnectionFactory factory = await SqliteConnectionFactory.CreateAsync(directory.Path);
+        SqliteMigrationRunner.SqliteMigrationDefinition[] prefix =
+            [.. await LoadMigrationsThroughDigestPurgeAsync(), await LoadEmbeddedMigrationAsync(6, "ntfs_change_time"),
+                await LoadEmbeddedMigrationAsync(7, "scan_progress"), await LoadEmbeddedMigrationAsync(8, "path_recheck_jobs"),
+                await LoadEmbeddedMigrationAsync(9, "root_reconciliation_pacing")];
+        await SqliteMigrationRunner.ApplyAsync(factory, prefix);
+        const string prefixChecksums =
+            "SELECT group_concat(sha256, ',') FROM (SELECT sha256 FROM schema_migrations WHERE version <= 9 ORDER BY version);";
+        string checksum;
+        await using (SqliteConnectionLease writer = await factory.OpenWriterAsync())
+        {
+            await SeedIndexedFileAsync(writer.Connection, 1, status: "error");
+            await SeedIndexedFileAsync(writer.Connection, 2);
+            await InsertContentAsync(writer.Connection, 1, "preservedterm");
+            await ExecuteAsync(writer.Connection, "UPDATE index_roots SET last_error = 'root_missing', scan_generation = 1;");
+            checksum = await ScalarAsync<string>(writer.Connection, prefixChecksums);
+        }
+
+        await SqliteMigrationRunner.ApplyAsync(factory);
+        await using SqliteConnectionLease upgraded = await factory.OpenWriterAsync();
+        SqliteConnection connection = upgraded.Connection;
+        Assert.Equal(11, await ScalarAsync<long>(connection, "SELECT count(*) FROM schema_migrations;"));
+        Assert.Equal(checksum, await ScalarAsync<string>(connection, prefixChecksums));
+        Assert.Equal(2, await ScalarAsync<long>(connection,
+            "SELECT count(*) FROM index_roots WHERE cache_state = 'current' AND visible_generation_floor = 0;"));
+        await AssertWriteGuardsAsync("UPDATE index_roots SET cache_state = 'pending', cache_fence_generation = 1;");
+        await AssertWriteGuardsAsync("UPDATE index_roots SET cache_state = 'invalidated';");
+        await AssertWriteGuardsAsync(
+            "UPDATE index_roots SET cache_state = 'current', cache_fence_generation = NULL, visible_generation_floor = 1;");
+
+        await ExecuteAsync(connection, "UPDATE file_entries SET last_seen_generation = 1;");
+        await ExecuteAsync(connection, "UPDATE file_contents SET extracted_text = 'updatedterm', content_length = 11 WHERE file_id = 1;");
+        await InsertContentAsync(connection, 2, "freshterm");
+        Assert.Empty(await FtsRowIdsAsync(connection, "preservedterm"));
+        Assert.Equal(new[] { 1L }, await FtsRowIdsAsync(connection, "updatedterm"));
+        Assert.Equal(new[] { 2L }, await FtsRowIdsAsync(connection, "freshterm"));
+        await AssertFtsIntegrityAsync(connection);
+
+        async Task AssertWriteGuardsAsync(string change)
+        {
+            await ExecuteAsync(connection, change);
+            SqliteException update = await Assert.ThrowsAsync<SqliteException>(() => ExecuteAsync(connection,
+                "UPDATE file_contents SET extracted_text = 'blockedterm', content_length = 11 WHERE file_id = 1;"));
+            SqliteException insert = await Assert.ThrowsAsync<SqliteException>(() => InsertContentAsync(connection, 2, "blockedterm"));
+            Assert.Equal(1811, update.SqliteExtendedErrorCode);
+            Assert.Equal(1811, insert.SqliteExtendedErrorCode);
+            Assert.Empty(await FtsRowIdsAsync(connection, "blockedterm"));
+            Assert.Equal(new[] { 1L }, await FtsRowIdsAsync(connection, "preservedterm"));
+        }
     }
 
     [Fact]

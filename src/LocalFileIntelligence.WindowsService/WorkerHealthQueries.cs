@@ -402,7 +402,8 @@ internal sealed class WorkerHealthQueries(TimeProvider clock, TimeSpan readBudge
             }
         }
 
-        bool rootProblem = root.Status is IndexRootStatus.Offline or IndexRootStatus.AccessDenied or IndexRootStatus.Error
+        bool rootProblem = root.Inventory is RootInventory.NotCounted { Reason: InventoryOmission.CacheFenced }
+            || root.Status is IndexRootStatus.Offline or IndexRootStatus.AccessDenied or IndexRootStatus.Error
             || scan?.Status == ScanStatus.Failed || reason == ScanReasonHealth.Degraded || degradingGap
             || (runtimeScan is null && observation.State == RootStartupState.StorageOverlap)
             || terminalProbe.HasValue

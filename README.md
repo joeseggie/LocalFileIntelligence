@@ -80,10 +80,14 @@ Files that consistently exceed the ten-second hash budget can remain unhashed.
 LFI-044 [reconciles selected roots](docs/technical-specification.md#runtime-root-reconciliation)
 after the first verified watch attachment, reconnect, overflow, inconclusive
 lookups, and every 30 minutes per eligible root after its last finished scan.
-This catches missed changes, including new subtrees and old rename/delete rows.
-Only a verified, gap-free scan can retire unseen entries; incomplete scans leave
-them in place. The first roots can still wait roughly five hours for watch
-attachment at the 32-root limit. LFI-045's stale-row handling remains open.
+LFI-045 retires known missing paths after independent NTFS verification, with a
+bounded transaction for small subtrees. Only a verified, gap-free scan can sweep
+unseen entries; missed hints and oversized deletions can leave rows behind when
+coverage stays incomplete. Proven loss of an enrolled folder immediately gates
+inventory and drains cached digests, text, and FTS in bounded batches. A verified
+rescan of the original binding restores only observed inventory. Tombstones age
+out after seven days in bounded database-only batches. The worker does not delete
+source files. Watch attachment at the 32-root limit can still take roughly five hours.
 
 `McpServer` fails explicitly until Phase 8; Desktop is a boundary-only library until Phase 6.
 

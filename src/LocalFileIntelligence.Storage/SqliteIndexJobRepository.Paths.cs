@@ -19,7 +19,7 @@ public sealed partial class SqliteIndexJobRepository
         """;
     private const string PathReady =
         """
-        r.status IN ('pending', 'ready')
+        r.status IN ('pending', 'ready') AND r.cache_state = 'current'
         AND NOT EXISTS (SELECT 1 FROM scan_runs AS scan WHERE scan.root_id = r.id AND scan.status = 'running')
         """;
     private static readonly string PathSlotColumns =
@@ -69,7 +69,7 @@ public sealed partial class SqliteIndexJobRepository
 
         RootExclusionRules rules = await SqliteIndexRootRepository.ReadExclusionsAsync(writer.Connection, tx, rootId, token)
             .ConfigureAwait(false);
-        if (root.Status == IndexRootStatus.Error || distinct.Any(key =>
+        if (root.Status == IndexRootStatus.Error || root.CacheState != RootCacheState.Current || distinct.Any(key =>
             IndexEntryPath.HasShortAliasComponent(key) || rules.MatchKey(key) != ExclusionMatch.None))
         {
             ReconcileEnqueueOutcome rootOutcome = await EnqueueRootMarkerAsync(tx, rootId, policyRevision, requestedAt, token)

@@ -34,5 +34,5 @@ public interface IVerifiedPathReader
 {
     VerifiedPathLookup Open(IndexRoot root, RootExclusionSnapshot exclusions, string pathKey, CancellationToken token,
         IndexedPathEndpoint? indexed = null);
-    PathJobOutcome? ProbeRoot(IndexRoot root, CancellationToken token);
+    VerifiedRootProbe ProbeRoot(IndexRoot root, CancellationToken token);
 }
