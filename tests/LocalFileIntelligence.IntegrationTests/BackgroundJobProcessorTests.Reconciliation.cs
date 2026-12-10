@@ -186,7 +186,7 @@ public sealed partial class BackgroundJobProcessorTests
         bool failWalk = failure != "clock";
         ScanRepositoryProbe probe = new(scans)
         {
-            Finish = async (_, _, _, _, token) =>
+            Finish = async (_, _, _, _, token, _) =>
             {
                 if (failure == "timeout")
                 {

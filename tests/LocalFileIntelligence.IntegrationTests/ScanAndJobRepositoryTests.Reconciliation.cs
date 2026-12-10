@@ -10,6 +10,71 @@ namespace LocalFileIntelligence.IntegrationTests;
 
 public sealed partial class ScanAndJobRepositoryTests
 {
+    [Theory]
+    [InlineData(RootBindingLossKind.Missing, false)]
+    [InlineData(RootBindingLossKind.Replaced, false)]
+    [InlineData(RootBindingLossKind.Missing, true)]
+    public async Task BindingLossFinishRetryRequiresTheFence(RootBindingLossKind kind, bool keepRejectingFence)
+    {
+        await using DatabaseFixture db = await DatabaseFixture.CreateAsync();
+        SqliteScanRunRepository scans = new(db.Factory);
+        SqliteIndexRootRepository roots = new(db.Factory);
+        SqliteFileEntryRepository files = new(db.Factory);
+        await db.ExecuteAsync(
+            """
+            CREATE TRIGGER lfi_test_fail_cache_fence BEFORE UPDATE OF cache_state ON index_roots
+            WHEN NEW.cache_state = 'pending'
+            BEGIN
+                SELECT RAISE(ABORT, 'synthetic fence write failure');
+            END;
+            """);
+
+        int attempts = 0;
+        ScanRepositoryProbe probe = new(scans)
+        {
+            Finish = async (run, reason, time, gaps, token, evidence) =>
+            {
+                attempts++;
+                try
+                {
+                    return await scans.FinishAsync(run, reason, time, gaps, token, evidence);
+                }
+                catch (ScanRunWriteException) when (attempts == 1 && !keepRejectingFence)
+                {
+                    await db.ExecuteAsync("DROP TRIGGER lfi_test_fail_cache_fence;");
+                    throw;
+                }
+            },
+        };
+        bool missing = kind == RootBindingLossKind.Missing;
+        TestReader reader = new(_ => new RootEnumerationRecord.Fatal(
+            missing ? RootEnumerationFailure.RootMissing : RootEnumerationFailure.RootReplaced));
+        TestClock clock = new(StartTime);
+        RootTreeEnumerator tree = new(roots, reader, clock, (root, _) =>
+            new(missing ? PathJobOutcome.RootUnavailable : PathJobOutcome.RootUnverified, new(root, kind)));
+        RootScanRunner runner = new(probe, new(tree, files, clock), clock);
+
+        if (keepRejectingFence)
+        {
+            await Assert.ThrowsAsync<ScanRunWriteException>(RunAsync);
+            Assert.Equal(ScanStatus.Running, (await scans.GetLatestAsync(1))?.Status);
+            Assert.Equal(IndexRootStatus.Scanning, (await roots.GetByIdAsync(1))?.Status);
+        }
+        else
+        {
+            RootScanResult result = await RunAsync();
+            Assert.NotNull(result.WriteFailure);
+            Assert.Equal(new ScanFinishResult(ScanStatus.Failed,
+                missing ? ScanTerminalReason.RootMissing : ScanTerminalReason.RootReplaced), result.Finish);
+            Assert.Equal(RootCacheState.Pending, (await roots.GetByIdAsync(1))?.CacheState);
+            Assert.Empty(await files.ListChildrenAsync(1, "", null, 10));
+        }
+
+        Assert.Equal(2, attempts);
+
+        Task<RootScanResult> RunAsync() => runner.RunAsync(1, ScanType.Reconciliation, TestTimeout);
+    }
+
     [Fact]
     public async Task RejectedCacheFenceFailsAndRollsBackScanFinish()
     {

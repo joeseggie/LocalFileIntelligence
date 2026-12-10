@@ -37,8 +37,9 @@ volume. Verify it at runtime preflight or after a matching walk failure. Generic
 unavailability, denial, unsafe ancestry, and legacy diagnoses are not proof.
 Commit against the current registration, policy, generation, and marker or run.
 This changes status to `error` and persists a cache fence without sweeping or
-advancing the last successful scan. If the required fence update fails, the
-scan finish rolls back and reports a failure. A replacement is never adopted.
+advancing the last successful scan. If the fence update fails, the scan finish
+rolls back; a terminal write retry must preserve the binding-loss proof. A
+replacement is never adopted.
 
 The committed `pending` fence hides inventory, rejects file/content work, and
 cancels path slots. Root markers retain their retry history and wait for the drain.

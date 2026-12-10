@@ -3,6 +3,7 @@ using System.Globalization;
 using System.Runtime.Versioning;
 using System.Text;
 using System.Text.Json;
+using LocalFileIntelligence.Application.Enumeration;
 using LocalFileIntelligence.Application.Health;
 using LocalFileIntelligence.Application.Persistence;
 using LocalFileIntelligence.Indexer;
@@ -66,6 +67,39 @@ public sealed class WorkerDiagnosticsTests
             ("probe_unavailable", "retry_scheduled"),
         }, Records().Select(record =>
             (record.GetProperty("reconcile_reason").GetString(), record.GetProperty("reconcile_disposition").GetString())));
+
+        JsonElement[] Records() => Parse(fixture.Bytes(0)).Where(record => Code(record) == "ROOT_RECONCILE_PROBE_FAILED").ToArray();
+    }
+
+    [Fact]
+    public void ReconciliationProbeRepeatsIgnoreBindingSnapshotChangesButDistinguishProof()
+    {
+        using RingFixture fixture = new();
+        using WorkerDiagnostics writer = fixture.Start();
+        WorkerReconciliationDiagnostics reporter = new(writer, fixture.Clock);
+        DateTimeOffset start = fixture.Clock.GetUtcNow();
+        IndexRoot root = new(1, @"C:\Synthetic", @"C:\SYNTHETIC", "Synthetic root", true,
+            IndexRootStatus.Error, "volume", "directory", 1, 1, start, start, null, null);
+        RootMarkerOutcome unavailable = new(RootMarkerDisposition.RetryScheduled, ProbeFailure: RootProbeFailure.Unavailable);
+        RootReconciliationObservation observation = new(RootReconciliationEvent.ProbeFailed, root.Id,
+            root.PolicyRevision, Outcome: unavailable);
+
+        ObserveMissing(root);
+        fixture.Clock.Advance(TimeSpan.FromMinutes(4));
+        ObserveMissing(root with { IndexRevision = 2, UpdatedAt = fixture.Clock.GetUtcNow() });
+        Assert.Single(Records());
+
+        reporter.Observe(observation);
+        Assert.Equal(2, Records().Length);
+
+        fixture.Clock.Advance(TimeSpan.FromMinutes(1));
+        ObserveMissing(root with { IndexRevision = 3, UpdatedAt = fixture.Clock.GetUtcNow() });
+        Assert.Equal(3, Records().Length);
+
+        void ObserveMissing(IndexRoot snapshot) => reporter.Observe(observation with
+        {
+            Outcome = unavailable with { BindingLoss = new(snapshot, RootBindingLossKind.Missing) },
+        });
 
         JsonElement[] Records() => Parse(fixture.Bytes(0)).Where(record => Code(record) == "ROOT_RECONCILE_PROBE_FAILED").ToArray();
     }

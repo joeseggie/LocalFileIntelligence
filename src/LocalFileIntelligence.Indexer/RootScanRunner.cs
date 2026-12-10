@@ -76,7 +76,8 @@ public sealed class RootScanRunner
             ScanTerminalReason retryReason = attemptedReason is { } known
                 && ScanDiagnostics.Describe(known).RootEffect == ScanRootEffect.Error
                 ? known : ScanTerminalReason.WriteFailed;
-            finish = await FinishNonSuccessAsync(retryReason).ConfigureAwait(false);
+            finish = await FinishNonSuccessAsync(retryReason, evidence is ScanFinishEvidence.BindingLoss ? evidence : null)
+                .ConfigureAwait(false);
         }
 
         return new(run, finish, collection) { WriteFailure = writeFailure };
