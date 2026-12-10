@@ -588,7 +588,8 @@ public sealed partial class BackgroundJobProcessorTests
         internal Func<IndexRoot, string, CancellationToken, VerifiedPathLookup> Lookup { get; set; } =
             (root, key, _) => new VerifiedPathLookup.Opened(new TestFile(File(root, key)));
         internal Func<IndexRoot, CancellationToken, PathJobOutcome?> Probe { get; set; } = (_, _) => null;
-        public VerifiedPathLookup Open(IndexRoot root, RootExclusionSnapshot exclusions, string pathKey, CancellationToken token) =>
+        public VerifiedPathLookup Open(IndexRoot root, RootExclusionSnapshot exclusions, string pathKey, CancellationToken token,
+            IndexedPathEndpoint? indexed = null) =>
             Lookup(root, pathKey, token);
         public PathJobOutcome? ProbeRoot(IndexRoot root, CancellationToken token) => Probe(root, token);
     }

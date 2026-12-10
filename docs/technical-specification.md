@@ -232,6 +232,13 @@ Current digests are reused. Recent file changes or a hash deadline can leave
 verified metadata without a new digest. Follow-up work is limited and paced;
 see the outcome matrix in [ADR-020](decisions/020-durable-path-rechecks.md).
 
+LFI-045 allows a targeted tombstone only after an exact miss is confirmed using
+the stored long spelling on a fresh, reverified parent. Bounded directory
+retirement is atomic with lease settlement. It preserves exclusions and removes
+cached content and terms through the file-revision triggers. A verified replay
+does not change inventory or queue a scan. Inconclusive and above-cap results
+still request reconciliation; no watcher hint or incomplete scan is sweep evidence.
+
 LFI-043 persists up to two retries after the initial claim for transient failures
 such as sharing violations and SQLite contention. Retry delays start at 30 and
 60 seconds and honor any longer path cooldown. Permanent denial fails the job.

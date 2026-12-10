@@ -18,7 +18,7 @@ namespace LocalFileIntelligence.IntegrationTests;
 public sealed partial class WorkerHostTests
 {
     [WindowsFact]
-    public async Task ForegroundRechecksActualNotificationsWithoutSweepingOrInventingParents()
+    public async Task ForegroundRetiresVerifiedMissingPathsWithoutSweepingOrInventingParents()
     {
         string selected = CreateDirectory("selected");
         Directory.CreateDirectory(Path.Combine(selected, "Nested"));
@@ -80,20 +80,31 @@ public sealed partial class WorkerHostTests
             Assert.Equal(first.Revision + 1, edited.Revision);
             Assert.Equal(Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(contents + appended))), edited.Sha256);
 
+            await SeedUnseenContentAsync(factory, root.Id, original, jobClock.GetUtcNow());
+            Assert.Equal(1, await SyntheticFtsCountAsync(factory));
             File.Move(Path.Combine(selected, original), Path.Combine(selected, renamed));
             snapshots.Capture(Path.Combine(selected, renamed));
             await watch.WaitForRecordAsync(RootWatchAction.RenameOld, original);
             await watch.WaitForRecordAsync(RootWatchAction.RenameNew, renamed);
-            await ExpectAsync(original, PathJobOutcome.RootRecheckRequired);
+            await ExpectAsync(original, PathJobOutcome.PathTombstoned);
             await ExpectAsync(renamed, PathJobOutcome.HashVerified);
             FileEntry moved = Assert.IsType<FileEntry>(await files.GetByPathAsync(root.Id, renamed));
-            Assert.Equal(edited, await files.GetByPathAsync(root.Id, original));
+            FileEntry retired = Assert.IsType<FileEntry>(await files.GetByPathAsync(root.Id, original));
+            Assert.True(retired.IsDeleted);
+            Assert.Null(retired.Sha256);
+            Assert.Equal(edited.Revision + 1, retired.Revision);
             Assert.Equal(edited.Sha256, moved.Sha256);
+            Assert.NotEqual(retired.Id, moved.Id);
+            Assert.Equal(0, await SyntheticFtsCountAsync(factory));
 
+            await SeedUnseenContentAsync(factory, root.Id, renamed, jobClock.GetUtcNow());
             File.Delete(Path.Combine(selected, renamed));
             await watch.WaitForRecordAsync(RootWatchAction.Deleted, renamed);
-            await ExpectAsync(renamed, PathJobOutcome.RootRecheckRequired);
-            Assert.Equal(moved, await files.GetByPathAsync(root.Id, renamed));
+            await ExpectAsync(renamed, PathJobOutcome.PathTombstoned);
+            Assert.True((await files.GetByPathAsync(root.Id, renamed))?.IsDeleted);
+            Assert.Empty(await files.ListChildrenAsync(root.Id, "Nested", null, 10));
+            Assert.Equal(0, await SyntheticFtsCountAsync(factory));
+            await FtsAssertions.AssertFtsIntegrityAsync(factory);
 
             Directory.CreateDirectory(Path.Combine(selected, "NewFolder"));
             await File.WriteAllTextAsync(Path.Combine(selected, child), contents);
@@ -137,6 +148,7 @@ public sealed partial class WorkerHostTests
         Assert.Empty(error.ToString());
         JsonElement[] events = ReadDiagnostics(Data).Where(record => Code(record) == "PATH_JOB_RESULT").ToArray();
         Assert.Contains(events, record => record.GetProperty("job_result").GetString() == "hash_verified");
+        Assert.Contains(events, record => record.GetProperty("job_result").GetString() == "path_tombstoned");
         Assert.Contains(events, record => record.GetProperty("job_result").GetString() == "root_recheck_required");
         Assert.All(events, record =>
         {
@@ -144,7 +156,7 @@ public sealed partial class WorkerHostTests
             Assert.DoesNotContain(Path.GetFileName(child), record.GetRawText(), StringComparison.OrdinalIgnoreCase);
         });
 
-        // A complete scan, not a path hint, is what reconciles the missing rows and the new subtree.
+        // The path jobs did not invent the new subtree; a scan can discover it.
         (int exit, _, string restartError) = await RunSinglePassAsync(Data);
         Assert.Equal(0, exit);
         Assert.Empty(restartError);
@@ -558,10 +570,11 @@ public sealed partial class WorkerHostTests
         Func<IndexRoot, PathJobOutcome?>? probe = null) : IVerifiedPathReader
     {
         public PathJobOutcome? ProbeRoot(IndexRoot root, CancellationToken token) => probe?.Invoke(root) ?? inner.ProbeRoot(root, token);
-        public VerifiedPathLookup Open(IndexRoot root, RootExclusionSnapshot exclusions, string pathKey, CancellationToken token)
+        public VerifiedPathLookup Open(IndexRoot root, RootExclusionSnapshot exclusions, string pathKey, CancellationToken token,
+            IndexedPathEndpoint? indexed = null)
         {
             inspect(pathKey);
-            return inner.Open(root, exclusions, pathKey, token);
+            return inner.Open(root, exclusions, pathKey, token, indexed);
         }
     }
 
@@ -569,9 +582,10 @@ public sealed partial class WorkerHostTests
         TaskCompletionSource cancelled, Task drain) : IVerifiedPathReader
     {
         public PathJobOutcome? ProbeRoot(IndexRoot root, CancellationToken token) => inner.ProbeRoot(root, token);
-        public VerifiedPathLookup Open(IndexRoot root, RootExclusionSnapshot exclusions, string pathKey, CancellationToken token)
+        public VerifiedPathLookup Open(IndexRoot root, RootExclusionSnapshot exclusions, string pathKey, CancellationToken token,
+            IndexedPathEndpoint? indexed = null)
         {
-            VerifiedPathLookup lookup = inner.Open(root, exclusions, pathKey, token);
+            VerifiedPathLookup lookup = inner.Open(root, exclusions, pathKey, token, indexed);
             return lookup is VerifiedPathLookup.Opened opened
                 ? new VerifiedPathLookup.Opened(new BlockingFile(opened.File, entered, cancelled, drain))
                 : lookup;

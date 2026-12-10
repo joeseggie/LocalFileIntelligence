@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.IO;
+using System.Text.Json;
 using LocalFileIntelligence.Application.Enumeration;
 using LocalFileIntelligence.Application.Persistence;
 using LocalFileIntelligence.Core.Configuration;
@@ -11,6 +12,13 @@ public sealed class SqliteFileEntryRepository : IFileEntryRepository, IScanFileE
 {
     private const int MaximumChildren = 500;
     internal const int TombstoneBatchSize = 256;
+    internal const int MaximumRetirementText = 4_194_304;
+    internal const string TombstoneAssignments =
+        """
+        is_deleted = 1, deleted_at = $deleted_at, revision = revision + 1,
+        sha256 = NULL, last_indexed_at = NULL, extraction_status = 'pending',
+        indexing_status = 'pending', last_error = NULL
+        """;
     internal const string ExpiredTombstoneCandidates =
         """
         SELECT id FROM file_entries WHERE is_deleted = 1 AND deleted_at <= $cutoff
@@ -436,7 +444,7 @@ public sealed class SqliteFileEntryRepository : IFileEntryRepository, IScanFileE
         return renamed;
     }
 
-    public async Task<FileEntry?> TombstoneAsync(
+    internal async Task<FileEntry?> TombstoneAsync(
         long rootId,
         string relativePath,
         DateTimeOffset deletedAt,
@@ -445,8 +453,6 @@ public sealed class SqliteFileEntryRepository : IFileEntryRepository, IScanFileE
         ValidateId(rootId, nameof(rootId));
         cancellationToken.ThrowIfCancellationRequested();
         string pathKey = IndexEntryPath.NormalizeKey(relativePath);
-        string timestamp = UtcTimestamp.Format(deletedAt);
-
         await using SqliteConnectionLease lease = await _connectionFactory.OpenWriterAsync(cancellationToken)
             .ConfigureAwait(false);
         SqliteConnection connection = lease.Connection;
@@ -455,33 +461,44 @@ public sealed class SqliteFileEntryRepository : IFileEntryRepository, IScanFileE
 
         FileEntry? existing = await GetByPathKeyAsync(connection, transaction, rootId, pathKey, cancellationToken)
             .ConfigureAwait(false);
-        if (existing is null || existing.IsDeleted)
+        if (existing is null || existing.IsDeleted || existing.IndexingStatus == FileEntryIndexingStatus.Excluded
+            || await SqliteExclusionPolicy.IsExcludedAsync(connection, transaction, rootId, pathKey, cancellationToken)
+                .ConfigureAwait(false))
         {
-            await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
             return existing;
         }
 
-        await using SqliteCommand update = connection.CreateCommand();
-        update.Transaction = transaction;
-        update.CommandText =
-            """
-            UPDATE file_entries
-            SET is_deleted = 1, deleted_at = $deleted_at, revision = revision + 1,
-                sha256 = NULL, last_indexed_at = NULL, extraction_status = 'pending',
-                indexing_status = 'pending', last_error = NULL
-            WHERE root_id = $root_id AND id = $id AND is_deleted = 0;
-            """;
-        update.Parameters.AddWithValue("$deleted_at", timestamp);
-        update.Parameters.AddWithValue("$root_id", rootId);
-        update.Parameters.AddWithValue("$id", existing.Id);
-        await update.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-        await BumpRootRevisionAsync(connection, transaction, rootId, cancellationToken).ConfigureAwait(false);
-
+        await TombstoneRowsAsync(transaction, rootId, [existing.Id], deletedAt, cancellationToken).ConfigureAwait(false);
         FileEntry tombstone = await GetByIdAsync(connection, transaction, rootId, existing.Id, cancellationToken)
             .ConfigureAwait(false)
             ?? throw new InvalidOperationException("The tombstoned file entry could not be read back.");
         await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
         return tombstone;
+    }
+
+    internal static async Task TombstoneRowsAsync(SqliteTransaction transaction, long rootId,
+        IReadOnlyList<long> ids, DateTimeOffset deletedAt, CancellationToken cancellationToken)
+    {
+        SqliteConnection connection = transaction.Connection
+            ?? throw new InvalidOperationException("The retirement transaction has no connection.");
+        await using SqliteCommand update = connection.CreateCommand();
+        update.Transaction = transaction;
+        update.CommandText =
+            $"""
+            UPDATE file_entries AS f SET {TombstoneAssignments}
+            WHERE f.root_id = $root_id AND f.id IN (SELECT value FROM json_each($ids))
+              AND f.is_deleted = 0 AND f.indexing_status <> 'excluded'
+              AND NOT {SqliteExclusionPolicy.Matches("f.root_id", "f.path_key")};
+            """;
+        update.Parameters.AddWithValue("$deleted_at", UtcTimestamp.Format(deletedAt));
+        update.Parameters.AddWithValue("$root_id", rootId);
+        update.Parameters.AddWithValue("$ids", JsonSerializer.Serialize(ids));
+        if (await update.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false) != ids.Count)
+        {
+            throw new InvalidDataException("The verified retirement candidates changed.");
+        }
+
+        await BumpRootRevisionAsync(connection, transaction, rootId, cancellationToken).ConfigureAwait(false);
     }
 
     private static async Task<bool> HasDescendantsAsync(

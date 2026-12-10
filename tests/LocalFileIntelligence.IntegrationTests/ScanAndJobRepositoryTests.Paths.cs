@@ -1,5 +1,6 @@
 using LocalFileIntelligence.Application.Enumeration;
 using LocalFileIntelligence.Application.Persistence;
+using LocalFileIntelligence.Core.Configuration;
 using LocalFileIntelligence.Storage;
 using Microsoft.Data.Sqlite;
 using static LocalFileIntelligence.IntegrationTests.RootTreeEnumeratorTests;
@@ -13,6 +14,139 @@ public sealed partial class ScanAndJobRepositoryTests
     private const string JobDue = "SELECT next_attempt_at FROM index_jobs WHERE id = $id;";
     private const string JobError = "SELECT error_message FROM index_jobs WHERE id = $id;";
     private static readonly string PathDigest = new('a', 64);
+
+    [Fact]
+    public async Task VerifiedDirectoryAbsenceRetiresEligibleRowsAndMakesChildReplaysNoOps()
+    {
+        await using DatabaseFixture fixture = await DatabaseFixture.CreateAsync();
+        JobClock clock = new();
+        SqliteIndexJobRepository jobs = new(fixture.Factory, clock);
+        SqliteIndexRootRepository roots = new(fixture.Factory);
+        SqliteFileEntryRepository files = new(fixture.Factory);
+        FileEntry directory = await Add("A", IndexEntryType.Directory);
+        FileEntry nested = await Add(@"A\B", IndexEntryType.Directory);
+        FileEntry leaf = await Add(@"A\B\child.txt");
+        FileEntry excluded = await Add(@"A\excluded.txt");
+        FileEntry sibling = await Add(@"AA\child.txt");
+        FileEntry other = await Add(@"A\B\child.txt", rootId: 2);
+        await fixture.SeedContentAsync(leaf.Id, "retiredsynthetic");
+        await fixture.SeedContentAsync(sibling.Id, "keptsynthetic");
+        await fixture.SeedContentAsync(other.Id, "keptsynthetic");
+        IndexRoot root = await roots.ReplaceExclusionsAsync(1, 1, [new(excluded.RelativePath, false)], clock.Now);
+        Assert.Equal(FileEntryIndexingStatus.Excluded,
+            (await files.TombstoneAsync(1, excluded.RelativePath, clock.Now))?.IndexingStatus);
+
+        (PathRecheckLease lease, PathRecheckContext context) = await LeaseAsync(directory.RelativePath);
+        PathRecheckResult absence = Result(lease, "A");
+        await Assert.ThrowsAsync<ArgumentException>(() => jobs.SettlePathAsync(lease, context, absence with
+        {
+            Observation = Sample(),
+        }, default));
+        Assert.Equal(new(PathJobOutcome.LeaseLost, PathJobDisposition.NotSettled),
+            await jobs.SettlePathAsync(lease with { Owner = "other-worker" }, context, absence, default));
+        int reads = 0;
+        clock.ReadUtc = () => ++reads >= 4 ? lease.LeaseUntil : clock.Now;
+        Assert.Equal(new(PathJobOutcome.LeaseLost, PathJobDisposition.NotSettled),
+            await jobs.SettlePathAsync(lease, context, absence, default));
+        clock.ReadUtc = null;
+        Assert.Equal("running", await fixture.ScalarTextAsync(JobStatus, lease.Id));
+        Assert.Equal(1, await fixture.FtsMatchesAsync("retiredsynthetic"));
+        await fixture.ExecuteAsync(
+            """
+            CREATE TRIGGER fail_retirement BEFORE UPDATE OF status ON index_jobs WHEN NEW.status = 'completed'
+            BEGIN SELECT RAISE(ABORT, 'synthetic'); END;
+            """);
+        await Assert.ThrowsAsync<SqliteException>(() => jobs.SettlePathAsync(lease, context, absence, default));
+        Assert.Equal(1, await fixture.FtsMatchesAsync("retiredsynthetic"));
+        Assert.False((await files.GetByIdAsync(1, leaf.Id))?.IsDeleted);
+        await fixture.ExecuteAsync("DROP TRIGGER fail_retirement;");
+        Assert.Equal(new(PathJobOutcome.PathTombstoned, PathJobDisposition.Completed),
+            await jobs.SettlePathAsync(lease, context, absence, default));
+        Assert.Equal(root.IndexRevision + 1, (await roots.GetByIdAsync(1))?.IndexRevision);
+        foreach (FileEntry original in new[] { directory, nested, leaf })
+        {
+            FileEntry tombstone = Assert.IsType<FileEntry>(await files.GetByIdAsync(1, original.Id));
+            Assert.True(tombstone.IsDeleted);
+            Assert.Equal(clock.Now, tombstone.DeletedAt);
+            Assert.Equal(original.Revision + 1, tombstone.Revision);
+            Assert.Null(tombstone.Sha256);
+            Assert.Null(tombstone.LastIndexedAt);
+        }
+        Assert.False((await files.GetByIdAsync(1, excluded.Id))?.IsDeleted);
+        Assert.Equal(0, await fixture.FtsMatchesAsync("retiredsynthetic"));
+        Assert.Equal(2, await fixture.FtsMatchesAsync("keptsynthetic"));
+        Assert.Empty(await files.ListChildrenAsync(1, @"A\B", null, 10));
+
+        clock.Now = clock.Now.AddSeconds(1);
+        (lease, context) = await LeaseAsync(leaf.RelativePath);
+        Assert.Equal(new(PathJobOutcome.PathAbsent, PathJobDisposition.Completed),
+            await jobs.SettlePathAsync(lease, context, Result(lease, "A"), default));
+        Assert.Equal(clock.Now.AddSeconds(-1), (await files.GetByIdAsync(1, leaf.Id))?.DeletedAt);
+        Assert.Equal(root.IndexRevision + 1, (await roots.GetByIdAsync(1))?.IndexRevision);
+        Assert.Equal(0, await fixture.ScalarAsync("SELECT count(*) FROM index_jobs WHERE dedupe_key = 'root-reconcile';"));
+        await FtsAssertions.AssertFtsIntegrityAsync(fixture.Factory);
+
+        Task<FileEntry> Add(string path, IndexEntryType type = IndexEntryType.File, long rootId = 1) =>
+            files.UpsertAsync(rootId, new(path, type, type == IndexEntryType.File ? 1 : 0, StartTime, StartTime, StartTime));
+
+        async Task<(PathRecheckLease, PathRecheckContext)> LeaseAsync(string path)
+        {
+            Assert.Equal(PathBatchOutcome.Queued, await jobs.TryEnqueuePathsAsync(1, root.PolicyRevision,
+                [IndexEntryPath.NormalizeKey(path)], clock.Now, default));
+            PathRecheckLease claimed = Assert.IsType<PathRecheckLease>(await Claim(jobs));
+            return (claimed, Assert.IsType<PathRecheckContext>(await jobs.ReadPathContextAsync(claimed, default)));
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AboveCapSubtreeQueuesOneMarkerWithoutRetiringAnyRow(bool textCap)
+    {
+        await using DatabaseFixture fixture = await DatabaseFixture.CreateAsync();
+        JobClock clock = new();
+        SqliteIndexJobRepository jobs = new(fixture.Factory, clock);
+        SqliteFileEntryRepository files = new(fixture.Factory);
+        await files.UpsertAsync(1, new("A", IndexEntryType.Directory, 0, StartTime, StartTime, StartTime));
+        int count = textCap ? 3 : 129;
+        await fixture.ExecuteAsync(
+            """
+            WITH RECURSIVE seq(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM seq WHERE i < $count)
+            INSERT INTO file_entries (root_id, relative_path, path_key, parent_path_key, name, extension,
+                entry_type, created_at_fs, modified_at_fs, last_seen_at, extraction_status, indexing_status)
+            SELECT 1, 'A\f' || i, 'A\F' || i, 'A', 'f' || i, '', 'file', $time, $time, $time, 'pending', 'pending'
+            FROM seq;
+            """, ("$count", count), ("$time", UtcTimestamp.Format(StartTime)));
+        FileEntry leaf = Assert.IsType<FileEntry>(await files.GetByPathAsync(1, @"A\f1"));
+        await fixture.SeedContentAsync(leaf.Id, "boundedterm");
+        if (textCap)
+        {
+            for (int index = 2; index <= count; index++)
+            {
+                FileEntry large = Assert.IsType<FileEntry>(await files.GetByPathAsync(1, $@"A\f{index}"));
+                await fixture.SeedContentAsync(large.Id, string.Concat(Enumerable.Repeat("syntheticpayload", 131_072)));
+            }
+        }
+
+        for (int attempt = 0; attempt < 2; attempt++)
+        {
+            Assert.Equal(PathBatchOutcome.Queued, await jobs.TryEnqueuePathsAsync(1, 1, ["A"], clock.Now, default));
+            PathRecheckLease lease = Assert.IsType<PathRecheckLease>(await Claim(jobs));
+            PathRecheckContext context = Assert.IsType<PathRecheckContext>(await jobs.ReadPathContextAsync(lease, default));
+            Assert.Equal(new(PathJobOutcome.RootRecheckRequired, PathJobDisposition.Completed),
+                await jobs.SettlePathAsync(lease, context, Result(lease, "A"), default));
+        }
+        Assert.Equal(0, await fixture.ScalarAsync("SELECT count(*) FROM file_entries WHERE is_deleted = 1;"));
+        Assert.Equal(1, await fixture.FtsMatchesAsync("boundedterm"));
+        Assert.Equal(1, await fixture.ScalarAsync("SELECT count(*) FROM index_jobs WHERE dedupe_key = 'root-reconcile';"));
+        object[][] plan = await fixture.ReadRowsAsync("EXPLAIN QUERY PLAN " + SqliteIndexJobRepository.RetirementDescendants,
+            ("$root", 1), ("$key", "A"));
+        Assert.Contains(plan, row => row[3] is string detail && detail.Contains("path_key>? AND path_key<?", StringComparison.Ordinal));
+        await FtsAssertions.AssertFtsIntegrityAsync(fixture.Factory);
+    }
+
+    private static PathRecheckResult Result(PathRecheckLease lease, string missing) =>
+        new(PathJobOutcome.PathTombstoned, Absence: new(lease.RootId, lease.PolicyRevision, lease.PathKey, missing, []));
 
     [Fact]
     public async Task PathsClaimOnceAndPublishAtomicallyWithoutLegacyOrReplaySideEffects()
@@ -633,6 +767,7 @@ public sealed partial class ScanAndJobRepositoryTests
     private sealed class JobClock : TimeProvider
     {
         internal DateTimeOffset Now { get; set; } = StartTime;
-        public override DateTimeOffset GetUtcNow() => Now;
+        internal Func<DateTimeOffset>? ReadUtc { get; set; }
+        public override DateTimeOffset GetUtcNow() => ReadUtc?.Invoke() ?? Now;
     }
 }

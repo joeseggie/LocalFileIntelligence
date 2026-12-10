@@ -476,16 +476,14 @@ public sealed class SqliteScanRunRepository : IScanRunRepository
         command.CommandText =
             $"""
             UPDATE file_entries AS f
-            SET is_deleted = 1, deleted_at = $completed_at, revision = revision + 1,
-                sha256 = NULL, last_indexed_at = NULL, extraction_status = 'pending',
-                indexing_status = 'pending', last_error = NULL
+            SET {SqliteFileEntryRepository.TombstoneAssignments}
             WHERE f.root_id = $root_id
               AND f.is_deleted = 0
               AND f.indexing_status <> 'excluded'
               AND f.last_seen_generation < $generation
               AND NOT {SqliteExclusionPolicy.Matches("f.root_id", "f.path_key")};
             """;
-        command.Parameters.AddWithValue("$completed_at", timestamp);
+        command.Parameters.AddWithValue("$deleted_at", timestamp);
         command.Parameters.AddWithValue("$root_id", run.RootId);
         command.Parameters.AddWithValue("$generation", run.Generation);
         await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);

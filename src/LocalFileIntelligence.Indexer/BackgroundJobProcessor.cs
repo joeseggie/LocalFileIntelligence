@@ -27,6 +27,7 @@ public sealed class BackgroundJobProcessor(
     private static readonly TimeSpan ProbeBudget = TimeSpan.FromSeconds(5);
     private static readonly TimeSpan RootHold = TimeSpan.FromSeconds(30);
     private static readonly TimeSpan CleanupBudget = TimeSpan.FromSeconds(5);
+    private static readonly TimeSpan MaintenanceBudget = TimeSpan.FromSeconds(2);
     private static readonly TimeSpan RetentionInterval = TimeSpan.FromMinutes(1);
     private static readonly TimeSpan PathTurnBudget = TimeSpan.FromSeconds(60);
     private const int PathTurnLimit = 32;
@@ -134,7 +135,7 @@ public sealed class BackgroundJobProcessor(
 
     private async Task RunMaintenanceAsync(Func<CancellationToken, Task> work, CancellationToken stoppingToken)
     {
-        using CancellationTokenSource deadline = new(CleanupBudget, clock);
+        using CancellationTokenSource deadline = new(MaintenanceBudget, clock);
         using CancellationTokenSource budget = CancellationTokenSource.CreateLinkedTokenSource(deadline.Token, stoppingToken);
         try
         {
@@ -395,7 +396,14 @@ public sealed class BackgroundJobProcessor(
         }
 
         token.ThrowIfCancellationRequested();
-        VerifiedPathLookup lookup = reader.Open(context.Root, context.Exclusions, lease.PathKey, token);
+        IndexedPathEndpoint? indexed = context.Entry is { } entry
+            ? new(entry.RelativePath, entry.EntryType, entry.IsDeleted) : null;
+        VerifiedPathLookup lookup = reader.Open(context.Root, context.Exclusions, lease.PathKey, token, indexed);
+        if (lookup is VerifiedPathLookup.Absent absent)
+        {
+            return new(PathJobOutcome.PathTombstoned, Absence: absent.Evidence);
+        }
+
         if (lookup is VerifiedPathLookup.Rejected rejected)
         {
             return new(rejected.Outcome);

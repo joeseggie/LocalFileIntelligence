@@ -170,12 +170,6 @@ public interface IFileEntryRepository
         string oldRelativePath,
         FileEntryObservation observation,
         CancellationToken cancellationToken = default);
-
-    Task<FileEntry?> TombstoneAsync(
-        long rootId,
-        string relativePath,
-        DateTimeOffset deletedAt,
-        CancellationToken cancellationToken = default);
 }
 
 public interface IIndexMaintenance

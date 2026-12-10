@@ -47,7 +47,8 @@ public sealed class WindowsVerifiedPathReader : IVerifiedPathReader
         }
     }
 
-    public VerifiedPathLookup Open(IndexRoot root, RootExclusionSnapshot exclusions, string pathKey, CancellationToken token)
+    public VerifiedPathLookup Open(IndexRoot root, RootExclusionSnapshot exclusions, string pathKey, CancellationToken token,
+        IndexedPathEndpoint? indexed = null)
     {
         token.ThrowIfCancellationRequested();
         if (root.Id != exclusions.RootId || root.PolicyRevision != exclusions.PolicyRevision)
@@ -93,8 +94,19 @@ public sealed class WindowsVerifiedPathReader : IVerifiedPathReader
                 token.ThrowIfCancellationRequested();
                 SafeFileHandle parent = handles[^1];
                 string component = components[index];
-                if (FindUnique(parent, component, token) is not { } found)
+                bool leaf = index == components.Length - 1;
+                NamedMatch match = FindUnique(parent, component, component, token, out WindowsDirectoryRecord found);
+                if (match != NamedMatch.Unique)
                 {
+                    if (match == NamedMatch.Missing && indexed is not null && (leaf || indexed.IsDeleted)
+                        && Enum.IsDefined(indexed.EntryType)
+                        && IndexEntryPath.TryNormalize(indexed.RelativePath, out string? spelling)
+                        && spelling.ToUpperInvariant() == pathKey && !IndexEntryPath.HasShortAliasComponent(spelling))
+                    {
+                        return ConfirmAbsence(root, volume, pathKey, spelling.Split('\\'), components[index],
+                            directories, ancestors, token);
+                    }
+
                     return new VerifiedPathLookup.Rejected(PathJobOutcome.RootRecheckRequired);
                 }
 
@@ -106,7 +118,6 @@ public sealed class WindowsVerifiedPathReader : IVerifiedPathReader
                 actual[index] = found.Name;
                 prefixLength += component.Length + (index == 0 ? 0 : 1);
                 bool directory = (found.Attributes & FileAttributes.Directory) != 0;
-                bool leaf = index == components.Length - 1;
                 if (directory == leaf)
                 {
                     return new VerifiedPathLookup.Rejected(PathJobOutcome.RootRecheckRequired);
@@ -167,16 +178,102 @@ public sealed class WindowsVerifiedPathReader : IVerifiedPathReader
         }
     }
 
-    private WindowsDirectoryRecord? FindUnique(SafeFileHandle parent, string component, CancellationToken token)
+    private VerifiedPathLookup ConfirmAbsence(IndexRoot root, ulong volume, string pathKey, string[] spelling,
+        string missingKey, List<WindowsDirectoryRecord> directories, List<VerifiedPathAncestor> ancestors, CancellationToken token)
     {
-        string? filter = component;
+        // NTFS binds the first name filter to each handle. Repeat with the stored long spelling on a fresh chain.
+        List<SafeFileHandle> fresh = new(directories.Count + 1);
+        try
+        {
+            if (OpenChain(fresh) is { } failure)
+            {
+                return new VerifiedPathLookup.Rejected(failure);
+            }
+
+            int missing = directories.Count;
+            if (FindUnique(fresh[^1], spelling[missing], missingKey, token, out _) != NamedMatch.Missing)
+            {
+                return new VerifiedPathLookup.Rejected(PathJobOutcome.RootRecheckRequired);
+            }
+
+            List<SafeFileHandle> rechecked = new(directories.Count + 1);
+            try
+            {
+                if (OpenChain(rechecked) is { } changed)
+                {
+                    return new VerifiedPathLookup.Rejected(changed);
+                }
+            }
+            finally
+            {
+                Close(rechecked);
+            }
+
+            token.ThrowIfCancellationRequested();
+            return new VerifiedPathLookup.Absent(new(root.Id, root.PolicyRevision, pathKey,
+                string.Join('\\', spelling, 0, missing + 1), ancestors));
+        }
+        finally
+        {
+            Close(fresh);
+        }
+
+        PathJobOutcome? OpenChain(List<SafeFileHandle> chain)
+        {
+            try
+            {
+                chain.Add(WindowsRootDirectoryVerifier.OpenForScan(root, out ulong currentVolume, token));
+                if (currentVolume != volume)
+                {
+                    return PathJobOutcome.RootUnverified;
+                }
+            }
+            catch (Exception error) when (WindowsDirectoryErrors.IsVerificationFailure(error))
+            {
+                token.ThrowIfCancellationRequested();
+                return WindowsDirectoryErrors.ForPathRoot(error);
+            }
+
+            for (int index = 0; index < directories.Count; index++)
+            {
+                token.ThrowIfCancellationRequested();
+                SafeFileHandle child = OpenChild(chain[^1], spelling[index]);
+                chain.Add(child);
+                if (CheckDirectory(child, directories[index], volume, token) is { } failure)
+                {
+                    return failure;
+                }
+            }
+
+            return null;
+        }
+    }
+
+    private enum NamedMatch { Missing, Ambiguous, Unique }
+
+    private NamedMatch FindUnique(SafeFileHandle parent, string name, string key, CancellationToken token,
+        out WindowsDirectoryRecord found)
+    {
+        string? filter = name;
         using WindowsDirectoryCursor cursor = new(parent, 0, 0, Query, leaveOpen: true);
-        // One lookup page, plus at most one exhaustion check. Never enumerate the parent.
-        return cursor.TryReadNext(out WindowsDirectoryRecord found, token)
-            && !found.Name.AsSpan().ContainsAny('\\', '/')
+        try
+        {
+            if (!cursor.TryReadNext(out found, token))
+            {
+                return NamedMatch.Missing;
+            }
+        }
+        catch (DirectoryNativeException error) when (error.IsNtStatus && error.Code == unchecked((int)0xC000000F))
+        {
+            // STATUS_NO_SUCH_FILE on the initial exact-name query, not an open or a continuation.
+            found = default;
+            return NamedMatch.Missing;
+        }
+
+        return !found.Name.AsSpan().ContainsAny('\\', '/')
             && IndexEntryPath.IsValid(found.Name)
-            && found.Name.ToUpperInvariant() == component
-            && !cursor.TryReadNext(out _, token) ? found : null;
+            && found.Name.ToUpperInvariant() == key && !cursor.TryReadNext(out _, token)
+            ? NamedMatch.Unique : NamedMatch.Ambiguous;
 
         int Query(SafeFileHandle handle, Span<byte> buffer, out nuint bytes)
         {

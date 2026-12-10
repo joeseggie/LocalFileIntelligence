@@ -45,10 +45,11 @@ remain current without a digest for that revision. Timeouts alone do not queue a
 root marker. A later hint or selected-root scan can try again, but a file that
 consistently exceeds the budget stays unhashed (startup scans also use ten seconds).
 
-Selected-root scans remain authoritative. Missing or ambiguous paths and
-unindexed parent directories can require a root marker rather than a write.
-No path recheck tombstones from a notification. A new subtree and stale
-rename/delete rows may remain unreconciled until a complete scan.
+Selected-root scans remain authoritative for coverage. A path recheck never
+tombstones from a notification. [ADR-022](022-stale-record-retirement.md) permits
+bounded retirement from an independently verified absence, not ambiguity,
+unsupported paths, or an unindexed parent. A new subtree and unresolved
+rename/delete paths still need reconciliation.
 [ADR-021](021-root-reconciliation-dispatch.md) implements dispatch of the root
 markers and periodic scans. LFI-045 owns subsequent stale-row handling.
 No CLI, IPC or MCP changes.
@@ -66,7 +67,7 @@ poll without writing through the guard.
 
 Metadata-only publication requires an independently reverified matching
 observation. It never clears a valid digest for an unchanged revision. A
-missing file is not evidence for deletion. The disposition is confirmed only
+missing result without the proof in ADR-022 is not evidence for deletion. The disposition is confirmed only
 when the owned attempt passes the applicable fences and settlement commits.
 
 | Result | Publication and disposition | Root hold | Level |
@@ -74,7 +75,9 @@ when the owned attempt passes the applicable fences and settlement commits.
 | `hash_verified`, `hash_current` | Publish verified SHA-256 or retain the current digest without rereading bytes; complete and reset cooldown. | None | Info |
 | `hash_recent`, `hash_deferred` | Publish verified metadata only; complete with at most one paced automatic follow-up per hint. | None | Info |
 | `file_changed` | Publish nothing; complete with a paced follow-up if allowed, otherwise require a root marker. | None | Info |
-| `root_recheck_required` | Publish nothing for missing, ambiguous, directory, or unindexed/replaced ancestor results; complete only with a queued root marker, otherwise `reconciliation_deferred`. | None | Info |
+| `path_tombstoned` | Retire the proven-absent endpoint and any eligible, bounded descendants; complete without a marker. | None | Info |
+| `path_absent` | Complete a verified duplicate without changing inventory or marker demand. | None | Info |
+| `root_recheck_required` | Publish nothing for unproved, oversized, ambiguous, directory-presence, or unindexed/replaced ancestor results; complete only with a queued root marker, otherwise `reconciliation_deferred`. | None | Info |
 | `path_busy`, `hash_busy` | Retry, then fail at the cap. Only `hash_busy` can publish verified metadata. | None | Info on retry; warning at cap |
 | `hash_read_failed` | Fail without retry, even if verified metadata is publishable. | None | Warning |
 | `path_access_denied`, `path_invalid_metadata`, `native_io_failed`, `native_protocol_error` | Fail without retry or publication. | None | Warning |

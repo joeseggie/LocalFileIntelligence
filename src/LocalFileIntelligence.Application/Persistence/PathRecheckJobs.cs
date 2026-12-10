@@ -53,6 +53,8 @@ public enum PathJobOutcome
     StorageUnavailable,
     Stopped,
     RootAccessDenied,
+    PathTombstoned,
+    PathAbsent,
 }
 
 public enum PathJobDisposition { Completed, RetryScheduled, Failed, Cancelled, NotSettled }
@@ -87,6 +89,8 @@ public static class PathJobDiagnostics
         PathJobOutcome.StorageUnavailable => "storage_unavailable",
         PathJobOutcome.Stopped => "stopped",
         PathJobOutcome.RootAccessDenied => "root_access_denied",
+        PathJobOutcome.PathTombstoned => "path_tombstoned",
+        PathJobOutcome.PathAbsent => "path_absent",
         _ => throw new ArgumentOutOfRangeException(nameof(outcome)),
     };
 
@@ -101,8 +105,8 @@ public static class PathJobDiagnostics
     };
 }
 
-public sealed record PathRecheckResult(
-    PathJobOutcome Outcome, VerifiedPathObservation? Observation = null, string? Sha256 = null);
+public sealed record PathRecheckResult(PathJobOutcome Outcome, VerifiedPathObservation? Observation = null,
+    string? Sha256 = null, VerifiedPathAbsence? Absence = null);
 
 public interface IPathRecheckScheduler
 {

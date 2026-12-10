@@ -6,8 +6,10 @@ Treat FileSystemWatcher as lossy hints. Normalize/debounce events into bounded d
 jobs and reconcile at startup, after downtime/overflow/reconnect, and periodically.
 Use persisted scan generations and file/policy revisions.
 
-Only successful complete scans tombstone unseen records. Partial/inaccessible/offline
-scans do not imply deletion. Retry finitely, recover leases after crashes, and discard
+Only successful complete scans sweep unseen records. Partial/inaccessible/offline
+scans do not imply deletion. [ADR-022](022-stale-record-retirement.md) permits
+bounded retirement of independently verified missing endpoints, not partial sweeps.
+Retry finitely, recover leases after crashes, and discard
 stale work. USN Journal may be a future optimization, not a correctness dependency.
 
 [ADR-021](021-root-reconciliation-dispatch.md) specifies runtime dispatch, cadence,
