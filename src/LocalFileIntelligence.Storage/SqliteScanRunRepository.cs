@@ -31,13 +31,21 @@ public sealed class SqliteScanRunRepository : IScanRunRepository
             throw new ArgumentOutOfRangeException(nameof(scanType));
         }
 
-        string timestamp = UtcTimestamp.Format(startedAt);
-        Guid correlationId = Guid.NewGuid();
         await using SqliteConnectionLease lease = await _connectionFactory.OpenWriterAsync(cancellationToken)
             .ConfigureAwait(false);
         SqliteConnection connection = lease.Connection;
         await using SqliteTransaction transaction = connection.BeginTransaction(deferred: false);
+        ScanRun run = await StartInTransactionAsync(connection, transaction, rootId, scanType,
+            UtcTimestamp.Format(startedAt), cancellationToken).ConfigureAwait(false);
+        await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+        return run;
+    }
 
+    internal static async Task<ScanRun> StartInTransactionAsync(
+        SqliteConnection connection, SqliteTransaction transaction, long rootId, ScanType scanType,
+        string timestamp, CancellationToken cancellationToken)
+    {
+        Guid correlationId = Guid.NewGuid();
         await using SqliteCommand generationCommand = connection.CreateCommand();
         generationCommand.Transaction = transaction;
         generationCommand.CommandText =
@@ -89,7 +97,6 @@ public sealed class SqliteScanRunRepository : IScanRunRepository
                 ?? throw new InvalidOperationException("The scan run was not inserted."),
             CultureInfo.InvariantCulture);
 
-        await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
         return new ScanRun(id, rootId, generation, policyRevision, correlationId);
     }
 
@@ -153,7 +160,10 @@ public sealed class SqliteScanRunRepository : IScanRunRepository
                     .ConfigureAwait(false));
             }
 
-            EnsureTimestamp(current.StartedAt, timestamp, "The scan completion time precedes its start.");
+            if (string.CompareOrdinal(current.StartedAt, timestamp) > 0)
+            {
+                throw new ScanClockRegressionException();
+            }
             if (reason == ScanTerminalReason.RootNotFound)
             {
                 throw new InvalidOperationException("A registered root cannot finish as an absent registration.");
@@ -269,6 +279,19 @@ public sealed class SqliteScanRunRepository : IScanRunRepository
     }
 
     public async Task<ScanRecoveryOutcome> TryRecoverInterruptedAsync(
+        long rootId, DateTimeOffset recoveredAt, CancellationToken cancellationToken = default)
+    {
+        try
+        {
+            return await RecoverCoreAsync(rootId, recoveredAt, cancellationToken).ConfigureAwait(false);
+        }
+        catch (SqliteException error)
+        {
+            throw new ScanRunWriteException(error, ScanTerminalReason.Interrupted);
+        }
+    }
+
+    private async Task<ScanRecoveryOutcome> RecoverCoreAsync(
         long rootId, DateTimeOffset recoveredAt, CancellationToken cancellationToken = default)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(rootId);
@@ -542,14 +565,6 @@ public sealed class SqliteScanRunRepository : IScanRunRepository
         return scan.HasGaps || scan.Progress.FilesFailed != 0
             || scan.Progress.FilesDiscovered != firstObservations || scan.Progress.FilesProcessed != firstObservations
             ? ScanTerminalReason.ProgressMismatch : null;
-    }
-
-    private static void EnsureTimestamp(string startedAt, string finishedAt, string error)
-    {
-        if (string.CompareOrdinal(startedAt, finishedAt) > 0)
-        {
-            throw new InvalidOperationException(error);
-        }
     }
 
     private static Guid ParseCorrelationId(string value)

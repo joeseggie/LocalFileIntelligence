@@ -80,8 +80,9 @@ public sealed partial class WindowsEnrolledTreeReaderTests
     [WindowsTheory]
     [InlineData(0xC0000022u, PathJobOutcome.RootAccessDenied)]
     [InlineData(0xC000026Eu, PathJobOutcome.RootUnavailable)]
-    [InlineData(0xC0000034u, PathJobOutcome.RootUnverified)]
-    public void RootRecheckDistinguishesExplicitDenialFromAnUnverifiedBinding(uint status, PathJobOutcome expected)
+    [InlineData(0xC0000034u, PathJobOutcome.RootUnavailable)]
+    [InlineData(0xC0000103u, PathJobOutcome.RootUnverified)]
+    public void RootRecheckDistinguishesUnavailabilityFromDenialOrReplacement(uint status, PathJobOutcome expected)
     {
         Assert.Equal(expected, WindowsDirectoryErrors.ForPathRoot(new DirectoryNativeException(unchecked((int)status), isNtStatus: true)));
     }

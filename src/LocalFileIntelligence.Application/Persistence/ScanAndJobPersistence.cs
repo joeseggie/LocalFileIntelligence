@@ -80,6 +80,9 @@ public sealed class ScanRunWriteException(Exception cause, ScanTerminalReason? t
     public ScanTerminalReason? TerminalReason { get; } = terminalReason;
 }
 
+public sealed class ScanClockRegressionException()
+    : InvalidOperationException("The scan completion time precedes its start.");
+
 public interface IScanRunRepository
 {
     Task<ScanRun> StartAsync(

@@ -252,6 +252,24 @@ public sealed class RootTreeEnumeratorTests
         Assert.True(reader.Disposed);
     }
 
+    [Fact]
+    public async Task ProviderCancellationAfterTheWalkDeadlineIsReportedAsDeadline()
+    {
+        TestClock clock = new();
+        TestReader reader = new(_ =>
+        {
+            clock.Advance(Budget);
+            throw new TaskCanceledException(null, null, new CancellationToken(canceled: true));
+        });
+        RootTreeEnumerator enumerator = new(new TestRootRepository(EnabledRoot), reader, clock);
+
+        RootEnumerationResult result = Assert.Single(await enumerator.EnumerateSelectedAsync([1], Ignore, Budget));
+
+        Assert.Equal(RootEnumerationFailure.Deadline, result.Failure);
+        Assert.False(result.Exhausted);
+        Assert.True(reader.Disposed);
+    }
+
     [Theory]
     [InlineData(false, RootEnumerationFailure.PolicyChanged)]
     [InlineData(true, RootEnumerationFailure.Deadline)]
@@ -636,12 +654,16 @@ public sealed class RootTreeEnumeratorTests
     {
         private readonly List<OneShotTimer> _timers = [];
         private long _timestamp;
+        private long _utcOffset;
 
         internal Action<TimeSpan>? TimerCreated { get; init; }
 
         public override long TimestampFrequency => TimeSpan.TicksPerSecond;
         public override long GetTimestamp() => Volatile.Read(ref _timestamp);
-        public override DateTimeOffset GetUtcNow() => utcNow?.AddTicks(GetTimestamp()) ?? base.GetUtcNow();
+        public override DateTimeOffset GetUtcNow() =>
+            (utcNow?.AddTicks(GetTimestamp()) ?? base.GetUtcNow()).AddTicks(Volatile.Read(ref _utcOffset));
+
+        internal void ShiftUtc(TimeSpan amount) => Interlocked.Add(ref _utcOffset, amount.Ticks);
 
         public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
         {

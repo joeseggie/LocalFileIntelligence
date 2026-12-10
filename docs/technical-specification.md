@@ -152,7 +152,7 @@ and field names are lowercase. `correlation_id` is a hyphenated UUID.
 ## Selected-root watching
 
 LFI-040 watches only enabled registrations in `pending`, `scanning`, `ready`, or
-`error` state, excluding storage overlaps and this boot's clock-skew deferrals.
+`error` state, excluding storage overlaps and scans held for recovery.
 Configuration validation and installation preflight never attach watches. Each
 watch holds an overlapped list handle to the verified fixed-NTFS directory, not
 a second open by textual path. A single recursive read per watch uses a 64 KiB
@@ -185,18 +185,18 @@ subject to admission and pacing. Exact-excluded changes are skipped; topology
 hints on exact exclusions can still request root work for descendants.
 
 Native loss, saturation, rearm after interruption, a policy revision change,
-and first attachment without current startup coverage or after a policy delay
+and the first verified attachment (even after a complete startup scan)
 mark gaps, independently of hash coverage. Gaps supersede partial work without
 waiting for debounce and queue a path-free, deduplicated `root-reconcile` marker.
 A policy change clears old hints but does not itself reopen the enrollment.
 Ordinary batches can admit [durable file rechecks](#durable-file-rechecks).
-A running root marker does not acknowledge new work. Shutdown discards unsent
+A consumed marker does not block a new request during its scan. Shutdown discards unsent
 hints and drains the watches. See [ADR-019](decisions/019-bounded-watcher-hints.md).
 
 Watch attachment follows the entire serial startup pass. Earlier roots can have
 roughly five hours between scan completion and attachment at the 32-root limit,
-and the scan does not prove coverage of that window. LFI-044 owns authoritative
-reconciliation after attachment. Live watch suspension is visible in diagnostics,
+and the scan does not prove coverage of that window. The first verified arm
+queues catch-up. Live watch suspension is visible in diagnostics,
 not the health query or IPC. Future status consumers such as LFI-061 must not
 infer watch coverage from worker readiness.
 
@@ -244,8 +244,78 @@ a digest.
 File publication and lease settlement commit together. Queued schedules survive
 restart; clean shutdown drains native I/O before handing off a current attempt
 without refunding previous failures. A faulted attempt is left to expire.
-No root marker is dispatched. Events never establish deletion; new
+Events never establish deletion; new
 subtrees and stale rename/delete rows still need a verified complete scan.
+
+## Runtime root reconciliation
+
+LFI-044 shares one dispatcher between file rechecks and root scans while watches
+run independently. A verified first attach, reconnect, overflow, policy change,
+or inconclusive file check can request root work. Each eligible root also gets a
+30-minute interval from its last committed finish, or first eligibility if no
+run exists. Periodic scheduling works without a watch and does not replay missed
+intervals. A shared UTC clock stamps jobs, scans and admission; an elapsed-time
+projection keeps a backward step from extending a periodic interval. Durable
+retry and pacing deadlines still use UTC.
+
+Due roots run in effective due-time order, tie by root ID. A turn gives due file
+rechecks the next 60 seconds or 32 jobs, stopping early when none are due. A turn
+never preempts an active attempt. Disabled, paused, explicitly offline or denied,
+overlapping and recovery-held roots are excluded. An enabled `error` root can
+still reconcile. Each attempt probes the registered root for up to five seconds
+before consuming its request, then independently verifies access and policy in
+the walk. A failed probe holds file work for a fresh probe after 30 seconds and
+does not open a scan or modify the committed root state. Scan and hash budgets
+are the same as startup (ten minutes and ten seconds, cooperatively).
+
+| Result | Handling |
+| --- | --- |
+| Verified, gap-free end, even with incomplete hashing | Commit coverage and sweep under current scan/policy; reset terminal pacing. A same-policy successor waits at least 30 seconds. |
+| Known volume unavailability, missing enrolled folder at preflight or during the walk, or confirmed SQLite contention in a charged attempt | Retry after 30 and 60 seconds, at most three attempts. New demand coalesces without resetting the cap. Before charging, contention backs off the dispatcher. |
+| Coverage gaps only from busy or vanished children | One retry after 30 seconds; otherwise terminal for this demand. |
+| Gap-only end with no degrading gap | Informational incomplete coverage; no retry or sweep. |
+| Other failures, including denial, ambiguous preflight, replacement, progress mismatch, and a walk deadline | Terminal for this demand. Retain unseen rows. A deadline indicates the budget expired, not that the tree is necessarily oversized. |
+| Policy/eligibility/context superseded, or clean cancellation | No retry charge or floor transfers to fresh demand. |
+
+Coverage-only and terminal attempts pace all same-policy demand for 30 minutes
+without dropping the queued request. One verified rearm from an actual unavailability
+suspension can expedite through a continuously active unavailability floor per
+root/policy/boot. It cannot bypass a denial or a queued retry, erase the durable
+floor, or immediately retry a failed expedited attempt.
+
+A runtime scan starts atomically with root marker consumption. After a crash the
+new exclusive worker recovers the interrupted scan on startup, without a root
+job lease to expire. After a drained runtime walk with an uncommitted finish,
+recovery never sweeps and rechecks held roots every 30 seconds; other roots can
+progress when storage permits. A terminal recovery outcome paces catch-up for
+30 minutes from the recovery finish, including when a clock regression or
+finish deadline kept the original scan from closing. Boot clock-skew deferrals
+use the same hold and can resume with catch-up and watch refresh after the clock
+is corrected. Committed scan results do not depend on later retry/floor bookkeeping.
+
+This is not a filesystem snapshot or a latency SLA. At the 32-root limit, the
+serial startup and first-attach waves can each take about 5h20m before extra
+path work and native overruns. A root that regularly hits the deadline can walk
+for about a quarter of its time, and multiple roots can keep the dispatcher busy.
+Unchanged trees still write seen state and change the index revision. At most
+48 periodic scans per root per day alone can add about 560,640 job rows and as
+many scan rows per year at 32 roots; a 100,000-entry root could write up to 4.8M
+observations/day. These are ceilings, not benchmarks. Bound history cost before
+relying on status polling and measure revision churn before relying on stable
+pagination. See [ADR-021](decisions/021-root-reconciliation-dispatch.md).
+
+On a shared Windows runner with fixed NTFS and .NET 10, the opt-in unchanged
+100,000-file workload reached the scan deadline in 600.17 seconds after 34,332
+committed observations. No files were tombstoned or changed revision. The WAL
+started and ended at 0 bytes; its sampled peak was 45,352 bytes (50 ms samples,
+not total bytes written). In the same run, a warm status read returned exact
+counts in 552 ms for 100,000 files, and in 1,197 ms with 100,000 consumed job
+markers and 100,000 scans added. Phase 4 convergence evidence covers synthetic
+roots that finish within the scan budget. A root that repeatedly hits the deadline
+cannot reconcile missed deletions until a walk can finish. These measurements do
+not establish a universal file-count threshold or a latency guarantee. LFI-094
+tracks no-change scan throughput and deadline duty cycle. See the
+[development guide](development-guide.md#foreground-worker) for the opt-in command.
 
 ## Installed worker validation
 
@@ -319,13 +389,13 @@ and `FileShare.ReadWrite`; Desktop and MCP never read it directly. Help, config 
 and failures before ownership do not create diagnostic files.
 
 Each record uses `v: 1`, UTC ISO 8601 `utc`, `level`, `code`, `worker_id`, and
-`correlation_id`. Host events use the worker UUID for both IDs. Pass/scan records
+`correlation_id`. Host events use the worker UUID for both IDs. Startup pass/scan records
 add `pass_id`, and their correlation matches the existing stdout ID. Scan IDs
 match the persisted scan run. Root events carry only an opaque numeric `root_id`.
 Other fields are allowlisted counts, phases, hash coverage, or a fixed failure category
 with numeric Win32, HRESULT, or SQLite extended codes when available. The typed event
 shape accepts no paths, contents, raw queries, credentials, protocol payloads, or
-exception messages. Outside watcher and path-job rate limits, repeated failures
+exception messages. Outside watcher, path and reconciliation rate limits, repeated failures
 are distinct records, including across worker starts.
 
 | Level | Codes | Sinks |
@@ -336,6 +406,7 @@ are distinct records, including across worker starts.
 | `info` | `ROOT_WATCH_RESUMED`, `ROOT_WATCH_HINT_SATURATED` | JSONL |
 | `warning` | `ROOT_WATCH_SUSPENDED`, `ROOT_WATCH_OVERFLOW`, `ROOT_WATCH_HINT_REJECTED`, `ROOT_RECONCILE_SCHEDULE_FAILED`, `WATCH_ROOT_SNAPSHOT_FAILED` | JSONL |
 | `info` / `warning` | `PATH_JOB_RESULT` with optional numeric `root_id` and `job_id`, an allowlisted `job_result`, and optional `job_disposition` | JSONL |
+| `info` / `warning` | `ROOT_RECONCILE_RESULT`, `ROOT_RECONCILE_PROBE_FAILED`, `ROOT_RECONCILE_UNCOMMITTED` with fixed reasons and dispositions | JSONL |
 | `info` / `warning` / `error` | Lowercase [scan reasons](database-design.md#transaction-invariants): cancelled / incomplete / failed, excluding `legacy` | JSONL and existing stdout |
 | `error` | `MIGRATION_FAILED`, `HOST_WORKER_FAILED` | JSONL if recorded under the lease; existing stderr for the selected failure; SCM ETW if not recorded |
 | `error` | `HOST_IDENTITY_UNSUPPORTED`, `DATA_DIRECTORY_INVALID`, `DATA_DIRECTORY_WORKING_DIRECTORY`, `DATA_DIRECTORY_UNAVAILABLE`, `HOST_LEASE_BUSY`, `HOST_LEASE_UNAVAILABLE`, `HOST_STOP_TIMEOUT` | Existing stderr and SCM ETW; not JSONL |
@@ -368,6 +439,17 @@ Results without a root and storage guard denials use worker-wide limits.
 Unchanged held-root probe failures and uninterrupted guard denials do not produce
 new observations. Scheduled retries and routine unsafe-path skips are informational;
 exhausted retries and terminal access, volume and native failures are warnings.
+
+Root reconciliation diagnostics use the matching scan correlation or the worker
+ID before a scan starts. They do not carry `pass_id` or write stdout. Routine
+success and coverage-only results are emitted on first observation and on a
+change, rather than on every interval. Identical failures are limited to once
+per five minutes per tracked root, code, reason and disposition. A scan that
+cannot finish is distinguishable from post-commit outcome bookkeeping by
+`reconcile_stage`; the latter does not claim a retry or terminal job disposition
+was persisted. Rejected settlement after a committed scan is informational;
+clock, deadline and storage failures are warnings. Neither record implies unseen
+entries were swept.
 
 Slots hold at most 1 MiB each, with 1 KiB per encoded record including LF. Use the
 `DIAGNOSTICS_SEGMENT` header's `segment` sequence to order files, not their slot number
@@ -419,7 +501,7 @@ line, IPC operation, or UI consumer. `GetLifecycle()` does not read storage.
 | `Migrating` | No | Verifying and applying migrations |
 | `Recovering` | No | Recovering interrupted scans and expired job leases |
 | `Indexing` | Yes | Running the startup scan; some roots may not have been evaluated |
-| `Idle` | Yes | Startup pass finished; watching can be active, but health does not report it |
+| `Idle` | Yes | Startup pass finished; root scans and file rechecks can run without changing readiness |
 | `Stopping` | No | Admission closed; active work and the shared read are unwinding |
 | `Stopped` | No | Worker unwound and storage was released (or was never opened) |
 

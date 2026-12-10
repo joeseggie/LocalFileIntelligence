@@ -24,8 +24,8 @@ public interface IRootWatchObserver
 public sealed class RootWatchCoordinator(
     IIndexRootRepository roots, IRootReconciliationScheduler scheduler, IRootWatcherFactory factory,
     Func<IndexRoot, bool> overlapsStorage, Func<Exception, WatchStorageFailure> classifyStorageFailure,
-    IReadOnlyDictionary<long, long> completedStartupPolicies, IReadOnlySet<long> deferredStartupRoots,
-    IRootWatchObserver observer, TimeProvider clock, IPathRecheckScheduler? pathScheduler = null, Action? wakeJobs = null)
+    IRootWatchObserver observer, TimeProvider clock, IPathRecheckScheduler? pathScheduler = null, Action? wakeJobs = null,
+    TimeProvider? indexingClock = null, Func<long, bool>? isRecoveryHeld = null, Action<long, long>? notifyRearmed = null)
 {
     private static readonly TimeSpan RefreshInterval = TimeSpan.FromSeconds(5);
     private static readonly TimeSpan FreshProbeInterval = TimeSpan.FromSeconds(30);
@@ -44,6 +44,8 @@ public sealed class RootWatchCoordinator(
     private int _refreshRequested;
 
     private TimeSpan Now => clock.GetElapsedTime(_origin);
+
+    internal Func<IndexRoot, bool>? SkipInitialCatchUp { get; init; }
 
     public void RequestRefresh()
     {
@@ -168,7 +170,7 @@ public sealed class RootWatchCoordinator(
     }
 
     private bool IsEligible([NotNullWhen(true)] IndexRoot? root) =>
-        StartupIndexingPass.CanStartScan(root) && !deferredStartupRoots.Contains(root.Id) && !overlapsStorage(root);
+        StartupIndexingPass.CanStartScan(root) && !overlapsStorage(root) && isRecoveryHeld?.Invoke(root.Id) != true;
 
     private void ApplyRegistration(Slot slot, IndexRoot? root)
     {
@@ -183,6 +185,7 @@ public sealed class RootWatchCoordinator(
         slot.Eligible = true;
         if (slot.Root.PolicyRevision != root.PolicyRevision)
         {
+            slot.SuspendedUnavailable = false;
             slot.RetryRequest = false;
             slot.PolicyReadDue = default;
             slot.AttachmentGap = slot.Watch is null;
@@ -255,8 +258,7 @@ public sealed class RootWatchCoordinator(
             }
 
             Inbox inbox = new(policy, () => Now, Wake);
-            bool needsAttachmentGap = slot.AttachmentGap || slot.Interrupted
-                || !completedStartupPolicies.TryGetValue(slot.Id, out long revision) || revision != policy.PolicyRevision;
+            bool needsAttachmentGap = slot.AttachmentGap || slot.Interrupted || SkipInitialCatchUp?.Invoke(slot.Root) != true;
             if (needsAttachmentGap)
             {
                 inbox.MarkGap();
@@ -270,6 +272,7 @@ public sealed class RootWatchCoordinator(
                     slot.Watch = armed.Subscription;
                     slot.Signals = inbox;
                     token.ThrowIfCancellationRequested();
+                    slot.VerifiedArm = true;
                     slot.AttachmentGap = false;
                     if (!needsAttachmentGap)
                     {
@@ -406,7 +409,7 @@ public sealed class RootWatchCoordinator(
         try
         {
             token.ThrowIfCancellationRequested();
-            DateTimeOffset requestedAt = clock.GetUtcNow();
+            DateTimeOffset requestedAt = (indexingClock ?? clock).GetUtcNow();
             if (admitPaths && pathScheduler is { } paths)
             {
                 result = await AwaitStorageAsync(
@@ -446,11 +449,13 @@ public sealed class RootWatchCoordinator(
                 slot.RetryRequest = false;
                 slot.StoreRetry = default;
                 slot.ScheduleDue = Now + RefreshInterval;
-                if (result == PathBatchOutcome.Queued)
+                if (result == PathBatchOutcome.RootQueued && slot.SuspendedUnavailable)
                 {
-                    wakeJobs?.Invoke();
+                    slot.SuspendedUnavailable = false;
+                    notifyRearmed?.Invoke(slot.Id, batch.PolicyRevision);
                 }
 
+                wakeJobs?.Invoke();
                 break;
             case PathBatchOutcome.RootAlreadyRunning:
                 slot.RetryRequest = true;
@@ -533,8 +538,16 @@ public sealed class RootWatchCoordinator(
     private void Suspend(Slot slot, RootWatchFailure? failure = null, bool report = true)
     {
         slot.RetryRequest = false;
+        if (failure?.Reason is RootWatchFailureReason.Replaced or RootWatchFailureReason.Unsafe or RootWatchFailureReason.AccessDenied)
+        {
+            slot.SuspendedUnavailable = false;
+        }
+
         if (slot.Watch is { } watch)
         {
+            slot.SuspendedUnavailable = slot.VerifiedArm
+                && failure?.Reason is RootWatchFailureReason.Unavailable or RootWatchFailureReason.Missing;
+            slot.VerifiedArm = false;
             slot.Signals?.Close();
             slot.Signals = null;
             slot.Watch = null;
@@ -740,6 +753,8 @@ public sealed class RootWatchCoordinator(
         internal bool Present;
         internal bool Eligible;
         internal bool Interrupted;
+        internal bool VerifiedArm;
+        internal bool SuspendedUnavailable;
         internal bool AttachmentGap;
         internal bool RetryRequest;
         internal Inbox? Signals;

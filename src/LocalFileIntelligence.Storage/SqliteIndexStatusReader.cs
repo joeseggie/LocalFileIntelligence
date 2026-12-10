@@ -67,7 +67,7 @@ public sealed class SqliteIndexStatusReader(
             RootInventory inventory = root.Omission is { } reason
                 ? new RootInventory.NotCounted(reason)
                 : await ReadInventoryAsync(connection, transaction, root.Id, cancellationToken).ConfigureAwait(false);
-            result.Add(new(root.Id, root.Enabled, root.Status, root.IndexRevision, inventory, root.Latest, root.Jobs));
+            result.Add(new(root.Id, root.Enabled, root.Status, root.IndexRevision, inventory, root.Latest, root.Jobs, root.PolicyRevision));
         }
 
         cancellationToken.ThrowIfCancellationRequested();
@@ -81,7 +81,8 @@ public sealed class SqliteIndexStatusReader(
         command.Transaction = transaction;
         command.CommandText =
             $"""
-            SELECT id, enabled, status, index_revision, status IN ({SqliteIndexJobRepository.RetainedRootStatuses})
+            SELECT id, enabled, status, index_revision, status IN ({SqliteIndexJobRepository.RetainedRootStatuses}),
+                   policy_revision
             FROM index_roots ORDER BY id LIMIT $limit;
             """;
         command.Parameters.AddWithValue("$limit", IndexingConfiguration.MaximumSelectedFolders + 1);
@@ -98,7 +99,8 @@ public sealed class SqliteIndexStatusReader(
             long enabled = reader.GetInt64(1);
             IndexRootStatus status = SqliteIndexRootRepository.ParseDatabaseStatus(reader.GetString(2));
             long revision = reader.GetInt64(3);
-            if (id <= 0 || enabled is not (0 or 1) || revision < 0)
+            long policyRevision = reader.GetInt64(5);
+            if (id <= 0 || enabled is not (0 or 1) || revision < 0 || policyRevision <= 0)
             {
                 throw new InvalidDataException("A root contains invalid index state.");
             }
@@ -110,7 +112,7 @@ public sealed class SqliteIndexStatusReader(
                 IndexRootStatus.Error => InventoryOmission.Error,
                 _ => throw new InvalidDataException("A root has no inventory classification."),
             };
-            roots.Add(id, new(id, enabled == 1, status, revision, omission));
+            roots.Add(id, new(id, enabled == 1, status, revision, policyRevision, omission));
         }
 
         return roots;
@@ -276,8 +278,9 @@ public sealed class SqliteIndexStatusReader(
     }
 
     private sealed class RootProjection(
-        long id, bool enabled, IndexRootStatus status, long indexRevision, InventoryOmission? omission)
+        long id, bool enabled, IndexRootStatus status, long indexRevision, long policyRevision, InventoryOmission? omission)
     {
+        internal long PolicyRevision { get; } = policyRevision;
         public long Id { get; } = id;
         public bool Enabled { get; } = enabled;
         public IndexRootStatus Status { get; } = status;

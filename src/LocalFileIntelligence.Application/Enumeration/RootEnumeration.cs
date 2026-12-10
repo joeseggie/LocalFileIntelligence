@@ -131,6 +131,8 @@ public sealed record RootEnumerationResult(
     RootEnumerationFailure? Failure,
     bool VerifiedEnd)
 {
+    internal Exception? FailureCause { get; init; }
+
     public bool Exhausted => VerifiedEnd && Failure is null && GapCounts.Count == 0;
 
     public ScanTerminalReason? ToTerminalReason() => Exhausted ? null

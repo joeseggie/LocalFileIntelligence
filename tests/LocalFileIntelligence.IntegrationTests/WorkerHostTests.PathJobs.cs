@@ -37,6 +37,7 @@ public sealed partial class WorkerHostTests
         WatchingProbe probe = new();
         WindowsEnrolledTreeReaderTests.StableFileChangeTimes snapshots = new();
         TaskCompletionSource<SqliteConnectionFactory> opened = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource<ReconcileEnqueueOutcome> armed = new(TaskCreationOptions.RunContinuationsAsynchronously);
         Channel<(string? Key, PathJobObservation Result)> results = Channel.CreateUnbounded<(string?, PathJobObservation)>();
         string? inspecting = null;
         using CancellationTokenSource stop = new();
@@ -45,14 +46,17 @@ public sealed partial class WorkerHostTests
         Task<int> run = RunForegroundAsync(Data, output, error, stop.Token, new(
             BeforeMigration: (factory, _) => { opened.SetResult(factory); return Task.CompletedTask; },
             // Late native notifications need to start and finish debounce without a test clock tick.
-            Watching: new(DecorateFactory: probe.Decorate),
+            Watching: new(DecorateFactory: probe.Decorate, DecorateScheduler: inner => ObserveScheduling(inner, armed)),
+            IndexingClock: jobClock,
+            Reconciliation: new(Disabled: true),
             PathJobs: new(DecorateReader: _ => new ObservingPathReader(
                 new WindowsVerifiedPathReader(WindowsDirectoryCursor.QueryNamedPage, readBasic: snapshots.Read),
                 key => Volatile.Write(ref inspecting, key)),
-                Clock: jobClock, Observe: result => results.Writer.TryWrite((Interlocked.Exchange(ref inspecting, null), result)))));
+                Observe: result => results.Writer.TryWrite((Interlocked.Exchange(ref inspecting, null), result)))));
         try
         {
             ObservedWatch watch = await probe.GetWatchAsync(root.Id);
+            Assert.Equal(ReconcileEnqueueOutcome.Queued, await armed.Task.WaitAsync(TestTimeout));
             SqliteConnectionFactory factory = await opened.Task.WaitAsync(TestTimeout);
             SqliteFileEntryRepository files = new(factory);
 
@@ -167,16 +171,25 @@ public sealed partial class WorkerHostTests
         WatchingProbe probe = new();
         TaskCompletionSource<SqliteConnectionFactory> opened = new(TaskCreationOptions.RunContinuationsAsynchronously);
         Channel<(PathJobObservation Job, DateTimeOffset At)> results = Channel.CreateUnbounded<(PathJobObservation, DateTimeOffset)>();
+        TaskCompletionSource caughtUp = new(TaskCreationOptions.RunContinuationsAsynchronously);
         using CancellationTokenSource stop = new();
         using StartupOutput output = new();
         using StringWriter error = new(CultureInfo.InvariantCulture);
         Task<int> run = RunForegroundAsync(Data, output, error, stop.Token, new(
             BeforeMigration: (factory, _) => { opened.SetResult(factory); return Task.CompletedTask; },
             Watching: new(DecorateFactory: probe.Decorate),
+            Reconciliation: new(Observe: observation =>
+            {
+                if (observation is { Event: RootReconciliationEvent.Result, Status: ScanStatus.Completed })
+                {
+                    caughtUp.TrySetResult();
+                }
+            }),
             PathJobs: new(Observe: result => results.Writer.TryWrite((result, DateTimeOffset.UtcNow)))));
         try
         {
             ObservedWatch watch = await probe.GetWatchAsync(root.Id);
+            await caughtUp.Task.WaitAsync(TestTimeout);
             SqliteFileEntryRepository files = new(await opened.Task.WaitAsync(TestTimeout));
             await File.WriteAllBytesAsync(path, contents);
             WindowsEnrolledTreeReaderTests.PrimeHashFixture(path);
@@ -225,6 +238,52 @@ public sealed partial class WorkerHostTests
 
         Assert.Equal(0, await run);
         Assert.Empty(error.ToString());
+    }
+
+    [WindowsFact]
+    public async Task ForegroundProcessesWatchHintsAndPeriodicReconciliationTogether()
+    {
+        IndexRoot root = await EnrollEmptyRuntimeRootAsync();
+        const string name = "synthetic-watch-and-periodic.bin";
+        string path = Path.Combine(root.Path, name);
+        byte[] contents = [3, 1, 4, 1, 5];
+        TestClock clock = new(DateTimeOffset.UtcNow.AddHours(1));
+        WatchingProbe probe = new();
+        TaskCompletionSource<PathJobObservation> verified = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using RuntimeHost host = new(Data, clock, new(DecorateFactory: probe.Decorate),
+            pathJobs: new(Observe: job =>
+            {
+                if (job.Outcome == PathJobOutcome.HashVerified)
+                {
+                    verified.TrySetResult(job);
+                }
+            }));
+        ObservedWatch watch = await probe.GetWatchAsync(root.Id);
+        Assert.Equal(RootMarkerDisposition.Completed, (await host.NextAsync(RootReconciliationEvent.Result)).Outcome?.Disposition);
+        SqliteConnectionFactory factory = await host.Storage;
+        SqliteScanRunRepository scans = new(factory);
+        SqliteIndexJobRepository jobs = new(factory, clock);
+        SqliteFileEntryRepository files = new(factory);
+        ScanRunSnapshot first = Assert.IsType<ScanRunSnapshot>(await scans.GetLatestAsync(root.Id));
+
+        await File.WriteAllBytesAsync(path, contents);
+        WindowsEnrolledTreeReaderTests.PrimeHashFixture(path);
+        await watch.WaitForRecordAsync(RootWatchAction.Created, name);
+        PathJobObservation rechecked = await verified.Task.WaitAsync(TestTimeout);
+        Assert.Equal(root.Id, rechecked.RootId);
+        Assert.Equal(PathJobDisposition.Completed, rechecked.Disposition);
+        string digest = Convert.ToHexStringLower(SHA256.HashData(contents));
+        Assert.Equal(digest, (await files.GetByPathAsync(root.Id, name))?.Sha256);
+        Assert.Null(Assert.Single(await jobs.ReadRootWorkAsync([root.Id], default)).Marker);
+
+        RootReconciliationObservation periodic = await host.AdvanceAndReadAsync(TimeSpan.FromMinutes(30), RootReconciliationEvent.Result);
+        Assert.Equal(RootMarkerDisposition.Completed, periodic.Outcome?.Disposition);
+        ScanRunSnapshot latest = Assert.IsType<ScanRunSnapshot>(await scans.GetLatestAsync(root.Id));
+        Assert.Equal(first.Generation + 1, latest.Generation);
+        Assert.Equal(periodic.CorrelationId, latest.CorrelationId);
+        FileEntry persisted = Assert.IsType<FileEntry>(await files.GetByPathAsync(root.Id, name));
+        Assert.Equal(latest.Generation, persisted.LastSeenGeneration);
+        Assert.Equal(digest, persisted.Sha256);
     }
 
     [WindowsFact]
@@ -316,6 +375,8 @@ public sealed partial class WorkerHostTests
                 BeforeMigration: (factory, _) => { opened.SetResult(factory); return Task.CompletedTask; },
                 DecorateReader: _ => new WindowsEnrolledTreeReader(WindowsDirectoryCursor.QueryPage, readBasicInfo: snapshots.Read),
                 Watching: new(RootMarkersOnly: true),
+                IndexingClock: clock,
+                Reconciliation: new(Disabled: true),
                 PathJobs: new(DecorateReader: _ => new ObservingPathReader(
                     new WindowsVerifiedPathReader(WindowsDirectoryCursor.QueryNamedPage, readBasic: snapshots.Read), pathKey =>
                     {
@@ -323,7 +384,7 @@ public sealed partial class WorkerHostTests
                         {
                             Interlocked.Increment(ref opens);
                         }
-                    }), Clock: clock, Observe: result => results.Writer.TryWrite(result))));
+                    }), Observe: result => results.Writer.TryWrite(result))));
             try
             {
                 await check(await opened.Task.WaitAsync(TestTimeout));
@@ -386,8 +447,11 @@ public sealed partial class WorkerHostTests
         Task<int> run = RunForegroundAsync(Data, output, error, stop.Token,
             new(BeforeMigration: (factory, _) => { opened.SetResult(factory); return Task.CompletedTask; },
                 DecorateReader: _ => new WindowsEnrolledTreeReader(WindowsDirectoryCursor.QueryPage, readBasicInfo: snapshots.Read),
+                Watching: new(DecorateFactory: new WatchingProbe { RejectArm = true }.Decorate),
+                IndexingClock: jobClock,
+                Reconciliation: new(Disabled: true),
                 PathJobs: new(DecorateReader: _ => new WindowsVerifiedPathReader(WindowsDirectoryCursor.QueryNamedPage, readBasic: snapshots.Read),
-                    Clock: jobClock, Observe: result => settled.TrySetResult(result))));
+                    Observe: result => settled.TrySetResult(result))));
         try
         {
             await idle.Task.WaitAsync(TestTimeout);
@@ -432,37 +496,36 @@ public sealed partial class WorkerHostTests
             root = await EnrollAsync(new(seed), selected);
         }
 
-        TestClock clock = new(DateTimeOffset.UtcNow);
         TaskCompletionSource<Action> refresh = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource<ReconcileEnqueueOutcome> armed = new(TaskCreationOptions.RunContinuationsAsynchronously);
         TaskCompletionSource entered = new(TaskCreationOptions.RunContinuationsAsynchronously);
         TaskCompletionSource cancelled = new(TaskCreationOptions.RunContinuationsAsynchronously);
         TaskCompletionSource drain = new(TaskCreationOptions.RunContinuationsAsynchronously);
         int failWatch = 0;
         WatchingProbe probe = new()
         {
-            Probe = (_, _) => Volatile.Read(ref failWatch) == 0 ? null
-            : throw new InvalidOperationException("Synthetic watch fault.")
+            Recheck = _ => Volatile.Read(ref failWatch) == 0 ? null
+                : throw new InvalidOperationException("Synthetic watch fault.")
         };
         using CancellationTokenSource stop = new(TestTimeout);
         using StartupOutput output = new();
         using StringWriter error = new(CultureInfo.InvariantCulture);
         Task<int> run = RunForegroundAsync(Data, output, error, stop.Token, new(
-            Watching: new(DecorateFactory: probe.Decorate, Clock: clock, CaptureRefresh: refresh.SetResult),
-            PathJobs: new(DecorateReader: inner => new BlockingPathReader(inner, entered, cancelled, drain.Task),
-                Clock: new TestClock(DateTimeOffset.UtcNow.AddHours(1)))));
+            Watching: new(DecorateFactory: probe.Decorate, CaptureRefresh: refresh.SetResult,
+                DecorateScheduler: inner => ObserveScheduling(inner, armed)),
+            PathJobs: new(DecorateReader: inner => new BlockingPathReader(inner, entered, cancelled, drain.Task)),
+            IndexingClock: new TestClock(DateTimeOffset.UtcNow.AddHours(1)), Reconciliation: new(Disabled: true)));
         try
         {
             ObservedWatch watch = await probe.GetWatchAsync(root.Id);
+            Assert.Equal(ReconcileEnqueueOutcome.Queued, await armed.Task.WaitAsync(TestTimeout));
             Action requestRefresh = await refresh.Task.WaitAsync(TestTimeout);
             const string name = "private-synthetic-file.txt";
             await File.WriteAllTextAsync(Path.Combine(selected, name), "private-synthetic-content");
             await watch.WaitForRecordAsync(RootWatchAction.Created, name);
-            clock.Advance(TimeSpan.FromSeconds(5));
-            requestRefresh();
             await entered.Task.WaitAsync(TestTimeout);
 
             Volatile.Write(ref failWatch, 1);
-            clock.Advance(TimeSpan.FromSeconds(30));
             requestRefresh();
             await Task.WhenAll(cancelled.Task, watch.Drained.Task).WaitAsync(TestTimeout);
             WorkerStorageOpenException busy = await Assert.ThrowsAsync<WorkerStorageOpenException>(async () =>
@@ -484,13 +547,17 @@ public sealed partial class WorkerHostTests
         Assert.DoesNotContain("Synthetic watch fault.", error.ToString(), StringComparison.OrdinalIgnoreCase);
         using WorkerStorageOwner next = await SqliteConnectionFactory.CreateForWorkerAsync(Data);
         Assert.Equal(1, await ScalarAsync<long>(next.Factory,
-            "SELECT count(*) FROM index_jobs WHERE status = 'queued' AND attempts = 0;"));
+            """
+            SELECT count(*) FROM index_jobs j JOIN path_recheck_jobs p ON p.job_id = j.id
+            WHERE j.status = 'queued' AND j.attempts = 0;
+            """));
         Assert.Equal(0, await ScalarAsync<long>(next.Factory, "SELECT count(*) FROM file_entries;"));
     }
 
-    private sealed class ObservingPathReader(IVerifiedPathReader inner, Action<string> inspect) : IVerifiedPathReader
+    private sealed class ObservingPathReader(IVerifiedPathReader inner, Action<string> inspect,
+        Func<IndexRoot, PathJobOutcome?>? probe = null) : IVerifiedPathReader
     {
-        public PathJobOutcome? ProbeRoot(IndexRoot root, CancellationToken token) => inner.ProbeRoot(root, token);
+        public PathJobOutcome? ProbeRoot(IndexRoot root, CancellationToken token) => probe?.Invoke(root) ?? inner.ProbeRoot(root, token);
         public VerifiedPathLookup Open(IndexRoot root, RootExclusionSnapshot exclusions, string pathKey, CancellationToken token)
         {
             inspect(pathKey);

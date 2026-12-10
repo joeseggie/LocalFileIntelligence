@@ -38,7 +38,7 @@ public sealed partial class WorkerHostTests
 
         TaskCompletionSource<SqliteConnectionFactory> opened = new(TaskCreationOptions.RunContinuationsAsynchronously);
         TaskCompletionSource<Action> refresh = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        TaskCompletionSource<ReconcileEnqueueOutcome> scheduled = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        Channel<ReconcileEnqueueOutcome> admissions = Channel.CreateUnbounded<ReconcileEnqueueOutcome>();
         TaskCompletionSource rejected = new(TaskCreationOptions.RunContinuationsAsynchronously);
         WatchingProbe probe = new();
         using CancellationTokenSource stop = new(TestTimeout);
@@ -50,8 +50,18 @@ public sealed partial class WorkerHostTests
         WindowsEnrolledTreeReaderTests.CreateFixtureJunction(Fixture, relativeJunction, "outside");
         Task<int> run = RunForegroundAsync(Data, output, error, stop.Token, new(
             BeforeMigration: (factory, _) => { opened.SetResult(factory); return Task.CompletedTask; },
+            Reconciliation: new(Disabled: true),
             Watching: new(DecorateFactory: probe.Decorate, CaptureRefresh: refresh.SetResult, RootMarkersOnly: true,
-                DecorateScheduler: inner => ObserveScheduling(inner, scheduled),
+                DecorateScheduler: inner => new WatchScheduler(async (id, policy, utc, token) =>
+                {
+                    ReconcileEnqueueOutcome outcome = await inner.TryEnqueueAsync(id, policy, utc, token);
+                    if (id == root.Id)
+                    {
+                        admissions.Writer.TryWrite(outcome);
+                    }
+
+                    return outcome;
+                }),
                 Observe: observation =>
                 {
                     if (observation.Event == RootWatchEvent.HintRejected)
@@ -75,10 +85,11 @@ public sealed partial class WorkerHostTests
             long scanCount = await ScalarAsync<long>(factory, "SELECT COUNT(*) FROM scan_runs;");
             long fileCount = await ScalarAsync<long>(factory, "SELECT COUNT(*) FROM file_entries;");
             IndexRoot beforeChange = Assert.IsType<IndexRoot>(await current.GetByIdAsync(root.Id));
+            Assert.Equal(ReconcileEnqueueOutcome.Queued, await admissions.Reader.ReadAsync().AsTask().WaitAsync(TestTimeout));
 
             watch.Inject(RootWatchNotification.ForRecords(new RootWatchRecord[] { new(RootWatchAction.Created, rejectedName) }));
             await rejected.Task.WaitAsync(TestTimeout);
-            Assert.False(scheduled.Task.IsCompleted);
+            Assert.False(admissions.Reader.TryRead(out _));
 
             await File.WriteAllTextAsync(Path.Combine(outside, "unobserved.txt"), "not selected");
             await File.AppendAllTextAsync(sentinel, " changed");
@@ -94,8 +105,8 @@ public sealed partial class WorkerHostTests
             File.Delete(renamed);
             await watch.WaitForRecordAsync(RootWatchAction.Deleted, @"nested\renamed.txt");
 
-            Assert.Equal(ReconcileEnqueueOutcome.Queued, await scheduled.Task.WaitAsync(TestTimeout));
-            await AssertSingleQueuedReconciliationAsync(factory, root.Id);
+            Assert.Equal(ReconcileEnqueueOutcome.Queued, await admissions.Reader.ReadAsync().AsTask().WaitAsync(TestTimeout));
+            await AssertSingleQueuedReconciliationAsync(factory, root.Id, total: 2);
             Assert.Equal(scanCount, await ScalarAsync<long>(factory, "SELECT COUNT(*) FROM scan_runs;"));
             Assert.Equal(fileCount, await ScalarAsync<long>(factory, "SELECT COUNT(*) FROM file_entries;"));
             Assert.Equal(before, await entries.GetByPathAsync(root.Id, sentinelKey));
@@ -140,7 +151,8 @@ public sealed partial class WorkerHostTests
         using StringWriter error = new(CultureInfo.InvariantCulture);
         Task<int> run = RunForegroundAsync(Data, output, error, stop.Token, new(
             DecorateReader: _ => new TestReader(i => i == 0 ? new RootEnumerationRecord.Gap(RootEnumerationGap.ChildDenied) : null),
-            Watching: new(DecorateScheduler: inner => ObserveScheduling(inner, scheduled))));
+            Watching: new(DecorateScheduler: inner => ObserveScheduling(inner, scheduled)),
+            Reconciliation: new(Disabled: true)));
         try
         {
             Assert.Equal(ReconcileEnqueueOutcome.Queued, await scheduled.Task.WaitAsync(TestTimeout));
@@ -177,8 +189,16 @@ public sealed partial class WorkerHostTests
         using CancellationTokenSource stop = new(TestTimeout);
         using StartupOutput output = new();
         using StringWriter error = new(CultureInfo.InvariantCulture);
+        TaskCompletionSource overflowObserved = new(TaskCreationOptions.RunContinuationsAsynchronously);
         Task<int> run = RunForegroundAsync(Data, output, error, stop.Token, new(Watching: new(
-            DecorateFactory: probe.Decorate, DecorateScheduler: inner => ObserveScheduling(inner, scheduled))));
+            DecorateFactory: probe.Decorate, DecorateScheduler: inner => ObserveScheduling(inner, scheduled),
+            Observe: observation =>
+            {
+                if (observation.Event == RootWatchEvent.Overflow)
+                {
+                    overflowObserved.TrySetResult();
+                }
+            }), Reconciliation: new(Disabled: true)));
         try
         {
             ObservedWatch watch = await probe.GetWatchAsync(root.Id);
@@ -188,6 +208,7 @@ public sealed partial class WorkerHostTests
             }
 
             Assert.Equal(ReconcileEnqueueOutcome.Queued, await scheduled.Task.WaitAsync(TestTimeout));
+            await overflowObserved.Task.WaitAsync(TestTimeout);
         }
         finally
         {
@@ -218,7 +239,7 @@ public sealed partial class WorkerHostTests
             return result;
         });
 
-    private static async Task AssertSingleQueuedReconciliationAsync(SqliteConnectionFactory reopened, long rootId)
+    private static async Task AssertSingleQueuedReconciliationAsync(SqliteConnectionFactory reopened, long rootId, long total = 1)
     {
         Assert.Equal(1L, await ScalarAsync<long>(reopened,
             """
@@ -227,7 +248,7 @@ public sealed partial class WorkerHostTests
               AND status = 'queued' AND file_id IS NULL AND expected_file_revision IS NULL
               AND expected_policy_revision = (SELECT policy_revision FROM index_roots WHERE id = $id);
             """, rootId));
-        Assert.Equal(1L, await ScalarAsync<long>(reopened, "SELECT COUNT(*) FROM index_jobs;"));
+        Assert.Equal(total, await ScalarAsync<long>(reopened, "SELECT COUNT(*) FROM index_jobs;"));
     }
 
     [WindowsTheory]
@@ -235,7 +256,7 @@ public sealed partial class WorkerHostTests
     [InlineData("delete")]
     [InlineData("parent")]
     [InlineData("acl")]
-    public async Task NativeWatchSuspendsWithoutEnqueueWhenRootBindingIsLost(string change)
+    public async Task NativeWatchSuspendsWithoutAnotherEnqueueWhenRootBindingIsLost(string change)
     {
         string parent = CreateDirectory("parent");
         string selected = Directory.CreateDirectory(Path.Combine(parent, "selected")).FullName;
@@ -248,16 +269,27 @@ public sealed partial class WorkerHostTests
 
         WatchingProbe probe = new();
         TaskCompletionSource<Action> refresh = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource<ReconcileEnqueueOutcome> firstAdmission = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        int admissions = 0;
         using CancellationTokenSource stop = new(TestTimeout);
         using StartupOutput output = new();
         using StringWriter error = new(CultureInfo.InvariantCulture);
-        Task<int> run = RunForegroundAsync(Data, output, error, stop.Token,
-            new(Watching: new(DecorateFactory: probe.Decorate, CaptureRefresh: refresh.SetResult)));
+        Task<int> run = RunForegroundAsync(Data, output, error, stop.Token, new(
+            Reconciliation: new(Disabled: true),
+            Watching: new(DecorateFactory: probe.Decorate, CaptureRefresh: refresh.SetResult,
+                DecorateScheduler: inner => new WatchScheduler(async (id, policy, utc, token) =>
+                {
+                    Interlocked.Increment(ref admissions);
+                    ReconcileEnqueueOutcome outcome = await inner.TryEnqueueAsync(id, policy, utc, token);
+                    firstAdmission.TrySetResult(outcome);
+                    return outcome;
+                }))));
         bool parentBlocked = false;
         Action? restoreAccess = null;
         try
         {
             ObservedWatch watch = await probe.GetWatchAsync(root.Id);
+            Assert.Equal(ReconcileEnqueueOutcome.Queued, await firstAdmission.Task.WaitAsync(TestTimeout));
             switch (change)
             {
                 case "move":
@@ -321,7 +353,8 @@ public sealed partial class WorkerHostTests
         }
 
         using SqliteConnectionFactory storage = await SqliteConnectionFactory.CreateAsync(Data);
-        Assert.Equal(0L, await ScalarAsync<long>(storage, "SELECT COUNT(*) FROM index_jobs;"));
+        Assert.Equal(1, admissions);
+        await AssertSingleQueuedReconciliationAsync(storage, root.Id);
     }
 
     [WindowsTheory]
@@ -469,6 +502,10 @@ public sealed partial class WorkerHostTests
         private readonly ConcurrentDictionary<long, TaskCompletionSource<ObservedWatch>> _ready = new();
         internal ConcurrentQueue<long> Attempts { get; } = new();
         internal Func<IndexRoot, CancellationToken, RootWatchFailure?>? Probe { get; init; }
+        internal Func<IndexRoot, RootWatchFailure?>? Recheck { get; init; }
+        internal bool SuppressNativeNotifications { get; init; }
+        internal Action<ObservedWatch>? OnArm { get; init; }
+        internal bool RejectArm { get; init; }
 
         internal IRootWatcherFactory Decorate(IRootWatcherFactory inner) => new RecordingFactory(this, inner);
         internal Task<ObservedWatch> GetWatchAsync(long rootId) => Notice(rootId).Task.WaitAsync(TestTimeout);
@@ -484,10 +521,18 @@ public sealed partial class WorkerHostTests
                 CancellationToken cancellationToken)
             {
                 owner.Attempts.Enqueue(root.Id);
+                if (owner.RejectArm)
+                {
+                    return new RootWatchArmResult.Rejected(new(RootWatchFailureReason.Unavailable));
+                }
+
                 Channel<RootWatchRecord> records = Channel.CreateUnbounded<RootWatchRecord>();
                 RootWatchArmResult result = inner.Arm(root, notification =>
                 {
-                    report(notification);
+                    if (!owner.SuppressNativeNotifications)
+                    {
+                        report(notification);
+                    }
                     foreach (RootWatchRecord record in notification.Records.Span)
                     {
                         records.Writer.TryWrite(record);
@@ -495,8 +540,9 @@ public sealed partial class WorkerHostTests
                 }, cancellationToken);
                 if (result is RootWatchArmResult.Armed armed)
                 {
-                    ObservedWatch observed = new(armed.Subscription, records.Reader, report);
+                    ObservedWatch observed = new(armed.Subscription, records.Reader, report, owner.Recheck);
                     owner.Notice(root.Id).TrySetResult(observed);
+                    owner.OnArm?.Invoke(observed);
                     return new RootWatchArmResult.Armed(observed);
                 }
 
@@ -506,12 +552,14 @@ public sealed partial class WorkerHostTests
     }
 
     private sealed class ObservedWatch(
-        IRootWatchSubscription inner, ChannelReader<RootWatchRecord> records, Action<RootWatchNotification> report)
+        IRootWatchSubscription inner, ChannelReader<RootWatchRecord> records, Action<RootWatchNotification> report,
+        Func<IndexRoot, RootWatchFailure?>? recheck)
         : IRootWatchSubscription
     {
         internal TaskCompletionSource Drained { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public RootWatchFailure? CancellationFailure => inner.CancellationFailure;
-        public RootWatchFailure? Recheck(IndexRoot root, CancellationToken cancellationToken) => inner.Recheck(root, cancellationToken);
+        public RootWatchFailure? Recheck(IndexRoot root, CancellationToken cancellationToken) =>
+            recheck?.Invoke(root) ?? inner.Recheck(root, cancellationToken);
         internal void Inject(RootWatchNotification notification) => report(notification);
 
         internal async Task WaitForRecordAsync(RootWatchAction action, string relativeName)

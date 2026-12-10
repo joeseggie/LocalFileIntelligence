@@ -24,7 +24,7 @@ public sealed partial class ScanAndJobRepositoryTests
         SqliteIndexRootRepository roots = new(fixture.Factory);
         await jobs.TryEnqueueAsync(1, 1, clock.Now, default);
         Assert.Equal(PathBatchOutcome.Queued, await jobs.TryEnqueuePathsAsync(1, 1, [PathKey, PathKey], clock.Now, default));
-        Assert.Equal(IRootReconciliationScheduler.DedupeKey, (await jobs.ClaimNextAsync(Worker, clock.Now, JobLease))?.DedupeKey);
+        Assert.Null(await jobs.ClaimNextAsync(Worker, clock.Now, JobLease));
         PathRecheckLease claimed = Assert.IsType<PathRecheckLease>(Assert.Single(
             (await Task.WhenAll(Claim(jobs, "first"), Claim(jobs, "second"))).OfType<PathRecheckLease>()));
         Assert.Null(await jobs.ClaimNextAsync(Worker, clock.Now, JobLease));
@@ -298,24 +298,24 @@ public sealed partial class ScanAndJobRepositoryTests
         JobClock clock = new();
         SqliteIndexJobRepository jobs = new(fixture.Factory, clock);
         await jobs.TryEnqueueAsync(1, 1, clock.Now, default);
-        IndexJob marker = Assert.IsType<IndexJob>(await jobs.ClaimNextAsync(Worker, clock.Now, JobLease));
+        long marker = await SeedLegacyRootLeaseAsync(fixture, clock.Now);
         await jobs.TryEnqueuePathsAsync(1, 1, [PathKey], clock.Now, default);
         PathRecheckLease leased = Assert.IsType<PathRecheckLease>(await Claim(jobs));
         PathRecheckContext context = Assert.IsType<PathRecheckContext>(await jobs.ReadPathContextAsync(leased, default));
         Assert.Equal(new(PathJobOutcome.ReconciliationDeferred, PathJobDisposition.RetryScheduled),
             await jobs.SettlePathAsync(leased, context, new(PathJobOutcome.RootRecheckRequired), default));
         Assert.Equal("queued", await fixture.ScalarTextAsync(JobStatus, leased.Id));
-        Assert.Equal("running", await fixture.ScalarTextAsync(JobStatus, marker.Id));
+        Assert.Equal("running", await fixture.ScalarTextAsync(JobStatus, marker));
         Assert.Null(await Claim(jobs));
 
-        await jobs.RetryAsync(marker.Id, Worker, marker.Attempts, clock.Now, clock.Now);
+        await jobs.RetryAsync(marker, Worker, 1, clock.Now, clock.Now);
         clock.Now = clock.Now.AddSeconds(30);
         PathRecheckLease retry = Assert.IsType<PathRecheckLease>(await Claim(jobs));
         Assert.Equal(leased.Id, retry.Id);
         Assert.Equal(new(PathJobOutcome.RootRecheckRequired, PathJobDisposition.Completed),
             await jobs.SettlePathAsync(retry, context, new(PathJobOutcome.RootRecheckRequired), default));
         Assert.Equal("completed", await fixture.ScalarTextAsync(JobStatus, retry.Id));
-        Assert.Equal("queued", await fixture.ScalarTextAsync(JobStatus, marker.Id));
+        Assert.Equal("queued", await fixture.ScalarTextAsync(JobStatus, marker));
         Assert.Equal(0, await fixture.ScalarAsync("SELECT count(*) FROM path_recheck_jobs;"));
     }
 

@@ -32,22 +32,40 @@ NTFS integration tests seed synthetic registrations via the enrollment and root-
 repositories before starting the worker. There is no enrollment CLI.
 
 The worker migrates, recovers, scans at most one eligible root at a time, and then
-watches eligible persisted roots and dispatches one durable file recheck at a time.
+watches eligible persisted roots and dispatches one durable file recheck or root scan at a time.
 Roots containing or contained by the data directory
-are skipped. The pass reports overlaps and future-dated interrupted runs; the latter
-wait for a later start after clock correction. Roots marked offline or access denied
+are skipped. The pass reports overlaps and future-dated interrupted runs; the worker
+rechecks recovery holds every 30 seconds and can resume after clock correction without
+a restart. Roots marked offline or access denied
 are not watched until their persisted state is eligible. The dispatcher can update
 verified file metadata and SHA-256 without running another scan. Coverage gaps
-and inconclusive outcomes can queue a root marker, which remains undispatched.
-Startup and dispatcher claims recover expired leases.
+and inconclusive outcomes queue a root marker, as do verified first attachment
+and reconnect. The dispatcher also schedules a scan every 30 minutes per eligible
+root from the last finished scan, even without a watch. Startup and path claims
+recover expired leases; a runtime root scan owns its generation, not a job lease.
 
 Windows tests use synthetic NTFS roots and exercise actual notifications, filtered
 lookup, disable/removal, move/delete, and retry across a foreground restart with
 a real conflicting file handle. Repository and processor tests use synthetic
 fixtures and an injected clock for contention, attempt exhaustion, cancellation,
-and denial pacing under queue pressure. See [durable file rechecks](technical-specification.md#durable-file-rechecks)
-for remaining limitations. Do not use personal folders, a physical device
-disconnect, or a live SCM registration for routine tests.
+and denial pacing under queue pressure. `WorkerHostTests.Reconciliation` cases
+compare missed changes and downtime with a fresh synthetic scan and check that
+failed, partial, or cancelled attempts preserve unseen rows and FTS. See
+[runtime reconciliation](technical-specification.md#runtime-root-reconciliation)
+for remaining limitations. Run the opt-in 100,000-file status and reconciliation
+measurements with `LFI_RUN_PERFORMANCE=1` in the test process:
+
+```powershell
+$env:LFI_RUN_PERFORMANCE = '1'
+try {
+    dotnet test tests\LocalFileIntelligence.IntegrationTests --configuration Release --no-build --filter 'FullyQualifiedName~MeasureIndexStatusOnSyntheticStore|FullyQualifiedName~MeasureNoChangePeriodicReconciliation' --logger 'console;verbosity=detailed'
+} finally {
+    Remove-Item Env:\LFI_RUN_PERFORMANCE
+}
+```
+
+Run the measurements on fixed NTFS. Do not use personal folders, a physical
+device disconnect, or a live SCM registration for routine tests.
 
 Ctrl+C is a cooperative stop (`0`); window close and OS shutdown can cut off managed
 cleanup. The worker process-kill test exercises recovery from abrupt exit, not Windows

@@ -3,10 +3,18 @@ using LocalFileIntelligence.Application.Persistence;
 
 namespace LocalFileIntelligence.Indexer;
 
-public sealed record RootScanResult(ScanRun Run, ScanFinishResult Finish, RootMetadataCollectionResult Collection);
+public sealed record RootScanResult(ScanRun Run, ScanFinishResult Finish, RootMetadataCollectionResult Collection)
+{
+    internal ScanRunWriteException? WriteFailure { get; init; }
+}
+
+public sealed class ScanFinishDeadlineException(OperationCanceledException cause)
+    : TimeoutException("The scan finish budget expired.", cause);
 
 public sealed class RootScanRunner
 {
+    internal static readonly TimeSpan RootBudget = TimeSpan.FromMinutes(10);
+    internal static readonly TimeSpan HashBudget = TimeSpan.FromSeconds(10);
     private const int GapCheckpointInterval = 64;
     private static readonly TimeSpan FinishBudget = TimeSpan.FromSeconds(5);
 
@@ -17,7 +25,7 @@ public sealed class RootScanRunner
     public RootScanRunner(IScanRunRepository runs, RootMetadataCollector collector)
         : this(runs, collector, TimeProvider.System) { }
 
-    internal RootScanRunner(IScanRunRepository runs, RootMetadataCollector collector, TimeProvider clock)
+    public RootScanRunner(IScanRunRepository runs, RootMetadataCollector collector, TimeProvider clock)
     {
         _runs = runs ?? throw new ArgumentNullException(nameof(runs));
         _collector = collector ?? throw new ArgumentNullException(nameof(collector));
@@ -44,6 +52,7 @@ public sealed class RootScanRunner
         ScanRun run, TimeSpan perRootBudget, TimeSpan? perFileHashBudget, CancellationToken cancellationToken)
     {
         int gapsSinceCheckpoint = 0;
+        ScanRunWriteException? writeFailure = null;
         RootMetadataCollectionResult collection = await _collector.CollectCoreAsync(
             run, perRootBudget, perFileHashBudget, CheckpointAsync, cancellationToken).ConfigureAwait(false);
 
@@ -57,6 +66,7 @@ public sealed class RootScanRunner
         }
         catch (ScanRunWriteException error)
         {
+            writeFailure = error;
             ScanTerminalReason? attemptedReason = walkReason ?? error.TerminalReason;
             ScanTerminalReason retryReason = attemptedReason is { } known
                 && ScanDiagnostics.Describe(known).RootEffect == ScanRootEffect.Error
@@ -64,7 +74,7 @@ public sealed class RootScanRunner
             finish = await FinishNonSuccessAsync(retryReason).ConfigureAwait(false);
         }
 
-        return new(run, finish, collection);
+        return new(run, finish, collection) { WriteFailure = writeFailure };
 
         async ValueTask<RootMetadataOutcome> CheckpointAsync(
             IReadOnlyDictionary<RootEnumerationGap, long> gaps, CancellationToken token)
@@ -85,8 +95,9 @@ public sealed class RootScanRunner
                     _ => throw new InvalidOperationException("The repository returned an unknown checkpoint outcome."),
                 };
             }
-            catch (ScanRunWriteException)
+            catch (ScanRunWriteException error)
             {
+                writeFailure = error;
                 return RootMetadataOutcome.StopCheckpointWriteFailed;
             }
         }
@@ -99,7 +110,7 @@ public sealed class RootScanRunner
                 return await _runs.CompleteAsync(new ScanCompletionEvidence(run, collection.FirstObservations),
                     _clock.GetUtcNow(), cancellationToken).ConfigureAwait(false);
             }
-            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            catch (OperationCanceledException error) when (BackgroundJobProcessor.IsOwnedCancellation(error, cancellationToken))
             {
                 return await FinishNonSuccessAsync(ScanTerminalReason.Cancelled).ConfigureAwait(false);
             }
@@ -107,9 +118,16 @@ public sealed class RootScanRunner
 
         async Task<ScanFinishResult> FinishNonSuccessAsync(ScanTerminalReason reason)
         {
-            using CancellationTokenSource cleanup = new(FinishBudget);
-            return await _runs.FinishAsync(run, reason, _clock.GetUtcNow(), collection.Enumeration.GapCounts,
-                cleanup.Token).ConfigureAwait(false);
+            using CancellationTokenSource cleanup = new(FinishBudget, _clock);
+            try
+            {
+                return await _runs.FinishAsync(run, reason, _clock.GetUtcNow(), collection.Enumeration.GapCounts,
+                    cleanup.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException error) when (BackgroundJobProcessor.IsOwnedCancellation(error, cleanup.Token))
+            {
+                throw new ScanFinishDeadlineException(error);
+            }
         }
     }
 }

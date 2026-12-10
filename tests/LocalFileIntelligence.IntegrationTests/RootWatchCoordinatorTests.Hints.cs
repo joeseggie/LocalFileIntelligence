@@ -376,8 +376,10 @@ public sealed partial class RootWatchCoordinatorTests
         PathScheduler paths = new();
         int wakes = 0;
         RootWatchCoordinator coordinator = new(roots, markers, watcher, _ => false,
-            error => WorkerCommand.ClassifyWatchStorageFailure(error, true),
-            new Dictionary<long, long> { [1] = 1, [2] = 1 }, new HashSet<long>(), observer, clock, paths, () => wakes++);
+            error => WorkerCommand.ClassifyWatchStorageFailure(error, true), observer, clock, paths, () => wakes++)
+        {
+            SkipInitialCatchUp = _ => true,
+        };
         try
         {
             await coordinator.RefreshAsync(default);
@@ -416,7 +418,7 @@ public sealed partial class RootWatchCoordinatorTests
                 Assert.Equal((1L, 1L), Assert.Single(markers.Requests));
                 Assert.Single(observer.Records, record => record.Event == RootWatchEvent.HintSaturated);
                 Assert.Equal(2, paths.Requests.Count);
-                Assert.Equal(1, wakes);
+                Assert.Equal(2, wakes);
             }
             else
             {

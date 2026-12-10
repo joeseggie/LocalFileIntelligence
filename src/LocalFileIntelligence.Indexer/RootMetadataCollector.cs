@@ -33,7 +33,7 @@ public sealed class RootMetadataCollector
     public RootMetadataCollector(RootTreeEnumerator enumerator, IScanFileEntryRepository entries)
         : this(enumerator, entries, TimeProvider.System) { }
 
-    internal RootMetadataCollector(RootTreeEnumerator enumerator, IScanFileEntryRepository entries, TimeProvider clock)
+    public RootMetadataCollector(RootTreeEnumerator enumerator, IScanFileEntryRepository entries, TimeProvider clock)
     {
         _enumerator = enumerator ?? throw new ArgumentNullException(nameof(enumerator));
         _entries = entries ?? throw new ArgumentNullException(nameof(entries));
@@ -100,15 +100,7 @@ public sealed class RootMetadataCollector
             FileEntryObservation observation = new(entry.RelativePath, entry.EntryType, entry.SizeBytes,
                 entry.CreatedAtFs, entry.ModifiedAtFs, _clock.GetUtcNow(), entry.VolumeFileIdentity, run.Generation,
                 entry.NtfsChangeTimeTicks);
-            ScanObservationResult applied;
-            try
-            {
-                applied = await _entries.UpsertFromScanAsync(context, observation, token).ConfigureAwait(false);
-            }
-            catch (ScanContextReadException)
-            {
-                return RootMetadataOutcome.StopContextReadFailed;
-            }
+            ScanObservationResult applied = await _entries.UpsertFromScanAsync(context, observation, token).ConfigureAwait(false);
 
             if (applied.FirstObservation)
             {
@@ -136,16 +128,8 @@ public sealed class RootMetadataCollector
                 throw new InvalidOperationException("Hashing requires a capability and an applied NTFS file revision.");
             }
 
-            HashEligibility eligibility;
-            try
-            {
-                eligibility = await _entries.CheckHashEligibilityAsync(
-                    context, applied.Id, applied.Revision, entry.VolumeFileIdentity, token).ConfigureAwait(false);
-            }
-            catch (ScanContextReadException)
-            {
-                return RootMetadataOutcome.StopContextReadFailed;
-            }
+            HashEligibility eligibility = await _entries.CheckHashEligibilityAsync(
+                context, applied.Id, applied.Revision, entry.VolumeFileIdentity, token).ConfigureAwait(false);
 
             token.ThrowIfCancellationRequested();
             switch (eligibility)
@@ -176,8 +160,9 @@ public sealed class RootMetadataCollector
                 {
                     file = await hash.HashAsync(stop.Token).ConfigureAwait(false);
                 }
-                catch (OperationCanceledException) when (deadline.IsCancellationRequested && !token.IsCancellationRequested)
+                catch (OperationCanceledException error) when (BackgroundJobProcessor.IsOwnedCancellation(error, stop.Token))
                 {
+                    token.ThrowIfCancellationRequested();
                     return Count(RootHashOutcome.Deferred);
                 }
 
@@ -205,16 +190,8 @@ public sealed class RootMetadataCollector
             }
 
             string digest = file.Digest ?? throw new InvalidOperationException("A verified hash must include a digest.");
-            HashCommitOutcome commit;
-            try
-            {
-                commit = await _entries.TryCommitHashAsync(
-                    context, applied.Id, applied.Revision, entry.VolumeFileIdentity, digest, token).ConfigureAwait(false);
-            }
-            catch (ScanContextReadException)
-            {
-                return RootMetadataOutcome.StopContextReadFailed;
-            }
+            HashCommitOutcome commit = await _entries.TryCommitHashAsync(
+                context, applied.Id, applied.Revision, entry.VolumeFileIdentity, digest, token).ConfigureAwait(false);
 
             return commit switch
             {

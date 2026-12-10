@@ -36,11 +36,9 @@ public sealed class StartupIndexingPass(
     RootScanRunner runner,
     TimeProvider clock,
     Func<IndexRoot, bool> overlapsStorage,
-    Func<Exception, bool>? isRecoverableScanFailure = null)
+    Func<Exception, bool>? isRecoverableScanFailure = null,
+    Func<ScanRun, CancellationToken, Task>? resetPacing = null)
 {
-    private static readonly TimeSpan RootBudget = TimeSpan.FromMinutes(10);
-    private static readonly TimeSpan HashBudget = TimeSpan.FromSeconds(10);
-
     public Task<StartupIndexingSummary> RunAsync(Action<StartupIndexingEvent> report, CancellationToken cancellationToken) =>
         RunAsync(report, observer: null, cancellationToken);
 
@@ -111,7 +109,7 @@ public sealed class StartupIndexingPass(
             RootScanResult result;
             try
             {
-                result = await runner.RunStartedAsync(run, RootBudget, HashBudget, cancellationToken)
+                result = await runner.RunStartedAsync(run, RootScanRunner.RootBudget, RootScanRunner.HashBudget, cancellationToken)
                     .ConfigureAwait(false);
             }
             catch (Exception error) when (isRecoverableScanFailure?.Invoke(error) == true)
@@ -128,7 +126,11 @@ public sealed class StartupIndexingPass(
             string code = result.Finish.Reason is { } reason
                 ? ScanDiagnostics.Describe(reason).Code : StartupIndexingDiagnostics.ScanCompleted;
             report(new(code, run.CorrelationId, result.Collection.HashCoverageComplete) { RootId = root.Id });
-            if (result.Finish.Status is null && !cancellationToken.IsCancellationRequested)
+            if (result.Finish.Status == ScanStatus.Completed && resetPacing is not null)
+            {
+                await resetPacing(run, cancellationToken).ConfigureAwait(false);
+            }
+            else if (result.Finish.Status is null && !cancellationToken.IsCancellationRequested)
             {
                 await RecoverAsync(root.Id, clock.GetUtcNow(), finished).ConfigureAwait(false);
             }

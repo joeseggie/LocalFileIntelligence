@@ -4,7 +4,8 @@ using Microsoft.Data.Sqlite;
 
 namespace LocalFileIntelligence.Storage;
 
-public sealed partial class SqliteIndexJobRepository : IIndexJobRepository, IRootReconciliationScheduler, IPathRecheckJobRepository
+public sealed partial class SqliteIndexJobRepository : IIndexJobRepository, IRootReconciliationScheduler,
+    IPathRecheckJobRepository, IRootReconciliationJobs
 {
     public const int MaximumAttempts = 3;
     internal const string LeaseExpiredError = "lease_expired";
@@ -17,10 +18,10 @@ public sealed partial class SqliteIndexJobRepository : IIndexJobRepository, IRoo
     private readonly SqliteConnectionFactory _connectionFactory;
     private readonly TimeProvider _clock;
 
-    public SqliteIndexJobRepository(SqliteConnectionFactory connectionFactory, TimeProvider? pathClock = null)
+    public SqliteIndexJobRepository(SqliteConnectionFactory connectionFactory, TimeProvider? clock = null)
     {
         _connectionFactory = connectionFactory ?? throw new ArgumentNullException(nameof(connectionFactory));
-        _clock = pathClock ?? TimeProvider.System;
+        _clock = clock ?? TimeProvider.System;
     }
 
     public async Task<long> EnqueueAsync(
@@ -36,7 +37,7 @@ public sealed partial class SqliteIndexJobRepository : IIndexJobRepository, IRoo
         long rootId, long expectedPolicyRevision, DateTimeOffset requestedAt, CancellationToken cancellationToken)
     {
         IndexJobRequest request = new(rootId, null, IndexJobType.Reconcile, IRootReconciliationScheduler.DedupeKey,
-            50, requestedAt, requestedAt, null, expectedPolicyRevision);
+            RootPriority, requestedAt, requestedAt, null, expectedPolicyRevision);
         EnqueuedJob? job = await EnqueueCoreAsync(request, forRootReconciliation: true, cancellationToken)
             .ConfigureAwait(false);
         return ReconcileOutcome(job);
@@ -175,7 +176,7 @@ public sealed partial class SqliteIndexJobRepository : IIndexJobRepository, IRoo
                 SELECT j.id
                 FROM index_jobs AS j
                 WHERE j.status = 'queued' AND j.next_attempt_at <= $now
-                  AND NOT {HasPathPayload("j")}
+                  AND NOT {HasPathPayload("j")} AND NOT ({IsRootMarker("j")})
                   AND {ClaimableJobPredicate}
                 ORDER BY j.priority DESC, j.next_attempt_at, j.created_at, j.id
                 LIMIT 1

@@ -38,7 +38,7 @@ internal static class WindowsDirectoryErrors
 
     internal static PathJobOutcome ForPathRoot(Exception error) => ForRoot(error) switch
     {
-        RootEnumerationFailure.VolumeUnavailable => PathJobOutcome.RootUnavailable,
+        RootEnumerationFailure.RootMissing or RootEnumerationFailure.VolumeUnavailable => PathJobOutcome.RootUnavailable,
         RootEnumerationFailure.RootAccessDenied => PathJobOutcome.RootAccessDenied,
         _ => PathJobOutcome.RootUnverified,
     };

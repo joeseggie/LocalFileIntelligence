@@ -8,7 +8,7 @@ using DatabaseFixture = LocalFileIntelligence.IntegrationTests.ScanAndJobReposit
 
 namespace LocalFileIntelligence.IntegrationTests;
 
-public sealed class BackgroundJobProcessorTests
+public sealed partial class BackgroundJobProcessorTests
 {
     private static readonly DateTimeOffset Start = new(2026, 1, 2, 0, 0, 0, TimeSpan.Zero);
     private static readonly TimeSpan Wait = TimeSpan.FromSeconds(10);

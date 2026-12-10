@@ -55,7 +55,9 @@ internal sealed record WorkerRunHooks(
     WorkerDiagnosticHooks? Diagnostics = null,
     InstalledWorkerHooks? Installed = null,
     WorkerWatchHooks? Watching = null,
-    WorkerPathJobHooks? PathJobs = null);
+    WorkerPathJobHooks? PathJobs = null,
+    TimeProvider? IndexingClock = null,
+    WorkerReconciliationHooks? Reconciliation = null);
 
 internal sealed record WorkerWatchHooks(
     Func<IRootWatcherFactory, IRootWatcherFactory>? DecorateFactory = null,
@@ -67,8 +69,13 @@ internal sealed record WorkerWatchHooks(
 
 internal sealed record WorkerPathJobHooks(
     Func<IVerifiedPathReader, IVerifiedPathReader>? DecorateReader = null,
-    TimeProvider? Clock = null,
     Action<PathJobObservation>? Observe = null);
+
+internal sealed record WorkerReconciliationHooks(
+    bool Disabled = false,
+    Func<ScanRun, CancellationToken, Task>? BeforeWalk = null,
+    Action<RootReconciliationObservation>? Observe = null,
+    Action<Action>? CaptureWake = null);
 
 internal static class WorkerCommand
 {
@@ -127,7 +134,8 @@ internal static class WorkerCommand
         ArgumentNullException.ThrowIfNull(dataDirectory);
         WorkerDiagnosticFallback fallback = new(Guid.NewGuid(), serviceMode, error);
         hooks?.Diagnostics?.CaptureFallback?.Invoke(fallback);
-        WorkerHealthQueries health = new(hooks?.HealthClock ?? TimeProvider.System, hooks?.HealthReadBudget ?? TimeSpan.FromSeconds(3));
+        WorkerHealthQueries health = new(hooks?.HealthClock ?? hooks?.IndexingClock ?? TimeProvider.System,
+            hooks?.HealthReadBudget ?? TimeSpan.FromSeconds(3));
         hooks?.CaptureHealthQueries?.Invoke(health);
         if (!serviceMode && !IsOwnerSid((hooks?.GetUserSid ?? GetCurrentUserSid)()))
         {

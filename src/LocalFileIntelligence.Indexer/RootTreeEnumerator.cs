@@ -20,6 +20,9 @@ public sealed class RootTreeEnumerator
     public RootTreeEnumerator(IIndexRootRepository roots, IEnrolledTreeReader reader)
         : this(roots, reader, TimeProvider.System, RootEnumerationLimits.MaximumDepth) { }
 
+    public RootTreeEnumerator(IIndexRootRepository roots, IEnrolledTreeReader reader, TimeProvider clock)
+        : this(roots, reader, clock, RootEnumerationLimits.MaximumDepth) { }
+
     internal RootTreeEnumerator(
         IIndexRootRepository roots, IEnrolledTreeReader reader, TimeProvider clock, int maximumDepth)
     {
@@ -109,8 +112,8 @@ public sealed class RootTreeEnumerator
         using CancellationTokenSource stop = CancellationTokenSource.CreateLinkedTokenSource(callerToken, deadline.Token);
         CancellationToken token = stop.Token;
 
-        RootEnumerationResult Result(RootEnumerationFailure? failure, bool verifiedEnd = false) =>
-            new(id, correlationId, gaps.ToFrozenDictionary(), failure, verifiedEnd);
+        RootEnumerationResult Result(RootEnumerationFailure? failure, bool verifiedEnd = false, Exception? cause = null) =>
+            new(id, correlationId, gaps.ToFrozenDictionary(), failure, verifiedEnd) { FailureCause = cause };
 
         bool DeadlineElapsed() => deadline.IsCancellationRequested || _clock.GetElapsedTime(startedAt) >= budget;
 
@@ -119,7 +122,7 @@ public sealed class RootTreeEnumerator
             token.ThrowIfCancellationRequested();
             if (DeadlineElapsed())
             {
-                throw new OperationCanceledException("The enumeration deadline elapsed.");
+                throw new OperationCanceledException("The enumeration deadline elapsed.", token);
             }
         }
 
@@ -127,11 +130,11 @@ public sealed class RootTreeEnumerator
         {
             CheckStop();
             long lookupAt = _clock.GetTimestamp();
-            var (root, readFailure) = await ReadRootAsync(_roots, id, token).ConfigureAwait(false);
+            var (root, readFailure, cause) = await ReadRootAsync(_roots, id, token).ConfigureAwait(false);
             CheckStop();
             if (readFailure is not null)
             {
-                return Result(readFailure);
+                return Result(readFailure, cause: cause);
             }
 
             if (root is null || !IsEligible(root))
@@ -144,10 +147,10 @@ public sealed class RootTreeEnumerator
             {
                 exclusions = await _roots.GetExclusionsAsync(id, root.PolicyRevision, token).ConfigureAwait(false);
             }
-            catch (IndexRootReadException)
+            catch (IndexRootReadException error)
             {
                 CheckStop();
-                return Result(RootEnumerationFailure.PolicyReadFailed);
+                return Result(RootEnumerationFailure.PolicyReadFailed, cause: error.InnerException);
             }
 
             CheckStop();
@@ -163,12 +166,12 @@ public sealed class RootTreeEnumerator
 
             if (metadata is not null)
             {
-                RootEnumerationFailure? contextFailure = await CheckScanContextAsync(metadata, root, token)
+                var (contextFailure, contextCause) = await CheckScanContextAsync(metadata, root, token)
                     .ConfigureAwait(false);
                 CheckStop();
                 if (contextFailure is not null)
                 {
-                    return Result(contextFailure);
+                    return Result(contextFailure, cause: contextCause);
                 }
             }
 
@@ -178,11 +181,11 @@ public sealed class RootTreeEnumerator
             while (true)
             {
                 // Every delivered record (including directory opens and coverage gaps) is a checkpoint.
-                RootEnumerationFailure? failure = await policy.RefreshAsync(force: false, token).ConfigureAwait(false);
+                var (failure, failureCause) = await policy.RefreshAsync(force: false, token).ConfigureAwait(false);
                 CheckStop();
                 if (failure is not null)
                 {
-                    return Result(failure);
+                    return Result(failure, cause: failureCause);
                 }
 
                 bool hasRecord = cursor.TryReadNext(out RootEnumerationRecord? record, token);
@@ -215,17 +218,17 @@ public sealed class RootTreeEnumerator
                         () => metadata.Consume(entry, correlationId, token),
                     _ => throw new InvalidOperationException("The tree cursor returned an unexpected enumeration record."),
                 };
-                failure = await policy.RefreshAsync(force: false, token).ConfigureAwait(false);
+                (failure, failureCause) = await policy.RefreshAsync(force: false, token).ConfigureAwait(false);
                 CheckStop();
                 if (failure is not null)
                 {
-                    return Result(failure);
+                    return Result(failure, cause: failureCause);
                 }
 
-                var (outcome, consumerFailure) = await DispatchAsync(invoke).ConfigureAwait(false);
+                var (outcome, consumerFailure, consumerError) = await DispatchAsync(invoke).ConfigureAwait(false);
                 if (consumerFailure is not null)
                 {
-                    return Result(consumerFailure);
+                    return Result(consumerFailure, cause: consumerError);
                 }
 
                 switch (outcome)
@@ -259,23 +262,24 @@ public sealed class RootTreeEnumerator
 
             bool gapFree = gaps.Count == 0;
             RootEnumerationFailure? rootFailure = null;
+            Exception? rootCause = null;
             if (gapFree)
             {
                 rootFailure = cursor.RecheckRoot(token);
                 if (rootFailure is null)
                 {
-                    rootFailure = await policy.RefreshAsync(force: true, token).ConfigureAwait(false);
+                    (rootFailure, rootCause) = await policy.RefreshAsync(force: true, token).ConfigureAwait(false);
                 }
             }
 
             if (rootFailure is null && metadata is not null)
             {
                 CheckStop();
-                rootFailure = await CheckScanContextAsync(metadata, root, token).ConfigureAwait(false);
+                (rootFailure, rootCause) = await CheckScanContextAsync(metadata, root, token).ConfigureAwait(false);
             }
 
             CheckStop();
-            return Result(rootFailure, verifiedEnd: gapFree && rootFailure is null);
+            return Result(rootFailure, verifiedEnd: gapFree && rootFailure is null, cause: rootCause);
 
             async Task<ConsumerResult> DispatchAsync(Func<ValueTask<RootMetadataOutcome>> consumer)
             {
@@ -292,7 +296,7 @@ public sealed class RootTreeEnumerator
                     return null;
                 }
 
-                var (outcome, failure) = await DispatchAsync(() => checkpoint(gaps, token)).ConfigureAwait(false);
+                var (outcome, failure, _) = await DispatchAsync(() => checkpoint(gaps, token)).ConfigureAwait(false);
                 return failure ?? (outcome switch
                 {
                     RootMetadataOutcome.Continue => null,
@@ -302,7 +306,9 @@ public sealed class RootTreeEnumerator
                 });
             }
         }
-        catch (OperationCanceledException) when (callerToken.IsCancellationRequested || DeadlineElapsed())
+        catch (OperationCanceledException error) when ((callerToken.IsCancellationRequested || DeadlineElapsed())
+            && (error.CancellationToken == token || BackgroundJobProcessor.IsOwnedCancellation(error, token)
+                || BackgroundJobProcessor.IsOwnedCancellation(error, callerToken)))
         {
             return Result(callerToken.IsCancellationRequested
                 ? RootEnumerationFailure.Cancelled : RootEnumerationFailure.Deadline);
@@ -337,10 +343,11 @@ public sealed class RootTreeEnumerator
                 catch (TimeoutException)
                 {
                     // Consumer exceptions are classified by InvokeConsumerAsync, so this is the policy timer.
-                    if (await policy.RefreshAsync(force: false, token).ConfigureAwait(false) is { } failure)
+                    var (failure, cause) = await policy.RefreshAsync(force: false, token).ConfigureAwait(false);
+                    if (failure is not null)
                     {
                         await stop.CancelAsync().ConfigureAwait(false);
-                        return new(default, failure);
+                        return new(default, failure, cause);
                     }
                 }
             }
@@ -364,13 +371,17 @@ public sealed class RootTreeEnumerator
             RootMetadataOutcome outcome = await consumer().ConfigureAwait(false);
             return new(outcome, null);
         }
-        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        catch (OperationCanceledException error) when (BackgroundJobProcessor.IsOwnedCancellation(error, token))
         {
             return new(default, RootEnumerationFailure.Cancelled);
         }
-        catch (Exception error) when (error is not OutOfMemoryException)
+        catch (ScanContextReadException error)
         {
-            return new(default, RootEnumerationFailure.ConsumerFailed);
+            return new(default, RootEnumerationFailure.ScanContextReadFailed, error.InnerException);
+        }
+        catch (Exception error) when (error is not (OutOfMemoryException or OperationCanceledException))
+        {
+            return new(default, RootEnumerationFailure.ConsumerFailed, error);
         }
     }
 
@@ -394,17 +405,17 @@ public sealed class RootTreeEnumerator
         }
     }
 
-    private static async Task<RootEnumerationFailure?> CheckScanContextAsync(
+    private static async Task<(RootEnumerationFailure? Failure, Exception? Cause)> CheckScanContextAsync(
         MetadataWalk metadata, IndexRoot root, CancellationToken token)
     {
         try
         {
-            return await metadata.IsContextCurrent(root, token).ConfigureAwait(false)
-                ? null : RootEnumerationFailure.ScanContextStale;
+            return (await metadata.IsContextCurrent(root, token).ConfigureAwait(false)
+                ? null : RootEnumerationFailure.ScanContextStale, null);
         }
-        catch (ScanContextReadException)
+        catch (ScanContextReadException error)
         {
-            return RootEnumerationFailure.ScanContextReadFailed;
+            return (RootEnumerationFailure.ScanContextReadFailed, error.InnerException);
         }
     }
 
@@ -415,23 +426,23 @@ public sealed class RootTreeEnumerator
         Func<IndexRoot, CancellationToken, Task<bool>> IsContextCurrent,
         MetadataGapCheckpoint? Checkpoint);
 
-    private readonly record struct ConsumerResult(RootMetadataOutcome Outcome, RootEnumerationFailure? Failure);
+    private readonly record struct ConsumerResult(RootMetadataOutcome Outcome, RootEnumerationFailure? Failure, Exception? Error = null);
 
     private static bool IsEligible(IndexRoot root) =>
         root.Enabled && root.Status is IndexRootStatus.Pending or IndexRootStatus.Ready
             or IndexRootStatus.Scanning or IndexRootStatus.Error;
 
-    private static async Task<(IndexRoot? Root, RootEnumerationFailure? Failure)> ReadRootAsync(
+    private static async Task<(IndexRoot? Root, RootEnumerationFailure? Failure, Exception? Cause)> ReadRootAsync(
         IIndexRootRepository roots, long id, CancellationToken token)
     {
         try
         {
             IndexRoot? root = await roots.GetByIdAsync(id, token).ConfigureAwait(false);
-            return root is null || root.Id == id ? (root, null) : (null, RootEnumerationFailure.PolicyReadFailed);
+            return root is null || root.Id == id ? (root, null, null) : (null, RootEnumerationFailure.PolicyReadFailed, null);
         }
-        catch (IndexRootReadException)
+        catch (IndexRootReadException error)
         {
-            return (null, RootEnumerationFailure.PolicyReadFailed);
+            return (null, RootEnumerationFailure.PolicyReadFailed, error.InnerException);
         }
     }
 
@@ -448,32 +459,32 @@ public sealed class RootTreeEnumerator
             }
         }
 
-        internal async Task<RootEnumerationFailure?> RefreshAsync(bool force, CancellationToken token)
+        internal async Task<(RootEnumerationFailure? Failure, Exception? Cause)> RefreshAsync(bool force, CancellationToken token)
         {
             token.ThrowIfCancellationRequested();
             if (!force && UntilRefresh > TimeSpan.Zero)
             {
-                return null;
+                return default;
             }
 
             _lastLookup = clock.GetTimestamp();
-            var (current, failure) = await ReadRootAsync(roots, original.Id, token).ConfigureAwait(false);
+            var (current, failure, cause) = await ReadRootAsync(roots, original.Id, token).ConfigureAwait(false);
             if (failure is not null)
             {
-                return failure;
+                return (failure, cause);
             }
 
             if (current is null)
             {
-                return RootEnumerationFailure.RootNotFound;
+                return (RootEnumerationFailure.RootNotFound, null);
             }
 
-            return IsEligible(current)
+            return (IsEligible(current)
                 && current.PolicyRevision == original.PolicyRevision
                 && string.Equals(current.Path, original.Path, StringComparison.OrdinalIgnoreCase)
                 && string.Equals(current.VolumeIdentity, original.VolumeIdentity, StringComparison.OrdinalIgnoreCase)
                 && string.Equals(current.DirectoryIdentity, original.DirectoryIdentity, StringComparison.Ordinal)
-                ? null : RootEnumerationFailure.PolicyChanged;
+                ? null : RootEnumerationFailure.PolicyChanged, null);
         }
     }
 }

@@ -17,7 +17,7 @@ public sealed partial class RootWatchCoordinatorTests
     private static readonly TimeSpan Wait = TimeSpan.FromSeconds(10);
 
     [Fact]
-    public async Task OnlyAnEligibleRegistrationWithoutCurrentStartupCoverageQueuesOnFirstArm()
+    public async Task EveryEligibleRegistrationQueuesOnFirstArm()
     {
         TestRoots roots = new(Root(1), Root(2), Root(3, status: IndexRootStatus.Scanning), Root(4, enabled: false),
             Root(5, status: IndexRootStatus.Error), Root(6, status: IndexRootStatus.Scanning), Root(7));
@@ -25,13 +25,13 @@ public sealed partial class RootWatchCoordinatorTests
         Scheduler jobs = new();
         TestClock clock = new(Start);
         RootWatchCoordinator coordinator = new(roots, jobs, watcher, root => root.Id == 7,
-            error => WorkerCommand.ClassifyWatchStorageFailure(error, true),
-            new Dictionary<long, long> { [1] = 1, [2] = 0 }, new HashSet<long> { 6 }, new Observer(), clock);
+            error => WorkerCommand.ClassifyWatchStorageFailure(error, true), new Observer(), clock,
+            isRecoveryHeld: id => id == 6);
         try
         {
             await coordinator.RefreshAsync(CancellationToken.None);
             Assert.Equal(new long[] { 1, 2, 3, 5 }, watcher.Armed.Select(static watch => watch.RootId));
-            Assert.Equal(new long[] { 2, 3, 5 }, jobs.Requests.Select(static request => request.Root));
+            Assert.Equal(new long[] { 1, 2, 3, 5 }, jobs.Requests.Select(static request => request.Root));
 
             roots.Registered[4] = Root(4, revision: 2);
             coordinator.RequestRefresh();
@@ -709,9 +709,13 @@ public sealed partial class RootWatchCoordinatorTests
     }
 
     private static RootWatchCoordinator Create(TestRoots roots, Scheduler jobs, TestWatcher watcher, TestClock clock,
-        Observer? observer = null) =>
-        new(roots, jobs, watcher, _ => false, error => WorkerCommand.ClassifyWatchStorageFailure(error, true),
-            roots.Registered.Keys.ToDictionary(static id => id, static _ => 1L), new HashSet<long>(), observer ?? new(), clock);
+        Observer? observer = null)
+    {
+        HashSet<long> initialIds = roots.Registered.Keys.ToHashSet();
+        return new(roots, jobs, watcher, _ => false, error => WorkerCommand.ClassifyWatchStorageFailure(error, true),
+            observer ?? new(), clock)
+        { SkipInitialCatchUp = root => initialIds.Contains(root.Id) && root.PolicyRevision == 1 };
+    }
 
     private sealed class TestRoots(params IndexRoot[] root) : IIndexRootRepository
     {

@@ -12,7 +12,7 @@ public sealed class BackgroundJobProcessor(
     IPathRecheckJobRepository jobs, IIndexRootRepository roots, IVerifiedPathReader reader,
     Func<IndexRoot, bool> overlapsStorage, IReadOnlySet<long> deferredStartupRoots,
     Func<Exception, PathJobOutcome?> classifyStorageFailure,
-    Action<PathJobObservation> observe, TimeProvider clock)
+    Action<PathJobObservation> observe, TimeProvider clock, RootReconciliationProcessor? reconciliation = null)
 {
     private static readonly TimeSpan LeaseDuration = TimeSpan.FromSeconds(60);
     private static readonly TimeSpan WorkBudget = TimeSpan.FromSeconds(20);
@@ -24,9 +24,11 @@ public sealed class BackgroundJobProcessor(
     private static readonly TimeSpan ProbeBudget = TimeSpan.FromSeconds(5);
     private static readonly TimeSpan RootHold = TimeSpan.FromSeconds(30);
     private static readonly TimeSpan CleanupBudget = TimeSpan.FromSeconds(5);
+    private static readonly TimeSpan PathTurnBudget = TimeSpan.FromSeconds(60);
+    private const int PathTurnLimit = 32;
     private readonly string _owner = Guid.NewGuid().ToString("N");
     private readonly long _origin = clock.GetTimestamp();
-    private readonly Dictionary<long, (TimeSpan Due, PathJobOutcome? ReportedReason)> _held = [];
+    private readonly Dictionary<long, (long Policy, TimeSpan Due, PathJobOutcome? ReportedReason)> _held = [];
     private readonly Channel<byte> _wake = Channel.CreateBounded<byte>(new BoundedChannelOptions(1)
     {
         SingleReader = true,
@@ -41,13 +43,30 @@ public sealed class BackgroundJobProcessor(
     public async Task RunAsync(CancellationToken stoppingToken)
     {
         TimeSpan contentionDelay = PollInterval;
+        TimeSpan pathTurnUntil = default;
+        int pathTurnRemaining = 0;
+        bool refreshRoots = false;
         while (true)
         {
             stoppingToken.ThrowIfCancellationRequested();
-            _wake.Reader.TryRead(out _);
+            refreshRoots |= _wake.Reader.TryRead(out _);
             PathRecheckLease? lease;
             try
             {
+                if (reconciliation is not null && (pathTurnRemaining == 0 || Now >= pathTurnUntil))
+                {
+                    pathTurnRemaining = 0;
+                    bool ran = await reconciliation.TryRunTurnAsync(refreshRoots, ProbeRootAsync, ApplyRootProbe, stoppingToken)
+                        .ConfigureAwait(false);
+                    refreshRoots = false;
+                    if (ran)
+                    {
+                        pathTurnUntil = Now + PathTurnBudget;
+                        pathTurnRemaining = PathTurnLimit;
+                        contentionDelay = PollInterval;
+                    }
+                }
+
                 IReadOnlyCollection<long> deferred = await RefreshHoldsAsync(stoppingToken).ConfigureAwait(false);
                 lease = await jobs.ClaimPathAsync(_owner, LeaseDuration, deferred, stoppingToken).ConfigureAwait(false);
             }
@@ -67,7 +86,7 @@ public sealed class BackgroundJobProcessor(
                 }
                 else
                 {
-                    await WaitForWorkAsync(stoppingToken).ConfigureAwait(false);
+                    await WaitForWorkAsync(PollInterval, stoppingToken).ConfigureAwait(false);
                 }
 
                 continue;
@@ -76,21 +95,41 @@ public sealed class BackgroundJobProcessor(
             contentionDelay = PollInterval;
             if (lease is not null)
             {
+                if (pathTurnRemaining > 0)
+                {
+                    pathTurnRemaining--;
+                }
+
                 await ProcessAsync(lease, stoppingToken).ConfigureAwait(false);
             }
             else
             {
                 _storageUnavailable = false;
-                await WaitForWorkAsync(stoppingToken).ConfigureAwait(false);
+                if (pathTurnRemaining > 0)
+                {
+                    pathTurnRemaining = 0;
+                    continue;
+                }
+
+                TimeSpan wait = reconciliation?.UntilNextCheck ?? PollInterval;
+                if (wait > TimeSpan.Zero)
+                {
+                    await WaitForWorkAsync(wait < PollInterval ? wait : PollInterval, stoppingToken).ConfigureAwait(false);
+                }
             }
         }
     }
 
     private async Task<IReadOnlyCollection<long>> RefreshHoldsAsync(CancellationToken token)
     {
-        if (_held.Count == 0)
+        if (_held.Count == 0 && reconciliation is null)
         {
             return deferredStartupRoots;
+        }
+
+        if (_held.Count == 0 && reconciliation is not null)
+        {
+            return reconciliation.RecoveryRootIds();
         }
 
         IReadOnlyList<IndexRoot> snapshot = await roots.ListAsync(token).ConfigureAwait(false);
@@ -100,10 +139,10 @@ public sealed class BackgroundJobProcessor(
         }
 
         Dictionary<long, IndexRoot> eligible = snapshot.Where(root => CanRetainPathWork(root) && !overlapsStorage(root)
-            && !deferredStartupRoots.Contains(root.Id)).ToDictionary(static root => root.Id);
+            && !IsRecoveryHeld(root.Id)).ToDictionary(static root => root.Id);
         foreach (long id in _held.Keys.ToArray())
         {
-            if (!eligible.ContainsKey(id))
+            if (!eligible.TryGetValue(id, out IndexRoot? root) || root.PolicyRevision != _held[id].Policy)
             {
                 _held.Remove(id);
             }
@@ -114,28 +153,16 @@ public sealed class BackgroundJobProcessor(
             .OrderBy(static hold => hold.Value.Due).FirstOrDefault();
         if (next.Key != 0)
         {
-            using CancellationTokenSource deadline = new(ProbeBudget, clock);
-            using CancellationTokenSource probe = CancellationTokenSource.CreateLinkedTokenSource(deadline.Token, token);
             IndexRoot root = eligible[next.Key];
-            PathJobOutcome? failure;
-            try
-            {
-                failure = await Task.Run(() => reader.ProbeRoot(root, probe.Token), probe.Token).ConfigureAwait(false);
-                probe.Token.ThrowIfCancellationRequested();
-            }
-            catch (OperationCanceledException error) when (IsOwnedCancellation(error, probe.Token))
-            {
-                token.ThrowIfCancellationRequested();
-                failure = PathJobOutcome.RootUnverified;
-            }
-
+            PathJobOutcome? failure = await ProbeRootAsync(root, token).ConfigureAwait(false);
             if (failure is not { } reason)
             {
                 _held.Remove(root.Id);
+                reconciliation?.ObserveVerifiedAccess(root);
             }
             else
             {
-                _held[root.Id] = (Now + RootHold, reason);
+                _held[root.Id] = (root.PolicyRevision, Now + RootHold, reason);
                 if (reason != next.Value.ReportedReason)
                 {
                     observe(new(null, root.Id, reason));
@@ -143,8 +170,39 @@ public sealed class BackgroundJobProcessor(
             }
         }
 
-        return snapshot.Select(static root => root.Id).Where(id => _held.ContainsKey(id) || deferredStartupRoots.Contains(id))
+        return snapshot.Select(static root => root.Id).Where(id => _held.ContainsKey(id) || IsRecoveryHeld(id))
             .ToArray();
+    }
+
+    private bool IsRecoveryHeld(long id) => reconciliation?.IsRecoveryHeld(id) ?? deferredStartupRoots.Contains(id);
+
+    private async Task<PathJobOutcome?> ProbeRootAsync(IndexRoot root, CancellationToken token)
+    {
+        using CancellationTokenSource deadline = new(ProbeBudget, clock);
+        using CancellationTokenSource probe = CancellationTokenSource.CreateLinkedTokenSource(deadline.Token, token);
+        try
+        {
+            PathJobOutcome? failure = await Task.Run(() => reader.ProbeRoot(root, probe.Token), probe.Token).ConfigureAwait(false);
+            probe.Token.ThrowIfCancellationRequested();
+            return failure;
+        }
+        catch (OperationCanceledException error) when (IsOwnedCancellation(error, probe.Token))
+        {
+            token.ThrowIfCancellationRequested();
+            return PathJobOutcome.RootUnverified;
+        }
+    }
+
+    private void ApplyRootProbe(IndexRoot root, PathJobOutcome? outcome)
+    {
+        if (outcome is { } reason)
+        {
+            _held[root.Id] = (root.PolicyRevision, Now + RootHold, reason);
+        }
+        else
+        {
+            _held.Remove(root.Id);
+        }
     }
 
     private static bool CanRetainPathWork(IndexRoot root) =>
@@ -184,9 +242,18 @@ public sealed class BackgroundJobProcessor(
                 : new(failure, PathJobDisposition.NotSettled);
         }
 
-        if (holdReason is { } reason)
+        if (holdReason is { } reason && context is not null)
         {
-            _held[lease.RootId] = (Now + RootHold, settlement.Outcome == reason ? reason : null);
+            _held[lease.RootId] = (context.Root.PolicyRevision, Now + RootHold, settlement.Outcome == reason ? reason : null);
+        }
+
+        if (settlement is
+            {
+                Disposition: PathJobDisposition.Completed,
+                Outcome: PathJobOutcome.RootRecheckRequired or PathJobOutcome.FileChanged
+            })
+        {
+            SignalWork();
         }
 
         ReportDispatch(new(lease.Id, lease.RootId, settlement.Outcome, settlement.Disposition));
@@ -358,9 +425,9 @@ public sealed class BackgroundJobProcessor(
         }
     }
 
-    private async Task WaitForWorkAsync(CancellationToken token)
+    private async Task WaitForWorkAsync(TimeSpan delay, CancellationToken token)
     {
-        using CancellationTokenSource elapsed = new(PollInterval, clock);
+        using CancellationTokenSource elapsed = new(delay, clock);
         using CancellationTokenSource wait = CancellationTokenSource.CreateLinkedTokenSource(elapsed.Token, token);
         try
         {
@@ -372,7 +439,7 @@ public sealed class BackgroundJobProcessor(
         }
     }
 
-    private static bool IsOwnedCancellation(OperationCanceledException error, CancellationToken token) =>
+    internal static bool IsOwnedCancellation(OperationCanceledException error, CancellationToken token) =>
         token.IsCancellationRequested && (error.CancellationToken == token
             || (error is TaskCanceledException && error.CancellationToken == new CancellationToken(canceled: true)));
 }

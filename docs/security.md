@@ -185,11 +185,16 @@ purge cached rows or grant access to them. The dispatcher independently
 reopens the root and verifies a bounded chain of matching long names, never
 traversing reparse points or case-sensitive directories. It checks for revocation
 before and during lookup or hashing, drains cancelled I/O, and fences publication
-on the current lease, file revision, generation, ancestry and policy. Neither
-native verification nor SQLite checks imply a filesystem snapshot. See
+on the current lease, file revision, generation, ancestry and policy. Runtime
+root work also probes the enrolled binding before starting a scan. Only the
+independently verified, gap-free end under the current generation and policy
+permits a sweep. Failed probes, recovery, partial scans, and reconnect notices
+cannot purge prior rows or grant access. Neither native verification nor SQLite
+checks imply a filesystem snapshot. See
 [ADR-018](decisions/018-verified-windows-root-watches.md),
-[ADR-019](decisions/019-bounded-watcher-hints.md) and
-[ADR-020](decisions/020-durable-path-rechecks.md).
+[ADR-019](decisions/019-bounded-watcher-hints.md),
+[ADR-020](decisions/020-durable-path-rechecks.md) and
+[ADR-021](decisions/021-root-reconciliation-dispatch.md).
 
 Selecting a root does not grant an MCP client access to it. Every client/root pair
 gets a separate grant, metadata first; extracted content is an additional opt-in.
