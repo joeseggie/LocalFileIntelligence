@@ -291,7 +291,8 @@ internal sealed class IndexingWorker(
             {
                 pathDiagnostics.Observe(observation);
                 pathHooks?.Observe?.Invoke(observation);
-            }, clock, reconciliation);
+            }, clock, reconciliation, entries,
+            issue => diagnostics.Write(new(DiagnosticCode.IndexMaintenanceDeferred, MaintenanceIssue: issue)));
         coordinator = new(roots, watchHooks?.DecorateScheduler?.Invoke(jobs) ?? jobs,
             watchHooks?.DecorateFactory?.Invoke(factory) ?? factory, storage.Overlaps,
             error => WorkerCommand.ClassifyWatchStorageFailure(error, installed is not null),

@@ -177,3 +177,8 @@ public interface IFileEntryRepository
         DateTimeOffset deletedAt,
         CancellationToken cancellationToken = default);
 }
+
+public interface IIndexMaintenance
+{
+    Task<int> PurgeExpiredTombstonesAsync(DateTimeOffset now, CancellationToken cancellationToken);
+}

@@ -406,6 +406,7 @@ are distinct records, including across worker starts.
 | `info` | `ROOT_WATCH_RESUMED`, `ROOT_WATCH_HINT_SATURATED` | JSONL |
 | `warning` | `ROOT_WATCH_SUSPENDED`, `ROOT_WATCH_OVERFLOW`, `ROOT_WATCH_HINT_REJECTED`, `ROOT_RECONCILE_SCHEDULE_FAILED`, `WATCH_ROOT_SNAPSHOT_FAILED` | JSONL |
 | `info` / `warning` | `PATH_JOB_RESULT` with optional numeric `root_id` and `job_id`, an allowlisted `job_result`, and optional `job_disposition` | JSONL |
+| `warning` | `INDEX_MAINTENANCE_BUSY`, `INDEX_MAINTENANCE_UNAVAILABLE`, `INDEX_MAINTENANCE_DEADLINE` | JSONL |
 | `info` / `warning` | `ROOT_RECONCILE_RESULT`, `ROOT_RECONCILE_PROBE_FAILED`, `ROOT_RECONCILE_UNCOMMITTED` with fixed reasons and dispositions | JSONL |
 | `info` / `warning` / `error` | Lowercase [scan reasons](database-design.md#transaction-invariants): cancelled / incomplete / failed, excluding `legacy` | JSONL and existing stdout |
 | `error` | `MIGRATION_FAILED`, `HOST_WORKER_FAILED` | JSONL if recorded under the lease; existing stderr for the selected failure; SCM ETW if not recorded |

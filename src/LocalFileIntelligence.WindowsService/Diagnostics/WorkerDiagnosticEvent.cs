@@ -37,6 +37,7 @@ internal enum DiagnosticCode
     RootReconcileResult,
     RootReconcileProbeFailed,
     RootReconcileUncommitted,
+    IndexMaintenanceDeferred,
 }
 
 internal enum DiagnosticLevel
@@ -91,7 +92,7 @@ internal readonly record struct WorkerDiagnosticEvent(
     RootWatchFailureReason? WatchFailure = null, int SuppressedCount = 0, WatchStorageFailureReason? StorageFailure = null,
     long? JobId = null, PathJobOutcome? PathOutcome = null, PathJobDisposition? JobDisposition = null,
     RootMarkerOutcome? RootOutcome = null, RootReconciliationIssue? ReconciliationIssue = null,
-    bool OutcomeUnrecorded = false)
+    bool OutcomeUnrecorded = false, IndexMaintenanceIssue? MaintenanceIssue = null)
 {
     internal const int Version = 1;
     internal const string SegmentCode = "DIAGNOSTICS_SEGMENT";
@@ -174,6 +175,12 @@ internal readonly record struct WorkerDiagnosticEvent(
         DiagnosticCode.RootReconcileUncommitted when ScanId.HasValue && ReconciliationIssue.HasValue =>
             ("ROOT_RECONCILE_UNCOMMITTED", OutcomeUnrecorded && ReconciliationIssue == RootReconciliationIssue.SettlementRejected
                 ? DiagnosticLevel.Info : DiagnosticLevel.Warning),
+        DiagnosticCode.IndexMaintenanceDeferred when MaintenanceIssue == IndexMaintenanceIssue.StorageBusy =>
+            ("INDEX_MAINTENANCE_BUSY", DiagnosticLevel.Warning),
+        DiagnosticCode.IndexMaintenanceDeferred when MaintenanceIssue == IndexMaintenanceIssue.StorageUnavailable =>
+            ("INDEX_MAINTENANCE_UNAVAILABLE", DiagnosticLevel.Warning),
+        DiagnosticCode.IndexMaintenanceDeferred when MaintenanceIssue == IndexMaintenanceIssue.Deadline =>
+            ("INDEX_MAINTENANCE_DEADLINE", DiagnosticLevel.Warning),
         _ => (null, default),
     };
 

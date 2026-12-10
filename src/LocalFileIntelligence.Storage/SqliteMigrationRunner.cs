@@ -173,6 +173,7 @@ public static class SqliteMigrationRunner
             LoadMigration(7, "scan_progress"),
             LoadMigration(8, "path_recheck_jobs"),
             LoadMigration(9, "root_reconciliation_pacing"),
+            LoadMigration(10, "tombstone_retention"),
         ];
     }
 

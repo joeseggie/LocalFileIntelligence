@@ -8,11 +8,14 @@ namespace LocalFileIntelligence.Indexer;
 public readonly record struct PathJobObservation(
     long? JobId, long? RootId, PathJobOutcome Outcome, PathJobDisposition? Disposition = null);
 
+public enum IndexMaintenanceIssue { StorageBusy, StorageUnavailable, Deadline }
+
 public sealed class BackgroundJobProcessor(
     IPathRecheckJobRepository jobs, IIndexRootRepository roots, IVerifiedPathReader reader,
     Func<IndexRoot, bool> overlapsStorage, IReadOnlySet<long> deferredStartupRoots,
     Func<Exception, PathJobOutcome?> classifyStorageFailure,
-    Action<PathJobObservation> observe, TimeProvider clock, RootReconciliationProcessor? reconciliation = null)
+    Action<PathJobObservation> observe, TimeProvider clock, RootReconciliationProcessor? reconciliation = null,
+    IIndexMaintenance? maintenance = null, Action<IndexMaintenanceIssue>? observeMaintenance = null)
 {
     private static readonly TimeSpan LeaseDuration = TimeSpan.FromSeconds(60);
     private static readonly TimeSpan WorkBudget = TimeSpan.FromSeconds(20);
@@ -24,6 +27,7 @@ public sealed class BackgroundJobProcessor(
     private static readonly TimeSpan ProbeBudget = TimeSpan.FromSeconds(5);
     private static readonly TimeSpan RootHold = TimeSpan.FromSeconds(30);
     private static readonly TimeSpan CleanupBudget = TimeSpan.FromSeconds(5);
+    private static readonly TimeSpan RetentionInterval = TimeSpan.FromMinutes(1);
     private static readonly TimeSpan PathTurnBudget = TimeSpan.FromSeconds(60);
     private const int PathTurnLimit = 32;
     private readonly string _owner = Guid.NewGuid().ToString("N");
@@ -46,9 +50,17 @@ public sealed class BackgroundJobProcessor(
         TimeSpan pathTurnUntil = default;
         int pathTurnRemaining = 0;
         bool refreshRoots = false;
+        TimeSpan nextRetention = default;
         while (true)
         {
             stoppingToken.ThrowIfCancellationRequested();
+            if (maintenance is not null && Now >= nextRetention)
+            {
+                nextRetention = Now + RetentionInterval;
+                await RunMaintenanceAsync(
+                    token => maintenance.PurgeExpiredTombstonesAsync(clock.GetUtcNow(), token), stoppingToken).ConfigureAwait(false);
+            }
+
             refreshRoots |= _wake.Reader.TryRead(out _);
             PathRecheckLease? lease;
             try
@@ -117,6 +129,27 @@ public sealed class BackgroundJobProcessor(
                     await WaitForWorkAsync(wait < PollInterval ? wait : PollInterval, stoppingToken).ConfigureAwait(false);
                 }
             }
+        }
+    }
+
+    private async Task RunMaintenanceAsync(Func<CancellationToken, Task> work, CancellationToken stoppingToken)
+    {
+        using CancellationTokenSource deadline = new(CleanupBudget, clock);
+        using CancellationTokenSource budget = CancellationTokenSource.CreateLinkedTokenSource(deadline.Token, stoppingToken);
+        try
+        {
+            await work(budget.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException error) when (IsOwnedCancellation(error, budget.Token))
+        {
+            stoppingToken.ThrowIfCancellationRequested();
+            observeMaintenance?.Invoke(IndexMaintenanceIssue.Deadline);
+        }
+        catch (Exception error) when (classifyStorageFailure(error) is { } failure
+            && failure is PathJobOutcome.StorageBusy or PathJobOutcome.StorageUnavailable)
+        {
+            observeMaintenance?.Invoke(failure == PathJobOutcome.StorageBusy
+                ? IndexMaintenanceIssue.StorageBusy : IndexMaintenanceIssue.StorageUnavailable);
         }
     }
 

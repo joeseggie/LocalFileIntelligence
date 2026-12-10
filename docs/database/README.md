@@ -1,6 +1,6 @@
 # Database schema snapshot
 
-`schema.sql` is the executable snapshot of migrations 0001-0009 and the
+`schema.sql` is the executable snapshot of migrations 0001-0010 and the
 runner-created ledger table, without ledger rows. Integration tests compare
 normalized SQL for each object against the migrated database, including the ledger.
 See [database-design.md](../database-design.md) for the data dictionary, invariants,
@@ -24,4 +24,5 @@ key uniqueness and automatic payload retirement. It preserves legacy jobs and
 their leases and does not backfill path payloads.
 `0009_root_reconciliation_pacing.sql` adds a partial index for unretired root
 pacing outcomes without rewriting job rows.
+`0010_tombstone_retention.sql` indexes tombstone age and file-bound job cascades.
 None of the migrations starts indexing.

@@ -7,9 +7,15 @@ using Microsoft.Data.Sqlite;
 
 namespace LocalFileIntelligence.Storage;
 
-public sealed class SqliteFileEntryRepository : IFileEntryRepository, IScanFileEntryRepository
+public sealed class SqliteFileEntryRepository : IFileEntryRepository, IScanFileEntryRepository, IIndexMaintenance
 {
     private const int MaximumChildren = 500;
+    internal const int TombstoneBatchSize = 256;
+    internal const string ExpiredTombstoneCandidates =
+        """
+        SELECT id FROM file_entries WHERE is_deleted = 1 AND deleted_at <= $cutoff
+        ORDER BY deleted_at, id LIMIT $limit
+        """;
     private readonly SqliteConnectionFactory _connectionFactory;
 
     private const string SelectColumns =
@@ -89,6 +95,10 @@ public sealed class SqliteFileEntryRepository : IFileEntryRepository, IScanFileE
               AND parent_path_key = $parent_path_key
               AND is_deleted = 0
               AND indexing_status <> 'excluded'
+              AND EXISTS (
+                  SELECT 1 FROM index_roots AS r WHERE r.id = f.root_id AND r.enabled = 1
+                    AND r.status IN ({SqliteIndexJobRepository.RetainedRootStatuses})
+              )
               AND NOT {SqliteExclusionPolicy.Matches("f.root_id", "f.path_key")}
               {continuationPredicate}
             ORDER BY path_key
@@ -111,6 +121,27 @@ public sealed class SqliteFileEntryRepository : IFileEntryRepository, IScanFileE
         }
 
         return entries;
+    }
+
+    public async Task<int> PurgeExpiredTombstonesAsync(DateTimeOffset now, CancellationToken cancellationToken)
+    {
+        string cutoff = UtcTimestamp.Format(now.AddDays(-7));
+        await using SqliteConnectionLease writer = await _connectionFactory.OpenWriterAsync(cancellationToken)
+            .ConfigureAwait(false);
+        await using SqliteTransaction tx = writer.Connection.BeginTransaction(deferred: false);
+        await using SqliteCommand command = writer.Connection.CreateCommand();
+        command.Transaction = tx;
+        command.CommandText =
+            $"""
+            DELETE FROM file_entries WHERE is_deleted = 1 AND deleted_at <= $cutoff
+              AND id IN ({ExpiredTombstoneCandidates});
+            """;
+        command.Parameters.AddWithValue("$cutoff", cutoff);
+        command.Parameters.AddWithValue("$limit", TombstoneBatchSize);
+        int removed = await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+        cancellationToken.ThrowIfCancellationRequested();
+        await tx.CommitAsync(cancellationToken).ConfigureAwait(false);
+        return removed;
     }
 
     public async Task<FileEntry> UpsertAsync(

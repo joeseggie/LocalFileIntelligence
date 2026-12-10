@@ -63,6 +63,7 @@ CREATE INDEX entries_by_generation ON file_entries(root_id, last_seen_generation
 CREATE INDEX entries_by_extension ON file_entries(root_id, extension, is_deleted);
 CREATE INDEX entries_by_hash ON file_entries(sha256, size_bytes)
 WHERE sha256 IS NOT NULL AND is_deleted = 0 AND entry_type = 'file';
+CREATE INDEX entries_by_tombstone_age ON file_entries(deleted_at, id) WHERE is_deleted = 1;
 
 CREATE TABLE file_contents (
     file_id INTEGER PRIMARY KEY,
@@ -212,6 +213,7 @@ WHERE status IN ('queued', 'running');
 CREATE INDEX jobs_ready ON index_jobs(status, next_attempt_at, priority);
 
 CREATE UNIQUE INDEX jobs_root_id ON index_jobs(root_id, id);
+CREATE INDEX jobs_by_file ON index_jobs(root_id, file_id) WHERE file_id IS NOT NULL;
 
 CREATE INDEX jobs_root_pacing ON index_jobs(root_id, expected_policy_revision, next_attempt_at)
 WHERE job_type = 'reconcile' AND dedupe_key = 'root-reconcile'

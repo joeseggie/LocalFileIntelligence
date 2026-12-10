@@ -149,7 +149,7 @@ version gaps, checksum mismatch, unknown schema objects, corruption, and unsuppo
 newer versions fail without resetting the database. Backups are retained; cleanup and
 retention policy are not implemented.
 
-The design snapshot matches the cumulative schema from embedded migrations 0001-0009
+The design snapshot matches the cumulative schema from embedded migrations 0001-0010
 plus the runner-created ledger table. Integration tests compare normalized SQL for
 each object and exercise fresh/repeat/upgrade/rollback/reopen/concurrent-lock cases
 on actual temporary files. In-memory design tests do not prove WAL or production
@@ -311,7 +311,8 @@ or a repair, but other transactions cannot see new rules while old derived data
 remains eligible.
 
 Metadata writers check the current rule predicate in their write transaction;
-file jobs and child paging reject both matching rules and marked rows. Internal
+file jobs and child paging reject both matching rules and marked rows. Child paging
+also requires an enabled root in pending, scanning, ready, or paused state. Internal
 `GetByIdAsync` and `GetByPathAsync` return raw rows, not authorization decisions.
 Future metadata, browse, content, and job producers must enforce the same
 predicate and current policy before serving or publishing results.
@@ -538,9 +539,14 @@ of model execution. Capabilities are random secrets stored only as hashes in SQL
 and protected by DPAPI in client-local storage.
 
 Sessions and audit events are scoped and redacted. No file text, queries, secrets, raw
-protocol payloads, or absolute paths in audit/error messages. Tombstones last seven
-days; audits are capped at 30 days or 100,000 rows. Bounded maintenance verifies
-foreign keys/integrity and checkpoints WAL appropriately.
+protocol payloads, or absolute paths in audit/error messages. Tombstones are
+eligible for deletion after seven days. After the startup pass and at most once per
+minute thereafter, the dispatcher deletes up to 256 oldest tombstones per transaction.
+It uses no queue slot or filesystem operation and does not change inventory revisions.
+File-bound jobs cascade with retired rows, so historical totals can decrease; root
+markers and path slots are not removed. Audits are designed to cap at 30 days or
+100,000 rows. Explicit checkpoint, backup and free-page handling are deferred to
+LFI-092; this is not secure erasure.
 
 pending_operations is reserved only. Its approval metadata constraint does not
 implement secure approval or authorize execution. The initial app ignores pending

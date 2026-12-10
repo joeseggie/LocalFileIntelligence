@@ -471,7 +471,7 @@ public sealed class SqliteFileEntryRepositoryTests
         Assert.False(await entries.IsScanContextCurrentAsync(stale));
         Assert.Equal(new ScanObservationResult(ScanObservationOutcome.Stale),
             await entries.UpsertFromScanAsync(stale, Observation("existing.txt", size: 50, generation: run.Generation)));
-        Assert.Equal(existing, Assert.Single(await entries.ListChildrenAsync(rootId, "", null, 10)));
+        Assert.Equal(existing, await entries.GetByIdAsync(rootId, existing.Id));
         Assert.Equal(before.IndexRevision, (await roots.GetByIdAsync(rootId))?.IndexRevision);
     }
 
@@ -787,6 +787,108 @@ public sealed class SqliteFileEntryRepositoryTests
             () => repository.UpsertAsync(rootId, Observation("cancelled.txt"), cancellation.Token));
 
         Assert.Equal(0, await ScalarAsync(factory, "SELECT count(*) FROM file_entries;"));
+    }
+
+    [Fact]
+    public async Task ChildPagesHideUnavailableRootsButRawLookupsStillFindTheirRows()
+    {
+        using TemporaryDirectory directory = new();
+        using SqliteConnectionFactory factory = await CreateMigratedFactoryAsync(directory.Path);
+        long rootId = await AddReadyRootAsync(factory);
+        SqliteFileEntryRepository entries = new(factory);
+        FileEntry entry = await entries.UpsertAsync(rootId, Observation("child.txt"));
+        foreach (bool enabled in new[] { false, true })
+        {
+            foreach (IndexRootStatus status in Enum.GetValues<IndexRootStatus>())
+            {
+                await using (SqliteConnectionLease writer = await factory.OpenWriterAsync())
+                await using (SqliteCommand update = writer.Connection.CreateCommand())
+                {
+                    update.CommandText = "UPDATE index_roots SET enabled = $enabled, status = $status WHERE id = $id;";
+                    update.Parameters.AddWithValue("$enabled", enabled);
+                    update.Parameters.AddWithValue("$id", rootId);
+                    update.Parameters.AddWithValue("$status", status == IndexRootStatus.AccessDenied
+                        ? "access_denied" : status.ToString().ToLowerInvariant());
+                    await update.ExecuteNonQueryAsync();
+                }
+
+                bool readable = enabled && status is IndexRootStatus.Pending or IndexRootStatus.Scanning
+                    or IndexRootStatus.Ready or IndexRootStatus.Paused;
+                Assert.Equal(readable ? new[] { entry.Id } : [],
+                    (await entries.ListChildrenAsync(rootId, "", null, 10)).Select(row => row.Id));
+                Assert.NotNull(await entries.GetByIdAsync(rootId, entry.Id));
+            }
+        }
+    }
+
+    [Fact]
+    public async Task RetentionSeeksOldestTombstonesAndResumesAfterReopen()
+    {
+        using TemporaryDirectory directory = new();
+        long rootId;
+        FileEntry revived;
+        FileEntry young;
+        DateTimeOffset now = Timestamp.AddDays(7);
+        using (SqliteConnectionFactory factory = await CreateMigratedFactoryAsync(directory.Path))
+        {
+            rootId = await AddReadyRootAsync(factory);
+            SqliteFileEntryRepository entries = new(factory);
+            young = await entries.UpsertAsync(rootId, Observation("young.txt"));
+            await entries.TombstoneAsync(rootId, young.RelativePath, Timestamp.AddMilliseconds(1));
+            revived = await entries.UpsertAsync(rootId, Observation("revived.txt"));
+            await entries.TombstoneAsync(rootId, revived.RelativePath, Timestamp);
+            await entries.UpsertAsync(rootId, Observation(revived.RelativePath));
+
+            await using (SqliteConnectionLease writer = await factory.OpenWriterAsync())
+            await using (SqliteCommand seed = writer.Connection.CreateCommand())
+            {
+                seed.CommandText =
+                    """
+                    WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i < 257)
+                    INSERT INTO file_entries (root_id, relative_path, path_key, parent_path_key, name, extension,
+                        entry_type, created_at_fs, modified_at_fs, last_seen_at, extraction_status, indexing_status,
+                        is_deleted, deleted_at)
+                    SELECT $root, 'old' || i, 'OLD' || i, '', 'old' || i, '', 'file', $time, $time, $time,
+                        'pending', 'pending', 1, $time FROM n;
+                    """;
+                seed.Parameters.AddWithValue("$root", rootId);
+                seed.Parameters.AddWithValue("$time", UtcTimestamp.Format(Timestamp));
+                await seed.ExecuteNonQueryAsync();
+                seed.CommandText =
+                    """
+                    INSERT INTO index_jobs (file_id, root_id, job_type, dedupe_key, status, created_at, completed_at,
+                        next_attempt_at, expected_file_revision, expected_policy_revision)
+                    SELECT id, root_id, 'extract', 'old-test', 'failed', $time, $time, $time, revision, 1
+                    FROM file_entries WHERE root_id = $root AND path_key = 'OLD1';
+                    """;
+                await seed.ExecuteNonQueryAsync();
+                seed.CommandText = "EXPLAIN QUERY PLAN " + SqliteFileEntryRepository.ExpiredTombstoneCandidates;
+                seed.Parameters.AddWithValue("$cutoff", UtcTimestamp.Format(Timestamp));
+                seed.Parameters.AddWithValue("$limit", SqliteFileEntryRepository.TombstoneBatchSize);
+                await using SqliteDataReader reader = await seed.ExecuteReaderAsync();
+                Assert.True(await reader.ReadAsync());
+                Assert.Contains("entries_by_tombstone_age", reader.GetString(3), StringComparison.Ordinal);
+            }
+
+            Assert.Equal(256, await entries.PurgeExpiredTombstonesAsync(now, default));
+            Assert.Null(await entries.GetByPathAsync(rootId, "old1"));
+            Assert.NotNull(await entries.GetByPathAsync(rootId, "old257"));
+            Assert.Equal(0, await ScalarAsync(factory, "SELECT count(*) FROM index_jobs;"));
+        }
+
+        using SqliteConnectionFactory reopened = await CreateMigratedFactoryAsync(directory.Path);
+        SqliteFileEntryRepository repository = new(reopened);
+        using CancellationTokenSource cancelled = new();
+        cancelled.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => repository.PurgeExpiredTombstonesAsync(now, cancelled.Token));
+        FileEntry last = Assert.IsType<FileEntry>(await repository.GetByPathAsync(rootId, "old257"));
+        Assert.Equal(1, await repository.PurgeExpiredTombstonesAsync(now, default));
+        Assert.Equal(0, await repository.PurgeExpiredTombstonesAsync(now, default));
+        Assert.True((await repository.UpsertAsync(rootId, Observation(last.RelativePath))).Id > last.Id);
+        Assert.False((await repository.GetByIdAsync(rootId, revived.Id))?.IsDeleted);
+        Assert.True((await repository.GetByIdAsync(rootId, young.Id))?.IsDeleted);
+        Assert.Equal(0, await ScalarAsync(reopened, "SELECT count(*) FROM pragma_foreign_key_check;"));
+        await AssertFtsIntegrityAsync(reopened);
     }
 
     private static FileEntryObservation Observation(
