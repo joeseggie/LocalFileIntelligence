@@ -862,16 +862,24 @@ public sealed class SqliteFileEntryRepositoryTests
                     FROM file_entries WHERE root_id = $root AND path_key = 'OLD1';
                     """;
                 await seed.ExecuteNonQueryAsync();
-                seed.CommandText = "EXPLAIN QUERY PLAN " + SqliteFileEntryRepository.ExpiredTombstoneCandidates;
+                seed.CommandText = "EXPLAIN QUERY PLAN " + SqliteFileEntryRepository.ExpiredTombstoneJobCandidates;
                 seed.Parameters.AddWithValue("$cutoff", UtcTimestamp.Format(Timestamp));
                 seed.Parameters.AddWithValue("$limit", SqliteFileEntryRepository.TombstoneBatchSize);
                 await using SqliteDataReader reader = await seed.ExecuteReaderAsync();
-                Assert.True(await reader.ReadAsync());
-                Assert.Contains("entries_by_tombstone_age", reader.GetString(3), StringComparison.Ordinal);
+                List<string> plan = [];
+                while (await reader.ReadAsync())
+                {
+                    plan.Add(reader.GetString(3));
+                }
+
+                Assert.Contains(plan, step => step.Contains("entries_by_tombstone_age", StringComparison.Ordinal));
+                Assert.Contains(plan, step => step.StartsWith("SEARCH ", StringComparison.Ordinal)
+                    && step.Contains("jobs_by_file", StringComparison.Ordinal));
             }
 
-            Assert.Equal(256, await entries.PurgeExpiredTombstonesAsync(now, default));
+            Assert.Equal(255, await entries.PurgeExpiredTombstonesAsync(now, default));
             Assert.Null(await entries.GetByPathAsync(rootId, "old1"));
+            Assert.NotNull(await entries.GetByPathAsync(rootId, "old256"));
             Assert.NotNull(await entries.GetByPathAsync(rootId, "old257"));
             Assert.Equal(0, await ScalarAsync(factory, "SELECT count(*) FROM index_jobs;"));
         }
@@ -882,13 +890,55 @@ public sealed class SqliteFileEntryRepositoryTests
         cancelled.Cancel();
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => repository.PurgeExpiredTombstonesAsync(now, cancelled.Token));
         FileEntry last = Assert.IsType<FileEntry>(await repository.GetByPathAsync(rootId, "old257"));
-        Assert.Equal(1, await repository.PurgeExpiredTombstonesAsync(now, default));
+        Assert.Equal(2, await repository.PurgeExpiredTombstonesAsync(now, default));
         Assert.Equal(0, await repository.PurgeExpiredTombstonesAsync(now, default));
         Assert.True((await repository.UpsertAsync(rootId, Observation(last.RelativePath))).Id > last.Id);
         Assert.False((await repository.GetByIdAsync(rootId, revived.Id))?.IsDeleted);
         Assert.True((await repository.GetByIdAsync(rootId, young.Id))?.IsDeleted);
         Assert.Equal(0, await ScalarAsync(reopened, "SELECT count(*) FROM pragma_foreign_key_check;"));
         await AssertFtsIntegrityAsync(reopened);
+    }
+
+    [Fact]
+    public async Task RetentionDrainsFileJobHistoryBeforeDeletingItsTombstone()
+    {
+        await using DatabaseFixture db = await DatabaseFixture.CreateAsync();
+        SqliteFileEntryRepository entries = new(db.Factory);
+        const string historyCount = "SELECT count(*) FROM index_jobs WHERE root_id = 1 AND file_id = 1;";
+        await db.ExecuteAsync(
+            """
+            WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i < 258)
+            INSERT INTO index_jobs (file_id, root_id, job_type, dedupe_key, status, created_at, completed_at,
+                next_attempt_at, expected_file_revision, expected_policy_revision)
+            SELECT 1, 1, 'extract', 'history-' || i, 'failed', $time, $time, $time, 1, 1 FROM n
+            UNION ALL
+            SELECT 2, 2, 'extract', 'unrelated-file', 'failed', $time, $time, $time, 1, 1
+            UNION ALL
+            SELECT NULL, 1, 'reconcile', 'root-reconcile', 'queued', $time, NULL, $time, NULL, 1;
+            """, ("$time", UtcTimestamp.Format(Timestamp)));
+        await entries.TombstoneAsync(1, "one.txt", Timestamp);
+        DateTimeOffset now = Timestamp.AddDays(7);
+
+        Assert.Equal(0, await entries.PurgeExpiredTombstonesAsync(now, default));
+        Assert.Equal(2, await db.ScalarAsync(historyCount));
+        Assert.True((await entries.GetByIdAsync(1, 1))?.IsDeleted);
+
+        await db.ReopenAsync();
+        entries = new(db.Factory);
+        await db.ExecuteAsync(
+            """
+            CREATE TRIGGER lfi_test_reject_tombstone_purge BEFORE DELETE ON file_entries
+            WHEN OLD.id = 1 BEGIN SELECT RAISE(ABORT, 'synthetic purge failure'); END;
+            """);
+        await Assert.ThrowsAsync<SqliteException>(() => entries.PurgeExpiredTombstonesAsync(now, default));
+        Assert.Equal(2, await db.ScalarAsync(historyCount));
+        await db.ExecuteAsync("DROP TRIGGER lfi_test_reject_tombstone_purge;");
+
+        Assert.Equal(1, await entries.PurgeExpiredTombstonesAsync(now, default));
+        Assert.Null(await entries.GetByIdAsync(1, 1));
+        Assert.Equal(0, await db.ScalarAsync(historyCount));
+        Assert.Equal(2, await db.ScalarAsync("SELECT count(*) FROM index_jobs;"));
+        Assert.Equal(0, await db.ScalarAsync("SELECT count(*) FROM pragma_foreign_key_check;"));
     }
 
     private static FileEntryObservation Observation(

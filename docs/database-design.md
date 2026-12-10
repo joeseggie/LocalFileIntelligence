@@ -567,10 +567,12 @@ and protected by DPAPI in client-local storage.
 Sessions and audit events are scoped and redacted. No file text, queries, secrets, raw
 protocol payloads, or absolute paths in audit/error messages. Tombstones are
 eligible for deletion after seven days. After the startup pass and at most once per
-minute thereafter, the dispatcher deletes up to 256 oldest tombstones per transaction.
-It uses no queue slot or filesystem operation and does not change inventory revisions.
-File-bound jobs cascade with retired rows, so historical totals can decrease; root
-markers and path slots are not removed. Audits are designed to cap at 30 days or
+minute thereafter, the dispatcher uses a shared 256-row budget per transaction.
+It removes file-bound jobs for the oldest eligible tombstones first, then uses
+the remaining budget to remove tombstones that have no jobs. Large job histories
+can span multiple batches. This uses no queue slot or filesystem operation and
+does not change inventory revisions. Historical totals can decrease; root markers
+and path slots are not removed. Audits are designed to cap at 30 days or
 100,000 rows. Explicit checkpoint, backup and free-page handling are deferred to
 LFI-092; this is not secure erasure.
 

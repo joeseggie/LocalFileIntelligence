@@ -63,7 +63,9 @@ reads, not a shared NTFS/SQLite snapshot. Future serving code must also check li
 access, grants, and revisions.
 
 Retain tombstones for seven days, then let the dispatcher prune in bounded
-database-only batches. No purge job or source-file mutation is needed.
+database-only batches. File-bound jobs share the 256-row budget with tombstones;
+drain job history before deleting a tombstone to avoid an unbounded cascade.
+No purge job or source-file mutation is needed.
 Logical invalidation is not secure erasure; WAL and backup policy is LFI-092.
 
 ## Compatibility and validation

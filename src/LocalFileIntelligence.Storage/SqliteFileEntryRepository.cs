@@ -19,10 +19,18 @@ public sealed class SqliteFileEntryRepository : IFileEntryRepository, IScanFileE
         sha256 = NULL, last_indexed_at = NULL, extraction_status = 'pending',
         indexing_status = 'pending', last_error = NULL
         """;
-    internal const string ExpiredTombstoneCandidates =
+    private const string ExpiredTombstoneCandidates =
         """
-        SELECT id FROM file_entries WHERE is_deleted = 1 AND deleted_at <= $cutoff
+        SELECT id, root_id FROM file_entries WHERE is_deleted = 1 AND deleted_at <= $cutoff
         ORDER BY deleted_at, id LIMIT $limit
+        """;
+    // Keep the bounded tombstone seek on the outer side of the file-job lookups.
+    internal static readonly string ExpiredTombstoneJobCandidates =
+        $"""
+        SELECT j.id FROM ({ExpiredTombstoneCandidates}) AS f
+        CROSS JOIN index_jobs AS j INDEXED BY jobs_by_file
+        WHERE j.root_id = f.root_id AND j.file_id = f.id
+        LIMIT $limit
         """;
     private readonly SqliteConnectionFactory _connectionFactory;
 
@@ -143,14 +151,26 @@ public sealed class SqliteFileEntryRepository : IFileEntryRepository, IScanFileE
         await using SqliteTransaction tx = writer.Connection.BeginTransaction(deferred: false);
         await using SqliteCommand command = writer.Connection.CreateCommand();
         command.Transaction = tx;
-        command.CommandText =
-            $"""
-            DELETE FROM file_entries WHERE is_deleted = 1 AND deleted_at <= $cutoff
-              AND id IN ({ExpiredTombstoneCandidates});
-            """;
         command.Parameters.AddWithValue("$cutoff", cutoff);
-        command.Parameters.AddWithValue("$limit", TombstoneBatchSize);
-        int removed = await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+        SqliteParameter limit = command.Parameters.AddWithValue("$limit", TombstoneBatchSize);
+        command.CommandText = $"DELETE FROM index_jobs WHERE id IN ({ExpiredTombstoneJobCandidates});";
+        int remaining = TombstoneBatchSize - await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+
+        int removed = 0;
+        if (remaining > 0)
+        {
+            limit.Value = remaining;
+            command.CommandText =
+                $"""
+                DELETE FROM file_entries AS f WHERE f.id IN (SELECT id FROM ({ExpiredTombstoneCandidates}))
+                  AND NOT EXISTS (
+                      SELECT 1 FROM index_jobs AS j INDEXED BY jobs_by_file
+                      WHERE j.root_id = f.root_id AND j.file_id = f.id
+                  );
+                """;
+            removed = await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+        }
+
         cancellationToken.ThrowIfCancellationRequested();
         await tx.CommitAsync(cancellationToken).ConfigureAwait(false);
         return removed;
