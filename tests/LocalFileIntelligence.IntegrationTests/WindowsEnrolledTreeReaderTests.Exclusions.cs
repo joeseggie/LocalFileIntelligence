@@ -49,11 +49,13 @@ public sealed partial class WindowsEnrolledTreeReaderTests
         Assert.True(result.Exhausted);
         Assert.Equal(expected, discoveries.Select(entry => entry.RelativePath).Order(StringComparer.Ordinal));
 
-        // Exclusion correctness does not depend on how quickly the host runs the scan or hash.
+        // Use virtual scan/hash deadlines and a separate real-time watchdog for a stuck test.
         TestClock clock = new();
+        using CancellationTokenSource watchdog = new(TimeSpan.FromMinutes(2));
+        CancellationToken token = watchdog.Token;
         RootMetadataCollector collector = new(new(roots, reader, clock), entries, clock);
-        Assert.True((await collector.CollectAsync(run, Budget)).Enumeration.Exhausted);
-        RootMetadataCollectionResult hashed = await collector.CollectAndHashAsync(run, Budget, HashBudget);
+        Assert.True((await collector.CollectAsync(run, Budget, token).WaitAsync(token)).Enumeration.Exhausted);
+        RootMetadataCollectionResult hashed = await collector.CollectAndHashAsync(run, Budget, HashBudget, token).WaitAsync(token);
         Assert.True(hashed.HashCoverageComplete, DescribeHashOutcomes(hashed));
         Assert.Equal(expected.Length, hashed.HashCounts[RootHashOutcome.Hashed]);
         Assert.Equal(new ScanProgress(expected.Length, expected.Length, 0), (await scans.GetLatestAsync(root.Id))?.Progress);
@@ -74,7 +76,7 @@ public sealed partial class WindowsEnrolledTreeReaderTests
         WindowsEnrolledTreeReader narrowedReader = new(WindowsDirectoryCursor.QueryPage,
             readBasicInfo: StableChangeTimeFor([.. expected, prunedChild, "private.txt"]));
         RootMetadataCollector narrowed = new(new(roots, narrowedReader, clock), entries, clock);
-        RootMetadataCollectionResult narrowedResult = await narrowed.CollectAndHashAsync(run, Budget, HashBudget);
+        RootMetadataCollectionResult narrowedResult = await narrowed.CollectAndHashAsync(run, Budget, HashBudget, token).WaitAsync(token);
         Assert.True(narrowedResult.HashCoverageComplete,
             $"Enumeration failure: {narrowedResult.Enumeration.Failure}; " +
             $"Gaps: {string.Join(", ", narrowedResult.Enumeration.GapCounts.Keys)}; Hashes: {DescribeHashOutcomes(narrowedResult)}");
