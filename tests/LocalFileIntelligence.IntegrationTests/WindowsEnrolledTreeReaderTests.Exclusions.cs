@@ -49,7 +49,9 @@ public sealed partial class WindowsEnrolledTreeReaderTests
         Assert.True(result.Exhausted);
         Assert.Equal(expected, discoveries.Select(entry => entry.RelativePath).Order(StringComparer.Ordinal));
 
-        RootMetadataCollector collector = new(new(roots, reader), entries);
+        // Exclusion correctness does not depend on how quickly the host runs the scan or hash.
+        TestClock clock = new();
+        RootMetadataCollector collector = new(new(roots, reader, clock), entries, clock);
         Assert.True((await collector.CollectAsync(run, Budget)).Enumeration.Exhausted);
         RootMetadataCollectionResult hashed = await collector.CollectAndHashAsync(run, Budget, HashBudget);
         Assert.True(hashed.HashCoverageComplete, DescribeHashOutcomes(hashed));
@@ -71,8 +73,11 @@ public sealed partial class WindowsEnrolledTreeReaderTests
         run = await RestartHashScanAsync(scans, run);
         WindowsEnrolledTreeReader narrowedReader = new(WindowsDirectoryCursor.QueryPage,
             readBasicInfo: StableChangeTimeFor([.. expected, prunedChild, "private.txt"]));
-        RootMetadataCollector narrowed = new(new(roots, narrowedReader), entries);
-        Assert.True((await narrowed.CollectAndHashAsync(run, Budget, HashBudget)).HashCoverageComplete);
+        RootMetadataCollector narrowed = new(new(roots, narrowedReader, clock), entries, clock);
+        RootMetadataCollectionResult narrowedResult = await narrowed.CollectAndHashAsync(run, Budget, HashBudget);
+        Assert.True(narrowedResult.HashCoverageComplete,
+            $"Enumeration failure: {narrowedResult.Enumeration.Failure}; " +
+            $"Gaps: {string.Join(", ", narrowedResult.Enumeration.GapCounts.Keys)}; Hashes: {DescribeHashOutcomes(narrowedResult)}");
         Assert.NotNull((await ReadEntryAsync(entries, root.Id, prunedChild)).Sha256);
         Assert.NotNull((await ReadEntryAsync(entries, root.Id, "private.txt")).Sha256);
     }
