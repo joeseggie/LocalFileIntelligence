@@ -17,7 +17,7 @@ other envelope fields. Count UTF-8 bytes after escaping, not characters.
 ```
 
 ```json
-{"protocolVersion":{"major":1,"minor":0},"requestId":"10000000-0000-4000-8000-000000000001","result":{"entries":[],"nextOffset":null,"indexRevision":0,"partial":false,"untrusted":true}}
+{"protocolVersion":{"major":1,"minor":0},"requestId":"10000000-0000-4000-8000-000000000001","operation":"search_files","result":{"entries":[],"nextOffset":null,"indexRevision":0,"partial":false,"untrusted":true}}
 ```
 
 ```json
@@ -32,17 +32,27 @@ other envelope fields. Count UTF-8 bytes after escaping, not characters.
   be parsed and correlated safely, close without replying. With an
   unambiguous ID, a bad payload shape returns `INVALID_REQUEST`; oversized
   payloads return `SIZE_LIMIT_EXCEEDED`.
-- Verify IDs and major version before interpreting typed data. Across majors, read
-  only the minimal, correlated `PROTOCOL_VERSION_MISMATCH` error envelope; reject
-  any other reply. A higher minor may use the known subset. A new operation or
-  optional request field requires confirmed peer support (LFI-054).
+- Successful replies also echo the original `operation` exactly. LFI-051/052
+  retain the operation with the in-flight `requestId`; the codec checks the
+  endpoint and result type against that operation and the reader verifies the
+  echo. A missing or mismatched echo in a success is `INVALID_REQUEST`. Error
+  replies do not require an operation, so rejected requests can still be answered.
+- Verify IDs and major version before interpreting typed data. Once a matching ID
+  and a foreign major are established, accept only a correlated
+  `PROTOCOL_VERSION_MISMATCH` error with `code`, `message`, `retryable` and
+  `correlationId` in the v1 shape. Report `PROTOCOL_VERSION_MISMATCH` locally for
+  any other foreign-major reply, including an incomplete error. Writers advertise
+  their current version until negotiation exists. Same-major readers accept a
+  newer minor using the known subset. A new operation or optional request field
+  requires confirmed peer support (LFI-054).
 - Use strict, case-sensitive camel-case JSON, with no unknown request fields,
   duplicate keys, invalid Unicode or integer enum tokens. Maximum JSON depth is
   16. Responses can add fields but cannot omit established fields or introduce
   closed-enum values unsupported by the receiver. Null is distinct from an absent
-  request member. A required nullable result member must still be present. Write
-  UTC timestamps as `yyyy-MM-dd'T'HH:mm:ss.fff'Z'`. Read and write success
-  results only on their declared endpoint.
+  request member. A required nullable result member must still be present. For
+  all of major 1, read and write non-null timestamps only as UTC
+  `yyyy-MM-dd'T'HH:mm:ss.fff'Z'`, with exactly three fractional digits and a
+  literal uppercase `Z`. Writers convert to UTC and truncate sub-millisecond ticks.
 - If an encoded response cannot fit, replace it with a correlated non-retryable
   `SIZE_LIMIT_EXCEEDED` before sending any bytes. Never truncate a frame or JSON
   value. For MCP-facing results budget at most 248 KiB for the combined
@@ -202,12 +212,14 @@ failure to the reader; do not log the unknown token or peer message.
 Handlers must classify failures without matching exception text. Owner-only
 codes (`ROOT_PATH_UNSUPPORTED`, `ROOT_STORAGE_OVERLAP`, `ROOT_OVERLAP`,
 `ROOT_VERIFICATION_FAILED`, `ROOT_STATE_CONFLICT`, `CONTROL_TIMEOUT`) cannot be
-sent on the query endpoint.
+sent on the query endpoint. If received there, the codec substitutes
+`SERVICE_UNAVAILABLE` with its standard redacted message, `retryable:false`
+and the original correlation ID before returning the error to the query client.
 
 | IPC error received by MCP adapter (LFI-082) | MCP projection |
 | --- | --- |
 | A common semantic code | Preserve code, retryability and correlation ID with an approved redacted message. |
-| `INVALID_REQUEST`, `UNKNOWN_OPERATION`, `PROTOCOL_VERSION_MISMATCH`, any unknown code, or unexpected owner-only code | `SERVICE_UNAVAILABLE`, `retryable:false`, preserve correlation ID, message `The local indexing service could not complete the request.` |
+| `INVALID_REQUEST`, `UNKNOWN_OPERATION`, `PROTOCOL_VERSION_MISMATCH`, or any unknown code | `SERVICE_UNAVAILABLE`, `retryable:false`, preserve correlation ID, message `The local indexing service could not complete the request.` |
 
 Invalid MCP arguments remain SDK protocol errors before an IPC call; this
 mapping is for completed IPC failures, not for schema validation.

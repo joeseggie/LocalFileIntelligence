@@ -95,7 +95,7 @@ public static class IpcJson
     public static byte[] WriteRequest<TPayload>(IpcRequest<TPayload> request) where TPayload : class
     {
         ArgumentNullException.ThrowIfNull(request);
-        ValidateHeader(request.ProtocolVersion, request.RequestId);
+        ValidateWriteHeader(request.ProtocolVersion, request.RequestId);
         if (IpcOperation.Find(request.Operation)?.RequestType != typeof(TPayload))
         {
             throw new IpcProtocolException(IpcErrorCodes.UnknownOperation);
@@ -118,10 +118,11 @@ public static class IpcJson
         }, IpcLimits.MaxBodyBytes);
     }
 
-    public static IpcResponse<TResult> ReadResponse<TResult>(ReadOnlyMemory<byte> body, IpcEndpoint endpoint, Guid expectedRequestId)
-        where TResult : class
+    public static IpcResponse<TResult> ReadResponse<TResult>(
+        ReadOnlyMemory<byte> body, IpcEndpoint endpoint, string expectedOperation, Guid expectedRequestId) where TResult : class
     {
         ValidateEndpoint(endpoint);
+        ValidateResponseOperation<TResult>(endpoint, expectedOperation);
         if (expectedRequestId == Guid.Empty)
         {
             throw new ArgumentException("The expected request ID must not be empty.", nameof(expectedRequestId));
@@ -132,6 +133,7 @@ public static class IpcJson
             throw new IpcProtocolException(IpcErrorCodes.SizeLimitExceeded);
         }
 
+        bool versionMismatch = false;
         try
         {
             using JsonDocument document = Parse(body);
@@ -142,70 +144,65 @@ public static class IpcJson
                 throw new JsonException();
             }
 
+            versionMismatch = version.Major != IpcProtocolVersion.Current.Major;
             bool hasResult = root.TryGetProperty("result", out JsonElement result);
             bool hasError = root.TryGetProperty("error", out JsonElement error);
-            if (hasResult == hasError)
+            if (hasResult == hasError || (versionMismatch && (!hasError || !IsVersionMismatchError(error))))
             {
                 throw new JsonException();
             }
 
-            bool versionMismatch = version.Major != IpcProtocolVersion.Current.Major;
-            ValidateStrings(root);
+            ValidateStrings(versionMismatch ? error : root);
             if (hasError)
             {
                 IpcError ipcError = Bind<IpcError>(error, ResponseOptions);
-                if (!versionMismatch || ipcError.Code == IpcErrorCodes.ProtocolVersionMismatch)
+                if (endpoint == IpcEndpoint.Query && IpcErrorCodes.IsControlOnly(ipcError.Code))
                 {
-                    if (ipcError.Retryable && !IpcErrorCodes.CanRetry(ipcError.Code, endpoint))
-                    {
-                        ipcError = IpcError.Create(ipcError.Code, ipcError.CorrelationId);
-                    }
-
-                    return IpcResponse<TResult>.Failure(version, id, ipcError);
+                    ipcError = IpcError.Create(IpcErrorCodes.ServiceUnavailable, ipcError.CorrelationId);
                 }
+                else if (ipcError.Retryable && !IpcErrorCodes.CanRetry(ipcError.Code, endpoint))
+                {
+                    ipcError = IpcError.Create(ipcError.Code, ipcError.CorrelationId);
+                }
+
+                return IpcResponse<TResult>.Failure(version, id, ipcError);
             }
-            else if (!versionMismatch)
+
+            if (!root.TryGetProperty("operation", out JsonElement operation) || operation.ValueKind != JsonValueKind.String
+                || !operation.ValueEquals(expectedOperation))
             {
-                if (!IpcOperation.SupportsResult(typeof(TResult), endpoint))
-                {
-                    throw new JsonException();
-                }
-
-                TResult value = Bind<TResult>(result, ResponseOptions);
-                if (!IpcPayloadValidation.IsResult(value, writing: false) || !IpcPayloadValidation.HasResultMarkers(value, result))
-                {
-                    throw new JsonException();
-                }
-
-                return IpcResponse<TResult>.Success(version, id, value);
+                throw new JsonException();
             }
 
-            throw new IpcProtocolException(IpcErrorCodes.ProtocolVersionMismatch);
+            TResult value = Bind<TResult>(result, ResponseOptions);
+            if (!IpcPayloadValidation.IsResult(value, writing: false) || !IpcPayloadValidation.HasResultMarkers(value, result))
+            {
+                throw new JsonException();
+            }
+
+            return IpcResponse<TResult>.Success(version, id, value);
         }
         catch (JsonException)
         {
-            throw new IpcProtocolException(IpcErrorCodes.InvalidRequest);
+            throw new IpcProtocolException(versionMismatch ? IpcErrorCodes.ProtocolVersionMismatch : IpcErrorCodes.InvalidRequest);
         }
     }
 
-    public static byte[] WriteResponse<TResult>(IpcResponse<TResult> response, IpcEndpoint endpoint, Guid correlationId)
-        where TResult : class
+    public static byte[] WriteResponse<TResult>(
+        IpcResponse<TResult> response, IpcEndpoint endpoint, string operation, Guid correlationId) where TResult : class
     {
         ArgumentNullException.ThrowIfNull(response);
         ValidateEndpoint(endpoint);
+        ValidateResponseOperation<TResult>(endpoint, operation);
         RequireCorrelationId(correlationId);
-        if (response.ProtocolVersion != IpcProtocolVersion.Current || response.RequestId == Guid.Empty)
-        {
-            throw new IpcProtocolException(IpcErrorCodes.InvalidRequest);
-        }
+        ValidateWriteHeader(response.ProtocolVersion, response.RequestId);
 
         if (response.Error is { } error)
         {
             return EncodeError(response.RequestId, error, endpoint, correlationId);
         }
 
-        if (!IpcOperation.SupportsResult(typeof(TResult), endpoint)
-            || !IpcPayloadValidation.IsResult(response.Result, writing: true))
+        if (!IpcPayloadValidation.IsResult(response.Result, writing: true))
         {
             throw new IpcProtocolException(IpcErrorCodes.InvalidRequest);
         }
@@ -215,6 +212,7 @@ public static class IpcJson
             return Encode(writer =>
             {
                 StartEnvelope(writer, response.ProtocolVersion, response.RequestId);
+                writer.WriteString("operation", operation);
                 writer.WritePropertyName("result");
                 JsonSerializer.Serialize(writer, response.Result, ResponseOptions);
                 writer.WriteEndObject();
@@ -254,6 +252,10 @@ public static class IpcJson
 
     private static T Bind<T>(JsonElement json, JsonSerializerOptions options) where T : class =>
         json.ValueKind == JsonValueKind.Object ? json.Deserialize<T>(options) ?? throw new JsonException() : throw new JsonException();
+
+    private static bool IsVersionMismatchError(JsonElement error) =>
+        error.ValueKind == JsonValueKind.Object && error.TryGetProperty("code", out JsonElement code)
+        && code.ValueKind == JsonValueKind.String && ReadString(code) == IpcErrorCodes.ProtocolVersionMismatch;
 
     private static JsonDocument Parse(ReadOnlyMemory<byte> body)
     {
@@ -406,9 +408,18 @@ public static class IpcJson
         return options;
     }
 
-    private static void ValidateHeader(IpcProtocolVersion version, Guid id)
+    private static void ValidateWriteHeader(IpcProtocolVersion version, Guid id)
     {
-        if (!version.IsValid || id == Guid.Empty)
+        if (version != IpcProtocolVersion.Current || id == Guid.Empty)
+        {
+            throw new IpcProtocolException(IpcErrorCodes.InvalidRequest);
+        }
+    }
+
+    private static void ValidateResponseOperation<TResult>(IpcEndpoint endpoint, string operation)
+    {
+        if (IpcOperation.Find(operation) is not { } definition
+            || definition.Endpoint != endpoint || definition.ResultType != typeof(TResult))
         {
             throw new IpcProtocolException(IpcErrorCodes.InvalidRequest);
         }

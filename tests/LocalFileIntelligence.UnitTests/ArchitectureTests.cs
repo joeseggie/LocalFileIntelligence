@@ -1,5 +1,6 @@
 using System.Reflection;
 using System.Reflection.Metadata;
+using System.Reflection.Metadata.Ecma335;
 using System.Reflection.PortableExecutable;
 using System.Runtime.CompilerServices;
 using System.Text.Json;
@@ -50,11 +51,13 @@ public sealed class ArchitectureTests
     }
 
     [Fact]
-    public void ContractsDoesNotReferenceIoOrHandleTypes()
+    public void ContractsDoesNotReferenceIoHandleTypesOrNativeModules()
     {
         using FileStream assembly = File.OpenRead(typeof(IpcProtocolVersion).Assembly.Location);
         using PEReader pe = new(assembly, PEStreamOptions.LeaveOpen);
         MetadataReader metadata = pe.GetMetadataReader();
+        Assert.Equal(0, metadata.GetTableRowCount(TableIndex.ModuleRef));
+        Assert.Equal(0, metadata.GetTableRowCount(TableIndex.ImplMap));
         foreach (TypeReferenceHandle handle in metadata.TypeReferences)
         {
             TypeReference type = metadata.GetTypeReference(handle);

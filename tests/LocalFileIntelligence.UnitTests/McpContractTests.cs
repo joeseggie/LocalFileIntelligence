@@ -69,7 +69,7 @@ public sealed class McpContractTests
             if (structured.GetProperty("ok").GetBoolean())
             {
                 JsonElement expected = structured.GetProperty("data");
-                using JsonDocument encodedResponse = JsonDocument.Parse(RoundTripResponse(name, SuccessBody(expected.GetRawText())));
+                using JsonDocument encodedResponse = JsonDocument.Parse(RoundTripResponse(name, SuccessBody(name, expected.GetRawText())));
                 JsonElement actual = encodedResponse.RootElement.GetProperty("result");
                 Assert.True(JsonElement.DeepEquals(expected, actual), $"{name} changed its wire result.");
                 Assert.True(Evaluate(output, JsonSerializer.SerializeToElement(new { ok = true, data = actual })),
@@ -157,16 +157,10 @@ public sealed class McpContractTests
     [InlineData(IpcErrorCodes.InvalidRequest)]
     [InlineData(IpcErrorCodes.UnknownOperation)]
     [InlineData(IpcErrorCodes.ProtocolVersionMismatch)]
-    [InlineData(IpcErrorCodes.RootPathUnsupported)]
-    [InlineData(IpcErrorCodes.RootStorageOverlap)]
-    [InlineData(IpcErrorCodes.RootOverlap)]
-    [InlineData(IpcErrorCodes.RootVerificationFailed)]
-    [InlineData(IpcErrorCodes.RootStateConflict)]
-    [InlineData(IpcErrorCodes.ControlTimeout)]
     public void IpcOnlyErrorsPreserveCorrelationAndAreNeverRetryable(string code)
     {
         IpcError failure = Assert.IsType<IpcError>(IpcJson.ReadResponse<ReadFileResult>(
-            ErrorBody(code, retryable: true), IpcEndpoint.Query, RequestId).Error);
+            ErrorBody(code, retryable: true), IpcEndpoint.Query, QueryOperations.ReadFile, RequestId).Error);
         Assert.Equal(code, failure.Code);
         Assert.Equal(CorrelationId, failure.CorrelationId);
         Assert.False(failure.Retryable);
@@ -189,14 +183,15 @@ public sealed class McpContractTests
     public void RecentActivitySerializesUtcMillisecondsAndNonEmptyUuids()
     {
         using JsonDocument definition = ReadFixture("recent-activity.schema.json");
-        using JsonDocument wire = JsonDocument.Parse(WriteResult(Activity(ActivityOutcome.Denied)));
+        using JsonDocument wire = JsonDocument.Parse(WriteResult(QueryOperations.GetRecentActivity, Activity(ActivityOutcome.Denied)));
         JsonElement result = wire.RootElement.GetProperty("result");
         JsonElement item = result.GetProperty("events")[0];
         Assert.Equal("2026-01-01T00:00:00.123Z", item.GetProperty("occurredAt").GetString());
         Assert.Equal(CorrelationId, item.GetProperty("correlationId").GetGuid());
         Assert.True(Evaluate(BuildSchema(definition.RootElement), result));
         Assert.NotNull(IpcJson.ReadResponse<GetRecentActivityResult>(
-            SuccessBody(result.GetRawText()), IpcEndpoint.Query, RequestId).Result);
+            SuccessBody(QueryOperations.GetRecentActivity, result.GetRawText()),
+            IpcEndpoint.Query, QueryOperations.GetRecentActivity, RequestId).Result);
     }
 
     [Fact]
@@ -209,16 +204,16 @@ public sealed class McpContractTests
 
         JsonElement status = Data(QueryOperations.GetIndexStatus);
         AssertTokens<IndexState>(status, "properties.state", "result.state",
-            value => WriteResult(Status(value, DeclaredLocality.Unknown)));
+            value => WriteResult(QueryOperations.GetIndexStatus, Status(value, DeclaredLocality.Unknown)));
         AssertTokens<DeclaredLocality>(status, "properties.agentLocality.properties.reported", "result.agentLocality.reported",
-            value => WriteResult(Status(IndexState.Idle, value)));
+            value => WriteResult(QueryOperations.GetIndexStatus, Status(IndexState.Idle, value)));
         AssertTokens<RootStatus>(Data(QueryOperations.ListIndexRoots), "properties.roots.items.properties.status", "result.roots.0.status",
-            value => WriteResult(new ListIndexRootsResult
+            value => WriteResult(QueryOperations.ListIndexRoots, new ListIndexRootsResult
             {
                 Roots = [new QueryRoot { RootId = 1, DisplayName = "Synthetic", Enabled = true, Status = value, ContentAllowed = false }],
             }));
         AssertTokens<EntryType>(Data(QueryOperations.GetDirectoryTree), "properties.entries.items.properties.entryType", "result.entries.0.entryType",
-            value => WriteResult(new GetDirectoryTreeResult
+            value => WriteResult(QueryOperations.GetDirectoryTree, new GetDirectoryTreeResult
             {
                 RootId = 1,
                 RelativePath = "",
@@ -229,7 +224,7 @@ public sealed class McpContractTests
             "properties.entryType", "payload.entryType", value => IpcJson.WriteRequest(new IpcRequest<ListDirectoryRequest>(
                 CurrentVersion, RequestId, QueryOperations.ListDirectory, new() { RootId = 1, EntryType = value })));
         AssertTokens<ExtractionState>(Data(QueryOperations.GetFileMetadata), "properties.extractionStatus", "result.extractionStatus",
-            value => WriteResult(new GetFileMetadataResult
+            value => WriteResult(QueryOperations.GetFileMetadata, new GetFileMetadataResult
             {
                 FileId = 1,
                 RootId = 1,
@@ -246,9 +241,9 @@ public sealed class McpContractTests
                 ExtractionStatus = value,
             }));
         AssertTokens<TextEncoding>(Data(QueryOperations.ReadFile), "properties.encoding", "result.encoding",
-            value => WriteResult(new ReadFileResult { FileId = 1, Revision = 1, Text = "", Encoding = value, BytesRead = 0 }));
+            value => WriteResult(QueryOperations.ReadFile, new ReadFileResult { FileId = 1, Revision = 1, Text = "", Encoding = value, BytesRead = 0 }));
         AssertTokens<ActivityOutcome>(recentActivity.RootElement, "properties.events.items.properties.outcome", "result.events.0.outcome",
-            value => WriteResult(Activity(value)));
+            value => WriteResult(QueryOperations.GetRecentActivity, Activity(value)));
     }
 
     [Theory]
@@ -258,14 +253,16 @@ public sealed class McpContractTests
     [InlineData("""{"fileId":1,"revision":1,"text":"","encoding":"utf-16be","bytesRead":0}""")]
     public void ReadersRequireExactEnumTokensAndTheUntrustedMarker(string result) =>
         Assert.Equal(IpcErrorCodes.InvalidRequest, Assert.Throws<IpcProtocolException>(() =>
-            IpcJson.ReadResponse<ReadFileResult>(SuccessBody(result), IpcEndpoint.Query, RequestId)).Code);
+            IpcJson.ReadResponse<ReadFileResult>(SuccessBody(QueryOperations.ReadFile, result),
+                IpcEndpoint.Query, QueryOperations.ReadFile, RequestId)).Code);
 
     [Theory]
     [InlineData("""{"state":"idle","filesIndexed":0,"directoriesIndexed":0,"pendingJobs":0,"indexRevision":0,"processing":"cloud","agentLocality":{"reported":"unknown","assurance":"client_declared"}}""")]
     [InlineData("""{"state":"idle","filesIndexed":0,"directoriesIndexed":0,"pendingJobs":0,"indexRevision":0,"processing":"local","agentLocality":{"reported":"unknown","assurance":null}}""")]
     public void ReadersRejectInvalidStatusMarkers(string result) =>
         Assert.Equal(IpcErrorCodes.InvalidRequest, Assert.Throws<IpcProtocolException>(() =>
-            IpcJson.ReadResponse<GetIndexStatusResult>(SuccessBody(result), IpcEndpoint.Query, RequestId)).Code);
+            IpcJson.ReadResponse<GetIndexStatusResult>(SuccessBody(QueryOperations.GetIndexStatus, result),
+                IpcEndpoint.Query, QueryOperations.GetIndexStatus, RequestId)).Code);
 
     [Fact]
     public void EscapingTheSecondMcpCopyCanExceedTheBudgetForValidIpcText()
@@ -278,11 +275,12 @@ public sealed class McpContractTests
             Encoding = TextEncoding.Utf8,
             BytesRead = 65_536,
         };
-        byte[] body = WriteResult(text);
+        byte[] body = WriteResult(QueryOperations.ReadFile, text);
         using JsonDocument wire = JsonDocument.Parse(body);
         byte[] structured = JsonSerializer.SerializeToUtf8Bytes(new { ok = true, data = wire.RootElement.GetProperty("result") });
         byte[] textCopy = JsonSerializer.SerializeToUtf8Bytes(System.Text.Encoding.UTF8.GetString(structured));
-        Assert.Equal(text.Text, IpcJson.ReadResponse<ReadFileResult>(body, IpcEndpoint.Query, RequestId).Result?.Text);
+        Assert.Equal(text.Text, IpcJson.ReadResponse<ReadFileResult>(
+            body, IpcEndpoint.Query, QueryOperations.ReadFile, RequestId).Result?.Text);
         Assert.True(structured.Length + textCopy.Length > IpcLimits.MaxMcpResultCopiesBytes);
     }
 
@@ -353,23 +351,24 @@ public sealed class McpContractTests
 
     private static byte[] RoundTripResponse(string operation, byte[] body) => operation switch
     {
-        QueryOperations.GetIndexStatus => Reencode<GetIndexStatusResult>(body),
-        QueryOperations.ListIndexRoots => Reencode<ListIndexRootsResult>(body),
-        QueryOperations.SearchFiles => Reencode<SearchFilesResult>(body),
-        QueryOperations.SearchContent => Reencode<SearchContentResult>(body),
-        QueryOperations.ListDirectory => Reencode<ListDirectoryResult>(body),
-        QueryOperations.GetFileMetadata => Reencode<GetFileMetadataResult>(body),
-        QueryOperations.ReadFile => Reencode<ReadFileResult>(body),
-        QueryOperations.GetDirectoryTree => Reencode<GetDirectoryTreeResult>(body),
-        QueryOperations.FindDuplicates => Reencode<FindDuplicatesResult>(body),
+        QueryOperations.GetIndexStatus => Reencode<GetIndexStatusResult>(operation, body),
+        QueryOperations.ListIndexRoots => Reencode<ListIndexRootsResult>(operation, body),
+        QueryOperations.SearchFiles => Reencode<SearchFilesResult>(operation, body),
+        QueryOperations.SearchContent => Reencode<SearchContentResult>(operation, body),
+        QueryOperations.ListDirectory => Reencode<ListDirectoryResult>(operation, body),
+        QueryOperations.GetFileMetadata => Reencode<GetFileMetadataResult>(operation, body),
+        QueryOperations.ReadFile => Reencode<ReadFileResult>(operation, body),
+        QueryOperations.GetDirectoryTree => Reencode<GetDirectoryTreeResult>(operation, body),
+        QueryOperations.FindDuplicates => Reencode<FindDuplicatesResult>(operation, body),
         _ => throw new InvalidOperationException("No MCP tool result fixture for this operation."),
     };
 
-    private static byte[] Reencode<T>(byte[] body) where T : class =>
-        IpcJson.WriteResponse(IpcJson.ReadResponse<T>(body, IpcEndpoint.Query, RequestId), IpcEndpoint.Query, CorrelationId);
+    private static byte[] Reencode<T>(string operation, byte[] body) where T : class =>
+        IpcJson.WriteResponse(IpcJson.ReadResponse<T>(body, IpcEndpoint.Query, operation, RequestId),
+            IpcEndpoint.Query, operation, CorrelationId);
 
-    private static byte[] WriteResult<T>(T result) where T : class =>
-        IpcJson.WriteResponse(Success(result), IpcEndpoint.Query, CorrelationId);
+    private static byte[] WriteResult<T>(string operation, T result) where T : class =>
+        IpcJson.WriteResponse(Success(result), IpcEndpoint.Query, operation, CorrelationId);
 
     private static JsonDocument ReadFixture(string name) =>
         JsonDocument.Parse(File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "Fixtures", name)));

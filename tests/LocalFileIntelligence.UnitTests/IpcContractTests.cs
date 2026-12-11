@@ -38,14 +38,14 @@ public sealed class IpcContractTests
             {
                 SessionId = SessionId,
                 Locality = DeclaredLocality.Cloud,
-            }));
+            }), operation, endpoint);
             Assert.Equal(SessionId, result.SessionId);
             Assert.Equal(DeclaredLocality.Cloud, result.Locality);
         }
         else
         {
             OpenControlSessionResult result = ReadSuccess(
-                Success(new OpenControlSessionResult { SessionId = SessionId }), endpoint);
+                Success(new OpenControlSessionResult { SessionId = SessionId }), operation, endpoint);
             Assert.Equal(SessionId, result.SessionId);
         }
     }
@@ -97,7 +97,8 @@ public sealed class IpcContractTests
     public void OwnerCommandsAndAcknowledgementsRoundTripWithoutLoggingSensitiveValues()
     {
         ManagedRoot paused = Root(7, @"C:\LfiSyntheticRoot", RootStatus.Paused, enabled: true);
-        ManagedRoot pending = Root(7, @"C:\LfiSyntheticRoot", RootStatus.Pending, enabled: true);
+        DateTimeOffset lastScanAt = new(2026, 1, 1, 2, 0, 0, 123, TimeSpan.FromHours(2));
+        ManagedRoot pending = Root(7, @"C:\LfiSyntheticRoot", RootStatus.Pending, enabled: true, lastScanAt: lastScanAt);
         const string query = "syntheticQueryMarker";
         const string text = "syntheticTextMarker";
 
@@ -115,11 +116,13 @@ public sealed class IpcContractTests
         {
             Roots = [paused],
             NextAfterRootId = 7,
-        }), IpcEndpoint.Control);
+        }), ControlOperations.ListManagedRoots, IpcEndpoint.Control);
         Assert.Equal(7, page.NextAfterRootId);
         Assert.Equal(RootStatus.Paused, Assert.Single(page.Roots).Status);
-        Assert.Equal(RootStatus.Pending, ReadSuccess(Success(pending), IpcEndpoint.Control).Status);
-        Assert.Equal(7, ReadSuccess(Success(new RemoveRootResult { RootId = 7 }), IpcEndpoint.Control).RootId);
+        ManagedRoot resumed = ReadSuccess(Success(pending), ControlOperations.SetRootPaused, IpcEndpoint.Control);
+        Assert.Equal(RootStatus.Pending, resumed.Status);
+        Assert.Equal(lastScanAt, resumed.LastScanAt);
+        Assert.Equal(7, ReadSuccess(Success(new RemoveRootResult { RootId = 7 }), ControlOperations.RemoveRoot, IpcEndpoint.Control).RootId);
         IpcRequest<SearchFilesRequest> queryRequest = new(CurrentVersion, RequestId, QueryOperations.SearchFiles, new() { Query = query });
         IpcResponse<ReadFileResult> readResponse = Success(new ReadFileResult
         {
@@ -138,15 +141,43 @@ public sealed class IpcContractTests
     }
 
     [Theory]
+    [InlineData("2026-01-01T00:00:00.1234Z")]
+    [InlineData("2026-01-01T00:00:00Z")]
+    [InlineData("2026-01-01T00:00:00.123+00:00")]
+    [InlineData("2026-01-01T00:00:00.123z")]
+    public void ManagedRootTimestampsRequireUtcMilliseconds(string timestamp)
+    {
+        byte[] body = SuccessBody(ControlOperations.EnrollRoot,
+            $$"""
+            {"rootId":1,"canonicalPath":"C:\\LfiSyntheticRoot","displayName":"Synthetic","enabled":false,
+             "status":"pending","policyRevision":1,"indexRevision":0,"lastScanAt":"{{timestamp}}"}
+            """);
+        AssertReadError<ManagedRoot>(body, IpcErrorCodes.InvalidRequest, ControlOperations.EnrollRoot, IpcEndpoint.Control);
+    }
+
+    [Theory]
     [InlineData(ReindexDisposition.Queued, "queued")]
     [InlineData(ReindexDisposition.Coalesced, "coalesced")]
     public void ReindexAcknowledgementsUseTheDocumentedWireTokens(ReindexDisposition disposition, string token)
     {
         byte[] body = IpcJson.WriteResponse(Success(new ReindexRootResult { RootId = 7, Disposition = disposition }),
-            IpcEndpoint.Control, CorrelationId);
+            IpcEndpoint.Control, ControlOperations.ReindexRoot, CorrelationId);
         using JsonDocument document = JsonDocument.Parse(body);
         Assert.Equal(token, document.RootElement.GetProperty("result").GetProperty("disposition").GetString());
-        Assert.Equal(disposition, IpcJson.ReadResponse<ReindexRootResult>(body, IpcEndpoint.Control, RequestId).Result?.Disposition);
+        Assert.Equal(disposition, IpcJson.ReadResponse<ReindexRootResult>(
+            body, IpcEndpoint.Control, ControlOperations.ReindexRoot, RequestId).Result?.Disposition);
+    }
+
+    [Fact]
+    public void ReindexSuccessCannotConfirmRemoval()
+    {
+        IpcResponse<ReindexRootResult> response = Success(new ReindexRootResult { RootId = 7, Disposition = ReindexDisposition.Queued });
+        Assert.Equal(IpcErrorCodes.InvalidRequest, Assert.Throws<IpcProtocolException>(() =>
+            IpcJson.WriteResponse(response, IpcEndpoint.Control, ControlOperations.RemoveRoot, CorrelationId)).Code);
+
+        byte[] body = IpcJson.WriteResponse(response, IpcEndpoint.Control, ControlOperations.ReindexRoot, CorrelationId);
+        AssertReadError<ReindexRootResult>(body, IpcErrorCodes.InvalidRequest, ControlOperations.RemoveRoot, IpcEndpoint.Control);
+        AssertReadError<RemoveRootResult>(body, IpcErrorCodes.InvalidRequest, ControlOperations.RemoveRoot, IpcEndpoint.Control);
     }
 
     [Theory]
@@ -180,7 +211,7 @@ public sealed class IpcContractTests
             NextAfterRootId = cursor,
         });
         Assert.Equal(IpcErrorCodes.InvalidRequest, Assert.Throws<IpcProtocolException>(() =>
-            IpcJson.WriteResponse(response, IpcEndpoint.Control, CorrelationId)).Code);
+            IpcJson.WriteResponse(response, IpcEndpoint.Control, ControlOperations.ListManagedRoots, CorrelationId)).Code);
     }
 
     [Fact]
@@ -188,9 +219,9 @@ public sealed class IpcContractTests
     {
         IpcResponse<ManagedRoot> response = Success(Root(1, @"C:\LfiSyntheticRoot"));
         Assert.Equal(IpcErrorCodes.InvalidRequest, Assert.Throws<IpcProtocolException>(() =>
-            IpcJson.WriteResponse(response, IpcEndpoint.Query, CorrelationId)).Code);
-        byte[] body = IpcJson.WriteResponse(response, IpcEndpoint.Control, CorrelationId);
-        AssertReadError<ManagedRoot>(body, IpcErrorCodes.InvalidRequest);
+            IpcJson.WriteResponse(response, IpcEndpoint.Query, ControlOperations.EnrollRoot, CorrelationId)).Code);
+        byte[] body = IpcJson.WriteResponse(response, IpcEndpoint.Control, ControlOperations.EnrollRoot, CorrelationId);
+        AssertReadError<ManagedRoot>(body, IpcErrorCodes.InvalidRequest, ControlOperations.EnrollRoot);
     }
 
     [Theory]
@@ -215,12 +246,9 @@ public sealed class IpcContractTests
     public void StableErrorsRoundTripWithoutSystemDetails(IpcEndpoint endpoint, string code, bool retryable)
     {
         IpcError error = IpcError.Create(code, CorrelationId, retryable);
-        byte[] bytes = IpcJson.WriteResponse(IpcResponse<ManagedRoot>.Failure(CurrentVersion, RequestId, error),
-            endpoint, CorrelationId);
-        IpcResponse<ManagedRoot> parsed = IpcJson.ReadResponse<ManagedRoot>(bytes, endpoint, RequestId);
-        Assert.Null(parsed.Result);
-        Assert.Equal(RequestId, parsed.RequestId);
-        IpcError outcome = Assert.IsType<IpcError>(parsed.Error);
+        IpcError outcome = endpoint == IpcEndpoint.Query
+            ? RoundTrip<ReadFileResult>(QueryOperations.ReadFile)
+            : RoundTrip<ManagedRoot>(ControlOperations.EnrollRoot);
         Assert.Equal(code, outcome.Code);
         Assert.Equal(retryable, outcome.Retryable);
         Assert.Equal(CorrelationId, outcome.CorrelationId);
@@ -228,9 +256,40 @@ public sealed class IpcContractTests
         if (code == IpcErrorCodes.ControlTimeout)
         {
             Assert.Contains("outcome is unknown", outcome.Message, StringComparison.Ordinal);
-            Assert.Equal(IpcErrorCodes.InvalidRequest, Assert.Throws<IpcProtocolException>(() =>
-                IpcJson.WriteResponse(parsed, IpcEndpoint.Query, CorrelationId)).Code);
         }
+
+        IpcError RoundTrip<T>(string operation) where T : class
+        {
+            byte[] body = IpcJson.WriteResponse(IpcResponse<T>.Failure(CurrentVersion, RequestId, error),
+                endpoint, operation, CorrelationId);
+            IpcResponse<T> parsed = IpcJson.ReadResponse<T>(body, endpoint, operation, RequestId);
+            Assert.Null(parsed.Result);
+            Assert.Equal(RequestId, parsed.RequestId);
+            return Assert.IsType<IpcError>(parsed.Error);
+        }
+    }
+
+    [Theory]
+    [InlineData(IpcErrorCodes.RootPathUnsupported)]
+    [InlineData(IpcErrorCodes.RootStorageOverlap)]
+    [InlineData(IpcErrorCodes.RootOverlap)]
+    [InlineData(IpcErrorCodes.RootVerificationFailed)]
+    [InlineData(IpcErrorCodes.RootStateConflict)]
+    [InlineData(IpcErrorCodes.ControlTimeout)]
+    public void OwnerOnlyErrorsAreNotExposedToQueryClients(string code)
+    {
+        IpcResponse<ReadFileResult> response = IpcResponse<ReadFileResult>.Failure(
+            CurrentVersion, RequestId, IpcError.Create(code, CorrelationId));
+        Assert.Equal(IpcErrorCodes.InvalidRequest, Assert.Throws<IpcProtocolException>(() =>
+            IpcJson.WriteResponse(response, IpcEndpoint.Query, QueryOperations.ReadFile, CorrelationId)).Code);
+
+        byte[] body = ErrorBody(code, retryable: true);
+        IpcError error = Assert.IsType<IpcError>(IpcJson.ReadResponse<ReadFileResult>(
+            body, IpcEndpoint.Query, QueryOperations.ReadFile, RequestId).Error);
+        Assert.Equal(IpcErrorCodes.ServiceUnavailable, error.Code);
+        Assert.Equal("The local indexing service is unavailable.", error.Message);
+        Assert.Equal(CorrelationId, error.CorrelationId);
+        Assert.False(error.Retryable);
     }
 
     [Fact]
@@ -239,15 +298,25 @@ public sealed class IpcContractTests
         IpcError error = IpcError.Create(IpcErrorCodes.ServiceUnavailable, CorrelationId, retryable: true);
         IpcResponse<ManagedRoot> response = IpcResponse<ManagedRoot>.Failure(CurrentVersion, RequestId, error);
         Assert.Equal(IpcErrorCodes.InvalidRequest, Assert.Throws<IpcProtocolException>(() =>
-            IpcJson.WriteResponse(response, IpcEndpoint.Control, CorrelationId)).Code);
+            IpcJson.WriteResponse(response, IpcEndpoint.Control, ControlOperations.EnrollRoot, CorrelationId)).Code);
 
         byte[] body = ErrorBody(IpcErrorCodes.ServiceUnavailable, retryable: true);
-        IpcError control = Assert.IsType<IpcError>(IpcJson.ReadResponse<ManagedRoot>(body, IpcEndpoint.Control, RequestId).Error);
+        IpcError control = Assert.IsType<IpcError>(IpcJson.ReadResponse<ManagedRoot>(
+            body, IpcEndpoint.Control, ControlOperations.EnrollRoot, RequestId).Error);
         Assert.Equal(error.Code, control.Code);
         Assert.Equal(CorrelationId, control.CorrelationId);
         Assert.False(control.Retryable);
         Assert.True(Assert.IsType<IpcError>(
-            IpcJson.ReadResponse<ReadFileResult>(body, IpcEndpoint.Query, RequestId).Error).Retryable);
+            IpcJson.ReadResponse<ReadFileResult>(body, IpcEndpoint.Query, QueryOperations.ReadFile, RequestId).Error).Retryable);
+    }
+
+    [Theory]
+    [InlineData(1, 1)]
+    [InlineData(2, 0)]
+    public void RequestWriterRequiresTheClientsCurrentVersion(int major, int minor)
+    {
+        IpcRequest<ListIndexRootsRequest> request = new(new(major, minor), RequestId, QueryOperations.ListIndexRoots, new());
+        Assert.Equal(IpcErrorCodes.InvalidRequest, Assert.Throws<IpcProtocolException>(() => IpcJson.WriteRequest(request)).Code);
     }
 
     [Theory]
@@ -258,7 +327,7 @@ public sealed class IpcContractTests
         IpcResponse<ListIndexRootsResult> response = IpcResponse<ListIndexRootsResult>.Success(
             new(major, minor), RequestId, new() { Roots = [] });
         Assert.Equal(IpcErrorCodes.InvalidRequest, Assert.Throws<IpcProtocolException>(() =>
-            IpcJson.WriteResponse(response, IpcEndpoint.Query, CorrelationId)).Code);
+            IpcJson.WriteResponse(response, IpcEndpoint.Query, QueryOperations.ListIndexRoots, CorrelationId)).Code);
     }
 
     [Fact]
@@ -267,7 +336,7 @@ public sealed class IpcContractTests
         IpcResponse<ReadFileResult> response = IpcResponse<ReadFileResult>.Failure(
             CurrentVersion, RequestId, IpcError.Create(IpcErrorCodes.FileNotFound, SessionId));
         Assert.Equal(IpcErrorCodes.InvalidRequest, Assert.Throws<IpcProtocolException>(() =>
-            IpcJson.WriteResponse(response, IpcEndpoint.Query, CorrelationId)).Code);
+            IpcJson.WriteResponse(response, IpcEndpoint.Query, QueryOperations.ReadFile, CorrelationId)).Code);
     }
 
     [Fact]
@@ -277,20 +346,37 @@ public sealed class IpcContractTests
             IpcErrorCodes.ProtocolVersionMismatch);
         Assert.Equal(RequestId, rejection.RequestId);
         byte[] rejectionBody = IpcJson.WriteRejection(rejection, IpcEndpoint.Query, CorrelationId);
-        IpcResponse<ReadFileResult> current = IpcJson.ReadResponse<ReadFileResult>(rejectionBody, IpcEndpoint.Query, RequestId);
+        IpcResponse<ReadFileResult> current = IpcJson.ReadResponse<ReadFileResult>(
+            rejectionBody, IpcEndpoint.Query, QueryOperations.ReadFile, RequestId);
         Assert.Equal(CurrentVersion, current.ProtocolVersion);
         IpcError error = Assert.IsType<IpcError>(current.Error);
         Assert.Equal(IpcErrorCodes.ProtocolVersionMismatch, error.Code);
         Assert.Equal(CorrelationId, error.CorrelationId);
 
         byte[] response = ErrorBody(IpcErrorCodes.ProtocolVersionMismatch, major: 2);
-        IpcResponse<ReadFileResult> reply = IpcJson.ReadResponse<ReadFileResult>(response, IpcEndpoint.Query, RequestId);
+        IpcResponse<ReadFileResult> reply = IpcJson.ReadResponse<ReadFileResult>(
+            response, IpcEndpoint.Query, QueryOperations.ReadFile, RequestId);
         Assert.Equal(new IpcProtocolVersion(2, 0), reply.ProtocolVersion);
         Assert.Equal(IpcErrorCodes.ProtocolVersionMismatch, Assert.IsType<IpcError>(reply.Error).Code);
-        AssertReadError<GetIndexStatusResult>(SuccessBody("{}", major: 2), IpcErrorCodes.ProtocolVersionMismatch);
-        AssertReadError<ReadFileResult>(ErrorBody(IpcErrorCodes.AccessDenied, major: 2), IpcErrorCodes.ProtocolVersionMismatch);
+        AssertReadError<GetIndexStatusResult>(SuccessBody(QueryOperations.GetIndexStatus, "{}", major: 2),
+            IpcErrorCodes.ProtocolVersionMismatch, QueryOperations.GetIndexStatus);
+        AssertReadError<ReadFileResult>(ErrorBody(IpcErrorCodes.AccessDenied, major: 2),
+            IpcErrorCodes.ProtocolVersionMismatch, QueryOperations.ReadFile);
         Assert.Equal(IpcErrorCodes.InvalidRequest, Assert.Throws<IpcProtocolException>(() =>
-            IpcJson.ReadResponse<ReadFileResult>(response, IpcEndpoint.Query, SessionId)).Code);
+            IpcJson.ReadResponse<ReadFileResult>(response, IpcEndpoint.Query, QueryOperations.ReadFile, SessionId)).Code);
+    }
+
+    [Theory]
+    [InlineData(1, IpcErrorCodes.InvalidRequest)]
+    [InlineData(2, IpcErrorCodes.ProtocolVersionMismatch)]
+    public void IncompleteErrorDoesNotHideAForeignMajor(int major, string expectedCode)
+    {
+        byte[] body = Encoding.UTF8.GetBytes(
+            $$$"""
+            {"protocolVersion":{"major":{{{major}}},"minor":0},"requestId":"{{{RequestId:D}}}",
+             "error":{"code":"PROTOCOL_VERSION_MISMATCH","message":"Unsupported version.","correlationId":"{{{CorrelationId:D}}}"}}
+            """);
+        AssertReadError<ReadFileResult>(body, expectedCode, QueryOperations.ReadFile);
     }
 
     [Fact]
@@ -305,9 +391,10 @@ public sealed class IpcContractTests
         Reject(RequestBody(QueryOperations.SearchFiles, """{"query":"synthetic","newFilter":1}""", minor: 3),
             IpcErrorCodes.InvalidRequest);
 
-        byte[] response = SuccessBody("""{"roots":[],"additional":4}""", minor: 3, addition: ""","extra":true""");
+        byte[] response = SuccessBody(QueryOperations.ListIndexRoots, """{"roots":[],"additional":4}""",
+            minor: 3, addition: ""","extra":true""");
         Assert.Empty(Assert.IsType<ListIndexRootsResult>(
-            IpcJson.ReadResponse<ListIndexRootsResult>(response, IpcEndpoint.Query, RequestId).Result).Roots);
+            IpcJson.ReadResponse<ListIndexRootsResult>(response, IpcEndpoint.Query, QueryOperations.ListIndexRoots, RequestId).Result).Roots);
     }
 
     [Fact]
@@ -315,10 +402,11 @@ public sealed class IpcContractTests
     {
         const string operation = "search_by_tag";
         GetRecentActivityResult result = Assert.IsType<GetRecentActivityResult>(
-            IpcJson.ReadResponse<GetRecentActivityResult>(ActivityBody(operation), IpcEndpoint.Query, RequestId).Result);
+            IpcJson.ReadResponse<GetRecentActivityResult>(
+                ActivityBody(operation), IpcEndpoint.Query, QueryOperations.GetRecentActivity, RequestId).Result);
         Assert.Equal(operation, Assert.Single(result.Events).Operation);
         Assert.Equal(IpcErrorCodes.InvalidRequest, Assert.Throws<IpcProtocolException>(() =>
-            IpcJson.WriteResponse(Success(result), IpcEndpoint.Query, CorrelationId)).Code);
+            IpcJson.WriteResponse(Success(result), IpcEndpoint.Query, QueryOperations.GetRecentActivity, CorrelationId)).Code);
     }
 
     [Theory]
@@ -327,20 +415,20 @@ public sealed class IpcContractTests
     [InlineData(QueryOperations.OpenSession)]
     [InlineData(ControlOperations.ListManagedRoots)]
     public void ActivityDoesNotAcceptMalformedOrNonQueryLabels(string operation) =>
-        AssertReadError<GetRecentActivityResult>(ActivityBody(operation), IpcErrorCodes.InvalidRequest);
+        AssertReadError<GetRecentActivityResult>(ActivityBody(operation), IpcErrorCodes.InvalidRequest, QueryOperations.GetRecentActivity);
 
     [Fact]
     public void UnknownErrorIsReadAsAGenericNonRetryableFailureButCannotBeSent()
     {
         byte[] body = ErrorBody("FUTURE_FAILURE", retryable: true);
-        IpcResponse<ReadFileResult> reply = IpcJson.ReadResponse<ReadFileResult>(body, IpcEndpoint.Query, RequestId);
+        IpcResponse<ReadFileResult> reply = IpcJson.ReadResponse<ReadFileResult>(body, IpcEndpoint.Query, QueryOperations.ReadFile, RequestId);
         IpcError error = Assert.IsType<IpcError>(reply.Error);
         Assert.Equal("FUTURE_FAILURE", error.Code);
         Assert.Equal("The local indexing service could not complete the request.", error.Message);
         Assert.False(error.Retryable);
         Assert.Equal(CorrelationId, error.CorrelationId);
         Assert.Equal(IpcErrorCodes.InvalidRequest, Assert.Throws<IpcProtocolException>(() =>
-            IpcJson.WriteResponse(reply, IpcEndpoint.Query, CorrelationId)).Code);
+            IpcJson.WriteResponse(reply, IpcEndpoint.Query, QueryOperations.ReadFile, CorrelationId)).Code);
     }
 
     [Theory]
@@ -375,6 +463,8 @@ public sealed class IpcContractTests
     [InlineData(QueryOperations.SearchFiles, """{"Query":"synthetic"}""", IpcEndpoint.Query)]
     [InlineData(QueryOperations.SearchFiles, """{"query":"synthetic","rootIds":null}""", IpcEndpoint.Query)]
     [InlineData(QueryOperations.SearchFiles, """{"query":"synthetic","rootIds":[]}""", IpcEndpoint.Query)]
+    [InlineData(QueryOperations.SearchFiles, """{"query":"synthetic","rootIds":[null]}""", IpcEndpoint.Query)]
+    [InlineData(QueryOperations.SearchFiles, """{"query":"synthetic","extensions":[null]}""", IpcEndpoint.Query)]
     [InlineData(QueryOperations.SearchFiles, """{"query":"    "}""", IpcEndpoint.Query)]
     [InlineData(QueryOperations.SearchFiles, """{"query":"\uD800"}""", IpcEndpoint.Query)]
     [InlineData(QueryOperations.ReadFile, """{"fileId":1,"path":"C:\\LfiSyntheticRoot"}""", IpcEndpoint.Query)]
@@ -403,20 +493,23 @@ public sealed class IpcContractTests
 
     [Theory]
     [InlineData("""{"protocolVersion":{"major":1,"minor":0},"requestId":"10000000-0000-4000-8000-000000000001"}""")]
-    [InlineData("""{"protocolVersion":{"major":1,"minor":0},"requestId":"10000000-0000-4000-8000-000000000001","result":null}""")]
+    [InlineData("""{"protocolVersion":{"major":1,"minor":0},"requestId":"10000000-0000-4000-8000-000000000001","operation":"list_index_roots","result":null}""")]
     [InlineData("""{"protocolVersion":{"major":1,"minor":0},"requestId":"10000000-0000-4000-8000-000000000001","result":{"roots":[]},"error":null}""")]
     [InlineData("""{"protocolVersion":{"major":1,"minor":0},"requestId":"10000000-0000-4000-8000-000000000001","error":{"code":"INDEX_BUSY","message":"Busy.","retryable":true}}""")]
+    [InlineData("""{"protocolVersion":{"major":1,"minor":0},"requestId":"10000000-0000-4000-8000-000000000001","result":{"roots":[]}}""")]
+    [InlineData("""{"protocolVersion":{"major":1,"minor":0},"requestId":"10000000-0000-4000-8000-000000000001","operation":"list_index_roots","result":{"roots":[null]}}""")]
     public void ResponseRequiresExactlyOneCompleteOutcome(string json) =>
-        AssertReadError<ListIndexRootsResult>(Encoding.UTF8.GetBytes(json), IpcErrorCodes.InvalidRequest);
+        AssertReadError<ListIndexRootsResult>(Encoding.UTF8.GetBytes(json), IpcErrorCodes.InvalidRequest, QueryOperations.ListIndexRoots);
 
     [Fact]
     public void EvenAdditiveResponseFieldsAreSubjectToTheJsonDepthLimit()
     {
-        byte[] BodyWithNestedArrays(int levels) => SuccessBody("""{"roots":[]}""",
+        byte[] BodyWithNestedArrays(int levels) => SuccessBody(QueryOperations.ListIndexRoots, """{"roots":[]}""",
             addition: $""","extra":{new string('[', levels)}0{new string(']', levels)}""");
 
-        Assert.NotNull(IpcJson.ReadResponse<ListIndexRootsResult>(BodyWithNestedArrays(15), IpcEndpoint.Query, RequestId).Result);
-        AssertReadError<ListIndexRootsResult>(BodyWithNestedArrays(16), IpcErrorCodes.InvalidRequest);
+        Assert.NotNull(IpcJson.ReadResponse<ListIndexRootsResult>(
+            BodyWithNestedArrays(15), IpcEndpoint.Query, QueryOperations.ListIndexRoots, RequestId).Result);
+        AssertReadError<ListIndexRootsResult>(BodyWithNestedArrays(16), IpcErrorCodes.InvalidRequest, QueryOperations.ListIndexRoots);
     }
 
     [Fact]
@@ -424,7 +517,7 @@ public sealed class IpcContractTests
     {
         byte[] body = new byte[IpcLimits.MaxBodyBytes + 1];
         Assert.Null(Reject(body, IpcErrorCodes.SizeLimitExceeded).RequestId);
-        AssertReadError<ListIndexRootsResult>(body, IpcErrorCodes.SizeLimitExceeded);
+        AssertReadError<ListIndexRootsResult>(body, IpcErrorCodes.SizeLimitExceeded, QueryOperations.ListIndexRoots);
     }
 
     [Fact]
@@ -461,14 +554,15 @@ public sealed class IpcContractTests
             NextAfterRootId = null,
         };
         byte[] Build(int characters) =>
-            IpcJson.WriteResponse(Success(Page(characters)), IpcEndpoint.Control, CorrelationId);
+            IpcJson.WriteResponse(Success(Page(characters)), IpcEndpoint.Control, ControlOperations.ListManagedRoots, CorrelationId);
 
         int remaining = IpcLimits.MaxBodyBytes - Build(0).Length;
         byte[] atLimit = Build(remaining);
         Assert.Equal(IpcLimits.MaxFrameBytes, atLimit.Length + IpcLimits.FramePrefixBytes);
-        Assert.Null(IpcJson.ReadResponse<ListManagedRootsResult>(atLimit, IpcEndpoint.Control, RequestId).Error);
+        Assert.Null(IpcJson.ReadResponse<ListManagedRootsResult>(
+            atLimit, IpcEndpoint.Control, ControlOperations.ListManagedRoots, RequestId).Error);
         IpcResponse<ListManagedRootsResult> replacement =
-            IpcJson.ReadResponse<ListManagedRootsResult>(Build(remaining + 1), IpcEndpoint.Control, RequestId);
+            IpcJson.ReadResponse<ListManagedRootsResult>(Build(remaining + 1), IpcEndpoint.Control, ControlOperations.ListManagedRoots, RequestId);
         Assert.Null(replacement.Result);
         IpcError error = Assert.IsType<IpcError>(replacement.Error);
         Assert.Equal(IpcErrorCodes.SizeLimitExceeded, error.Code);
@@ -476,28 +570,31 @@ public sealed class IpcContractTests
         Assert.False(error.Retryable);
     }
 
-    private static ManagedRoot Root(long id, string path, RootStatus status = RootStatus.Pending, bool enabled = false) => new()
-    {
-        RootId = id,
-        CanonicalPath = path,
-        DisplayName = "Synthetic",
-        Enabled = enabled,
-        Status = status,
-        PolicyRevision = 1,
-        IndexRevision = 0,
-        LastScanAt = null,
-    };
+    private static ManagedRoot Root(long id, string path,
+        RootStatus status = RootStatus.Pending, bool enabled = false, DateTimeOffset? lastScanAt = null) => new()
+        {
+            RootId = id,
+            CanonicalPath = path,
+            DisplayName = "Synthetic",
+            Enabled = enabled,
+            Status = status,
+            PolicyRevision = 1,
+            IndexRevision = 0,
+            LastScanAt = lastScanAt,
+        };
 
     private static T RoundTripRequest<T>(string operation, T payload) where T : class =>
         Accept<T>(IpcJson.WriteRequest(new IpcRequest<T>(CurrentVersion, RequestId, operation, payload)), IpcEndpoint.Control).Payload;
 
-    private static T ReadSuccess<T>(IpcResponse<T> response, IpcEndpoint endpoint = IpcEndpoint.Query) where T : class =>
-        Assert.IsType<T>(IpcJson.ReadResponse<T>(IpcJson.WriteResponse(response, endpoint, CorrelationId), endpoint, RequestId).Result);
+    private static T ReadSuccess<T>(IpcResponse<T> response, string operation, IpcEndpoint endpoint) where T : class =>
+        Assert.IsType<T>(IpcJson.ReadResponse<T>(
+            IpcJson.WriteResponse(response, endpoint, operation, CorrelationId), endpoint, operation, RequestId).Result);
 
-    private static void AssertReadError<T>(byte[] body, string code) where T : class =>
-        Assert.Equal(code, Assert.Throws<IpcProtocolException>(() => IpcJson.ReadResponse<T>(body, IpcEndpoint.Query, RequestId)).Code);
+    private static void AssertReadError<T>(byte[] body, string code, string operation, IpcEndpoint endpoint = IpcEndpoint.Query)
+        where T : class =>
+        Assert.Equal(code, Assert.Throws<IpcProtocolException>(() => IpcJson.ReadResponse<T>(body, endpoint, operation, RequestId)).Code);
 
-    private static byte[] ActivityBody(string operation) => SuccessBody(
+    private static byte[] ActivityBody(string operation) => SuccessBody(QueryOperations.GetRecentActivity,
         $$"""{"events":[{"occurredAt":"2026-01-01T00:00:00.000Z","operation":{{JsonSerializer.Serialize(operation)}},"outcome":"allowed","errorCode":null,"correlationId":"{{CorrelationId:D}}"}]}""",
         minor: 1);
 
@@ -529,8 +626,8 @@ internal static class IpcWireFixtures
     internal static byte[] RequestBody(string operation, string payload, int major = 1, int minor = 0) =>
         Encoding.UTF8.GetBytes($$"""{"protocolVersion":{"major":{{major}},"minor":{{minor}}},"requestId":"{{RequestId:D}}","operation":"{{operation}}","payload":{{payload}}}""");
 
-    internal static byte[] SuccessBody(string result, int major = 1, int minor = 0, string addition = "") =>
-        Encoding.UTF8.GetBytes($$"""{"protocolVersion":{"major":{{major}},"minor":{{minor}}},"requestId":"{{RequestId:D}}","result":{{result}}{{addition}}}""");
+    internal static byte[] SuccessBody(string operation, string result, int major = 1, int minor = 0, string addition = "") =>
+        Encoding.UTF8.GetBytes($$"""{"protocolVersion":{"major":{{major}},"minor":{{minor}}},"requestId":"{{RequestId:D}}","operation":"{{operation}}","result":{{result}}{{addition}}}""");
 
     internal static byte[] ErrorBody(string code, int major = 1, bool retryable = false) =>
         Encoding.UTF8.GetBytes($$$"""{"protocolVersion":{"major":{{{major}}},"minor":0},"requestId":"{{{RequestId:D}}}","error":{"code":"{{{code}}}","message":"Untrusted peer detail.","retryable":{{{(retryable ? "true" : "false")}}},"correlationId":"{{{CorrelationId:D}}}"}}""");

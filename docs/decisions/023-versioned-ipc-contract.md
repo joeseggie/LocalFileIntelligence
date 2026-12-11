@@ -12,10 +12,16 @@ This issue ships only BCL DTOs and a JSON codec, not listeners, authentication,
 credential provisioning, dispatch, or changes to the public MCP schemas.
 
 Use a numeric `{major,minor}` object rather than a dotted string: neither parsing
-nor compatibility depends on formatting or culture. Use a minimal mismatch
-error readable across majors. Keep requests strict to avoid silently discarding
-intent; readers accept additive response fields without changing the meanings
-of known fields or relaxing required fields, exact enum tokens or branch checks.
+nor compatibility depends on formatting or culture. A correlated, minimal
+version-mismatch error is the only object read across majors. Once the header
+identifies an incompatible major, even an unreadable error reports version
+mismatch. A successful response echoes the requested operation as well as the
+ID so an acknowledgement cannot bind as a different operation's result. Keep
+requests strict to avoid silently discarding intent; readers accept additive
+response fields without changing the meanings of known fields or relaxing
+required fields, exact enum tokens or branch checks. All major-1 readers require
+UTC timestamps with exactly three fractional digits and an uppercase `Z`;
+other precisions and offsets are not minor-version extensions.
 Adding a request field or operation requires negotiated support before sending
 it. Do not send new enum values to readers that cannot understand them. Use
 stable error strings rather than a closed wire enum: older clients treat an

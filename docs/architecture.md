@@ -137,7 +137,8 @@ LFI-050 defines the [v1 IPC wire contract](ipc-contracts.md) under
 - Frame: 4-byte little-endian length followed by UTF-8 JSON. Check length before
   allocation; maximum 1 MiB/frame and 64 KiB/request payload.
 - Request envelope: `protocolVersion`, `requestId` (UUID), `operation`, `payload`.
-  Response: matching ID, typed result or stable error. Reject major-version mismatch.
+  Responses match the ID and echo the operation on success, or carry a stable
+  error. Reject major-version mismatch.
 - Initially one in-flight request per connection with a bounded pool; support
   cancellation, broken pipes, 10-second query/control deadlines, and bounded concurrency.
 - Control commands originate in owner-approved desktop workflows, never in model tools.
