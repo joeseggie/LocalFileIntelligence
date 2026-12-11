@@ -133,35 +133,43 @@ public sealed class McpContractTests
     }
 
     [Fact]
-    public void ExpectedProjectionsOfIpcOnlyErrorsFitEveryToolSchema()
+    public void DocumentedFallbackErrorFitsEveryToolSchema()
     {
         using JsonDocument catalogue = ReadFixture("tools.json");
-        JsonSchema[] schemas = catalogue.RootElement.GetProperty("tools").EnumerateArray()
-            .Select(tool => BuildSchema(tool.GetProperty("outputSchema"))).ToArray();
-        string[] codes =
-        [
-            IpcErrorCodes.InvalidRequest, IpcErrorCodes.UnknownOperation, IpcErrorCodes.ProtocolVersionMismatch,
-            IpcErrorCodes.RootPathUnsupported, IpcErrorCodes.RootStorageOverlap, IpcErrorCodes.RootOverlap,
-            IpcErrorCodes.RootVerificationFailed, IpcErrorCodes.RootStateConflict, IpcErrorCodes.ControlTimeout,
-            "FUTURE_FAILURE",
-        ];
-
-        foreach (string code in codes)
+        JsonElement projection = JsonSerializer.SerializeToElement(new
         {
-            IpcError failure = Assert.IsType<IpcError>(IpcJson.ReadResponse<ReadFileResult>(ErrorBody(code), RequestId).Error);
-            JsonElement projection = JsonSerializer.SerializeToElement(new
+            ok = false,
+            error = new
             {
-                ok = false,
-                error = new
-                {
-                    code = "SERVICE_UNAVAILABLE",
-                    message = "The local indexing service could not complete the request.",
-                    retryable = false,
-                    correlationId = failure.CorrelationId,
-                },
-            });
-            Assert.All(schemas, schema => Assert.True(Evaluate(schema, projection), $"Invalid projection of {code}."));
+                code = "SERVICE_UNAVAILABLE",
+                message = "The local indexing service could not complete the request.",
+                retryable = false,
+                correlationId = CorrelationId,
+            },
+        });
+        foreach (JsonElement tool in catalogue.RootElement.GetProperty("tools").EnumerateArray())
+        {
+            Assert.True(Evaluate(BuildSchema(tool.GetProperty("outputSchema")), projection));
         }
+    }
+
+    [Theory]
+    [InlineData(IpcErrorCodes.InvalidRequest)]
+    [InlineData(IpcErrorCodes.UnknownOperation)]
+    [InlineData(IpcErrorCodes.ProtocolVersionMismatch)]
+    [InlineData(IpcErrorCodes.RootPathUnsupported)]
+    [InlineData(IpcErrorCodes.RootStorageOverlap)]
+    [InlineData(IpcErrorCodes.RootOverlap)]
+    [InlineData(IpcErrorCodes.RootVerificationFailed)]
+    [InlineData(IpcErrorCodes.RootStateConflict)]
+    [InlineData(IpcErrorCodes.ControlTimeout)]
+    public void IpcOnlyErrorsPreserveCorrelationAndAreNeverRetryable(string code)
+    {
+        IpcError failure = Assert.IsType<IpcError>(IpcJson.ReadResponse<ReadFileResult>(
+            ErrorBody(code, retryable: true), IpcEndpoint.Query, RequestId).Error);
+        Assert.Equal(code, failure.Code);
+        Assert.Equal(CorrelationId, failure.CorrelationId);
+        Assert.False(failure.Retryable);
     }
 
     [Fact]
@@ -188,7 +196,7 @@ public sealed class McpContractTests
         Assert.Equal(CorrelationId, item.GetProperty("correlationId").GetGuid());
         Assert.True(Evaluate(BuildSchema(definition.RootElement), result));
         Assert.NotNull(IpcJson.ReadResponse<GetRecentActivityResult>(
-            SuccessBody(result.GetRawText()), RequestId).Result);
+            SuccessBody(result.GetRawText()), IpcEndpoint.Query, RequestId).Result);
     }
 
     [Fact]
@@ -250,14 +258,14 @@ public sealed class McpContractTests
     [InlineData("""{"fileId":1,"revision":1,"text":"","encoding":"utf-16be","bytesRead":0}""")]
     public void ReadersRequireExactEnumTokensAndTheUntrustedMarker(string result) =>
         Assert.Equal(IpcErrorCodes.InvalidRequest, Assert.Throws<IpcProtocolException>(() =>
-            IpcJson.ReadResponse<ReadFileResult>(SuccessBody(result), RequestId)).Code);
+            IpcJson.ReadResponse<ReadFileResult>(SuccessBody(result), IpcEndpoint.Query, RequestId)).Code);
 
     [Theory]
     [InlineData("""{"state":"idle","filesIndexed":0,"directoriesIndexed":0,"pendingJobs":0,"indexRevision":0,"processing":"cloud","agentLocality":{"reported":"unknown","assurance":"client_declared"}}""")]
     [InlineData("""{"state":"idle","filesIndexed":0,"directoriesIndexed":0,"pendingJobs":0,"indexRevision":0,"processing":"local","agentLocality":{"reported":"unknown","assurance":null}}""")]
     public void ReadersRejectInvalidStatusMarkers(string result) =>
         Assert.Equal(IpcErrorCodes.InvalidRequest, Assert.Throws<IpcProtocolException>(() =>
-            IpcJson.ReadResponse<GetIndexStatusResult>(SuccessBody(result), RequestId)).Code);
+            IpcJson.ReadResponse<GetIndexStatusResult>(SuccessBody(result), IpcEndpoint.Query, RequestId)).Code);
 
     [Fact]
     public void EscapingTheSecondMcpCopyCanExceedTheBudgetForValidIpcText()
@@ -274,7 +282,7 @@ public sealed class McpContractTests
         using JsonDocument wire = JsonDocument.Parse(body);
         byte[] structured = JsonSerializer.SerializeToUtf8Bytes(new { ok = true, data = wire.RootElement.GetProperty("result") });
         byte[] textCopy = JsonSerializer.SerializeToUtf8Bytes(System.Text.Encoding.UTF8.GetString(structured));
-        Assert.Equal(text.Text, IpcJson.ReadResponse<ReadFileResult>(body, RequestId).Result?.Text);
+        Assert.Equal(text.Text, IpcJson.ReadResponse<ReadFileResult>(body, IpcEndpoint.Query, RequestId).Result?.Text);
         Assert.True(structured.Length + textCopy.Length > IpcLimits.MaxMcpResultCopiesBytes);
     }
 
@@ -358,7 +366,7 @@ public sealed class McpContractTests
     };
 
     private static byte[] Reencode<T>(byte[] body) where T : class =>
-        IpcJson.WriteResponse(IpcJson.ReadResponse<T>(body, RequestId), IpcEndpoint.Query, CorrelationId);
+        IpcJson.WriteResponse(IpcJson.ReadResponse<T>(body, IpcEndpoint.Query, RequestId), IpcEndpoint.Query, CorrelationId);
 
     private static byte[] WriteResult<T>(T result) where T : class =>
         IpcJson.WriteResponse(Success(result), IpcEndpoint.Query, CorrelationId);

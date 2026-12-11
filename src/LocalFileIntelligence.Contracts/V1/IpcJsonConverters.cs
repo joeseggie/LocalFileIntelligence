@@ -5,6 +5,15 @@ using System.Text.Json.Serialization;
 
 namespace LocalFileIntelligence.Contracts.V1;
 
+internal sealed class IpcEnumConverterFactory : JsonConverterFactory
+{
+    public override bool CanConvert(Type typeToConvert) => typeToConvert.IsEnum;
+
+    public override JsonConverter CreateConverter(Type typeToConvert, JsonSerializerOptions options) =>
+        Activator.CreateInstance(typeof(IpcEnumConverter<>).MakeGenericType(typeToConvert)) as JsonConverter
+        ?? throw new InvalidOperationException("The IPC enum converter could not be created.");
+}
+
 internal sealed class IpcEnumConverter<T> : JsonConverter<T> where T : struct, Enum
 {
     private static readonly Dictionary<T, string> Tokens = Enum.GetValues<T>().ToDictionary(

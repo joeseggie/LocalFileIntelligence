@@ -56,7 +56,8 @@ public static class IpcErrorCodes
     internal static bool IsControlOnly(string code) =>
         code is RootPathUnsupported or RootStorageOverlap or RootOverlap or RootVerificationFailed or RootStateConflict or ControlTimeout;
 
-    internal static bool CanRetry(string code) => code is IndexBusy or ServiceUnavailable;
+    internal static bool CanRetry(string code, IpcEndpoint? endpoint = null) =>
+        code == IndexBusy || (code == ServiceUnavailable && endpoint != IpcEndpoint.Control);
 }
 
 public sealed class IpcError

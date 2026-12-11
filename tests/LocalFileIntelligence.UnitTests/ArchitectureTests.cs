@@ -1,4 +1,6 @@
 using System.Reflection;
+using System.Reflection.Metadata;
+using System.Reflection.PortableExecutable;
 using System.Runtime.CompilerServices;
 using System.Text.Json;
 using System.Xml.Linq;
@@ -44,6 +46,23 @@ public sealed class ArchitectureTests
                     || (type == typeof(IpcJson) && (memberType == typeof(ReadOnlyMemory<byte>) || memberType == typeof(byte[]))),
                     $"{type.Name} exposes {memberType}, which is not an allowed IPC type.");
             }
+        }
+    }
+
+    [Fact]
+    public void ContractsDoesNotReferenceIoOrHandleTypes()
+    {
+        using FileStream assembly = File.OpenRead(typeof(IpcProtocolVersion).Assembly.Location);
+        using PEReader pe = new(assembly, PEStreamOptions.LeaveOpen);
+        MetadataReader metadata = pe.GetMetadataReader();
+        foreach (TypeReferenceHandle handle in metadata.TypeReferences)
+        {
+            TypeReference type = metadata.GetTypeReference(handle);
+            string typeNamespace = metadata.GetString(type.Namespace);
+            Assert.False(typeNamespace is "System.IO" or "Microsoft.Win32.SafeHandles"
+                || typeNamespace.StartsWith("System.IO.", StringComparison.Ordinal)
+                || typeNamespace.StartsWith("Microsoft.Win32.SafeHandles.", StringComparison.Ordinal),
+                $"Contracts references {typeNamespace}.{metadata.GetString(type.Name)}.");
         }
     }
 

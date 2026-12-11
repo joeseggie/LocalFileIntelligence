@@ -63,8 +63,8 @@ internal sealed record IpcOperation(
     internal static IpcOperation? Find(string? operation) =>
         operation is not null ? Operations.GetValueOrDefault(operation) : null;
 
-    internal static bool SupportsResult(Type resultType, IpcEndpoint? endpoint = null) =>
-        Operations.Values.Any(operation => operation.ResultType == resultType && (endpoint is null || operation.Endpoint == endpoint));
+    internal static bool SupportsResult(Type resultType, IpcEndpoint endpoint) =>
+        Operations.Values.Any(operation => operation.ResultType == resultType && operation.Endpoint == endpoint);
 
     private static IpcOperation Define<TRequest, TResult>(IpcEndpoint endpoint = IpcEndpoint.Query)
         where TRequest : class where TResult : class =>

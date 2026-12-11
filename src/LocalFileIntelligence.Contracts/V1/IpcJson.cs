@@ -1,4 +1,5 @@
 using System.Buffers;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Encodings.Web;
 using System.Text.Json;
@@ -65,7 +66,7 @@ public static class IpcJson
                 return Reject(IpcErrorCodes.InvalidRequest);
             }
 
-            if (StrictUtf8.GetByteCount(payload.GetRawText()) > IpcLimits.MaxRequestPayloadBytes)
+            if (JsonMarshal.GetRawUtf8Value(payload).Length > IpcLimits.MaxRequestPayloadBytes)
             {
                 return Reject(IpcErrorCodes.SizeLimitExceeded);
             }
@@ -117,9 +118,10 @@ public static class IpcJson
         }, IpcLimits.MaxBodyBytes);
     }
 
-    public static IpcResponse<TResult> ReadResponse<TResult>(ReadOnlyMemory<byte> body, Guid expectedRequestId)
+    public static IpcResponse<TResult> ReadResponse<TResult>(ReadOnlyMemory<byte> body, IpcEndpoint endpoint, Guid expectedRequestId)
         where TResult : class
     {
+        ValidateEndpoint(endpoint);
         if (expectedRequestId == Guid.Empty)
         {
             throw new ArgumentException("The expected request ID must not be empty.", nameof(expectedRequestId));
@@ -154,12 +156,17 @@ public static class IpcJson
                 IpcError ipcError = Bind<IpcError>(error, ResponseOptions);
                 if (!versionMismatch || ipcError.Code == IpcErrorCodes.ProtocolVersionMismatch)
                 {
+                    if (ipcError.Retryable && !IpcErrorCodes.CanRetry(ipcError.Code, endpoint))
+                    {
+                        ipcError = IpcError.Create(ipcError.Code, ipcError.CorrelationId);
+                    }
+
                     return IpcResponse<TResult>.Failure(version, id, ipcError);
                 }
             }
             else if (!versionMismatch)
             {
-                if (!IpcOperation.SupportsResult(typeof(TResult)))
+                if (!IpcOperation.SupportsResult(typeof(TResult), endpoint))
                 {
                     throw new JsonException();
                 }
@@ -187,18 +194,14 @@ public static class IpcJson
         ArgumentNullException.ThrowIfNull(response);
         ValidateEndpoint(endpoint);
         RequireCorrelationId(correlationId);
-        ValidateHeader(response.ProtocolVersion, response.RequestId);
+        if (response.ProtocolVersion != IpcProtocolVersion.Current || response.RequestId == Guid.Empty)
+        {
+            throw new IpcProtocolException(IpcErrorCodes.InvalidRequest);
+        }
 
         if (response.Error is { } error)
         {
-            if (IpcErrorCodes.KnownMessage(error.Code) is null
-                || (endpoint == IpcEndpoint.Query && IpcErrorCodes.IsControlOnly(error.Code))
-                || (endpoint == IpcEndpoint.Control && error.Code == IpcErrorCodes.ServiceUnavailable && error.Retryable))
-            {
-                throw new IpcProtocolException(IpcErrorCodes.InvalidRequest);
-            }
-
-            return EncodeError(response.ProtocolVersion, response.RequestId, error);
+            return EncodeError(response.RequestId, error, endpoint, correlationId);
         }
 
         if (!IpcOperation.SupportsResult(typeof(TResult), endpoint)
@@ -219,9 +222,22 @@ public static class IpcJson
         }
         catch (IpcProtocolException failure) when (failure.Code == IpcErrorCodes.SizeLimitExceeded)
         {
-            return EncodeError(response.ProtocolVersion, response.RequestId,
-                IpcError.Create(IpcErrorCodes.SizeLimitExceeded, correlationId));
+            return EncodeError(response.RequestId, IpcError.Create(IpcErrorCodes.SizeLimitExceeded, correlationId),
+                endpoint, correlationId);
         }
+    }
+
+    public static byte[] WriteRejection(IpcRequestReadResult.Rejected rejection, IpcEndpoint endpoint, Guid correlationId)
+    {
+        ArgumentNullException.ThrowIfNull(rejection);
+        ValidateEndpoint(endpoint);
+        RequireCorrelationId(correlationId);
+        if (rejection.RequestId is not { } id || id == Guid.Empty)
+        {
+            throw new IpcProtocolException(IpcErrorCodes.InvalidRequest);
+        }
+
+        return EncodeError(id, rejection.Error, endpoint, correlationId);
     }
 
     internal static T BindRequest<T>(JsonElement payload) where T : class
@@ -342,14 +358,24 @@ public static class IpcJson
         writer.WriteString("requestId", id);
     }
 
-    private static byte[] EncodeError(IpcProtocolVersion version, Guid id, IpcError error) =>
-        Encode(writer =>
+    private static byte[] EncodeError(Guid id, IpcError error, IpcEndpoint endpoint, Guid correlationId)
+    {
+        ArgumentNullException.ThrowIfNull(error);
+        if (error.CorrelationId != correlationId || IpcErrorCodes.KnownMessage(error.Code) is null
+            || (endpoint == IpcEndpoint.Query && IpcErrorCodes.IsControlOnly(error.Code))
+            || (error.Retryable && !IpcErrorCodes.CanRetry(error.Code, endpoint)))
         {
-            StartEnvelope(writer, version, id);
+            throw new IpcProtocolException(IpcErrorCodes.InvalidRequest);
+        }
+
+        return Encode(writer =>
+        {
+            StartEnvelope(writer, IpcProtocolVersion.Current, id);
             writer.WritePropertyName("error");
             JsonSerializer.Serialize(writer, error, ResponseOptions);
             writer.WriteEndObject();
         }, IpcLimits.MaxBodyBytes);
+    }
 
     private static byte[] Encode(Action<Utf8JsonWriter> write, int limit)
     {
@@ -376,15 +402,7 @@ public static class IpcJson
             Encoder = Encoder,
         };
         options.Converters.Add(new IpcTimestampConverter());
-        options.Converters.Add(new IpcEnumConverter<IndexState>());
-        options.Converters.Add(new IpcEnumConverter<DeclaredLocality>());
-        options.Converters.Add(new IpcEnumConverter<RootStatus>());
-        options.Converters.Add(new IpcEnumConverter<EntryType>());
-        options.Converters.Add(new IpcEnumConverter<EntryTypeFilter>());
-        options.Converters.Add(new IpcEnumConverter<ExtractionState>());
-        options.Converters.Add(new IpcEnumConverter<TextEncoding>());
-        options.Converters.Add(new IpcEnumConverter<ActivityOutcome>());
-        options.Converters.Add(new IpcEnumConverter<ReindexDisposition>());
+        options.Converters.Add(new IpcEnumConverterFactory());
         return options;
     }
 

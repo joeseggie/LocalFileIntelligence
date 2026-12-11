@@ -19,8 +19,11 @@ of known fields or relaxing required fields, exact enum tokens or branch checks.
 Adding a request field or operation requires negotiated support before sending
 it. Do not send new enum values to readers that cannot understand them. Use
 stable error strings rather than a closed wire enum: older clients treat an
-unknown code as a generic non-retryable failure. Breaking changes require a new
-major. LFI-054 owns minor negotiation and live compatibility checks.
+unknown code as a generic non-retryable failure. Recent-activity operation names
+are also open labels on read, so adding a query operation does not require
+filtering otherwise eligible activity by peer minor. Writers still emit only
+known, non-handshake query names. Breaking changes require a new major. LFI-054
+owns minor negotiation and live compatibility checks.
 
 Require a handshake from the first major. Verify the OS server identity before
 sending the capability on that connection rather than adding a second

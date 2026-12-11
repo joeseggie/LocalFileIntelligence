@@ -158,10 +158,22 @@ internal static class IpcPayloadValidation
         value is { Length: 64 } && value.All(static c => c is >= '0' and <= '9' or >= 'a' and <= 'f');
 
     private static bool Activity(ActivityEvent item, bool writing) =>
-        IpcOperation.Find(item.Operation)?.Endpoint == IpcEndpoint.Query && item.Operation != QueryOperations.OpenSession
-        && Enum.IsDefined(item.Outcome) && item.CorrelationId != Guid.Empty
+        ActivityOperation(item.Operation, writing) && Enum.IsDefined(item.Outcome) && item.CorrelationId != Guid.Empty
         && (item.ErrorCode is null || (IsErrorCode(item.ErrorCode) && !IpcErrorCodes.IsControlOnly(item.ErrorCode)
             && (!writing || IpcErrorCodes.KnownMessage(item.ErrorCode) is not null)));
+
+    private static bool ActivityOperation(string? operation, bool writing)
+    {
+        if (operation is not { Length: >= 1 and <= 64 } || !char.IsAsciiLetterLower(operation[0])
+            || !operation.All(static c => char.IsAsciiLetterLower(c) || char.IsAsciiDigit(c) || c == '_'))
+        {
+            return false;
+        }
+
+        return IpcOperation.Find(operation) is { } definition
+            ? definition.Endpoint == IpcEndpoint.Query && operation != QueryOperations.OpenSession
+            : !writing;
+    }
 
     private static bool Managed(ManagedRoot root) =>
         root.RootId > 0 && Path(root.CanonicalPath) && Text(root.DisplayName, 1, 256)

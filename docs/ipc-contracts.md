@@ -25,12 +25,13 @@ other envelope fields. Count UTF-8 bytes after escaping, not characters.
 ```
 
 - Request, session, and correlation IDs are non-empty UUIDs in `D` form. A
-  response carries the server's version, echoes `requestId`, and has exactly
-  one object `result` or `error`. The service generates a separate correlation
-  UUID per request. Never fabricate a
-  request ID: close without reply if the frame cannot be parsed and
-  correlated safely. With an unambiguous ID, a bad payload shape returns
-  `INVALID_REQUEST`; oversized payloads return `SIZE_LIMIT_EXCEEDED`.
+  response carries the server's current version, echoes `requestId`, and has
+  exactly one object `result` or `error`. The error's correlation ID must
+  match the separate UUID the service generated for that request. Use
+  `WriteRejection` for a rejected request with a known ID. If the frame cannot
+  be parsed and correlated safely, close without replying. With an
+  unambiguous ID, a bad payload shape returns `INVALID_REQUEST`; oversized
+  payloads return `SIZE_LIMIT_EXCEEDED`.
 - Verify IDs and major version before interpreting typed data. Across majors, read
   only the minimal, correlated `PROTOCOL_VERSION_MISMATCH` error envelope; reject
   any other reply. A higher minor may use the known subset. A new operation or
@@ -40,7 +41,8 @@ other envelope fields. Count UTF-8 bytes after escaping, not characters.
   16. Responses can add fields but cannot omit established fields or introduce
   closed-enum values unsupported by the receiver. Null is distinct from an absent
   request member. A required nullable result member must still be present. Write
-  UTC timestamps as `yyyy-MM-dd'T'HH:mm:ss.fff'Z'`.
+  UTC timestamps as `yyyy-MM-dd'T'HH:mm:ss.fff'Z'`. Read and write success
+  results only on their declared endpoint.
 - If an encoded response cannot fit, replace it with a correlated non-retryable
   `SIZE_LIMIT_EXCEEDED` before sending any bytes. Never truncate a frame or JSON
   value. For MCP-facing results budget at most 248 KiB for the combined
@@ -88,7 +90,8 @@ a bounded commit starts, let it finish without sending a late success reply.
 A connected caller gets non-retryable `CONTROL_TIMEOUT` on deadline; after a
 lost reply, show unknown-outcome guidance locally. Refresh `list_managed_roots`
 before acting again; do not automatically replay an uncertain write. There is
-no cancel message or cancellation reply in v1.
+no cancel message or cancellation reply in v1. The control response reader
+treats `SERVICE_UNAVAILABLE` as non-retryable even if the peer marks it retryable.
 
 Never log or destructure DTOs, protocol JSON, paths, query strings, file text or
 credentials. Log allowlisted codes and correlation IDs. Do not put credentials
@@ -111,8 +114,12 @@ in process arguments or committed examples.
 
 These are the [MCP tool and resource payloads](mcp-contracts.md) without the MCP
 wrapper. Status and roots resources reuse the corresponding query DTOs. Recent
-activity is a resource, not a tenth tool, and includes only current-client
-redacted events with known query operation names. Prompts have no pipe operation.
+activity is a resource, not a tenth tool. Writers emit only current-client
+redacted events for known non-handshake query operations. Operation labels
+match `[a-z][a-z0-9_]{0,63}`. To allow new query operations in a later minor,
+readers accept unfamiliar labels of that shape but still reject known control
+and handshake operations. These labels are data, not operation invocations.
+Prompts have no pipe operation.
 
 Indexed IDs are positive 64-bit integers, not capabilities. Omitted `rootIds`
 means currently granted roots, not all registered roots; `null` or `[]` is
