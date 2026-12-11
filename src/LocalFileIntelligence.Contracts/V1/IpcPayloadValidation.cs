@@ -1,0 +1,197 @@
+using System.Buffers;
+using System.Text;
+using System.Text.Json;
+
+namespace LocalFileIntelligence.Contracts.V1;
+
+internal static class IpcPayloadValidation
+{
+    private const int MaxPathLength = 32_767;
+    private const int MaxRoots = 32;
+
+    internal static bool IsRequest(object? value) => value switch
+    {
+        OpenSessionRequest request => IsProfile(request.ProfileId) && IsCapability(request.Capability),
+        GetIndexStatusRequest or ListIndexRootsRequest or GetRecentActivityRequest => true,
+        SearchFilesRequest request => Query(request.Query) && RootIds(request.RootIds) && Extensions(request.Extensions)
+            && Page(request.Limit, request.Offset, request.ExpectedIndexRevision),
+        SearchContentRequest request => Query(request.Query) && RootIds(request.RootIds)
+            && Page(request.Limit, request.Offset, request.ExpectedIndexRevision),
+        ListDirectoryRequest request => request.RootId > 0 && Text(request.RelativePath, 0, MaxPathLength)
+            && Enum.IsDefined(request.EntryType) && Extensions(request.Extensions)
+            && Page(request.Limit, request.Offset, request.ExpectedIndexRevision),
+        GetFileMetadataRequest request => request.FileId > 0,
+        ReadFileRequest request => request.FileId > 0 && request.MaxBytes is >= 1 and <= 65_536
+            && request.ExpectedRevision is null or >= 1,
+        GetDirectoryTreeRequest request => request.RootId > 0 && Text(request.RelativePath, 0, MaxPathLength)
+            && request.Depth is >= 1 and <= 8 && request.EntryLimit is >= 1 and <= 1000,
+        FindDuplicatesRequest request => RootIds(request.RootIds) && request.MinimumSize >= 0
+            && request.Limit is >= 1 and <= 100,
+        ListManagedRootsRequest request => request.AfterRootId >= 0 && request.Limit is >= 1 and <= MaxRoots,
+        EnrollRootRequest request => Text(request.SelectedPath, 1, MaxPathLength),
+        SetRootEnabledRequest request => request.RootId > 0,
+        SetRootPausedRequest request => request.RootId > 0,
+        RootIdRequest request => request.RootId > 0,
+        _ => false,
+    };
+
+    internal static bool IsResult(object? value, bool writing) => value switch
+    {
+        OpenSessionResult result => result.SessionId != Guid.Empty && Enum.IsDefined(result.Locality),
+        OpenControlSessionResult result => result.SessionId != Guid.Empty,
+        GetIndexStatusResult result => Enum.IsDefined(result.State) && result.FilesIndexed >= 0
+            && result.DirectoriesIndexed >= 0 && result.PendingJobs >= 0 && result.IndexRevision >= 0
+            && result.AgentLocality is { } locality && Enum.IsDefined(locality.Reported),
+        ListIndexRootsResult result => List(result.Roots, MaxRoots, static root => root.RootId > 0
+            && Text(root.DisplayName, 1, 256) && Enum.IsDefined(root.Status)),
+        SearchFilesResult result => ResultPage(result.NextOffset, result.IndexRevision)
+            && List(result.Entries, 100, static entry => Entry(entry.FileId, entry.RelativePath, entry.EntryType, entry.SizeBytes)
+                && entry.RootId > 0 && Text(entry.Name, 1, 255) && entry.Revision > 0),
+        SearchContentResult result => ResultPage(result.NextOffset, result.IndexRevision)
+            && List(result.Matches, 100, static match => match.FileId > 0 && match.RootId > 0
+                && Path(match.RelativePath) && match.Revision > 0 && Text(match.Excerpt, 0, 512) && double.IsFinite(match.Rank)),
+        ListDirectoryResult result => result.RootId > 0 && Text(result.RelativePath, 0, MaxPathLength)
+            && ResultPage(result.NextOffset, result.IndexRevision)
+            && List(result.Entries, 100, static entry => Entry(entry.FileId, entry.RelativePath, entry.EntryType, entry.SizeBytes)
+                && Text(entry.Name, 1, 255)),
+        GetFileMetadataResult result => Entry(result.FileId, result.RelativePath, result.EntryType, result.SizeBytes)
+            && result.RootId > 0 && Text(result.Name, 1, 255) && Text(result.Extension, 0, 256)
+            && (result.Sha256 is null || Digest(result.Sha256)) && Enum.IsDefined(result.ExtractionStatus) && result.Revision > 0,
+        ReadFileResult result => result.FileId > 0 && result.Revision > 0 && Text(result.Text, 0, 65_536)
+            && Enum.IsDefined(result.Encoding) && result.BytesRead is >= 0 and <= 65_536,
+        GetDirectoryTreeResult result => result.RootId > 0 && Text(result.RelativePath, 0, MaxPathLength)
+            && List(result.Entries, 1000, static entry => entry.FileId > 0 && Path(entry.RelativePath)
+                && Enum.IsDefined(entry.EntryType) && entry.Depth is >= 1 and <= 8),
+        FindDuplicatesResult result => List(result.Groups, 100, static group => Digest(group.Sha256) && group.SizeBytes >= 0
+            && List(group.Files, 100, static member => member.FileId > 0 && member.RootId > 0 && Path(member.RelativePath))
+            && group.Files.Count >= 2 && group.TotalFiles >= group.Files.Count
+            && group.Truncated == (group.TotalFiles > group.Files.Count)),
+        GetRecentActivityResult result => List(result.Events, 100, item => Activity(item, writing)),
+        ListManagedRootsResult result => List(result.Roots, MaxRoots, Managed)
+            && OrderedRootIds(result.Roots, result.NextAfterRootId),
+        ManagedRoot result => Managed(result),
+        RemoveRootResult result => result.RootId > 0,
+        ReindexRootResult result => result.RootId > 0 && Enum.IsDefined(result.Disposition),
+        _ => false,
+    };
+
+    internal static bool HasResultMarkers(object result, JsonElement json) => result switch
+    {
+        GetIndexStatusResult status => json.TryGetProperty("processing", out JsonElement processing)
+            && processing.ValueKind == JsonValueKind.String && processing.ValueEquals(status.Processing)
+            && json.GetProperty("agentLocality").TryGetProperty("assurance", out JsonElement assurance)
+            && assurance.ValueKind == JsonValueKind.String && assurance.ValueEquals(status.AgentLocality.Assurance),
+        SearchFilesResult or SearchContentResult or ListDirectoryResult or GetFileMetadataResult
+            or ReadFileResult or GetDirectoryTreeResult or FindDuplicatesResult =>
+            json.TryGetProperty("untrusted", out JsonElement untrusted) && untrusted.ValueKind == JsonValueKind.True,
+        _ => true,
+    };
+
+    internal static bool IsErrorCode(string? code) => code is { Length: >= 1 and <= 64 }
+        && code.All(static c => c is >= 'A' and <= 'Z' or >= '0' and <= '9' or '_');
+
+    internal static bool Text(string? value, int min, int max)
+    {
+        if (value is null || value.Length < min || value.Length > 2 * max)
+        {
+            return false;
+        }
+
+        int scalars = 0;
+        ReadOnlySpan<char> remaining = value;
+        while (!remaining.IsEmpty)
+        {
+            if (Rune.DecodeFromUtf16(remaining, out _, out int consumed) != OperationStatus.Done || ++scalars > max)
+            {
+                return false;
+            }
+
+            remaining = remaining[consumed..];
+        }
+
+        return scalars >= min;
+    }
+
+    private static bool IsProfile(string? profile) => profile is { Length: >= 1 and <= 64 }
+        && profile.All(static c => char.IsAsciiLetterOrDigit(c) || c is '.' or '_' or '-');
+
+    private static bool IsCapability(string? capability) => capability is { Length: 43 }
+        && capability.All(static c => char.IsAsciiLetterOrDigit(c) || c is '_' or '-')
+        && "AEIMQUYcgkosw048".Contains(capability[^1], StringComparison.Ordinal);
+
+    private static bool RootIds(IReadOnlyList<long>? ids) => ids is null
+        || (ids.Count is >= 1 and <= MaxRoots && ids.All(static id => id > 0) && ids.Distinct().Count() == ids.Count);
+
+    private static bool Extensions(IReadOnlyList<string>? extensions) => extensions is null
+        || (extensions.Count is >= 1 and <= 32 && extensions.All(IsExtension)
+            && extensions.Distinct(StringComparer.Ordinal).Count() == extensions.Count);
+
+    private static bool IsExtension(string? value)
+    {
+        if (value is not { Length: >= 2 and <= 17 } || value[0] != '.')
+        {
+            return false;
+        }
+
+        foreach (char character in value.AsSpan(1))
+        {
+            if (!char.IsAsciiLetterOrDigit(character))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static bool Query(string? query) => !string.IsNullOrWhiteSpace(query) && Text(query, 1, 1024);
+    private static bool Path(string? path) => Text(path, 1, MaxPathLength);
+    private static bool Page(int limit, int offset, long? revision) =>
+        limit is >= 1 and <= 100 && offset is >= 0 and <= 10_000 && revision is null or >= 0;
+    private static bool ResultPage(int? nextOffset, long revision) =>
+        nextOffset is null or (>= 1 and <= 10_000) && revision >= 0;
+    private static bool List<T>(IReadOnlyList<T>? list, int max, Func<T, bool> valid) where T : class =>
+        list is not null && list.Count <= max && list.All(item => item is not null && valid(item));
+    private static bool Entry(long fileId, string path, EntryType entryType, long size) =>
+        fileId > 0 && Path(path) && Enum.IsDefined(entryType) && size >= 0;
+    private static bool Digest(string? value) =>
+        value is { Length: 64 } && value.All(static c => c is >= '0' and <= '9' or >= 'a' and <= 'f');
+
+    private static bool Activity(ActivityEvent item, bool writing) =>
+        ActivityOperation(item.Operation, writing) && Enum.IsDefined(item.Outcome) && item.CorrelationId != Guid.Empty
+        && (item.ErrorCode is null || (IsErrorCode(item.ErrorCode) && !IpcErrorCodes.IsControlOnly(item.ErrorCode)
+            && (!writing || IpcErrorCodes.KnownMessage(item.ErrorCode) is not null)));
+
+    private static bool ActivityOperation(string? operation, bool writing)
+    {
+        if (operation is not { Length: >= 1 and <= 64 } || !char.IsAsciiLetterLower(operation[0])
+            || !operation.All(static c => char.IsAsciiLetterLower(c) || char.IsAsciiDigit(c) || c == '_'))
+        {
+            return false;
+        }
+
+        return IpcOperation.Find(operation) is { } definition
+            ? definition.Endpoint == IpcEndpoint.Query && operation != QueryOperations.OpenSession
+            : !writing;
+    }
+
+    private static bool Managed(ManagedRoot root) =>
+        root.RootId > 0 && Path(root.CanonicalPath) && Text(root.DisplayName, 1, 256)
+        && Enum.IsDefined(root.Status) && root.PolicyRevision > 0 && root.IndexRevision >= 0;
+
+    private static bool OrderedRootIds(IReadOnlyList<ManagedRoot> roots, long? nextId)
+    {
+        long last = 0;
+        foreach (ManagedRoot root in roots)
+        {
+            if (root.RootId <= last)
+            {
+                return false;
+            }
+
+            last = root.RootId;
+        }
+
+        return nextId is null || (last > 0 && last == nextId);
+    }
+}
