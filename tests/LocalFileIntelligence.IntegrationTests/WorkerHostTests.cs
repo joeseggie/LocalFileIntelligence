@@ -351,11 +351,14 @@ public sealed partial class WorkerHostTests : IDisposable
         }
 
         IServiceHealthQueries? health = null;
+        int creates = 0;
         (int exit, string output, string error) = await RunSinglePassAsync(Data, new(CaptureHealthQueries: value => health = value,
-            Ipc: new(Transport: new(Creating: (_, _) => throw new InvalidOperationException("IPC must not bind on migration failure.")))));
+            Ipc: new(Transport: new(Creating: (_, _) => Interlocked.Increment(ref creates)))));
         Assert.Equal(7, exit);
         Assert.Contains("MIGRATION_FAILED", error);
         Assert.Empty(output);
+        Assert.Equal(0, Volatile.Read(ref creates));
+        AssertNoIpcDiagnostics(Data);
         AssertRedacted(error);
         await AssertHostFailureAsync(health, ServicePhase.Migrating, "MIGRATION_FAILED");
         using WorkerStorageOwner next = await SqliteConnectionFactory.CreateForWorkerAsync(Data);

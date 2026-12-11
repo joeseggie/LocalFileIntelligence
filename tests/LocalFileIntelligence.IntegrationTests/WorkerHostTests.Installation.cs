@@ -194,12 +194,15 @@ public sealed partial class WorkerHostTests
             Assert.Equal(1L, scan.Progress.FilesProcessed);
         });
 
+        int creates = 0;
         var preflight = await RunInstallationAttemptAsync(fixture.Data, ServiceTokenFactsFixture.OwnerSid, SimulatedOwner(fixture),
-            ipc: new(Transport: new(Creating: (_, _) => throw new InvalidOperationException("IPC must not bind during preflight."))));
+            ipc: new(Transport: new(Creating: (_, _) => Interlocked.Increment(ref creates))));
         Assert.Equal(0, preflight.Exit);
         Assert.Equal(0, preflight.ServiceStatus);
         Assert.Equal("INSTALL_VALIDATION_PASSED", preflight.Event[1]);
         Assert.Equal(1, preflight.Event[4]);
+        Assert.Equal(0, Volatile.Read(ref creates));
+        AssertNoIpcDiagnostics(fixture.Data);
     }
 
     [WindowsFact]

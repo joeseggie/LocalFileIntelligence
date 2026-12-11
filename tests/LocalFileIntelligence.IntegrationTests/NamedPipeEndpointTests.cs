@@ -130,6 +130,8 @@ public sealed class NamedPipeEndpointTests
     [InlineData("throws")]
     [InlineData("wrong_type")]
     [InlineData("control_only")]
+    [InlineData("null_reply")]
+    [InlineData("encode_throws")]
     public async Task BadHandlerDoesNotBlameTheClientOrFaultTheServer(string behavior)
     {
         int calls = 0;
@@ -139,7 +141,10 @@ public sealed class NamedPipeEndpointTests
             {
                 "throws" => throw new InvalidOperationException("private-synthetic-handler-error"),
                 "wrong_type" => ControlResult(),
-                _ => new PipeReply.Failure(IpcErrorCodes.ControlTimeout),
+                "control_only" => new PipeReply.Failure(IpcErrorCodes.ControlTimeout),
+                "null_reply" => null!,
+                "encode_throws" => new UnencodableReply(),
+                _ => throw new ArgumentOutOfRangeException(nameof(behavior)),
             }),
         });
         using CancellationTokenSource test = new(Limit);
@@ -154,6 +159,7 @@ public sealed class NamedPipeEndpointTests
             PipeObservation diagnostic = await fixture.NextAsync(test.Token);
             Assert.Equal(behavior == "throws" ? PipeReason.HandlerFailed : PipeReason.InvalidReply, diagnostic.Reason);
             Assert.Equal(error.CorrelationId, diagnostic.CorrelationId);
+            await AssertClosedAsync(client, test.Token);
         }
 
         using NamedPipeClientStream next = await fixture.ConnectAsync(IpcEndpoint.Query, test.Token);
@@ -529,6 +535,12 @@ public sealed class NamedPipeEndpointTests
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool GetNamedPipeHandleStateW(SafePipeHandle pipe, nint state, out uint instances,
         nint maxCollectionCount, nint collectDataTimeout, nint userName, uint maxUserNameSize);
+
+    private sealed record UnencodableReply : PipeReply
+    {
+        internal override byte[] Encode(IpcEndpoint endpoint, IpcRequest request, Guid correlationId) =>
+            throw new NotSupportedException("private-synthetic-encode-error");
+    }
 
     private sealed class Fixture : IAsyncDisposable
     {

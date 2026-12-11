@@ -224,16 +224,42 @@ public sealed partial class WorkerHostTests
     [WindowsFact]
     public async Task IpcOwnerMismatchFailsBeforeOpeningStorage()
     {
-        Guid suffix = Guid.NewGuid();
-        PipeNames names = PipeNames.For(WindowsServiceTokenFactsReader.ReadPrimaryUserSid(), suffix);
+        int creates = 0;
         (int exit, string output, string error) = await RunSinglePassAsync(Data, new(
-            GetUserSid: () => "S-1-5-21-1-2-3-1001",
-            Ipc: new(NameSuffix: suffix, Transport: new(Creating: (_, _) => throw new InvalidOperationException("Unexpected IPC bind.")))));
+            GetUserSid: MismatchedOwnerSid,
+            Ipc: new(Transport: new(Creating: (_, _) => Interlocked.Increment(ref creates)))));
         Assert.Equal(4, exit);
         Assert.Empty(output);
         Assert.Contains("HOST_IDENTITY_UNSUPPORTED", error);
         Assert.False(Directory.Exists(Data));
-        await AssertNoPipePairAsync(names);
+        Assert.Equal(0, Volatile.Read(ref creates));
+    }
+
+    [WindowsFact]
+    public async Task InstalledIpcOwnerMismatchFailsBeforeOpeningStorage()
+    {
+        string data = Directory.CreateDirectory(Data).FullName;
+        ServiceTokenFactsFixture facts = new() { LocalAppData = Fixture };
+        int serviceStatus = 0;
+        int creates = 0;
+        using CancellationTokenSource stop = new(TestTimeout);
+        using StringWriter output = new(CultureInfo.InvariantCulture);
+        using StringWriter error = new(CultureInfo.InvariantCulture);
+        int exit = await WorkerCommand.RunServiceAsync(ServiceArguments(data, ServiceTokenFactsFixture.OwnerSid),
+            output, error, stop.Token, new(GetUserSid: UnexpectedForegroundIdentity,
+                Installed: new(IsServiceContext: () => true, IdentityReader: facts, StorageFixtureSid: MismatchedOwnerSid(),
+                    SetServiceExitCode: code => serviceStatus = code),
+                Ipc: new(Transport: new(Creating: (_, _) => Interlocked.Increment(ref creates)))))
+            .WaitAsync(TestTimeout);
+
+        Assert.Equal(4, exit);
+        Assert.Equal(5, serviceStatus);
+        Assert.Empty(output.ToString());
+        Assert.Contains("HOST_OWNER_MISMATCH", error.ToString());
+        Assert.False(File.Exists(Path.Combine(data, "index.db")));
+        Assert.False(File.Exists(Path.Combine(data, "index.db.worker.lock")));
+        Assert.Empty(ReadDiagnostics(data));
+        Assert.Equal(0, Volatile.Read(ref creates));
     }
 
     [WindowsFact]
@@ -329,6 +355,14 @@ public sealed partial class WorkerHostTests
         await AssertNoPipePairAsync(names);
         using WorkerStorageOwner next = await SqliteConnectionFactory.CreateForWorkerAsync(Data);
     }
+
+    private static string MismatchedOwnerSid() =>
+        WindowsServiceTokenFactsReader.ReadPrimaryUserSid() == ServiceTokenFactsFixture.OwnerSid
+            ? ServiceTokenFactsFixture.DomainSid + "-1002"
+            : ServiceTokenFactsFixture.OwnerSid;
+
+    private static void AssertNoIpcDiagnostics(string data) =>
+        Assert.DoesNotContain(ReadDiagnostics(data), record => Code(record).StartsWith("IPC_", StringComparison.Ordinal));
 
     private static async Task AssertPipeNotBoundAsync(PipeNames names, IpcEndpoint endpoint, CancellationToken token)
     {

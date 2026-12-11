@@ -37,10 +37,12 @@ frame may wait up to 30 seconds for its first byte. Both endpoints use a
 the handshake deadline before a session exists. Partial reads never renew a
 budget. A rejected frame closes the connection without reading another frame.
 Correlated terminal errors get a separate, stop-cancellable 250 ms budget to
-write and give the peer time to read before disconnect. A timed-out handler
-must settle before its slot accepts again. This slice closes pipes on shutdown
-and handles broken I/O when observed; LFI-054 owns best-effort shutdown replies
-and full live disconnect behavior.
+write and give the peer time to read before disconnect. Missing or unencodable
+handler replies become correlated, non-retryable `SERVICE_UNAVAILABLE` errors
+before any original reply bytes are sent. Only that connection closes. A
+timed-out handler must settle before its slot accepts again. This slice closes
+pipes on shutdown and handles broken I/O when observed; LFI-054 owns best-effort
+shutdown replies and full live disconnect behavior.
 
 Production denies both handshakes with non-retryable `ACCESS_DENIED` until
 LFI-053 implements identity and capability verification. No storage or controls

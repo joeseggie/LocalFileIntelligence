@@ -131,18 +131,23 @@ internal sealed class PipeSessionDispatcher(
                     return;
                 }
 
-                byte[] reply;
+                byte[]? reply;
                 try
                 {
-                    reply = result.Reply.Encode(endpoint, accepted, correlationId);
+                    reply = result.Reply?.Encode(endpoint, accepted, correlationId);
                 }
-                catch (Exception error) when (error is IpcProtocolException or ArgumentException)
+                catch (Exception error) when (error is not (OutOfMemoryException or OperationCanceledException))
+                {
+                    reply = null;
+                }
+
+                token.ThrowIfCancellationRequested();
+                if (reply is null)
                 {
                     await RejectAsync(PipeReason.InvalidReply, IpcErrorCodes.ServiceUnavailable).ConfigureAwait(false);
                     return;
                 }
 
-                token.ThrowIfCancellationRequested();
                 writeStarted = true;
                 if (!await WriteAsync(reply, token).ConfigureAwait(false))
                 {
