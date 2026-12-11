@@ -89,6 +89,10 @@ rescan of the original binding restores only observed inventory. Tombstones age
 out after seven days in bounded database-only batches. The worker does not delete
 source files. Watch attachment at the 32-root limit can still take roughly five hours.
 
+LFI-050 defines the [internal v1 IPC contract](docs/ipc-contracts.md): JSON envelopes,
+session handshakes, query/control DTOs and stable errors. No pipe listens and no
+live client authentication or request handling is implemented by this issue.
+
 `McpServer` fails explicitly until Phase 8; Desktop is a boundary-only library until Phase 6.
 
 ## Build and run
@@ -130,8 +134,9 @@ failure codes `4`-`9` are listed in the [CLI specification](docs/technical-speci
 | --- | --- |
 | [Technical specification](docs/technical-specification.md) | User-supplied baseline, scope, limits, and working-index acceptance criteria |
 | [Architecture](docs/architecture.md) | Components, project references, identity, IPC, and pipeline |
-| [Architecture decisions](docs/decisions/README.md) | ADR-001 through ADR-019 |
+| [Architecture decisions](docs/decisions/README.md) | ADR-001 through ADR-023 |
 | [Database design](docs/database-design.md) | Initial tables, ISO 8601 timestamps, FTS5, and migration rules |
+| [IPC contracts](docs/ipc-contracts.md) | Internal v1 wire protocol, session handshakes, operations, and errors |
 | [MCP contracts](docs/mcp-contracts.md) | Nine read-only tools, three resources, three prompts, and privacy boundaries |
 | [Security](docs/security.md) | Least privilege, path/ACL checks, consent, storage, and agent locality |
 | [Backlog](docs/backlog.md) | Phases 0-10 and LFI-001 through LFI-105 |

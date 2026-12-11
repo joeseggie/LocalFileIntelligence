@@ -1,0 +1,438 @@
+using System.Buffers;
+using System.Text;
+using System.Text.Encodings.Web;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using System.Text.Unicode;
+
+namespace LocalFileIntelligence.Contracts.V1;
+
+public static class IpcJson
+{
+    private static readonly UTF8Encoding StrictUtf8 = new(false, true);
+    private static readonly JavaScriptEncoder Encoder = JavaScriptEncoder.Create(UnicodeRanges.All);
+    private static readonly JsonSerializerOptions RequestOptions = CreateOptions();
+    private static readonly JsonSerializerOptions ResponseOptions = new(RequestOptions)
+    {
+        UnmappedMemberHandling = JsonUnmappedMemberHandling.Skip,
+    };
+
+    public static IpcRequestReadResult ReadRequest(
+        ReadOnlyMemory<byte> body, IpcEndpoint endpoint, bool hasSession, Guid correlationId)
+    {
+        ValidateEndpoint(endpoint);
+        RequireCorrelationId(correlationId);
+        Guid? requestId = null;
+        IpcRequestReadResult.Rejected Reject(string code) => new(requestId, IpcError.Create(code, correlationId));
+
+        if (body.Length > IpcLimits.MaxBodyBytes)
+        {
+            return Reject(IpcErrorCodes.SizeLimitExceeded);
+        }
+
+        try
+        {
+            using JsonDocument document = Parse(body);
+            JsonElement root = document.RootElement;
+            if (!TryReadId(root, out Guid id))
+            {
+                return Reject(IpcErrorCodes.InvalidRequest);
+            }
+
+            requestId = id;
+            if (!TryReadVersion(root, out IpcProtocolVersion version, out JsonElement versionJson))
+            {
+                return Reject(IpcErrorCodes.InvalidRequest);
+            }
+
+            if (version.Major != IpcProtocolVersion.Current.Major)
+            {
+                return Reject(IpcErrorCodes.ProtocolVersionMismatch);
+            }
+
+            if (HasUnexpectedMembers(versionJson, "major", "minor")
+                || HasUnexpectedMembers(root, "protocolVersion", "requestId", "operation", "payload")
+                || !root.TryGetProperty("operation", out JsonElement operationJson)
+                || operationJson.ValueKind != JsonValueKind.String
+                || !root.TryGetProperty("payload", out JsonElement payload) || payload.ValueKind != JsonValueKind.Object)
+            {
+                return Reject(IpcErrorCodes.InvalidRequest);
+            }
+
+            string operation = ReadString(operationJson);
+            if (!IpcPayloadValidation.Text(operation, 1, 64))
+            {
+                return Reject(IpcErrorCodes.InvalidRequest);
+            }
+
+            if (StrictUtf8.GetByteCount(payload.GetRawText()) > IpcLimits.MaxRequestPayloadBytes)
+            {
+                return Reject(IpcErrorCodes.SizeLimitExceeded);
+            }
+
+            bool opensSession = operation == (endpoint == IpcEndpoint.Query ? QueryOperations.OpenSession : ControlOperations.OpenSession);
+            if (opensSession == hasSession)
+            {
+                return Reject(IpcErrorCodes.AccessDenied);
+            }
+
+            IpcOperation? definition = IpcOperation.Find(operation);
+            if (definition is null || definition.Endpoint != endpoint)
+            {
+                return Reject(IpcErrorCodes.UnknownOperation);
+            }
+
+            ValidateStrings(payload);
+            return new IpcRequestReadResult.Accepted(definition.Bind(version, id, operation, payload));
+        }
+        catch (JsonException)
+        {
+            return Reject(IpcErrorCodes.InvalidRequest);
+        }
+    }
+
+    public static byte[] WriteRequest<TPayload>(IpcRequest<TPayload> request) where TPayload : class
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        ValidateHeader(request.ProtocolVersion, request.RequestId);
+        if (IpcOperation.Find(request.Operation)?.RequestType != typeof(TPayload))
+        {
+            throw new IpcProtocolException(IpcErrorCodes.UnknownOperation);
+        }
+
+        if (!IpcPayloadValidation.IsRequest(request.Payload))
+        {
+            throw new IpcProtocolException(IpcErrorCodes.InvalidRequest);
+        }
+
+        byte[] payload = Encode(writer => JsonSerializer.Serialize(writer, request.Payload, RequestOptions),
+            IpcLimits.MaxRequestPayloadBytes);
+        return Encode(writer =>
+        {
+            StartEnvelope(writer, request.ProtocolVersion, request.RequestId);
+            writer.WriteString("operation", request.Operation);
+            writer.WritePropertyName("payload");
+            writer.WriteRawValue(payload, skipInputValidation: true);
+            writer.WriteEndObject();
+        }, IpcLimits.MaxBodyBytes);
+    }
+
+    public static IpcResponse<TResult> ReadResponse<TResult>(ReadOnlyMemory<byte> body, Guid expectedRequestId)
+        where TResult : class
+    {
+        if (expectedRequestId == Guid.Empty)
+        {
+            throw new ArgumentException("The expected request ID must not be empty.", nameof(expectedRequestId));
+        }
+
+        if (body.Length > IpcLimits.MaxBodyBytes)
+        {
+            throw new IpcProtocolException(IpcErrorCodes.SizeLimitExceeded);
+        }
+
+        try
+        {
+            using JsonDocument document = Parse(body);
+            JsonElement root = document.RootElement;
+            if (!TryReadId(root, out Guid id) || id != expectedRequestId
+                || !TryReadVersion(root, out IpcProtocolVersion version, out _))
+            {
+                throw new JsonException();
+            }
+
+            bool hasResult = root.TryGetProperty("result", out JsonElement result);
+            bool hasError = root.TryGetProperty("error", out JsonElement error);
+            if (hasResult == hasError)
+            {
+                throw new JsonException();
+            }
+
+            bool versionMismatch = version.Major != IpcProtocolVersion.Current.Major;
+            ValidateStrings(root);
+            if (hasError)
+            {
+                IpcError ipcError = Bind<IpcError>(error, ResponseOptions);
+                if (!versionMismatch || ipcError.Code == IpcErrorCodes.ProtocolVersionMismatch)
+                {
+                    return IpcResponse<TResult>.Failure(version, id, ipcError);
+                }
+            }
+            else if (!versionMismatch)
+            {
+                if (!IpcOperation.SupportsResult(typeof(TResult)))
+                {
+                    throw new JsonException();
+                }
+
+                TResult value = Bind<TResult>(result, ResponseOptions);
+                if (!IpcPayloadValidation.IsResult(value, writing: false) || !IpcPayloadValidation.HasResultMarkers(value, result))
+                {
+                    throw new JsonException();
+                }
+
+                return IpcResponse<TResult>.Success(version, id, value);
+            }
+
+            throw new IpcProtocolException(IpcErrorCodes.ProtocolVersionMismatch);
+        }
+        catch (JsonException)
+        {
+            throw new IpcProtocolException(IpcErrorCodes.InvalidRequest);
+        }
+    }
+
+    public static byte[] WriteResponse<TResult>(IpcResponse<TResult> response, IpcEndpoint endpoint, Guid correlationId)
+        where TResult : class
+    {
+        ArgumentNullException.ThrowIfNull(response);
+        ValidateEndpoint(endpoint);
+        RequireCorrelationId(correlationId);
+        ValidateHeader(response.ProtocolVersion, response.RequestId);
+
+        if (response.Error is { } error)
+        {
+            if (IpcErrorCodes.KnownMessage(error.Code) is null
+                || (endpoint == IpcEndpoint.Query && IpcErrorCodes.IsControlOnly(error.Code))
+                || (endpoint == IpcEndpoint.Control && error.Code == IpcErrorCodes.ServiceUnavailable && error.Retryable))
+            {
+                throw new IpcProtocolException(IpcErrorCodes.InvalidRequest);
+            }
+
+            return EncodeError(response.ProtocolVersion, response.RequestId, error);
+        }
+
+        if (!IpcOperation.SupportsResult(typeof(TResult), endpoint)
+            || !IpcPayloadValidation.IsResult(response.Result, writing: true))
+        {
+            throw new IpcProtocolException(IpcErrorCodes.InvalidRequest);
+        }
+
+        try
+        {
+            return Encode(writer =>
+            {
+                StartEnvelope(writer, response.ProtocolVersion, response.RequestId);
+                writer.WritePropertyName("result");
+                JsonSerializer.Serialize(writer, response.Result, ResponseOptions);
+                writer.WriteEndObject();
+            }, IpcLimits.MaxBodyBytes);
+        }
+        catch (IpcProtocolException failure) when (failure.Code == IpcErrorCodes.SizeLimitExceeded)
+        {
+            return EncodeError(response.ProtocolVersion, response.RequestId,
+                IpcError.Create(IpcErrorCodes.SizeLimitExceeded, correlationId));
+        }
+    }
+
+    internal static T BindRequest<T>(JsonElement payload) where T : class
+    {
+        // No v1 request field accepts explicit null, even when it can be omitted.
+        if (payload.EnumerateObject().Any(static property => property.Value.ValueKind == JsonValueKind.Null))
+        {
+            throw new JsonException();
+        }
+
+        T value = Bind<T>(payload, RequestOptions);
+        return IpcPayloadValidation.IsRequest(value) ? value : throw new JsonException();
+    }
+
+    private static T Bind<T>(JsonElement json, JsonSerializerOptions options) where T : class =>
+        json.ValueKind == JsonValueKind.Object ? json.Deserialize<T>(options) ?? throw new JsonException() : throw new JsonException();
+
+    private static JsonDocument Parse(ReadOnlyMemory<byte> body)
+    {
+        try
+        {
+            _ = StrictUtf8.GetCharCount(body.Span);
+            return JsonDocument.Parse(body, new JsonDocumentOptions
+            {
+                AllowDuplicateProperties = false,
+                MaxDepth = IpcLimits.MaxJsonDepth,
+            });
+        }
+        catch (DecoderFallbackException)
+        {
+            throw new JsonException();
+        }
+        catch (InvalidOperationException)
+        {
+            // Duplicate-name checking unescapes property names during parsing.
+            throw new JsonException();
+        }
+    }
+
+    private static bool TryReadId(JsonElement root, out Guid id)
+    {
+        id = default;
+        return root.ValueKind == JsonValueKind.Object
+            && root.TryGetProperty("requestId", out JsonElement json) && json.ValueKind == JsonValueKind.String
+            && ReadString(json) is { Length: 36 } text && Guid.TryParseExact(text, "D", out id) && id != Guid.Empty;
+    }
+
+    private static bool TryReadVersion(JsonElement root, out IpcProtocolVersion version, out JsonElement json)
+    {
+        version = default;
+        if (!root.TryGetProperty("protocolVersion", out json) || json.ValueKind != JsonValueKind.Object
+            || !json.TryGetProperty("major", out JsonElement major) || major.ValueKind != JsonValueKind.Number
+            || !json.TryGetProperty("minor", out JsonElement minor) || minor.ValueKind != JsonValueKind.Number
+            || !major.TryGetInt32(out int majorNumber) || !minor.TryGetInt32(out int minorNumber))
+        {
+            return false;
+        }
+
+        version = new(majorNumber, minorNumber);
+        return version.IsValid;
+    }
+
+    private static bool HasUnexpectedMembers(JsonElement json, params string[] names) =>
+        json.EnumerateObject().Any(property => !names.Contains(ReadName(property), StringComparer.Ordinal));
+
+    private static void ValidateStrings(JsonElement json)
+    {
+        switch (json.ValueKind)
+        {
+            case JsonValueKind.Object:
+                foreach (JsonProperty property in json.EnumerateObject())
+                {
+                    _ = ReadName(property);
+                    ValidateStrings(property.Value);
+                }
+                break;
+            case JsonValueKind.Array:
+                foreach (JsonElement item in json.EnumerateArray())
+                {
+                    ValidateStrings(item);
+                }
+                break;
+            case JsonValueKind.String:
+                _ = ReadString(json);
+                break;
+        }
+    }
+
+    private static string ReadName(JsonProperty property)
+    {
+        try
+        {
+            return property.Name;
+        }
+        catch (InvalidOperationException)
+        {
+            throw new JsonException();
+        }
+    }
+
+    private static string ReadString(JsonElement json)
+    {
+        try
+        {
+            return json.GetString() ?? throw new JsonException();
+        }
+        catch (InvalidOperationException)
+        {
+            throw new JsonException();
+        }
+    }
+
+    private static void StartEnvelope(Utf8JsonWriter writer, IpcProtocolVersion version, Guid id)
+    {
+        writer.WriteStartObject();
+        writer.WritePropertyName("protocolVersion");
+        JsonSerializer.Serialize(writer, version, RequestOptions);
+        writer.WriteString("requestId", id);
+    }
+
+    private static byte[] EncodeError(IpcProtocolVersion version, Guid id, IpcError error) =>
+        Encode(writer =>
+        {
+            StartEnvelope(writer, version, id);
+            writer.WritePropertyName("error");
+            JsonSerializer.Serialize(writer, error, ResponseOptions);
+            writer.WriteEndObject();
+        }, IpcLimits.MaxBodyBytes);
+
+    private static byte[] Encode(Action<Utf8JsonWriter> write, int limit)
+    {
+        BoundedJsonBuffer buffer = new(limit);
+        using Utf8JsonWriter writer = new(buffer, new JsonWriterOptions { Encoder = Encoder, MaxDepth = IpcLimits.MaxJsonDepth });
+        try
+        {
+            write(writer);
+            writer.Flush();
+            return buffer.ToArray();
+        }
+        catch (JsonException)
+        {
+            throw new IpcProtocolException(IpcErrorCodes.InvalidRequest);
+        }
+    }
+
+    private static JsonSerializerOptions CreateOptions()
+    {
+        JsonSerializerOptions options = new(JsonSerializerOptions.Strict)
+        {
+            PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+            MaxDepth = IpcLimits.MaxJsonDepth,
+            Encoder = Encoder,
+        };
+        options.Converters.Add(new IpcTimestampConverter());
+        options.Converters.Add(new IpcEnumConverter<IndexState>());
+        options.Converters.Add(new IpcEnumConverter<DeclaredLocality>());
+        options.Converters.Add(new IpcEnumConverter<RootStatus>());
+        options.Converters.Add(new IpcEnumConverter<EntryType>());
+        options.Converters.Add(new IpcEnumConverter<EntryTypeFilter>());
+        options.Converters.Add(new IpcEnumConverter<ExtractionState>());
+        options.Converters.Add(new IpcEnumConverter<TextEncoding>());
+        options.Converters.Add(new IpcEnumConverter<ActivityOutcome>());
+        options.Converters.Add(new IpcEnumConverter<ReindexDisposition>());
+        return options;
+    }
+
+    private static void ValidateHeader(IpcProtocolVersion version, Guid id)
+    {
+        if (!version.IsValid || id == Guid.Empty)
+        {
+            throw new IpcProtocolException(IpcErrorCodes.InvalidRequest);
+        }
+    }
+
+    private static void ValidateEndpoint(IpcEndpoint endpoint)
+    {
+        if (!Enum.IsDefined(endpoint))
+        {
+            throw new ArgumentOutOfRangeException(nameof(endpoint));
+        }
+    }
+
+    private static void RequireCorrelationId(Guid correlationId)
+    {
+        if (correlationId == Guid.Empty)
+        {
+            throw new ArgumentException("A correlation ID must not be empty.", nameof(correlationId));
+        }
+    }
+
+    private sealed class BoundedJsonBuffer(int limit) : IBufferWriter<byte>
+    {
+        private readonly ArrayBufferWriter<byte> _buffer = new();
+
+        public void Advance(int count)
+        {
+            if (count > limit - _buffer.WrittenCount)
+            {
+                throw new IpcProtocolException(IpcErrorCodes.SizeLimitExceeded);
+            }
+
+            _buffer.Advance(count);
+        }
+
+        public Memory<byte> GetMemory(int sizeHint = 0) => _buffer.GetMemory(CheckHint(sizeHint));
+        public Span<byte> GetSpan(int sizeHint = 0) => _buffer.GetSpan(CheckHint(sizeHint));
+        public byte[] ToArray() => _buffer.WrittenSpan.ToArray();
+
+        // Writer growth hints include worst-case escaping and need not equal bytes actually committed.
+        private static int CheckHint(int sizeHint) => sizeHint <= 4 * IpcLimits.MaxBodyBytes
+            ? sizeHint
+            : throw new IpcProtocolException(IpcErrorCodes.SizeLimitExceeded);
+    }
+}

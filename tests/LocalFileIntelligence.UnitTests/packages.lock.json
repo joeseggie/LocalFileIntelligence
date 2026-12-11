@@ -115,6 +115,9 @@
           "xunit.extensibility.core": "[2.9.3]"
         }
       },
+      "localfileintelligence.contracts": {
+        "type": "Project"
+      },
       "localfileintelligence.core": {
         "type": "Project"
       }

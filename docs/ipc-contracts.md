@@ -1,0 +1,206 @@
+# Internal IPC v1.0
+
+LFI-050 supplies the transport-only DTOs and UTF-8 JSON codec in
+`LocalFileIntelligence.Contracts.V1`. The runtime requirements below are for
+future pipe endpoints. See [ADR-023](decisions/023-versioned-ipc-contract.md) and
+[ADR-006](decisions/006-named-pipes.md). This is not an MCP transport.
+
+## Envelopes and byte budgets
+
+The four-byte little-endian prefix is the JSON body length. The entire frame,
+including the prefix, is at most 1 MiB; reject out-of-range lengths before
+allocating. A request's `payload` JSON value is at most 64 KiB, excluding the
+other envelope fields. Count UTF-8 bytes after escaping, not characters.
+
+```json
+{"protocolVersion":{"major":1,"minor":0},"requestId":"10000000-0000-4000-8000-000000000001","operation":"search_files","payload":{"query":"synthetic"}}
+```
+
+```json
+{"protocolVersion":{"major":1,"minor":0},"requestId":"10000000-0000-4000-8000-000000000001","result":{"entries":[],"nextOffset":null,"indexRevision":0,"partial":false,"untrusted":true}}
+```
+
+```json
+{"protocolVersion":{"major":1,"minor":0},"requestId":"10000000-0000-4000-8000-000000000001","error":{"code":"ACCESS_DENIED","message":"Access is denied.","retryable":false,"correlationId":"20000000-0000-4000-8000-000000000002"}}
+```
+
+- Request, session, and correlation IDs are non-empty UUIDs in `D` form. A
+  response carries the server's version, echoes `requestId`, and has exactly
+  one object `result` or `error`. The service generates a separate correlation
+  UUID per request. Never fabricate a
+  request ID: close without reply if the frame cannot be parsed and
+  correlated safely. With an unambiguous ID, a bad payload shape returns
+  `INVALID_REQUEST`; oversized payloads return `SIZE_LIMIT_EXCEEDED`.
+- Verify IDs and major version before interpreting typed data. Across majors, read
+  only the minimal, correlated `PROTOCOL_VERSION_MISMATCH` error envelope; reject
+  any other reply. A higher minor may use the known subset. A new operation or
+  optional request field requires confirmed peer support (LFI-054).
+- Use strict, case-sensitive camel-case JSON, with no unknown request fields,
+  duplicate keys, invalid Unicode or integer enum tokens. Maximum JSON depth is
+  16. Responses can add fields but cannot omit established fields or introduce
+  closed-enum values unsupported by the receiver. Null is distinct from an absent
+  request member. A required nullable result member must still be present. Write
+  UTC timestamps as `yyyy-MM-dd'T'HH:mm:ss.fff'Z'`.
+- If an encoded response cannot fit, replace it with a correlated non-retryable
+  `SIZE_LIMIT_EXCEEDED` before sending any bytes. Never truncate a frame or JSON
+  value. For MCP-facing results budget at most 248 KiB for the combined
+  serialized `{ok:true,data:...}` and that same JSON encoded as a text string,
+  including escaping. Reserve 8 KiB for wrapper/framing overhead and verify the
+  actual full 256 KiB limit in the MCP adapter. Reduce pages/groups when honest
+  continuations or truncation flags remain possible. Return `SIZE_LIMIT_EXCEEDED`
+  when an atomic value cannot fit; never truncate `read_file` text.
+
+## Sessions and deadlines
+
+The first request is `open_session` on query or `open_control_session` on
+control. Both take `OpenSessionRequest`: a `profileId` of 1-64 ASCII letters,
+digits, `.`, `_` or `-` and a `capability` of 43 canonical unpadded base64url
+characters (32 random bytes). Query returns `OpenSessionResult` with a
+server-assigned `sessionId` and saved, client-declared `locality` (`local`,
+`cloud` or `unknown`). Control returns `OpenControlSessionResult` with only
+the server-assigned `sessionId`. Bind at most one principal per connection;
+the ID is not a bearer credential. Reconnect starts a new session.
+
+Before sending the secret, verify the identity of the OS pipe server on the
+connected handle. The server verifies the Windows peer and rejects remote peers.
+Verify the endpoint-specific capability as well as the owner SID; neither a
+predictable pipe name nor a profile ID suffices. Desktop control uses a distinct
+owner-approved control capability; Desktop browse uses a query registration with
+explicit owner-approved scope. A query capability never admits control. Unknown
+profile, incorrect secret, disabled client, wrong capability scope, pre-session
+operations and attempts to reopen a bound session get the same non-retryable
+`ACCESS_DENIED`. After authentication, other operations outside the endpoint
+allowlist get `UNKNOWN_OPERATION`. The codec gates the wire shape using
+caller-supplied session state; only the service's independently authenticated
+state may supply that value. LFI-051 must fail closed until the identity and
+capability checks are available. LFI-083 owns agent provisioning, DPAPI,
+grant management and persisted session lifecycle.
+
+Use one in-flight request per connection. Query and control deadlines are each
+10 seconds from admission, including queue wait. A query disconnect cancels
+work on detection and abandons the response. A query deadline returns retryable
+`INDEX_BUSY`, and shutdown returns retryable `SERVICE_UNAVAILABLE`. Revocation
+returns `ACCESS_DENIED` or `ROOT_DISABLED` if disclosure is permitted, otherwise
+the indistinguishable `ROOT_NOT_FOUND`/`FILE_NOT_FOUND` error.
+
+A control deadline or disconnect cancels work before its commit region. Once
+a bounded commit starts, let it finish without sending a late success reply.
+A connected caller gets non-retryable `CONTROL_TIMEOUT` on deadline; after a
+lost reply, show unknown-outcome guidance locally. Refresh `list_managed_roots`
+before acting again; do not automatically replay an uncertain write. There is
+no cancel message or cancellation reply in v1.
+
+Never log or destructure DTOs, protocol JSON, paths, query strings, file text or
+credentials. Log allowlisted codes and correlation IDs. Do not put credentials
+in process arguments or committed examples.
+
+## Query operations
+
+| Operation | Request | Result |
+| --- | --- | --- |
+| `get_index_status` | `GetIndexStatusRequest` | `GetIndexStatusResult` |
+| `list_index_roots` | `ListIndexRootsRequest` | `ListIndexRootsResult` |
+| `search_files` | `SearchFilesRequest` | `SearchFilesResult` |
+| `search_content` | `SearchContentRequest` | `SearchContentResult` |
+| `list_directory` | `ListDirectoryRequest` | `ListDirectoryResult` |
+| `get_file_metadata` | `GetFileMetadataRequest` | `GetFileMetadataResult` |
+| `read_file` | `ReadFileRequest` | `ReadFileResult` |
+| `get_directory_tree` | `GetDirectoryTreeRequest` | `GetDirectoryTreeResult` |
+| `find_duplicates` | `FindDuplicatesRequest` | `FindDuplicatesResult` |
+| `get_recent_activity` | `GetRecentActivityRequest` | `GetRecentActivityResult` |
+
+These are the [MCP tool and resource payloads](mcp-contracts.md) without the MCP
+wrapper. Status and roots resources reuse the corresponding query DTOs. Recent
+activity is a resource, not a tenth tool, and includes only current-client
+redacted events with known query operation names. Prompts have no pipe operation.
+
+Indexed IDs are positive 64-bit integers, not capabilities. Omitted `rootIds`
+means currently granted roots, not all registered roots; `null` or `[]` is
+invalid. An explicitly requested unauthorized root fails the entire request.
+The codec checks type, size, counts and required values; the adapter checks
+Windows relative-path syntax (including traversal, device names, and alternate
+streams), verifies actual handles and enforces grant, state, revision and
+live access checks in the service before querying and releasing results.
+Never serialize the owner `IServiceHealthQueries` projection or disclose
+absolute paths/identities on this endpoint. Content matches, excerpts, raw text,
+digests and duplicate groups require content consent.
+
+No query or polling consumer should use `get_index_status` until job and scan
+history reads are bounded as required by the [backlog](backlog.md). Owner totals,
+Dashboard and redacted owner activity are later, additive control operations for
+LFI-061/LFI-064.
+
+## Owner controls
+
+| Operation | Request | Result |
+| --- | --- | --- |
+| `list_managed_roots` | `ListManagedRootsRequest`: `afterRootId` (default 0), `limit` (1-32, default 8) | `ListManagedRootsResult`: `roots`, `nextAfterRootId` |
+| `enroll_root` | `EnrollRootRequest`: selected path | `ManagedRoot` after successful verification |
+| `set_root_enabled` | `SetRootEnabledRequest`: root ID, explicit `enabled` | Committed `ManagedRoot` |
+| `set_root_paused` | `SetRootPausedRequest`: root ID, explicit `paused` | Committed `ManagedRoot` |
+| `remove_root` | `RootIdRequest` | `RemoveRootResult`: removed root ID after commit |
+| `reindex_root` | `RootIdRequest` | `ReindexRootResult`: root ID and `queued` or `coalesced`, not scan completion |
+
+`ManagedRoot` includes `rootId`, recorded `canonicalPath`, `displayName`,
+`enabled`, `status`, `policyRevision`, `indexRevision`, and nullable
+`lastScanAt`, not physical identifiers. Page in ascending root ID; reduce the
+page to fit the frame and return the last emitted ID only if more remain.
+Enrollment rejects overlap with the guarded service storage in either direction.
+New registrations are disabled/pending; repeating enrollment for the same path
+and identity returns the existing registration unchanged. Removal unregisters
+from any state and cascades dependent index records; a repeat is `ROOT_NOT_FOUND`.
+Disabling gates work and access and clears cached digests/text. An enabled pause
+stops work without itself revoking read grants or dropping caches. Disable and
+removal provide logical cleanup, not physical erasure, and never delete source
+files or the database. Standalone purge, exclusion/display-name edits and client
+or grant administration are not v1.0 commands.
+
+| Current state | Enable | Disable | Pause | Resume | Reindex |
+| --- | --- | --- | --- | --- | --- |
+| Off, `paused` | On, `paused` | Unchanged | `ROOT_DISABLED` | `ROOT_DISABLED` | `ROOT_DISABLED` |
+| Off, other | On, `pending` | Unchanged | `ROOT_DISABLED` | `ROOT_DISABLED` | `ROOT_DISABLED` |
+| On, `pending`, `scanning`, `ready`, `error` | Unchanged | Off, `pending` | On, `paused` | Unchanged | Queue/coalesce reconciliation |
+| On, `paused` | Unchanged | Off, `paused` | Unchanged | On, `pending` | `ROOT_STATE_CONFLICT` |
+| On, `offline` or `access_denied` | Unchanged | Off, `pending` | `ROOT_STATE_CONFLICT` | `ROOT_STATE_CONFLICT` | `ROOT_STATE_CONFLICT` |
+
+Verify the original binding and reject service-storage overlap before a state
+change that enables or resumes work or admits reindex. Unchanged state does not
+attest live access; disabling or removing does not require opening the folder.
+No control directly sets `scanning`. A reindex during a scan can queue one
+successor; `error` roots admit only guarded root reconciliation (ADR-021).
+
+## Stable errors
+
+Use the common [MCP semantic codes](mcp-contracts.md#success-and-errors) plus
+IPC-only `INVALID_REQUEST`, `UNKNOWN_OPERATION`, `PROTOCOL_VERSION_MISMATCH`
+and the owner-only codes below. Wire writers emit only known codes and fixed
+messages, not raw system details. An unknown code is a generic, non-retryable
+failure to the reader; do not log the unknown token or peer message.
+
+| Classified control failure | Code | Retryable |
+| --- | --- | --- |
+| Unsupported syntax, drive/root type, filesystem, reparse point or placeholder | `ROOT_PATH_UNSUPPORTED` | No |
+| Verified root overlaps guarded service storage | `ROOT_STORAGE_OVERLAP` | No |
+| Overlap with another root or conflicting registered identity | `ROOT_OVERLAP` | No |
+| New registration at the 32-root cap | `SIZE_LIMIT_EXCEEDED` | No |
+| Service cannot open or verify the folder, or the binding is lost | `ROOT_VERIFICATION_FAILED` | No |
+| Registration does not exist | `ROOT_NOT_FOUND` | No |
+| Disabled root for pause, resume or reindex | `ROOT_DISABLED` | No |
+| Ineligible enabled state | `ROOT_STATE_CONFLICT` | No |
+| Missing or rejected endpoint authorization | `ACCESS_DENIED` | No |
+| Confirmed admission pressure before a control write | `INDEX_BUSY` | Yes |
+| Service unavailable for a control request | `SERVICE_UNAVAILABLE` | No |
+| Deadline elapsed; control outcome unknown | `CONTROL_TIMEOUT` | No |
+
+Handlers must classify failures without matching exception text. Owner-only
+codes (`ROOT_PATH_UNSUPPORTED`, `ROOT_STORAGE_OVERLAP`, `ROOT_OVERLAP`,
+`ROOT_VERIFICATION_FAILED`, `ROOT_STATE_CONFLICT`, `CONTROL_TIMEOUT`) cannot be
+sent on the query endpoint.
+
+| IPC error received by MCP adapter (LFI-082) | MCP projection |
+| --- | --- |
+| A common semantic code | Preserve code, retryability and correlation ID with an approved redacted message. |
+| `INVALID_REQUEST`, `UNKNOWN_OPERATION`, `PROTOCOL_VERSION_MISMATCH`, any unknown code, or unexpected owner-only code | `SERVICE_UNAVAILABLE`, `retryable:false`, preserve correlation ID, message `The local indexing service could not complete the request.` |
+
+Invalid MCP arguments remain SDK protocol errors before an IPC call; this
+mapping is for completed IPC failures, not for schema validation.

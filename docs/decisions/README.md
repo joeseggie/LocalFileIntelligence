@@ -28,6 +28,7 @@ requirements have been implemented or verified.
 | [ADR-020](020-durable-path-rechecks.md) | Dispatch bounded durable file rechecks with fenced publication and recovery |
 | [ADR-021](021-root-reconciliation-dispatch.md) | Dispatch authoritative root reconciliation without long-lived root job leases |
 | [ADR-022](022-stale-record-retirement.md) | Retire proved-absent paths and remove stale cache data |
+| [ADR-023](023-versioned-ipc-contract.md) | Define the internal v1 IPC contract and compatibility policy |
 
 New decisions should describe context, alternatives, consequences, compatibility,
 and required validation. Never overwrite a shipped migration or silently widen a

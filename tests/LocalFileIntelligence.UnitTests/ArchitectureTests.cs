@@ -1,9 +1,52 @@
+using System.Reflection;
+using System.Runtime.CompilerServices;
+using System.Text.Json;
 using System.Xml.Linq;
+using LocalFileIntelligence.Contracts.V1;
 
 namespace LocalFileIntelligence.UnitTests;
 
 public sealed class ArchitectureTests
 {
+    [Fact]
+    public void ContractsDependsOnlyOnTheBclAndExposesWireTypes()
+    {
+        XDocument project = XDocument.Load(Path.Combine(AppContext.BaseDirectory,
+            "Fixtures", "Projects", "LocalFileIntelligence.Contracts.csproj"));
+        Assert.Equal("net10.0", Assert.Single(project.Descendants("TargetFramework")).Value);
+        string[] disallowed =
+        [
+            "TargetFrameworks", "ProjectReference", "PackageReference", "FrameworkReference",
+            "UseWPF", "UseWinUI", "UseWindowsForms",
+        ];
+        Assert.DoesNotContain(project.Descendants(), element => disallowed.Contains(element.Name.LocalName, StringComparer.Ordinal));
+
+        Assembly contracts = typeof(IpcProtocolVersion).Assembly;
+        string[] bcl =
+        [
+            "System.Runtime", "System.Collections", "System.Collections.Immutable", "System.Linq",
+            "System.Memory", "System.Text.Encoding.Extensions", "System.Text.Encodings.Web", "System.Text.Json",
+        ];
+        Assert.All(contracts.GetReferencedAssemblies(), reference => Assert.Contains(reference.Name, bcl));
+        const BindingFlags publicDeclared = BindingFlags.Public | BindingFlags.Instance | BindingFlags.Static | BindingFlags.DeclaredOnly;
+        foreach (Type type in contracts.GetExportedTypes())
+        {
+            Assert.Equal("LocalFileIntelligence.Contracts.V1", type.Namespace);
+            foreach (Type memberType in type.GetProperties(publicDeclared).Select(property => property.PropertyType)
+                .Concat(type.GetFields(publicDeclared).Select(field => field.FieldType))
+                .Concat(type.GetConstructors(publicDeclared).SelectMany(constructor => constructor.GetParameters())
+                    .Select(parameter => parameter.ParameterType))
+                .Concat(type.GetMethods(publicDeclared).Where(method => !method.IsSpecialName
+                    && !method.IsDefined(typeof(CompilerGeneratedAttribute), inherit: false))
+                    .SelectMany(method => method.GetParameters().Select(parameter => parameter.ParameterType).Append(method.ReturnType))))
+            {
+                Assert.True(IsWireType(memberType, contracts)
+                    || (type == typeof(IpcJson) && (memberType == typeof(ReadOnlyMemory<byte>) || memberType == typeof(byte[]))),
+                    $"{type.Name} exposes {memberType}, which is not an allowed IPC type.");
+            }
+        }
+    }
+
     [Theory]
     [InlineData("LocalFileIntelligence.Desktop")]
     [InlineData("LocalFileIntelligence.McpServer")]
@@ -47,5 +90,25 @@ public sealed class ArchitectureTests
                 pending.Enqueue(Path.GetFileNameWithoutExtension(normalizedPath));
             }
         }
+    }
+
+    private static bool IsWireType(Type type, Assembly contracts)
+    {
+        if (type.IsByRef)
+        {
+            return type.GetElementType() is { } element && IsWireType(element, contracts);
+        }
+
+        if (type.IsGenericType)
+        {
+            Type definition = type.GetGenericTypeDefinition();
+            return (definition.Assembly == contracts || definition == typeof(Nullable<>) || definition == typeof(IReadOnlyList<>))
+                && type.GetGenericArguments().All(argument => IsWireType(argument, contracts));
+        }
+
+        return type.Assembly == contracts || type.IsGenericParameter
+            || type == typeof(void) || type == typeof(bool) || type == typeof(int) || type == typeof(long)
+            || type == typeof(double) || type == typeof(string) || type == typeof(Guid)
+            || type == typeof(DateTimeOffset) || type == typeof(JsonElement);
     }
 }

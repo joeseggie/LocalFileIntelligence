@@ -126,17 +126,20 @@ Metadata, counts, resource events, and status are scoped to the caller.
 
 Named Pipes is internal IPC, not a custom MCP transport. Separate query and control
 endpoints; a query client cannot enroll roots, grant consent, pause, purge, or reindex.
+LFI-050 defines the [v1 IPC wire contract](ipc-contracts.md) under
+[ADR-023](decisions/023-versioned-ipc-contract.md); neither endpoint runs yet.
 
 - Owner/SYSTEM-only ACLs, remote-client rejection, Windows peer-token checks, and
   authenticated server identity. A SID in a predictable pipe name is not authentication.
 - Owner-approved, cryptographically random client capabilities supplement SID checks.
   Store hashes in SQLite and protect local credentials with DPAPI; no secrets in args.
+  Bind a session to a verified connection using an endpoint-specific capability.
 - Frame: 4-byte little-endian length followed by UTF-8 JSON. Check length before
   allocation; maximum 1 MiB/frame and 64 KiB/request payload.
 - Request envelope: `protocolVersion`, `requestId` (UUID), `operation`, `payload`.
   Response: matching ID, typed result or stable error. Reject major-version mismatch.
 - Initially one in-flight request per connection with a bounded pool; support
-  cancellation, broken pipes, 10-second query deadlines, and bounded concurrency.
+  cancellation, broken pipes, 10-second query/control deadlines, and bounded concurrency.
 - Control commands originate in owner-approved desktop workflows, never in model tools.
 
 Phase 5 must test cross-user/remote/spoofed-server rejection with isolated Windows

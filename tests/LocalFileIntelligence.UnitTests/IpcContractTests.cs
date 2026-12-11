@@ -1,0 +1,376 @@
+using System.Text;
+using System.Text.Json;
+using LocalFileIntelligence.Contracts.V1;
+using static LocalFileIntelligence.UnitTests.IpcWireFixtures;
+
+namespace LocalFileIntelligence.UnitTests;
+
+public sealed class IpcContractTests
+{
+    [Theory]
+    [InlineData(IpcEndpoint.Query, QueryOperations.OpenSession)]
+    [InlineData(IpcEndpoint.Control, ControlOperations.OpenSession)]
+    public void SessionHandshakeIsRequiredAndDoesNotPrintCredentials(IpcEndpoint endpoint, string operation)
+    {
+        string capability = Convert.ToBase64String(Enumerable.Range(0, 32).Select(static n => (byte)n).ToArray())
+            .TrimEnd('=').Replace('+', '-').Replace('/', '_');
+        OpenSessionRequest payload = new() { ProfileId = "synthetic.profile", Capability = capability };
+        IpcRequest<OpenSessionRequest> request = new(CurrentVersion, RequestId, operation, payload);
+        byte[] body = IpcJson.WriteRequest(request);
+        IpcRequest<OpenSessionRequest> parsed = Accept<OpenSessionRequest>(body, endpoint, hasSession: false);
+
+        Assert.Equal(payload.ProfileId, parsed.Payload.ProfileId);
+        Assert.Equal(capability, parsed.Payload.Capability);
+        Assert.DoesNotContain(capability, parsed.ToString(), StringComparison.Ordinal);
+        Assert.DoesNotContain(capability, parsed.Payload.ToString(), StringComparison.Ordinal);
+        byte[] ordinary = endpoint == IpcEndpoint.Query
+            ? RequestBody(QueryOperations.GetIndexStatus, "{}")
+            : RequestBody(ControlOperations.ListManagedRoots, "{}");
+        IpcError denied = Reject(ordinary, IpcErrorCodes.AccessDenied, endpoint, hasSession: false).Error;
+        IpcError reopen = Reject(body, IpcErrorCodes.AccessDenied, endpoint).Error;
+        Assert.Equal(denied.Message, reopen.Message);
+        Assert.False(denied.Retryable);
+        Assert.Equal(CorrelationId, denied.CorrelationId);
+
+        if (endpoint == IpcEndpoint.Query)
+        {
+            OpenSessionResult result = ReadSuccess(Success(new OpenSessionResult
+            {
+                SessionId = SessionId,
+                Locality = DeclaredLocality.Cloud,
+            }));
+            Assert.Equal(SessionId, result.SessionId);
+            Assert.Equal(DeclaredLocality.Cloud, result.Locality);
+        }
+        else
+        {
+            OpenControlSessionResult result = ReadSuccess(
+                Success(new OpenControlSessionResult { SessionId = SessionId }), endpoint);
+            Assert.Equal(SessionId, result.SessionId);
+        }
+    }
+
+    [Theory]
+    [InlineData("invalid profile", "A", 43)]
+    [InlineData("synthetic", "A", 42)]
+    [InlineData("synthetic", "+", 43)]
+    [InlineData("synthetic", "B", 43)]
+    public void RejectsMalformedHandshake(string profile, string symbol, int length)
+    {
+        string capability = string.Concat(Enumerable.Repeat(symbol, length));
+        byte[] body = RequestBody(QueryOperations.OpenSession, $$"""{"profileId":"{{profile}}","capability":"{{capability}}"}""");
+        IpcError error = Reject(body, IpcErrorCodes.InvalidRequest, hasSession: false).Error;
+        Assert.DoesNotContain(capability, error.Message, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData(IpcEndpoint.Query, ControlOperations.ListManagedRoots)]
+    [InlineData(IpcEndpoint.Query, ControlOperations.OpenSession)]
+    [InlineData(IpcEndpoint.Control, QueryOperations.GetIndexStatus)]
+    [InlineData(IpcEndpoint.Control, QueryOperations.OpenSession)]
+    [InlineData(IpcEndpoint.Query, "cancel_request")]
+    [InlineData(IpcEndpoint.Control, "cancel_request")]
+    [InlineData(IpcEndpoint.Query, "Get_Index_Status")]
+    [InlineData(IpcEndpoint.Control, "purge_root_index")]
+    public void EndpointsDoNotRecognizeEachOthersOrDeferredOperations(IpcEndpoint endpoint, string operation) =>
+        Reject(RequestBody(operation, "{}"), IpcErrorCodes.UnknownOperation, endpoint);
+
+    [Fact]
+    public void OwnerCommandsAndAcknowledgementsRoundTripWithoutLoggingSensitiveValues()
+    {
+        ManagedRoot paused = Root(7, @"C:\LfiSyntheticRoot", RootStatus.Paused, enabled: true);
+        ManagedRoot pending = Root(7, @"C:\LfiSyntheticRoot", RootStatus.Pending, enabled: true);
+        const string query = "syntheticQueryMarker";
+        const string text = "syntheticTextMarker";
+
+        EnrollRootRequest enrollment = new() { SelectedPath = paused.CanonicalPath };
+        Assert.Equal(enrollment.SelectedPath, RoundTripRequest(ControlOperations.EnrollRoot, enrollment).SelectedPath);
+        Assert.False(RoundTripRequest(ControlOperations.SetRootEnabled,
+            new SetRootEnabledRequest { RootId = 7, Enabled = false }).Enabled);
+        Assert.False(RoundTripRequest(ControlOperations.SetRootPaused,
+            new SetRootPausedRequest { RootId = 7, Paused = false }).Paused);
+        Assert.Equal(7, RoundTripRequest(ControlOperations.RemoveRoot, new RootIdRequest { RootId = 7 }).RootId);
+        Assert.Equal(7, RoundTripRequest(ControlOperations.ReindexRoot, new RootIdRequest { RootId = 7 }).RootId);
+        Assert.Equal(7, RoundTripRequest(ControlOperations.ListManagedRoots,
+            new ListManagedRootsRequest { AfterRootId = 7, Limit = 1 }).AfterRootId);
+        ListManagedRootsResult page = ReadSuccess(Success(new ListManagedRootsResult
+        {
+            Roots = [paused],
+            NextAfterRootId = 7,
+        }), IpcEndpoint.Control);
+        Assert.Equal(7, page.NextAfterRootId);
+        Assert.Equal(RootStatus.Paused, Assert.Single(page.Roots).Status);
+        Assert.Equal(RootStatus.Pending, ReadSuccess(Success(pending), IpcEndpoint.Control).Status);
+        Assert.Equal(7, ReadSuccess(Success(new RemoveRootResult { RootId = 7 }), IpcEndpoint.Control).RootId);
+        Assert.Equal(ReindexDisposition.Coalesced, ReadSuccess(Success(new ReindexRootResult
+        {
+            RootId = 7,
+            Disposition = ReindexDisposition.Coalesced,
+        }), IpcEndpoint.Control).Disposition);
+
+        IpcRequest<SearchFilesRequest> queryRequest = new(CurrentVersion, RequestId, QueryOperations.SearchFiles, new() { Query = query });
+        IpcResponse<ReadFileResult> readResponse = Success(new ReadFileResult
+        {
+            FileId = 1,
+            Revision = 1,
+            Text = text,
+            Encoding = TextEncoding.Utf8,
+            BytesRead = text.Length,
+        });
+        Assert.DoesNotContain(enrollment.SelectedPath, enrollment.ToString(), StringComparison.Ordinal);
+        Assert.DoesNotContain(paused.CanonicalPath, paused.ToString(), StringComparison.Ordinal);
+        Assert.DoesNotContain(query, queryRequest.ToString(), StringComparison.Ordinal);
+        Assert.DoesNotContain(query, queryRequest.Payload.ToString(), StringComparison.Ordinal);
+        Assert.DoesNotContain(text, readResponse.ToString(), StringComparison.Ordinal);
+        Assert.DoesNotContain(text, readResponse.Result!.ToString(), StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData(IpcEndpoint.Control, IpcErrorCodes.RootPathUnsupported, false)]
+    [InlineData(IpcEndpoint.Control, IpcErrorCodes.RootStorageOverlap, false)]
+    [InlineData(IpcEndpoint.Control, IpcErrorCodes.RootOverlap, false)]
+    [InlineData(IpcEndpoint.Control, IpcErrorCodes.SizeLimitExceeded, false)]
+    [InlineData(IpcEndpoint.Control, IpcErrorCodes.RootVerificationFailed, false)]
+    [InlineData(IpcEndpoint.Control, IpcErrorCodes.RootNotFound, false)]
+    [InlineData(IpcEndpoint.Control, IpcErrorCodes.RootDisabled, false)]
+    [InlineData(IpcEndpoint.Control, IpcErrorCodes.RootStateConflict, false)]
+    [InlineData(IpcEndpoint.Control, IpcErrorCodes.AccessDenied, false)]
+    [InlineData(IpcEndpoint.Control, IpcErrorCodes.IndexBusy, true)]
+    [InlineData(IpcEndpoint.Control, IpcErrorCodes.ServiceUnavailable, false)]
+    [InlineData(IpcEndpoint.Control, IpcErrorCodes.ControlTimeout, false)]
+    [InlineData(IpcEndpoint.Query, IpcErrorCodes.IndexBusy, true)]
+    [InlineData(IpcEndpoint.Query, IpcErrorCodes.ServiceUnavailable, true)]
+    [InlineData(IpcEndpoint.Query, IpcErrorCodes.AccessDenied, false)]
+    [InlineData(IpcEndpoint.Query, IpcErrorCodes.RootDisabled, false)]
+    [InlineData(IpcEndpoint.Query, IpcErrorCodes.RootNotFound, false)]
+    [InlineData(IpcEndpoint.Query, IpcErrorCodes.FileNotFound, false)]
+    public void StableErrorsRoundTripWithoutSystemDetails(IpcEndpoint endpoint, string code, bool retryable)
+    {
+        IpcError error = IpcError.Create(code, CorrelationId, retryable);
+        byte[] bytes = IpcJson.WriteResponse(IpcResponse<ManagedRoot>.Failure(CurrentVersion, RequestId, error),
+            endpoint, CorrelationId);
+        IpcResponse<ManagedRoot> parsed = IpcJson.ReadResponse<ManagedRoot>(bytes, RequestId);
+        Assert.Null(parsed.Result);
+        Assert.Equal(RequestId, parsed.RequestId);
+        IpcError outcome = Assert.IsType<IpcError>(parsed.Error);
+        Assert.Equal(code, outcome.Code);
+        Assert.Equal(retryable, outcome.Retryable);
+        Assert.Equal(CorrelationId, outcome.CorrelationId);
+        Assert.Equal(error.Message, outcome.Message);
+        if (code == IpcErrorCodes.ControlTimeout)
+        {
+            Assert.Contains("outcome is unknown", outcome.Message, StringComparison.Ordinal);
+            Assert.Equal(IpcErrorCodes.InvalidRequest, Assert.Throws<IpcProtocolException>(() =>
+                IpcJson.WriteResponse(parsed, IpcEndpoint.Query, CorrelationId)).Code);
+        }
+    }
+
+    [Fact]
+    public void ControlServiceUnavailableDoesNotInviteReplay()
+    {
+        IpcError error = IpcError.Create(IpcErrorCodes.ServiceUnavailable, CorrelationId, retryable: true);
+        IpcResponse<ManagedRoot> response = IpcResponse<ManagedRoot>.Failure(CurrentVersion, RequestId, error);
+        Assert.Equal(IpcErrorCodes.InvalidRequest, Assert.Throws<IpcProtocolException>(() =>
+            IpcJson.WriteResponse(response, IpcEndpoint.Control, CorrelationId)).Code);
+    }
+
+    [Fact]
+    public void NewMajorIsRejectedBeforeBindingAndOnlyTheCorrelatedMismatchErrorCrossesMajors()
+    {
+        IpcRequestReadResult.Rejected rejection = Reject(RequestBody(QueryOperations.ReadFile, "[]", major: 2),
+            IpcErrorCodes.ProtocolVersionMismatch);
+        Assert.Equal(RequestId, rejection.RequestId);
+
+        byte[] response = ErrorBody(IpcErrorCodes.ProtocolVersionMismatch, major: 2);
+        IpcResponse<ReadFileResult> reply = IpcJson.ReadResponse<ReadFileResult>(response, RequestId);
+        Assert.Equal(new IpcProtocolVersion(2, 0), reply.ProtocolVersion);
+        Assert.Equal(IpcErrorCodes.ProtocolVersionMismatch, Assert.IsType<IpcError>(reply.Error).Code);
+        AssertReadError<GetIndexStatusResult>(SuccessBody("{}", major: 2), IpcErrorCodes.ProtocolVersionMismatch);
+        AssertReadError<ReadFileResult>(ErrorBody(IpcErrorCodes.AccessDenied, major: 2), IpcErrorCodes.ProtocolVersionMismatch);
+        Assert.Equal(IpcErrorCodes.InvalidRequest, Assert.Throws<IpcProtocolException>(() =>
+            IpcJson.ReadResponse<ReadFileResult>(response, SessionId)).Code);
+    }
+
+    [Fact]
+    public void HigherMinorCanUseTheKnownRequestSubsetAndAddResponseFields()
+    {
+        IpcRequest<SearchFilesRequest> parsed = Accept<SearchFilesRequest>(
+            RequestBody(QueryOperations.SearchFiles, """{"query":"synthetic"}""", minor: 3));
+        Assert.Equal(new IpcProtocolVersion(1, 3), parsed.ProtocolVersion);
+        Assert.Null(parsed.Payload.RootIds);
+        Assert.Equal(25, parsed.Payload.Limit);
+        Assert.Equal(0, parsed.Payload.Offset);
+        Reject(RequestBody(QueryOperations.SearchFiles, """{"query":"synthetic","newFilter":1}""", minor: 3),
+            IpcErrorCodes.InvalidRequest);
+
+        byte[] response = SuccessBody("""{"roots":[],"additional":4}""", minor: 3, addition: ""","extra":true""");
+        Assert.Empty(Assert.IsType<ListIndexRootsResult>(
+            IpcJson.ReadResponse<ListIndexRootsResult>(response, RequestId).Result).Roots);
+    }
+
+    [Fact]
+    public void UnknownErrorIsReadAsAGenericNonRetryableFailureButCannotBeSent()
+    {
+        byte[] body = ErrorBody("FUTURE_FAILURE", retryable: true);
+        IpcResponse<ReadFileResult> reply = IpcJson.ReadResponse<ReadFileResult>(body, RequestId);
+        IpcError error = Assert.IsType<IpcError>(reply.Error);
+        Assert.Equal("FUTURE_FAILURE", error.Code);
+        Assert.Equal("The local indexing service could not complete the request.", error.Message);
+        Assert.False(error.Retryable);
+        Assert.Equal(CorrelationId, error.CorrelationId);
+        Assert.Equal(IpcErrorCodes.InvalidRequest, Assert.Throws<IpcProtocolException>(() =>
+            IpcJson.WriteResponse(reply, IpcEndpoint.Query, CorrelationId)).Code);
+    }
+
+    [Theory]
+    [InlineData("{}")]
+    [InlineData("""{"requestId":"invalid"}""")]
+    [InlineData("""{"requestId":"00000000-0000-0000-0000-000000000000"}""")]
+    [InlineData("""{"requestId":"10000000-0000-4000-8000-000000000001","requestId":"40000000-0000-4000-8000-000000000004"}""")]
+    [InlineData("""{"requestId":"10000000-0000-4000-8000-000000000001","operation":""")]
+    public void UncorrelatableRequestsDoNotGetAFabricatedId(string json) =>
+        Assert.Null(Reject(Encoding.UTF8.GetBytes(json), IpcErrorCodes.InvalidRequest).RequestId);
+
+    [Theory]
+    [InlineData(QueryOperations.SearchFiles, "[]", IpcEndpoint.Query)]
+    [InlineData(QueryOperations.SearchFiles, """{"Query":"synthetic"}""", IpcEndpoint.Query)]
+    [InlineData(QueryOperations.SearchFiles, """{"query":"synthetic","rootIds":null}""", IpcEndpoint.Query)]
+    [InlineData(QueryOperations.SearchFiles, """{"query":"synthetic","rootIds":[]}""", IpcEndpoint.Query)]
+    [InlineData(QueryOperations.SearchFiles, """{"query":"    "}""", IpcEndpoint.Query)]
+    [InlineData(QueryOperations.SearchFiles, """{"query":"\uD800"}""", IpcEndpoint.Query)]
+    [InlineData(QueryOperations.ReadFile, """{"fileId":1,"path":"C:\\LfiSyntheticRoot"}""", IpcEndpoint.Query)]
+    [InlineData(QueryOperations.ListDirectory, """{"rootId":1,"entryType":0}""", IpcEndpoint.Query)]
+    [InlineData(QueryOperations.ListDirectory, """{"rootId":1,"entryType":"Directory"}""", IpcEndpoint.Query)]
+    [InlineData(QueryOperations.ListDirectory, """{"rootId":1,"entryType":"unknown"}""", IpcEndpoint.Query)]
+    [InlineData(ControlOperations.SetRootEnabled, """{"rootId":1}""", IpcEndpoint.Control)]
+    [InlineData(ControlOperations.SetRootPaused, """{"rootId":1,"paused":null}""", IpcEndpoint.Control)]
+    public void InvalidPayloadsGiveRedactedErrors(string operation, string payload, IpcEndpoint endpoint)
+    {
+        IpcRequestReadResult.Rejected rejection = Reject(RequestBody(operation, payload), IpcErrorCodes.InvalidRequest, endpoint);
+        Assert.Equal(RequestId, rejection.RequestId);
+        Assert.Equal("The IPC message is invalid.", rejection.Error.Message);
+    }
+
+    [Fact]
+    public void RejectsDuplicateFieldsAndInvalidUtf8WithoutReadingThePayload()
+    {
+        byte[] duplicate = RequestBody(ControlOperations.SetRootEnabled, """{"rootId":1,"enabled":true,"en\u0061bled":false}""");
+        Assert.Null(Reject(duplicate, IpcErrorCodes.InvalidRequest, IpcEndpoint.Control).RequestId);
+        byte[] invalidUtf8 = RequestBody(QueryOperations.SearchFiles, """{"query":"SYNTHETIC"}""");
+        invalidUtf8[invalidUtf8.AsSpan().IndexOf("SYNTHETIC"u8)] = 0xff;
+        Assert.Null(Reject(invalidUtf8, IpcErrorCodes.InvalidRequest).RequestId);
+        Reject(RequestBody(QueryOperations.SearchFiles, """{"query":"synthetic","\uD800":1}"""), IpcErrorCodes.InvalidRequest);
+    }
+
+    [Theory]
+    [InlineData("""{"protocolVersion":{"major":1,"minor":0},"requestId":"10000000-0000-4000-8000-000000000001"}""")]
+    [InlineData("""{"protocolVersion":{"major":1,"minor":0},"requestId":"10000000-0000-4000-8000-000000000001","result":null}""")]
+    [InlineData("""{"protocolVersion":{"major":1,"minor":0},"requestId":"10000000-0000-4000-8000-000000000001","result":{"roots":[]},"error":null}""")]
+    [InlineData("""{"protocolVersion":{"major":1,"minor":0},"requestId":"10000000-0000-4000-8000-000000000001","error":{"code":"INDEX_BUSY","message":"Busy.","retryable":true}}""")]
+    public void ResponseRequiresExactlyOneCompleteOutcome(string json) =>
+        AssertReadError<ListIndexRootsResult>(Encoding.UTF8.GetBytes(json), IpcErrorCodes.InvalidRequest);
+
+    [Fact]
+    public void RequestBudgetCountsEncodedPayloadNotEnvelopeOrCharacters()
+    {
+        byte[] empty = IpcJson.WriteRequest(new IpcRequest<GetDirectoryTreeRequest>(
+            CurrentVersion, RequestId, QueryOperations.GetDirectoryTree, new() { RootId = 1 }));
+        using JsonDocument document = JsonDocument.Parse(empty);
+        int remaining = IpcLimits.MaxRequestPayloadBytes - document.RootElement.GetProperty("payload").GetRawText().Length;
+        string path = new string('\u4e00', remaining / 3) + new string('x', remaining % 3);
+        IpcRequest<GetDirectoryTreeRequest> RequestWith(string value) =>
+            new(CurrentVersion, RequestId, QueryOperations.GetDirectoryTree, new() { RootId = 1, RelativePath = value });
+
+        byte[] atLimit = IpcJson.WriteRequest(RequestWith(path));
+        Assert.True(atLimit.Length > IpcLimits.MaxRequestPayloadBytes);
+        Assert.Equal(path, Accept<GetDirectoryTreeRequest>(atLimit).Payload.RelativePath);
+        Assert.Equal(IpcErrorCodes.SizeLimitExceeded, Assert.Throws<IpcProtocolException>(() =>
+            IpcJson.WriteRequest(RequestWith(path + "x"))).Code);
+
+        string json = Encoding.UTF8.GetString(atLimit);
+        byte[] overLimit = Encoding.UTF8.GetBytes(json.Insert(json.LastIndexOf('}', json.Length - 2), " "));
+        Assert.Equal(RequestId, Reject(overLimit, IpcErrorCodes.SizeLimitExceeded).RequestId);
+    }
+
+    [Fact]
+    public void OversizeEncodedResponseIsReplacedBeforeItCanBeSent()
+    {
+        const int rowCount = 32;
+        static ListManagedRootsResult Page(int pathCharacters) => new()
+        {
+            Roots = Enumerable.Range(1, rowCount).Select(id =>
+                Root(id, @"C:\" + new string('x', pathCharacters / rowCount + (id <= pathCharacters % rowCount ? 1 : 0))))
+                .ToArray(),
+            NextAfterRootId = null,
+        };
+        byte[] Build(int characters) =>
+            IpcJson.WriteResponse(Success(Page(characters)), IpcEndpoint.Control, CorrelationId);
+
+        int remaining = IpcLimits.MaxBodyBytes - Build(0).Length;
+        byte[] atLimit = Build(remaining);
+        Assert.Equal(IpcLimits.MaxFrameBytes, atLimit.Length + IpcLimits.FramePrefixBytes);
+        Assert.Null(IpcJson.ReadResponse<ListManagedRootsResult>(atLimit, RequestId).Error);
+        IpcResponse<ListManagedRootsResult> replacement =
+            IpcJson.ReadResponse<ListManagedRootsResult>(Build(remaining + 1), RequestId);
+        Assert.Null(replacement.Result);
+        IpcError error = Assert.IsType<IpcError>(replacement.Error);
+        Assert.Equal(IpcErrorCodes.SizeLimitExceeded, error.Code);
+        Assert.Equal(CorrelationId, error.CorrelationId);
+        Assert.False(error.Retryable);
+    }
+
+    private static ManagedRoot Root(long id, string path, RootStatus status = RootStatus.Pending, bool enabled = false) => new()
+    {
+        RootId = id,
+        CanonicalPath = path,
+        DisplayName = "Synthetic",
+        Enabled = enabled,
+        Status = status,
+        PolicyRevision = 1,
+        IndexRevision = 0,
+        LastScanAt = null,
+    };
+
+    private static T RoundTripRequest<T>(string operation, T payload) where T : class =>
+        Accept<T>(IpcJson.WriteRequest(new IpcRequest<T>(CurrentVersion, RequestId, operation, payload)), IpcEndpoint.Control).Payload;
+
+    private static T ReadSuccess<T>(IpcResponse<T> response, IpcEndpoint endpoint = IpcEndpoint.Query) where T : class =>
+        Assert.IsType<T>(IpcJson.ReadResponse<T>(IpcJson.WriteResponse(response, endpoint, CorrelationId), RequestId).Result);
+
+    private static void AssertReadError<T>(byte[] body, string code) where T : class =>
+        Assert.Equal(code, Assert.Throws<IpcProtocolException>(() => IpcJson.ReadResponse<T>(body, RequestId)).Code);
+
+    private static IpcRequestReadResult.Rejected Reject(byte[] body, string code,
+        IpcEndpoint endpoint = IpcEndpoint.Query, bool hasSession = true)
+    {
+        IpcRequestReadResult.Rejected rejected = Assert.IsType<IpcRequestReadResult.Rejected>(
+            IpcJson.ReadRequest(body, endpoint, hasSession, CorrelationId));
+        Assert.Equal(code, rejected.Error.Code);
+        return rejected;
+    }
+}
+
+internal static class IpcWireFixtures
+{
+    internal static readonly Guid RequestId = new("10000000-0000-4000-8000-000000000001");
+    internal static readonly Guid CorrelationId = new("20000000-0000-4000-8000-000000000002");
+    internal static readonly Guid SessionId = new("30000000-0000-4000-8000-000000000003");
+    internal static readonly IpcProtocolVersion CurrentVersion = IpcProtocolVersion.Current;
+
+    internal static IpcResponse<T> Success<T>(T result) where T : class =>
+        IpcResponse<T>.Success(CurrentVersion, RequestId, result);
+
+    internal static IpcRequest<T> Accept<T>(byte[] body, IpcEndpoint endpoint = IpcEndpoint.Query, bool hasSession = true)
+        where T : class =>
+        Assert.IsType<IpcRequest<T>>(Assert.IsType<IpcRequestReadResult.Accepted>(
+            IpcJson.ReadRequest(body, endpoint, hasSession, CorrelationId)).Request);
+
+    internal static byte[] RequestBody(string operation, string payload, int major = 1, int minor = 0) =>
+        Encoding.UTF8.GetBytes($$"""{"protocolVersion":{"major":{{major}},"minor":{{minor}}},"requestId":"{{RequestId:D}}","operation":"{{operation}}","payload":{{payload}}}""");
+
+    internal static byte[] SuccessBody(string result, int major = 1, int minor = 0, string addition = "") =>
+        Encoding.UTF8.GetBytes($$"""{"protocolVersion":{"major":{{major}},"minor":{{minor}}},"requestId":"{{RequestId:D}}","result":{{result}}{{addition}}}""");
+
+    internal static byte[] ErrorBody(string code, int major = 1, bool retryable = false) =>
+        Encoding.UTF8.GetBytes($$$"""{"protocolVersion":{"major":{{{major}}},"minor":0},"requestId":"{{{RequestId:D}}}","error":{"code":"{{{code}}}","message":"Untrusted peer detail.","retryable":{{{(retryable ? "true" : "false")}}},"correlationId":"{{{CorrelationId:D}}}"}}""");
+}

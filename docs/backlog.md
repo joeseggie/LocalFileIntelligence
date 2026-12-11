@@ -44,6 +44,10 @@ to sweep safety for persistently expected gaps needs a separate ADR. The first
 product milestone is a working local index through Phases 1-6, not the engineering
 scaffold or an AI demo.
 
+LFI-050 defines the [internal v1 IPC contract](ipc-contracts.md), not a listener
+or serving path. LFI-051 through LFI-054 must still prove framed transport,
+authenticated endpoint separation, concurrency, negotiation and cancellation.
+
 Before adding an IPC or polling consumer for index status (including LFI-061),
 bound read costs as job and scan histories grow. Define bounded history retention
 or use indexed running-state lookups and bounded job aggregates. Add any indexes

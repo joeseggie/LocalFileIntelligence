@@ -22,6 +22,8 @@ The nine components are Core, Application, Contracts, Storage, Infrastructure, I
 WindowsService, Desktop, and McpServer. Their responsibilities/dependencies and the
 pipeline are defined in `architecture.md`. Desktop/McpServer use authenticated Named
 Pipes, never SQLite directly. Each agent launches a separate stdio process.
+LFI-050 defines the [internal v1 IPC wire contract](ipc-contracts.md) and codec;
+no endpoint runs and the worker health queries remain in-process only.
 
 The architecture decisions are indexed in `decisions/README.md`. They cover native
 UI, runtime, service identity, SQLite/FTS5, IPC, MCP stdio/process isolation, selected

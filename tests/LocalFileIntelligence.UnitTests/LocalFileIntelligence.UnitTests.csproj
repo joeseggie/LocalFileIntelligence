@@ -11,6 +11,7 @@
     <Using Include="Xunit" />
   </ItemGroup>
   <ItemGroup>
+    <ProjectReference Include="..\..\src\LocalFileIntelligence.Contracts\LocalFileIntelligence.Contracts.csproj" />
     <ProjectReference Include="..\..\src\LocalFileIntelligence.Core\LocalFileIntelligence.Core.csproj" />
     <None Include="..\..\contracts\mcp\v1\*.json" Link="Fixtures\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
     <None Include="..\..\src\*\*.csproj" Link="Fixtures\Projects\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
