@@ -88,6 +88,13 @@ internal sealed class WindowsServiceTokenFactsReader : IServiceTokenFactsReader
         return new(sid, authenticationId, groups, names);
     }
 
+    internal static string ReadPrimaryUserSid()
+    {
+        using SafeAccessTokenHandle token = OpenPrimaryToken(TokenQuery);
+        return ReadToken(token, TokenUser, buffer => RequiredSid(ReadStruct<SidAndAttributes>(buffer).Sid),
+            CancellationToken.None);
+    }
+
     // The policy needs every entry, including deny-only groups and disabled privileges.
     internal static string[] ReadAllGroupSids(ReadOnlySpan<byte> buffer)
     {

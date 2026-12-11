@@ -5,7 +5,9 @@ using System.Text.Json;
 using LocalFileIntelligence.Application.Health;
 using LocalFileIntelligence.Application.Persistence;
 using LocalFileIntelligence.Application.Watching;
+using LocalFileIntelligence.Contracts.V1;
 using LocalFileIntelligence.Indexer;
+using LocalFileIntelligence.Infrastructure.Ipc;
 using LocalFileIntelligence.Storage;
 using Microsoft.Data.Sqlite;
 
@@ -38,6 +40,7 @@ internal enum DiagnosticCode
     RootReconcileProbeFailed,
     RootReconcileUncommitted,
     IndexMaintenanceDeferred,
+    Ipc,
 }
 
 internal enum DiagnosticLevel
@@ -92,7 +95,7 @@ internal readonly record struct WorkerDiagnosticEvent(
     RootWatchFailureReason? WatchFailure = null, int SuppressedCount = 0, WatchStorageFailureReason? StorageFailure = null,
     long? JobId = null, PathJobOutcome? PathOutcome = null, PathJobDisposition? JobDisposition = null,
     RootMarkerOutcome? RootOutcome = null, RootReconciliationIssue? ReconciliationIssue = null,
-    bool OutcomeUnrecorded = false, IndexMaintenanceIssue? MaintenanceIssue = null)
+    bool OutcomeUnrecorded = false, IndexMaintenanceIssue? MaintenanceIssue = null, PipeObservation? Pipe = null)
 {
     internal const int Version = 1;
     internal const string SegmentCode = "DIAGNOSTICS_SEGMENT";
@@ -181,6 +184,10 @@ internal readonly record struct WorkerDiagnosticEvent(
             ("INDEX_MAINTENANCE_UNAVAILABLE", DiagnosticLevel.Warning),
         DiagnosticCode.IndexMaintenanceDeferred when MaintenanceIssue == IndexMaintenanceIssue.Deadline =>
             ("INDEX_MAINTENANCE_DEADLINE", DiagnosticLevel.Warning),
+        DiagnosticCode.Ipc when Pipe is { Event: PipeEvent.Unavailable } => ("IPC_ENDPOINT_UNAVAILABLE", DiagnosticLevel.Warning),
+        DiagnosticCode.Ipc when Pipe is { Event: PipeEvent.Available } => ("IPC_ENDPOINT_AVAILABLE", DiagnosticLevel.Info),
+        DiagnosticCode.Ipc when Pipe is { Event: PipeEvent.RequestFailed } pipe =>
+            ("IPC_REQUEST_FAILED", pipe.Reason == PipeReason.AuthenticationUnavailable ? DiagnosticLevel.Info : DiagnosticLevel.Warning),
         _ => (null, default),
     };
 
@@ -212,9 +219,18 @@ internal readonly record struct WorkerDiagnosticEvent(
             ServicePhase.Stopped => "stopped",
             _ => null,
         };
+        string? pipeReason = Pipe is { } pipe ? DescribePipeReason(pipe.Reason) : null;
+        string? endpoint = Pipe?.Endpoint switch
+        {
+            IpcEndpoint.Query => "query",
+            IpcEndpoint.Control => "control",
+            _ => null,
+        };
         if (code is null || (Phase.HasValue && phaseName is null) || (Failure.HasValue && Failure.Value.CategoryName is null)
             || (JobDisposition is { } disposition && (Code != DiagnosticCode.PathJobResult || JobId is null || !Enum.IsDefined(disposition)))
-            || PassId == Guid.Empty || ScanId == Guid.Empty || RootId is <= 0 || JobId is <= 0)
+            || PassId == Guid.Empty || ScanId == Guid.Empty || RootId is <= 0 || JobId is <= 0
+            || (Pipe is { } ipc && (Code != DiagnosticCode.Ipc || pipeReason is null || ipc.CorrelationId == Guid.Empty
+                || (ipc.Endpoint.HasValue && endpoint is null))))
         {
             return default;
         }
@@ -233,7 +249,16 @@ internal readonly record struct WorkerDiagnosticEvent(
             });
             json.WriteString("code", code);
             json.WriteString("worker_id", workerId);
-            json.WriteString("correlation_id", ScanId ?? PassId ?? workerId);
+            json.WriteString("correlation_id", Pipe?.CorrelationId ?? ScanId ?? PassId ?? workerId);
+            if (pipeReason is not null)
+            {
+                json.WriteString("ipc_reason", pipeReason);
+                if (endpoint is not null)
+                {
+                    json.WriteString("endpoint", endpoint);
+                }
+            }
+
             if (PassId is { } pass)
             {
                 json.WriteString("pass_id", pass);
@@ -366,6 +391,30 @@ internal readonly record struct WorkerDiagnosticEvent(
         bytes.Advance(1);
         return bytes.WrittenMemory;
     }
+
+    private static string? DescribePipeReason(PipeReason reason) => reason switch
+    {
+        PipeReason.FirstInstanceDenied => "first_instance_denied",
+        PipeReason.BindFailed => "bind_failed",
+        PipeReason.InstanceLost => "instance_lost",
+        PipeReason.FastRetriesExhausted => "fast_retries_exhausted",
+        PipeReason.Recovered => "recovered",
+        PipeReason.InvalidLength => "invalid_length",
+        PipeReason.TruncatedFrame => "truncated_frame",
+        PipeReason.ConnectionFailed => "connection_failed",
+        PipeReason.InvalidRequest => "invalid_request",
+        PipeReason.PayloadTooLarge => "payload_too_large",
+        PipeReason.UnknownOperation => "unknown_operation",
+        PipeReason.VersionMismatch => "version_mismatch",
+        PipeReason.AccessDenied => "access_denied",
+        PipeReason.AuthenticationUnavailable => "authentication_unavailable",
+        PipeReason.HandlerFailed => "handler_failed",
+        PipeReason.InvalidReply => "invalid_reply",
+        PipeReason.HandshakeTimeout => "handshake_timeout",
+        PipeReason.IdleTimeout => "idle_timeout",
+        PipeReason.RequestDeadline => "request_deadline",
+        _ => null,
+    };
 
     private static (string Code, DiagnosticLevel Level) DescribeScan(ScanTerminalReason reason)
     {

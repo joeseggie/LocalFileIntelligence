@@ -351,7 +351,8 @@ public sealed partial class WorkerHostTests : IDisposable
         }
 
         IServiceHealthQueries? health = null;
-        (int exit, string output, string error) = await RunSinglePassAsync(Data, new(CaptureHealthQueries: value => health = value));
+        (int exit, string output, string error) = await RunSinglePassAsync(Data, new(CaptureHealthQueries: value => health = value,
+            Ipc: new(Transport: new(Creating: (_, _) => throw new InvalidOperationException("IPC must not bind on migration failure.")))));
         Assert.Equal(7, exit);
         Assert.Contains("MIGRATION_FAILED", error);
         Assert.Empty(output);

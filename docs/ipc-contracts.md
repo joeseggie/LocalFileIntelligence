@@ -1,9 +1,53 @@
 # Internal IPC v1.0
 
 LFI-050 supplies the transport-only DTOs and UTF-8 JSON codec in
-`LocalFileIntelligence.Contracts.V1`. The runtime requirements below are for
-future pipe endpoints. See [ADR-023](decisions/023-versioned-ipc-contract.md) and
+`LocalFileIntelligence.Contracts.V1`. LFI-051 hosts the deny-only transport; the
+operations below are wire contracts, not authorized service capabilities. See
+[ADR-023](decisions/023-versioned-ipc-contract.md) and
 [ADR-006](decisions/006-named-pipes.md). This is not an MCP transport.
+
+## Hosted transport
+
+The normal worker binds both pools after migration and before the startup pass.
+The installed names are `\\.\pipe\LocalFileIntelligence.v1.<owner-sid>.query`
+and `\\.\pipe\LocalFileIntelligence.v1.<owner-sid>.control`. Foreground inserts
+the worker UUID (32 lowercase hex digits) before the endpoint suffix. Foreground
+discovery and the client adapter are deferred to LFI-052.
+
+Each instance is duplex, overlapped, byte-mode and non-inheritable, with native
+`PIPE_REJECT_REMOTE_CLIENTS`. The verified primary-token user SID owns the
+descriptor. The protected DACL grants `ReadWrite | Synchronize` to that SID
+and SYSTEM, and `CreateNewInstance` only to the owner. The first instance of
+each name must be created with `FILE_FLAG_FIRST_PIPE_INSTANCE`; the server never
+joins an existing name. Client verification must compare the expected descriptor
+owner explicitly and authenticate the OS server before sending a secret. Do
+not rely on the name or `CurrentUserOnly` as authentication.
+
+There are four query and two control instances and no application accept queue.
+Each instance serves one connection and one serial request at a time. Clean
+disconnects reuse the instance. A bind failure or unrecoverable instance drains
+and retires the pair; indexing continues. Retry after 1, 5 and 30 seconds, then
+probe every five minutes with one attempt at a time. Short-lived rebinds do not
+replenish the fast retries; a pair that stays up for at least 30 seconds does.
+Transport recovery does not imply authorization or index readiness.
+
+The handshake has 10 seconds from accept. After authentication, each next
+frame may wait up to 30 seconds for its first byte. Both endpoints use a
+10-second budget from the first byte through the normal response, no later than
+the handshake deadline before a session exists. Partial reads never renew a
+budget. A rejected frame closes the connection without reading another frame.
+Correlated terminal errors get a separate, stop-cancellable 250 ms budget to
+write and give the peer time to read before disconnect. A timed-out handler
+must settle before its slot accepts again. This slice closes pipes on shutdown
+and handles broken I/O when observed; LFI-054 owns best-effort shutdown replies
+and full live disconnect behavior.
+
+Production denies both handshakes with non-retryable `ACCESS_DENIED` until
+LFI-053 implements identity and capability verification. No storage or controls
+are wired to dispatch. Same-user fixtures can inspect the live owner, DACL,
+mode and pool sizes and verify native create arguments; actual installed SCM,
+cross-user, remote and spoofed-server checks need an approved disposable
+Windows VM.
 
 ## Envelopes and byte budgets
 
@@ -84,8 +128,8 @@ operations and attempts to reopen a bound session get the same non-retryable
 `ACCESS_DENIED`. After authentication, other operations outside the endpoint
 allowlist get `UNKNOWN_OPERATION`. The codec gates the wire shape using
 caller-supplied session state; only the service's independently authenticated
-state may supply that value. LFI-051 must fail closed until the identity and
-capability checks are available. LFI-083 owns agent provisioning, DPAPI,
+state may supply that value. LFI-051 fails closed until those checks are
+available. LFI-083 owns agent provisioning, DPAPI,
 grant management and persisted session lifecycle.
 
 Use one in-flight request per connection. Query and control deadlines are each

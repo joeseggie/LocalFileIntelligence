@@ -23,7 +23,8 @@ WindowsService, Desktop, and McpServer. Their responsibilities/dependencies and 
 pipeline are defined in `architecture.md`. Desktop/McpServer use authenticated Named
 Pipes, never SQLite directly. Each agent launches a separate stdio process.
 LFI-050 defines the [internal v1 IPC wire contract](ipc-contracts.md) and codec;
-no endpoint runs and the worker health queries remain in-process only.
+LFI-051 hosts bounded local query/control pipes but denies session admission.
+The worker health queries remain in-process only.
 
 The architecture decisions are indexed in `decisions/README.md`. They cover native
 UI, runtime, service identity, SQLite/FTS5, IPC, MCP stdio/process isolation, selected
@@ -126,6 +127,11 @@ The worker uses only enrolled, enabled roots and one guarded owner database. It
 migrates and recovers at startup, scans serially with a ten-minute per-root budget
 and a ten-second per-file hash budget, then watches eligible roots and dispatches
 durable file rechecks. The budgets are cooperative.
+
+After migration the worker binds its [local pipes](ipc-contracts.md#hosted-transport)
+before the startup pass. IPC outages degrade transport, not indexing or the
+worker exit status. Shutdown drains pipe work before releasing storage. Config
+validation and installed preflight do not bind pipes.
 
 | CLI/foreground exit | Meaning |
 | --- | --- |
@@ -429,11 +435,12 @@ Each record uses `v: 1`, UTC ISO 8601 `utc`, `level`, `code`, `worker_id`, and
 `correlation_id`. Host events use the worker UUID for both IDs. Startup pass/scan records
 add `pass_id`, and their correlation matches the existing stdout ID. Scan IDs
 match the persisted scan run. Root events carry only an opaque numeric `root_id`.
-Other fields are allowlisted counts, phases, hash coverage, or a fixed failure category
-with numeric Win32, HRESULT, or SQLite extended codes when available. The typed event
-shape accepts no paths, contents, raw queries, credentials, protocol payloads, or
-exception messages. Outside watcher, path and reconciliation rate limits, repeated failures
-are distinct records, including across worker starts.
+Other fields are allowlisted counts, phases, hash coverage, IPC endpoint and reason,
+or a fixed failure category with numeric Win32, HRESULT, or SQLite extended codes
+when available. The typed event shape accepts no paths, contents, raw queries,
+credentials, protocol payloads, or exception messages. Outside watcher, path,
+reconciliation and IPC rate limits, repeated failures are distinct records,
+including across worker starts.
 
 | Level | Codes | Sinks |
 | --- | --- | --- |
@@ -445,6 +452,8 @@ are distinct records, including across worker starts.
 | `info` / `warning` | `PATH_JOB_RESULT` with optional numeric `root_id` and `job_id`, an allowlisted `job_result` (including `path_tombstoned` and `path_absent`), and optional `job_disposition` | JSONL |
 | `warning` | `INDEX_MAINTENANCE_BUSY`, `INDEX_MAINTENANCE_UNAVAILABLE`, `INDEX_MAINTENANCE_DEADLINE` | JSONL |
 | `info` / `warning` | `ROOT_RECONCILE_RESULT`, `ROOT_RECONCILE_PROBE_FAILED`, `ROOT_RECONCILE_UNCOMMITTED` with fixed reasons and dispositions | JSONL |
+| `warning` / `info` | `IPC_ENDPOINT_UNAVAILABLE` / `IPC_ENDPOINT_AVAILABLE` with fixed bind, retry or recovery reasons | JSONL |
+| `warning` / `info` | `IPC_REQUEST_FAILED` with a fixed transport, protocol or dispatch reason; `authentication_unavailable` is informational | JSONL |
 | `info` / `warning` / `error` | Lowercase [scan reasons](database-design.md#transaction-invariants): cancelled / incomplete / failed, excluding `legacy` | JSONL and existing stdout |
 | `error` | `MIGRATION_FAILED`, `HOST_WORKER_FAILED` | JSONL if recorded under the lease; existing stderr for the selected failure; SCM ETW if not recorded |
 | `error` | `HOST_IDENTITY_UNSUPPORTED`, `DATA_DIRECTORY_INVALID`, `DATA_DIRECTORY_WORKING_DIRECTORY`, `DATA_DIRECTORY_UNAVAILABLE`, `HOST_LEASE_BUSY`, `HOST_LEASE_UNAVAILABLE`, `HOST_STOP_TIMEOUT` | Existing stderr and SCM ETW; not JSONL |
@@ -488,6 +497,16 @@ cannot finish is distinguishable from post-commit outcome bookkeeping by
 was persisted. Rejected settlement after a committed scan is informational;
 clock, deadline and storage failures are warnings. Neither record implies unseen
 entries were swept.
+
+IPC diagnostics carry an allowlisted `ipc_reason`, `endpoint` (`query` or
+`control`) when applicable, and a numeric Win32 code when available. A request
+failure uses the same service correlation ID as its wire error, or its frame
+attempt ID if no reply is possible. Names, SIDs and request bodies are not
+logged. Repeats of each code, reason and endpoint are limited to once per five
+minutes with `suppressed_count`; outage, fast-retry exhaustion and recovery
+transitions are reported immediately. `first_instance_denied` can mean an
+occupied name or an access failure. These records use the existing guarded
+JSONL sink, not stdout, and do not change worker health or exit-code semantics.
 
 Slots hold at most 1 MiB each, with 1 KiB per encoded record including LF. Use the
 `DIAGNOSTICS_SEGMENT` header's `segment` sequence to order files, not their slot number

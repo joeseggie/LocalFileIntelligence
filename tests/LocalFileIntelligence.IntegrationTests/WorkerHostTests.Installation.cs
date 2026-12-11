@@ -194,7 +194,8 @@ public sealed partial class WorkerHostTests
             Assert.Equal(1L, scan.Progress.FilesProcessed);
         });
 
-        var preflight = await RunInstallationAttemptAsync(fixture.Data, ServiceTokenFactsFixture.OwnerSid, SimulatedOwner(fixture));
+        var preflight = await RunInstallationAttemptAsync(fixture.Data, ServiceTokenFactsFixture.OwnerSid, SimulatedOwner(fixture),
+            ipc: new(Transport: new(Creating: (_, _) => throw new InvalidOperationException("IPC must not bind during preflight."))));
         Assert.Equal(0, preflight.Exit);
         Assert.Equal(0, preflight.ServiceStatus);
         Assert.Equal("INSTALL_VALIDATION_PASSED", preflight.Event[1]);
@@ -560,7 +561,7 @@ public sealed partial class WorkerHostTests
         string Error, IReadOnlyList<object?[]> HostFailures)>
         RunInstallationAttemptAsync(
         string data, string sid, InstalledWorkerHooks hooks, CancellationToken cancellationToken = default,
-        Func<Task>? afterResult = null, bool requestStop = true)
+        Func<Task>? afterResult = null, bool requestStop = true, WorkerPipeHooks? ipc = null)
     {
         Guid attempt = Guid.NewGuid();
         Guid workerId = Guid.Empty;
@@ -600,7 +601,7 @@ public sealed partial class WorkerHostTests
             new(GetUserSid: UnexpectedForegroundIdentity, BeforeMigration: (_, _) => throw new InvalidOperationException("No migration."),
                 DecorateReader: _ => throw new InvalidOperationException("No scans."),
                 Diagnostics: new(CaptureFallback: fallback => workerId = fallback.WorkerId),
-                Installed: hooks with { IsServiceContext = () => true, SetServiceExitCode = code => serviceStatus = code }));
+                Installed: hooks with { IsServiceContext = () => true, SetServiceExitCode = code => serviceStatus = code }, Ipc: ipc));
 
         try
         {

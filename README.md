@@ -90,8 +90,11 @@ out after seven days in bounded database-only batches. The worker does not delet
 source files. Watch attachment at the 32-root limit can still take roughly five hours.
 
 LFI-050 defines the [internal v1 IPC contract](docs/ipc-contracts.md): JSON envelopes,
-session handshakes, query/control DTOs and stable errors. No pipe listens and no
-live client authentication or request handling is implemented by this issue.
+session handshakes, query/control DTOs and stable errors. LFI-051 hosts separate,
+bounded local query and control pipes before the startup pass. If either pipe
+cannot bind safely, indexing continues while the worker retries. Both endpoints
+deny session handshakes until peer and capability verification exists; no index
+data or controls are exposed, and neither Desktop nor MCP connects yet.
 
 `McpServer` fails explicitly until Phase 8; Desktop is a boundary-only library until Phase 6.
 
