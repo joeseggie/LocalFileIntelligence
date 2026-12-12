@@ -55,6 +55,68 @@ public sealed class NamedPipeEndpointTests
         }
     }
 
+    [WindowsFact]
+    public async Task RejectedCredentialsDoNotLookLikeAnUnavailableAuthenticator()
+    {
+        await using Fixture fixture = new(Authenticated with
+        {
+            Authenticate = static (_, _, _, _) => ValueTask.FromResult<VerifiedPipeClient?>(null),
+        });
+        using CancellationTokenSource test = new(Limit);
+        using NamedPipeClientStream client = await fixture.ConnectAsync(IpcEndpoint.Query, test.Token);
+        Guid id = await SendAsync(client, QueryOperations.OpenSession, Handshake(), test.Token);
+
+        IpcError error = await ErrorAsync(client, IpcEndpoint.Query, id, test.Token);
+        Assert.Equal(IpcErrorCodes.AccessDenied, error.Code);
+        Assert.False(error.Retryable);
+        PipeObservation observation = await fixture.NextAsync(test.Token);
+        Assert.Equal(PipeReason.AuthenticationFailed, observation.Reason);
+        Assert.Equal(error.CorrelationId, observation.CorrelationId);
+        await AssertClosedAsync(client, test.Token);
+    }
+
+    [WindowsTheory]
+    [InlineData(IpcEndpoint.Query, QueryOperations.OpenSession)]
+    [InlineData(IpcEndpoint.Control, ControlOperations.OpenSession)]
+    public async Task HandshakeTimeoutClosesWithoutAnOperationError(IpcEndpoint endpoint, string handshake)
+    {
+        TaskCompletionSource<CancellationToken> entered = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        PipeServerTiming timing = ShortWindows with { Handshake = TimeSpan.FromSeconds(2) };
+        TestClock clock = new();
+        await using Fixture fixture = new(Authenticated with { Authenticate = DelayFirstHandshakeAsync }, timing, clock);
+        using CancellationTokenSource test = new(Limit);
+        try
+        {
+            using NamedPipeClientStream client = await fixture.ConnectAsync(endpoint, test.Token);
+            await SendAsync(client, handshake, Handshake(), test.Token);
+            CancellationToken request = await entered.Task.WaitAsync(test.Token);
+            clock.Advance(timing.Handshake);
+
+            Assert.Equal(PipeReason.HandshakeTimeout, (await fixture.NextAsync(test.Token)).Reason);
+            Assert.True(request.IsCancellationRequested);
+            await AssertClosedAsync(client, test.Token);
+        }
+        finally
+        {
+            release.TrySetResult();
+        }
+
+        using NamedPipeClientStream next = await fixture.ConnectAsync(endpoint, test.Token);
+        await OpenAsync(next, endpoint, test.Token);
+
+        async ValueTask<VerifiedPipeClient?> DelayFirstHandshakeAsync(
+            NamedPipeServerStream _, IpcEndpoint __, OpenSessionRequest ___, CancellationToken token)
+        {
+            if (entered.TrySetResult(token))
+            {
+                await release.Task;
+            }
+
+            return new(DeclaredLocality.Unknown);
+        }
+    }
+
     [WindowsTheory]
     [InlineData("bad_payload", IpcErrorCodes.InvalidRequest)]
     [InlineData("oversized_payload", IpcErrorCodes.SizeLimitExceeded)]
@@ -97,6 +159,77 @@ public sealed class NamedPipeEndpointTests
         }
 
         await AssertClosedAsync(client, test.Token);
+    }
+
+    [WindowsFact]
+    public async Task UnexpectedDecodeFailureClearsTheFrameAndClosesOnlyItsConnection()
+    {
+        ReadOnlyMemory<byte> failedBody = default;
+        int calls = 0;
+        await using Fixture fixture = new(Authenticated, codec: new(ReadRequest: ReadRequest));
+        using CancellationTokenSource test = new(Limit);
+        using (NamedPipeClientStream client = await fixture.ConnectAsync(IpcEndpoint.Query, test.Token))
+        {
+            await SendAsync(client, QueryOperations.OpenSession, Handshake(), test.Token);
+            PipeObservation failure = await fixture.NextAsync(test.Token);
+            Assert.Equal(PipeReason.CodecFailed, failure.Reason);
+            Assert.NotEqual(Guid.Empty, failure.CorrelationId);
+            await AssertClosedAsync(client, test.Token);
+            Assert.False(failedBody.IsEmpty);
+            Assert.Equal(-1, failedBody.Span.IndexOfAnyExcept((byte)0));
+        }
+
+        await AssertQueryServedAsync(fixture, test.Token);
+
+        IpcRequestReadResult ReadRequest(ReadOnlyMemory<byte> body, IpcEndpoint endpoint, bool hasSession, Guid correlationId)
+        {
+            if (Interlocked.Increment(ref calls) == 1)
+            {
+                failedBody = body;
+                throw new InvalidOperationException("private-synthetic-decode-error");
+            }
+
+            return IpcJson.ReadRequest(body, endpoint, hasSession, correlationId);
+        }
+    }
+
+    [WindowsTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RejectionEncodingFailureDoesNotWriteOrFaultTheTransport(bool handlerFallback)
+    {
+        int calls = 0;
+        IpcRequestReadResult.Rejected? attempted = null;
+        await using Fixture fixture = new(Authenticated with
+        {
+            Query = (_, _, _) => ValueTask.FromResult(handlerFallback && Interlocked.Increment(ref calls) == 1
+                ? ControlResult() : QueryResult()),
+        }, codec: new(WriteRejection: (rejection, _, _) =>
+        {
+            attempted = rejection;
+            throw new ArgumentException("private-synthetic-rejection-error");
+        }));
+        using CancellationTokenSource test = new(Limit);
+        using (NamedPipeClientStream client = await fixture.ConnectAsync(IpcEndpoint.Query, test.Token))
+        {
+            if (handlerFallback)
+            {
+                await OpenAsync(client, IpcEndpoint.Query, test.Token);
+            }
+
+            Guid id = await SendAsync(client, QueryOperations.ListIndexRoots, new ListIndexRootsRequest(), test.Token);
+            PipeObservation failure = await fixture.NextAsync(test.Token);
+            Assert.Equal(PipeReason.InvalidReply, failure.Reason);
+            await AssertClosedAsync(client, test.Token);
+            IpcRequestReadResult.Rejected rejection = Assert.IsType<IpcRequestReadResult.Rejected>(attempted);
+            Assert.Equal(id, rejection.RequestId);
+            Assert.Equal(handlerFallback ? IpcErrorCodes.ServiceUnavailable : IpcErrorCodes.AccessDenied, rejection.Error.Code);
+            Assert.Equal(rejection.Error.CorrelationId, failure.CorrelationId);
+        }
+
+        await AssertQueryServedAsync(fixture, test.Token);
+        await fixture.StopAsync();
+        Assert.False(fixture.HasPendingObservation);
     }
 
     [WindowsFact]
@@ -162,11 +295,7 @@ public sealed class NamedPipeEndpointTests
             await AssertClosedAsync(client, test.Token);
         }
 
-        using NamedPipeClientStream next = await fixture.ConnectAsync(IpcEndpoint.Query, test.Token);
-        await OpenAsync(next, IpcEndpoint.Query, test.Token);
-        Guid nextId = await SendAsync(next, QueryOperations.ListIndexRoots, new ListIndexRootsRequest(), test.Token);
-        Assert.NotNull((await ReplyAsync<ListIndexRootsResult>(next, IpcEndpoint.Query, QueryOperations.ListIndexRoots,
-            nextId, test.Token)).Result);
+        await AssertQueryServedAsync(fixture, test.Token);
     }
 
     [WindowsFact]
@@ -331,12 +460,7 @@ public sealed class NamedPipeEndpointTests
     [InlineData("post_session")]
     public async Task IdleOrPartialClientReleasesItsInstance(string phase)
     {
-        PipeReason reason = phase switch
-        {
-            "pre_session" => PipeReason.HandshakeTimeout,
-            "post_session" => PipeReason.IdleTimeout,
-            _ => PipeReason.RequestDeadline,
-        };
+        PipeReason reason = phase == "post_session" ? PipeReason.IdleTimeout : PipeReason.HandshakeTimeout;
         Channel<TimeSpan> timers = Channel.CreateUnbounded<TimeSpan>();
         TestClock clock = new() { TimerCreated = due => timers.Writer.TryWrite(due) };
         await using Fixture fixture = new(Authenticated, ShortWindows, clock);
@@ -488,6 +612,15 @@ public sealed class NamedPipeEndpointTests
             ? (await ReplyAsync<ListIndexRootsResult>(pipe, endpoint, QueryOperations.ListIndexRoots, id, token)).Error
             : (await ReplyAsync<ListManagedRootsResult>(pipe, endpoint, ControlOperations.ListManagedRoots, id, token)).Error);
 
+    private static async Task AssertQueryServedAsync(Fixture fixture, CancellationToken token)
+    {
+        using NamedPipeClientStream client = await fixture.ConnectAsync(IpcEndpoint.Query, token);
+        await OpenAsync(client, IpcEndpoint.Query, token);
+        Guid id = await SendAsync(client, QueryOperations.ListIndexRoots, new ListIndexRootsRequest(), token);
+        Assert.NotNull((await ReplyAsync<ListIndexRootsResult>(client, IpcEndpoint.Query, QueryOperations.ListIndexRoots,
+            id, token)).Result);
+    }
+
     private static async Task AssertClosedAsync(Stream pipe, CancellationToken token)
     {
         try
@@ -549,17 +682,18 @@ public sealed class NamedPipeEndpointTests
         private readonly Task _loop;
 
         internal Fixture(PipeDispatch dispatch, PipeServerTiming? timing = null, TimeProvider? clock = null,
-            PipeTransportHooks? hooks = null)
+            PipeTransportHooks? hooks = null, PipeCodecHooks? codec = null)
         {
             string owner = WindowsServiceTokenFactsReader.ReadPrimaryUserSid();
             Names = PipeNames.For(owner, Guid.NewGuid());
             timing ??= PipeServerTiming.Default;
             clock ??= TimeProvider.System;
-            PipeSessionDispatcher handler = new(timing, clock, Observe, dispatch);
+            PipeSessionDispatcher handler = new(timing, clock, Observe, dispatch, codec);
             _loop = new NamedPipeEndpoint(owner, Names, timing, clock, Observe, hooks).RunAsync(handler.RunAsync, _stop.Token);
         }
 
         internal PipeNames Names { get; }
+        internal bool HasPendingObservation => _observations.Reader.TryPeek(out _);
         internal ValueTask<PipeObservation> NextAsync(CancellationToken token) => _observations.Reader.ReadAsync(token);
 
         private void Observe(PipeObservation observation) => _observations.Writer.TryWrite(observation);

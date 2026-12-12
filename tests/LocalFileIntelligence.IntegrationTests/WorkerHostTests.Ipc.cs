@@ -4,6 +4,7 @@ using System.Security.AccessControl;
 using System.Security.Principal;
 using System.Text.Json;
 using System.Threading.Channels;
+using LocalFileIntelligence.Application.Health;
 using LocalFileIntelligence.Application.Persistence;
 using LocalFileIntelligence.Contracts.V1;
 using LocalFileIntelligence.Indexer;
@@ -222,17 +223,20 @@ public sealed partial class WorkerHostTests
     }
 
     [WindowsFact]
-    public async Task IpcOwnerMismatchFailsBeforeOpeningStorage()
+    public async Task ForegroundIpcOwnerMismatchFailsBeforeOpeningStorage()
     {
+        IServiceHealthQueries? health = null;
         int creates = 0;
         (int exit, string output, string error) = await RunSinglePassAsync(Data, new(
-            GetUserSid: MismatchedOwnerSid,
+            ExpectedUserSid: MismatchedOwnerSid, CaptureHealthQueries: value => health = value,
             Ipc: new(Transport: new(Creating: (_, _) => Interlocked.Increment(ref creates)))));
         Assert.Equal(4, exit);
         Assert.Empty(output);
         Assert.Contains("HOST_IDENTITY_UNSUPPORTED", error);
+        AssertRedacted(error);
         Assert.False(Directory.Exists(Data));
         Assert.Equal(0, Volatile.Read(ref creates));
+        await AssertHostFailureAsync(health, ServicePhase.Starting, "HOST_IDENTITY_UNSUPPORTED");
     }
 
     [WindowsFact]
@@ -246,7 +250,7 @@ public sealed partial class WorkerHostTests
         using StringWriter output = new(CultureInfo.InvariantCulture);
         using StringWriter error = new(CultureInfo.InvariantCulture);
         int exit = await WorkerCommand.RunServiceAsync(ServiceArguments(data, ServiceTokenFactsFixture.OwnerSid),
-            output, error, stop.Token, new(GetUserSid: UnexpectedForegroundIdentity,
+            output, error, stop.Token, new(ExpectedUserSid: UnexpectedForegroundIdentity,
                 Installed: new(IsServiceContext: () => true, IdentityReader: facts, StorageFixtureSid: MismatchedOwnerSid(),
                     SetServiceExitCode: code => serviceStatus = code),
                 Ipc: new(Transport: new(Creating: (_, _) => Interlocked.Increment(ref creates)))))

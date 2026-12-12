@@ -408,6 +408,8 @@ internal readonly record struct WorkerDiagnosticEvent(
         PipeReason.VersionMismatch => "version_mismatch",
         PipeReason.AccessDenied => "access_denied",
         PipeReason.AuthenticationUnavailable => "authentication_unavailable",
+        PipeReason.AuthenticationFailed => "authentication_failed",
+        PipeReason.CodecFailed => "codec_failed",
         PipeReason.HandlerFailed => "handler_failed",
         PipeReason.InvalidReply => "invalid_reply",
         PipeReason.HandshakeTimeout => "handshake_timeout",

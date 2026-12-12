@@ -11,7 +11,7 @@ internal enum PipeReason
 {
     FirstInstanceDenied, BindFailed, InstanceLost, FastRetriesExhausted, Recovered,
     InvalidLength, TruncatedFrame, ConnectionFailed, InvalidRequest, PayloadTooLarge, UnknownOperation,
-    VersionMismatch, AccessDenied, AuthenticationUnavailable, HandlerFailed, InvalidReply,
+    VersionMismatch, AccessDenied, AuthenticationUnavailable, AuthenticationFailed, CodecFailed, HandlerFailed, InvalidReply,
     HandshakeTimeout, IdleTimeout, RequestDeadline,
 }
 

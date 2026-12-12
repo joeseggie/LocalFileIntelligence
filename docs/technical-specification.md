@@ -502,7 +502,10 @@ IPC diagnostics carry an allowlisted `ipc_reason`, `endpoint` (`query` or
 `control`) when applicable, and a numeric Win32 code when available. A request
 failure uses the same service correlation ID as its wire error, or its frame
 attempt ID if no reply is possible. Names, SIDs and request bodies are not
-logged. Repeats of each code, reason and endpoint are limited to once per five
+logged. `authentication_unavailable` means no verifier is configured;
+`authentication_failed` warns that a configured verifier rejected a handshake.
+Both return the same `ACCESS_DENIED`. `codec_failed` marks an unexpected decode
+failure. Repeats of each code, reason and endpoint are limited to once per five
 minutes with `suppressed_count`; outage, fast-retry exhaustion and recovery
 transitions are reported immediately. `first_instance_denied` can mean an
 occupied name or an access failure. These records use the existing guarded

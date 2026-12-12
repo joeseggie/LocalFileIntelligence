@@ -101,7 +101,7 @@ public sealed partial class WorkerHostTests
         using StringWriter error = new(CultureInfo.InvariantCulture);
 
         int exit = await WorkerCommand.RunServiceAsync(ServiceArguments(Data, ServiceTokenFactsFixture.DomainSid + "-1002"),
-            output, error, CancellationToken.None, new(GetUserSid: UnexpectedForegroundIdentity,
+            output, error, CancellationToken.None, new(ExpectedUserSid: UnexpectedForegroundIdentity,
                 Installed: new(IsServiceContext: () => true, IdentityReader: facts, SetServiceExitCode: code => serviceStatus = code)))
             .WaitAsync(TestTimeout);
 
@@ -134,7 +134,7 @@ public sealed partial class WorkerHostTests
         using StringWriter error = new(CultureInfo.InvariantCulture);
 
         int exit = await WorkerCommand.RunServiceAsync(ServiceArguments(Data, ServiceTokenFactsFixture.OwnerSid),
-            output, error, stop.Token, new(GetUserSid: UnexpectedForegroundIdentity,
+            output, error, stop.Token, new(ExpectedUserSid: UnexpectedForegroundIdentity,
                 Installed: new(IsServiceContext: () => true, IdentityReader: facts, SetServiceExitCode: code => serviceStatus = code)))
             .WaitAsync(TestTimeout);
 
@@ -159,7 +159,7 @@ public sealed partial class WorkerHostTests
         using StringWriter error = new(CultureInfo.InvariantCulture);
 
         int exit = await WorkerCommand.RunServiceAsync(ServiceArguments(Data, ServiceTokenFactsFixture.OwnerSid),
-            output, error, CancellationToken.None, new(GetUserSid: UnexpectedForegroundIdentity,
+            output, error, CancellationToken.None, new(ExpectedUserSid: UnexpectedForegroundIdentity,
                 Installed: new(IsServiceContext: () => true, IdentityReader: facts, SetServiceExitCode: code => serviceStatus = code)))
             .WaitAsync(TestTimeout);
 
@@ -512,7 +512,7 @@ public sealed partial class WorkerHostTests
         using StartupOutput output = new(() => idle.TrySetResult());
         using StringWriter error = new(CultureInfo.InvariantCulture);
         Task<int> host = WorkerCommand.RunServiceAsync(ServiceArguments(fixture.Data, ServiceTokenFactsFixture.OwnerSid),
-            output, error, stop.Token, new(GetUserSid: UnexpectedForegroundIdentity, CaptureHealthQueries: value => queries = value,
+            output, error, stop.Token, new(ExpectedUserSid: UnexpectedForegroundIdentity, CaptureHealthQueries: value => queries = value,
                 DecorateReader: decorateReader,
                 Diagnostics: new(Budget: TestTimeout), Watching: new(CaptureRefresh: refresh.SetResult, Observe: observation =>
                 {
@@ -601,7 +601,7 @@ public sealed partial class WorkerHostTests
         using StringWriter output = new(CultureInfo.InvariantCulture);
         using StringWriter error = new(CultureInfo.InvariantCulture);
         Task<int> run = WorkerCommand.RunServiceAsync(ServiceArguments(data, sid, attempt.ToString("D")), output, error, stop.Token,
-            new(GetUserSid: UnexpectedForegroundIdentity, BeforeMigration: (_, _) => throw new InvalidOperationException("No migration."),
+            new(ExpectedUserSid: UnexpectedForegroundIdentity, BeforeMigration: (_, _) => throw new InvalidOperationException("No migration."),
                 DecorateReader: _ => throw new InvalidOperationException("No scans."),
                 Diagnostics: new(CaptureFallback: fallback => workerId = fallback.WorkerId),
                 Installed: hooks with { IsServiceContext = () => true, SetServiceExitCode = code => serviceStatus = code }, Ipc: ipc));

@@ -14,6 +14,10 @@ internal sealed record PipeDispatch(
     Func<PipeSession, IpcRequest, CancellationToken, ValueTask<PipeReply>>? Query = null,
     Func<PipeSession, IpcRequest, CancellationToken, ValueTask<PipeReply>>? Control = null);
 
+internal sealed record PipeCodecHooks(
+    Func<ReadOnlyMemory<byte>, IpcEndpoint, bool, Guid, IpcRequestReadResult>? ReadRequest = null,
+    Func<IpcRequestReadResult.Rejected, IpcEndpoint, Guid, byte[]>? WriteRejection = null);
+
 internal abstract record PipeReply
 {
     internal abstract byte[] Encode(IpcEndpoint endpoint, IpcRequest request, Guid correlationId);
@@ -28,16 +32,13 @@ internal abstract record PipeReply
     internal sealed record Failure(string Code, bool Retryable = false) : PipeReply
     {
         internal override byte[] Encode(IpcEndpoint endpoint, IpcRequest request, Guid correlationId) =>
-            Reject(endpoint, request.RequestId, Code, correlationId, Retryable);
+            IpcJson.WriteRejection(new(request.RequestId, IpcError.Create(Code, correlationId, Retryable)), endpoint, correlationId);
     }
-
-    internal static byte[] Reject(IpcEndpoint endpoint, Guid id, string code, Guid correlationId, bool retryable = false) =>
-        IpcJson.WriteRejection(new(id, IpcError.Create(code, correlationId, retryable)), endpoint, correlationId);
 }
 
 [SupportedOSPlatform("windows")]
 internal sealed class PipeSessionDispatcher(
-    PipeServerTiming timing, TimeProvider clock, Action<PipeObservation> observe, PipeDispatch? dispatch = null)
+    PipeServerTiming timing, TimeProvider clock, Action<PipeObservation> observe, PipeDispatch? dispatch = null, PipeCodecHooks? codec = null)
 {
     internal async Task RunAsync(NamedPipeServerStream stream, IpcEndpoint endpoint, Action disconnect, CancellationToken stop)
     {
@@ -80,24 +81,30 @@ internal sealed class PipeSessionDispatcher(
                     return;
                 }
 
-                IpcRequestReadResult read;
+                IpcRequestReadResult? read;
                 try
                 {
-                    read = IpcJson.ReadRequest(body, endpoint, session is not null, correlationId);
+                    read = (codec?.ReadRequest ?? IpcJson.ReadRequest)(body, endpoint, session is not null, correlationId);
+                }
+                catch (Exception error) when (IsCodecFailure(error))
+                {
+                    read = null;
                 }
                 finally
                 {
                     CryptographicOperations.ZeroMemory(body);
                 }
 
+                if (read is null)
+                {
+                    Report(PipeReason.CodecFailed);
+                    return;
+                }
+
                 if (read is IpcRequestReadResult.Rejected rejection)
                 {
-                    Report(ReasonFor(rejection.Error.Code));
-                    if (rejection.RequestId.HasValue)
-                    {
-                        await WriteTerminalAsync(IpcJson.WriteRejection(rejection, endpoint, correlationId)).ConfigureAwait(false);
-                    }
-
+                    await WriteRejectionAsync(ReasonFor(rejection.Error.Code), rejection.RequestId, () => rejection.Error)
+                        .ConfigureAwait(false);
                     return;
                 }
 
@@ -125,9 +132,10 @@ internal sealed class PipeSessionDispatcher(
                     return;
                 }
 
-                if (session is null && result.Session is null)
+                token.ThrowIfCancellationRequested();
+                if (result.Denial is { } denial)
                 {
-                    await RejectAsync(PipeReason.AuthenticationUnavailable, IpcErrorCodes.AccessDenied).ConfigureAwait(false);
+                    await RejectAsync(denial, IpcErrorCodes.AccessDenied).ConfigureAwait(false);
                     return;
                 }
 
@@ -136,7 +144,7 @@ internal sealed class PipeSessionDispatcher(
                 {
                     reply = result.Reply?.Encode(endpoint, accepted, correlationId);
                 }
-                catch (Exception error) when (error is not (OutOfMemoryException or OperationCanceledException))
+                catch (Exception error) when (IsCodecFailure(error))
                 {
                     reply = null;
                 }
@@ -160,9 +168,13 @@ internal sealed class PipeSessionDispatcher(
             {
                 return;
             }
-            catch (OperationCanceledException) when (request?.IsCancellationRequested == true || idle.IsCancellationRequested)
+            catch (OperationCanceledException) when (request?.IsCancellationRequested ?? idle.IsCancellationRequested)
             {
-                if (requestId.HasValue && !writeStarted)
+                if (session is null)
+                {
+                    Report(PipeReason.HandshakeTimeout);
+                }
+                else if (requestId.HasValue && !writeStarted)
                 {
                     bool retryable = endpoint == IpcEndpoint.Query;
                     await RejectAsync(PipeReason.RequestDeadline,
@@ -170,9 +182,7 @@ internal sealed class PipeSessionDispatcher(
                 }
                 else
                 {
-                    Report(deadline is null
-                        ? session is null ? PipeReason.HandshakeTimeout : PipeReason.IdleTimeout
-                        : PipeReason.RequestDeadline);
+                    Report(deadline is null ? PipeReason.IdleTimeout : PipeReason.RequestDeadline);
                 }
 
                 return;
@@ -222,28 +232,34 @@ internal sealed class PipeSessionDispatcher(
                 }
             }
 
-            async Task RejectAsync(PipeReason reason, string code, bool retryable = false)
+            Task RejectAsync(PipeReason reason, string code, bool retryable = false) =>
+                WriteRejectionAsync(reason, requestId, () => IpcError.Create(code, correlationId, retryable));
+
+            async Task WriteRejectionAsync(PipeReason reason, Guid? id, Func<IpcError> createError)
             {
-                Report(reason);
-                if (requestId is { } id && !stop.IsCancellationRequested)
+                if (stop.IsCancellationRequested)
                 {
-                    byte[] rejection;
-                    try
-                    {
-                        rejection = PipeReply.Reject(endpoint, id, code, correlationId, retryable);
-                    }
-                    catch (IpcProtocolException)
-                    {
-                        Report(PipeReason.InvalidReply);
-                        return;
-                    }
-
-                    await WriteTerminalAsync(rejection).ConfigureAwait(false);
+                    return;
                 }
-            }
 
-            async Task WriteTerminalAsync(byte[] reply)
-            {
+                if (id is null)
+                {
+                    Report(reason);
+                    return;
+                }
+
+                byte[] reply;
+                try
+                {
+                    reply = (codec?.WriteRejection ?? IpcJson.WriteRejection)(new(id, createError()), endpoint, correlationId);
+                }
+                catch (Exception error) when (IsCodecFailure(error))
+                {
+                    Report(PipeReason.InvalidReply);
+                    return;
+                }
+
+                Report(reason);
                 using CancellationTokenSource budget = new(timing.TerminalWrite, clock);
                 using CancellationTokenSource terminal = CancellationTokenSource.CreateLinkedTokenSource(stop, budget.Token);
                 try
@@ -285,10 +301,14 @@ internal sealed class PipeSessionDispatcher(
                 throw new InvalidOperationException("An IPC session must start with a handshake.");
             }
 
-            if (dispatch?.Authenticate is not { } authenticate
-                || await authenticate(stream, endpoint, handshake.Payload, token).ConfigureAwait(false) is not { } client)
+            if (dispatch?.Authenticate is not { } authenticate)
             {
-                return new(new PipeReply.Failure(IpcErrorCodes.AccessDenied));
+                return new(Reply: null, Denial: PipeReason.AuthenticationUnavailable);
+            }
+
+            if (await authenticate(stream, endpoint, handshake.Payload, token).ConfigureAwait(false) is not { } client)
+            {
+                return new(Reply: null, Denial: PipeReason.AuthenticationFailed);
             }
 
             PipeSession opened = new(endpoint, Guid.NewGuid(), client);
@@ -306,6 +326,8 @@ internal sealed class PipeSessionDispatcher(
 
     private static bool IsStreamFailure(Exception error) => error is IOException or InvalidOperationException;
 
+    private static bool IsCodecFailure(Exception error) => error is not (OutOfMemoryException or OperationCanceledException);
+
     private static PipeReason ReasonFor(string code) => code switch
     {
         IpcErrorCodes.SizeLimitExceeded => PipeReason.PayloadTooLarge,
@@ -315,5 +337,5 @@ internal sealed class PipeSessionDispatcher(
         _ => PipeReason.InvalidRequest,
     };
 
-    private readonly record struct DispatchResult(PipeReply Reply, PipeSession? Session = null);
+    private readonly record struct DispatchResult(PipeReply? Reply, PipeSession? Session = null, PipeReason? Denial = null);
 }

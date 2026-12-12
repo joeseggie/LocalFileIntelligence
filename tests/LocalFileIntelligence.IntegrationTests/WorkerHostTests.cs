@@ -57,21 +57,6 @@ public sealed partial class WorkerHostTests : IDisposable
         Assert.Equal(allowed, WorkerCommand.IsOwnerSid(sid));
 
     [WindowsFact]
-    public async Task UnsupportedIdentityFailsBeforeCreatingStorage()
-    {
-        IServiceHealthQueries? health = null;
-        (int exit, string output, string error) = await RunSinglePassAsync(Data,
-            new(GetUserSid: () => "S-1-5-18", CaptureHealthQueries: value => health = value));
-
-        Assert.Equal(4, exit);
-        Assert.Empty(output);
-        Assert.Contains("HOST_IDENTITY_UNSUPPORTED", error);
-        AssertRedacted(error);
-        Assert.False(Directory.Exists(Data));
-        await AssertHostFailureAsync(health, ServicePhase.Starting, "HOST_IDENTITY_UNSUPPORTED");
-    }
-
-    [WindowsFact]
     public async Task ForegroundIndexesEnabledRootsWithoutClientsAndKeepsGoingAfterAReplacedRoot()
     {
         string replaced = CreateDirectory("replaced");

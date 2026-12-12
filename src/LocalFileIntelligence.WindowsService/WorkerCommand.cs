@@ -49,7 +49,7 @@ internal sealed record WorkerRunHooks(
     Func<IEnrolledTreeReader, IEnrolledTreeReader>? DecorateReader = null,
     TimeSpan? ShutdownTimeout = null,
     TimeSpan? DrainTimeout = null,
-    Func<string?>? GetUserSid = null,
+    Func<string?>? ExpectedUserSid = null,
     Func<string, CancellationToken, Task<WorkerStorageOwner>>? OpenStorage = null,
     Action<IServiceHealthQueries>? CaptureHealthQueries = null,
     Func<CancellationToken, ValueTask>? HealthReadCheckpoint = null,
@@ -149,7 +149,7 @@ internal static class WorkerCommand
         WorkerHealthQueries health = new(hooks?.HealthClock ?? hooks?.IndexingClock ?? TimeProvider.System,
             hooks?.HealthReadBudget ?? TimeSpan.FromSeconds(3));
         hooks?.CaptureHealthQueries?.Invoke(health);
-        string? foregroundSid = serviceMode ? null : GetForegroundOwnerSid(hooks?.GetUserSid);
+        string? foregroundSid = serviceMode ? null : GetForegroundOwnerSid(hooks?.ExpectedUserSid);
         if (!serviceMode && foregroundSid is null)
         {
             health.BeginStopping(WorkerFailure.IdentityUnsupported);

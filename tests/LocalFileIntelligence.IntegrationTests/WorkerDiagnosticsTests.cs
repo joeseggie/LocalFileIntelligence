@@ -6,7 +6,9 @@ using System.Text.Json;
 using LocalFileIntelligence.Application.Enumeration;
 using LocalFileIntelligence.Application.Health;
 using LocalFileIntelligence.Application.Persistence;
+using LocalFileIntelligence.Contracts.V1;
 using LocalFileIntelligence.Indexer;
+using LocalFileIntelligence.Infrastructure.Ipc;
 using LocalFileIntelligence.Storage;
 using LocalFileIntelligence.WindowsService;
 using LocalFileIntelligence.WindowsService.Diagnostics;
@@ -32,6 +34,65 @@ public sealed class WorkerDiagnosticsTests
         Assert.Equal(record.GetProperty("worker_id").GetGuid(), record.GetProperty("correlation_id").GetGuid());
         Assert.All(record.EnumerateObject(), property =>
             Assert.Contains(property.Name, new[] { "v", "utc", "code", "level", "worker_id", "correlation_id" }));
+    }
+
+    [Fact]
+    public void IpcDenialRepeatsCarryCountsWithoutMergingEndpointsOrReasons()
+    {
+        using RingFixture fixture = new();
+        using WorkerDiagnostics writer = fixture.Start();
+        TimeSpan repeat = PipeServerTiming.Default.DiagnosticRepeat;
+        WorkerPipeDiagnostics reporter = new(writer, fixture.Clock, repeat);
+        PipeObservation query = new(PipeEvent.RequestFailed, PipeReason.AuthenticationUnavailable, IpcEndpoint.Query, Guid.NewGuid());
+        PipeObservation control = query with { Endpoint = IpcEndpoint.Control, CorrelationId = Guid.NewGuid() };
+        PipeObservation denied = query with { Reason = PipeReason.AuthenticationFailed, CorrelationId = Guid.NewGuid() };
+
+        reporter.Observe(query);
+        fixture.Clock.Advance(repeat - TimeSpan.FromSeconds(1));
+        reporter.Observe(query with { CorrelationId = Guid.NewGuid() });
+        reporter.Observe(control);
+        reporter.Observe(denied);
+        Assert.Equal(3, Records().Count());
+
+        fixture.Clock.Advance(TimeSpan.FromSeconds(1));
+        Guid summaryId = Guid.NewGuid();
+        reporter.Observe(query with { CorrelationId = summaryId });
+
+        Assert.Equal(new (string?, string?, string?, Guid, int?)[]
+        {
+            ("query", "authentication_unavailable", "info", query.CorrelationId, null),
+            ("control", "authentication_unavailable", "info", control.CorrelationId, null),
+            ("query", "authentication_failed", "warning", denied.CorrelationId, null),
+            ("query", "authentication_unavailable", "info", summaryId, 1),
+        }, Records().Select(record =>
+            (record.GetProperty("endpoint").GetString(), record.GetProperty("ipc_reason").GetString(),
+                record.GetProperty("level").GetString(), record.GetProperty("correlation_id").GetGuid(),
+                record.TryGetProperty("suppressed_count", out JsonElement count) ? count.GetInt32() : (int?)null)));
+
+        IEnumerable<JsonElement> Records() => Parse(fixture.Bytes(0)).Where(record => Code(record) == "IPC_REQUEST_FAILED");
+    }
+
+    [Fact]
+    public void IpcOutageTransitionImmediatelyReportsPendingRepeats()
+    {
+        using RingFixture fixture = new();
+        using WorkerDiagnostics writer = fixture.Start();
+        WorkerPipeDiagnostics reporter = new(writer, fixture.Clock, PipeServerTiming.Default.DiagnosticRepeat);
+        PipeObservation outage = new(PipeEvent.Unavailable, PipeReason.FirstInstanceDenied, IpcEndpoint.Query, Guid.NewGuid(),
+            Transition: true);
+
+        reporter.Observe(outage);
+        reporter.Observe(outage with { CorrelationId = Guid.NewGuid(), Transition = false });
+        Guid transitionId = Guid.NewGuid();
+        reporter.Observe(outage with { CorrelationId = transitionId });
+
+        Assert.Collection(Parse(fixture.Bytes(0)).Where(record => Code(record) == "IPC_ENDPOINT_UNAVAILABLE"),
+            first => Assert.False(first.TryGetProperty("suppressed_count", out _)),
+            transitioned =>
+            {
+                Assert.Equal(transitionId, transitioned.GetProperty("correlation_id").GetGuid());
+                Assert.Equal(1, transitioned.GetProperty("suppressed_count").GetInt32());
+            });
     }
 
     [Fact]
