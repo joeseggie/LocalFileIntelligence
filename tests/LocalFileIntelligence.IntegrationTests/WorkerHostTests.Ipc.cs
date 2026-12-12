@@ -292,7 +292,7 @@ public sealed partial class WorkerHostTests
     }
 
     [WindowsFact]
-    public async Task IpcStopKeepsTheLeaseUntilAnInFlightHandlerDrains()
+    public async Task IpcStopDisconnectsActiveAndIdleClientsWhileTheHandlerDrains()
     {
         Guid suffix = Guid.NewGuid();
         PipeNames names = PipeNames.For(WindowsServiceTokenFactsReader.ReadPrimaryUserSid(), suffix);
@@ -303,10 +303,13 @@ public sealed partial class WorkerHostTests
         using StartupOutput output = new();
         using StringWriter error = new(CultureInfo.InvariantCulture);
         int exit;
-        Task<int> host = RunForegroundAsync(Data, output, error, stop.Token, new(DrainTimeout: TimeSpan.FromSeconds(5),
+        Task<int> host = RunForegroundAsync(Data, output, error, stop.Token, new(DrainTimeout: TestTimeout,
             Ipc: new(NameSuffix: suffix, Dispatch: new(Authenticate: VerifyFixtureAsync, Query: WaitForDrainAsync))));
         try
         {
+            using NamedPipeClientStream idle = NewClient(names, IpcEndpoint.Control);
+            await idle.ConnectAsync(stop.Token);
+            await OpenAsync(idle, IpcEndpoint.Control, stop.Token);
             using NamedPipeClientStream client = NewClient(names, IpcEndpoint.Query);
             await client.ConnectAsync(stop.Token);
             await OpenAsync(client, IpcEndpoint.Query, stop.Token);
@@ -314,6 +317,8 @@ public sealed partial class WorkerHostTests
             await entered.Task.WaitAsync(stop.Token);
             stop.Cancel();
             await cancelled.Task.WaitAsync(TestTimeout);
+            using CancellationTokenSource disconnect = new(TimeSpan.FromSeconds(5));
+            await Task.WhenAll(AssertClosedAsync(client, disconnect.Token), AssertClosedAsync(idle, disconnect.Token));
             Assert.False(host.IsCompleted);
             Assert.Throws<IOException>(() =>
             {

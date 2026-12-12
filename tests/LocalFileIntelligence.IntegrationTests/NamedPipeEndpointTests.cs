@@ -621,7 +621,7 @@ public sealed class NamedPipeEndpointTests
             id, token)).Result);
     }
 
-    private static async Task AssertClosedAsync(Stream pipe, CancellationToken token)
+    internal static async Task AssertClosedAsync(Stream pipe, CancellationToken token)
     {
         try
         {

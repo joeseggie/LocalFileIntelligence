@@ -233,7 +233,7 @@ internal sealed class NamedPipeEndpoint(
 
                 void Disconnect()
                 {
-                    if (disconnected || token.IsCancellationRequested)
+                    if (disconnected)
                     {
                         return;
                     }

@@ -43,9 +43,11 @@ without a reply. Missing or unencodable handler replies become correlated,
 non-retryable `SERVICE_UNAVAILABLE` errors before any original reply bytes are
 sent. A handshake timeout closes without a reply; `INDEX_BUSY` and
 `CONTROL_TIMEOUT` apply to requests after a session is established. A timed-out
-handler must settle before its slot accepts again. This slice closes pipes on
-shutdown and handles broken I/O when observed; LFI-054 owns best-effort shutdown
-replies and full live disconnect behavior.
+handler must settle before its slot accepts again. On shutdown, the worker
+disconnects accepted clients without waiting for handlers to finish, then
+drains outstanding handlers before releasing storage. Broken I/O is handled
+when observed; LFI-054 owns best-effort shutdown replies and full live
+disconnect behavior.
 
 Production denies both handshakes with non-retryable `ACCESS_DENIED` until
 LFI-053 implements identity and capability verification. No storage or controls
