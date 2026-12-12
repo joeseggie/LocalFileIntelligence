@@ -1,8 +1,9 @@
 # Internal IPC v1.0
 
 LFI-050 supplies the transport-only DTOs and UTF-8 JSON codec in
-`LocalFileIntelligence.Contracts.V1`. LFI-051 hosts the deny-only transport; the
-operations below are wire contracts, not authorized service capabilities. See
+`LocalFileIntelligence.Contracts.V1`. LFI-051 hosts the deny-only transport;
+LFI-052 supplies the Windows client. The operations below are wire contracts,
+not authorized service capabilities. See
 [ADR-023](decisions/023-versioned-ipc-contract.md) and
 [ADR-006](decisions/006-named-pipes.md). This is not an MCP transport.
 
@@ -11,8 +12,7 @@ operations below are wire contracts, not authorized service capabilities. See
 The normal worker binds both pools after migration and before the startup pass.
 The installed names are `\\.\pipe\LocalFileIntelligence.v1.<owner-sid>.query`
 and `\\.\pipe\LocalFileIntelligence.v1.<owner-sid>.control`. Foreground inserts
-the worker UUID (32 lowercase hex digits) before the endpoint suffix. Foreground
-discovery and the client adapter are deferred to LFI-052.
+an instance UUID (32 lowercase hex digits) before the endpoint suffix.
 
 Each instance is duplex, overlapped, byte-mode and non-inheritable, with native
 `PIPE_REJECT_REMOTE_CLIENTS`. The verified primary-token user SID owns the
@@ -55,6 +55,50 @@ are wired to dispatch. Same-user fixtures can inspect the live owner, DACL,
 mode and pool sizes and verify native create arguments; actual installed SCM,
 cross-user, remote and spoofed-server checks need an approved disposable
 Windows VM.
+
+### Client transport and foreground routing
+
+`LocalFileIntelligence.Infrastructure.Ipc.NamedPipeClient` targets `.` only
+with a fixed expected owner SID and either the query or the control endpoint.
+For foreground use, launch the worker with
+`--foreground --data-directory <absolute-path> --ipc-instance <guid>`, then pass
+the same GUID and expected owner SID to the client. The flag takes a nonempty,
+canonical lowercase `D` UUID and defaults to the worker UUID when omitted.
+Generate a fresh GUID per run. It is a non-secret routing value, not a credential,
+an identity check, or a readiness signal. The client does not probe other names
+or fall back to the installed endpoint. A name collision leaves the secured bind
+retry and indexing behavior unchanged.
+
+Connect has a 10-second budget; on Windows the BCL polls on a thread-pool
+thread, not the caller's thread. Absent and occupied pools both report local
+endpoint unavailability on expiry; OS access denial is distinct. A successful
+connect proves only reachability. The client handshake budget begins on
+connect completion and includes any caller delay; it closes an unused,
+unverified connection after 10 seconds. An earlier server closure reports a
+disconnect, not an inferred server timeout. Before obtaining or encoding a
+capability, the client requires OS verification on that handle. There is no
+production verifier or capability source yet: the client returns a local
+verification-unavailable failure, closes, and writes nothing.
+
+An open session permits one async request at a time, with no client queue.
+The 10-second local budget covers admission through reply decoding, even if it
+expires before the server's correlated timeout or terminal-write grace. The
+client uses the existing v1 operation registry for pre-I/O endpoint and DTO
+validation; that helper is its only use of Contracts friend access. Local
+failures are distinct from correlated wire responses. EOF, cancellation,
+deadline, protocol failure, or any correlated error reply retires the
+connection. Disconnect/disposal cancels and drains local I/O without waiting
+for the peer. Explicit reconnect opens a fresh handle and requires a new
+handshake; nothing is replayed.
+
+If the body write for a mutating control may have reached the server and no
+trustworthy reply arrives, the client reports `OutcomeUnknown`. For caller
+cancellation it uses `IpcControlCanceledException`, preserving the caller's
+token. Before the body write, or for a read-only request, cancellation stays
+ordinary cancellation. After reconnecting, refresh `list_managed_roots`
+before acting again. The client clears its own encoded request and response
+buffers after use; managed strings and serializer-internal copies cannot be
+reliably erased. Never log them.
 
 ## Envelopes and byte budgets
 

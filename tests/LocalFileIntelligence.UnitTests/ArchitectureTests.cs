@@ -72,6 +72,7 @@ public sealed class ArchitectureTests
     [Theory]
     [InlineData("LocalFileIntelligence.Desktop")]
     [InlineData("LocalFileIntelligence.McpServer")]
+    [InlineData("LocalFileIntelligence.Infrastructure")]
     [InlineData("LocalFileIntelligence.ServiceAdmin")]
     public void ClientsAndOperatorCannotReachStorageOrServiceProjects(string entryPoint)
     {

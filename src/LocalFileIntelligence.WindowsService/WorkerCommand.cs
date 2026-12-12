@@ -92,12 +92,12 @@ internal sealed record WorkerReconciliationHooks(
 internal static class WorkerCommand
 {
     internal static Task<int> RunForegroundAsync(string dataDirectory, TextWriter output, TextWriter error,
-        CancellationToken stopToken, WorkerRunHooks? hooks = null) =>
-        RunAsync(dataDirectory, arguments: null, output, error, stopToken, hooks);
+        CancellationToken stopToken, WorkerRunHooks? hooks = null, Guid? ipcInstance = null) =>
+        RunAsync(dataDirectory, arguments: null, output, error, stopToken, hooks, ipcInstance);
 
     internal static Task<int> RunServiceAsync(IReadOnlyList<string> arguments, TextWriter output, TextWriter error,
         CancellationToken stopToken, WorkerRunHooks? hooks = null) =>
-        RunAsync(dataDirectory: null, arguments, output, error, stopToken, hooks);
+        RunAsync(dataDirectory: null, arguments, output, error, stopToken, hooks, foregroundIpcInstance: null);
 
     internal static WatchStorageFailure ClassifyWatchStorageFailure(Exception error, bool installedMode)
     {
@@ -115,7 +115,7 @@ internal static class WorkerCommand
 
     private static async Task<int> RunAsync(
         string? dataDirectory, IReadOnlyList<string>? arguments, TextWriter output, TextWriter error,
-        CancellationToken stopToken, WorkerRunHooks? hooks)
+        CancellationToken stopToken, WorkerRunHooks? hooks, Guid? foregroundIpcInstance)
     {
         if (!OperatingSystem.IsWindows())
         {
@@ -158,14 +158,15 @@ internal static class WorkerCommand
             return fallback.ReportExit(WorkerFailure.IdentityUnsupported);
         }
 
-        WorkerFailure? failure = await RunHostAsync(installed, foregroundSid, dataDirectory, output, stopToken, health, fallback, hooks);
+        WorkerFailure? failure = await RunHostAsync(installed, foregroundSid, dataDirectory, output, stopToken, health, fallback,
+            hooks, foregroundIpcInstance);
         return failure is { } known ? fallback.ReportExit(known) : 0;
     }
 
     [SupportedOSPlatform("windows")]
     private static async Task<WorkerFailure?> RunHostAsync(
         InstalledWorkerOptions? installed, string? foregroundSid, string dataDirectory, TextWriter output, CancellationToken stopToken, WorkerHealthQueries health,
-        WorkerDiagnosticFallback fallback, WorkerRunHooks? hooks)
+        WorkerDiagnosticFallback fallback, WorkerRunHooks? hooks, Guid? foregroundIpcInstance)
     {
         IHost host;
         IHostApplicationLifetime lifetime;
@@ -190,7 +191,7 @@ internal static class WorkerCommand
             builder.Services.AddSingleton<IServiceHealthQueries>(health);
             builder.Services.AddHostedService<IndexingWorker>(services =>
                 worker = new(dataDirectory, output, services.GetRequiredService<IHostApplicationLifetime>(), health, fallback,
-                    hooks, installed, foregroundSid, code => setServiceExitCode?.Invoke(code)));
+                    hooks, installed, foregroundSid, foregroundIpcInstance, code => setServiceExitCode?.Invoke(code)));
             host = builder.Build();
             lifetime = host.Services.GetRequiredService<IHostApplicationLifetime>();
             if (installed is not null && hooks?.Installed?.IsServiceContext is null)

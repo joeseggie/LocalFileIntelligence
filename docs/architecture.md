@@ -150,10 +150,13 @@ retires the pair and triggers bounded retries without stopping indexing.
   healthy handles across disconnects. See [runtime behavior](ipc-contracts.md#hosted-transport).
 - Control commands originate in owner-approved desktop workflows, never in model tools.
 
-LFI-052 owns clients and foreground discovery. LFI-054 owns negotiation and
-end-to-end shutdown/disconnect behavior. Phase 5 must test cross-user, remote and
-spoofed-server rejection on an approved disposable Windows VM with isolated
-identities. Same-user pipe tests verify creation settings, not those properties.
+LFI-052 provides a Windows-only async Infrastructure client with a fixed endpoint,
+bounded deadlines and explicit reconnect, plus opt-in foreground instance routing.
+The client refuses to send credentials before OS server verification; no production
+verifier or consumer wiring exists yet. LFI-054 owns negotiation and end-to-end
+shutdown/disconnect behavior. Phase 5 must test cross-user, remote and spoofed-server
+rejection on an approved disposable Windows VM with isolated identities. Same-user
+pipe tests verify transport behavior and creation settings, not those properties.
 
 ## Storage and extraction
 

@@ -93,8 +93,10 @@ LFI-050 defines the [internal v1 IPC contract](docs/ipc-contracts.md): JSON enve
 session handshakes, query/control DTOs and stable errors. LFI-051 hosts separate,
 bounded local query and control pipes before the startup pass. If either pipe
 cannot bind safely, indexing continues while the worker retries. Both endpoints
-deny session handshakes until peer and capability verification exists; no index
-data or controls are exposed, and neither Desktop nor MCP connects yet.
+deny session handshakes; no index data or controls are exposed. LFI-052 adds
+the async v1 client and [explicit foreground routing](docs/ipc-contracts.md#client-transport-and-foreground-routing).
+The client sends no handshake until server verification is available. Neither
+Desktop nor MCP connects yet.
 
 `McpServer` fails explicitly until Phase 8; Desktop is a boundary-only library until Phase 6.
 

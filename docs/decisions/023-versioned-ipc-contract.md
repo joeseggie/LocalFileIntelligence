@@ -61,10 +61,11 @@ Never use DTOs, credentials or raw JSON as diagnostics.
 
 Synthetic tests verify serialization, version and correlation checks, endpoint
 allowlists, redacted errors, bounds and alignment with normative MCP schemas.
-LFI-051/052 still need bounded framing, fail-closed dispatch, reconnect and
-cancellable transport. LFI-053 needs approved disposable Windows VM evidence of
-cross-user, remote and spoofed-server rejection, separate control and query
-capabilities and revocation without data disclosure. LFI-054 needs live deadlines,
+LFI-051/052 cover bounded framing, fail-closed dispatch, explicit reconnect and
+cancellable client transport on same-user Windows fixtures. LFI-053 needs approved
+disposable Windows VM evidence of cross-user, remote and spoofed-server rejection,
+separate control and query capabilities, and revocation without data disclosure.
+LFI-054 needs live deadlines,
 disconnect cancellation, minor negotiation and independently correlated concurrent
 clients. Schema or codec tests do not stand in for those checks. No endpoints
 or new owner status consumers run in LFI-050; bound scan and job history reads

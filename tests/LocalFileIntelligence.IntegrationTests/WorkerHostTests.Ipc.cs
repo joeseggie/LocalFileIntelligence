@@ -23,6 +23,44 @@ namespace LocalFileIntelligence.IntegrationTests;
 public sealed partial class WorkerHostTests
 {
     [WindowsFact]
+    public async Task ForegroundIpcUsesExplicitInstance()
+    {
+        string ownerSid = WindowsServiceTokenFactsReader.ReadPrimaryUserSid();
+        Guid instance = Guid.NewGuid(), workerId = Guid.Empty;
+        PipeNames expected = PipeNames.For(ownerSid, instance);
+        TaskCompletionSource<PipeNames> bound = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        using CancellationTokenSource stop = new(TestTimeout);
+        using StartupOutput output = new();
+        using StringWriter error = new(CultureInfo.InvariantCulture);
+        Task<int> host = ConfigurationCommand.RunAsync(
+            ["--foreground", "--data-directory", Data, "--ipc-instance", instance.ToString("D")],
+            output, error, stop.Token, new(Diagnostics: new(Budget: TestTimeout, CaptureFallback: value => workerId = value.WorkerId),
+                Ipc: new(Transport: new(Bound: bound.SetResult))));
+        try
+        {
+            PipeNames actual = await bound.Task.WaitAsync(stop.Token);
+            Assert.Equal(expected, actual);
+            Assert.NotEqual(PipeNames.For(ownerSid, workerId), actual);
+            Assert.NotEqual(PipeNames.For(ownerSid, null), actual);
+
+            SecurityIdentifier owner = new(ownerSid);
+            await using NamedPipeClient query = new(owner, IpcEndpoint.Query, instance);
+            await using NamedPipeClient control = new(owner, IpcEndpoint.Control, instance);
+            await Task.WhenAll(query.ConnectAsync(stop.Token), control.ConnectAsync(stop.Token));
+            IpcClientException denied = await Assert.ThrowsAsync<IpcClientException>(() => query.OpenQuerySessionAsync(stop.Token));
+            Assert.Equal(IpcClientFailureKind.ServerVerificationUnavailable, denied.Kind);
+        }
+        finally
+        {
+            await stop.CancelAsync();
+            Assert.Equal(0, await host.WaitAsync(TestTimeout));
+        }
+
+        Assert.Empty(error.ToString());
+        await AssertNoPipePairAsync(expected);
+    }
+
+    [WindowsFact]
     public async Task IpcBindsBeforeTheStartupPassFinishesWithExplicitOwnerAndProtectedDacl()
     {
         using (SqliteConnectionFactory seed = await CreateMigratedAsync(Data))

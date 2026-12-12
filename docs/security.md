@@ -78,9 +78,11 @@ indexing and retries the secured pair.
 
 LFI-051 denies all production session handshakes and does not expose health
 queries, database data or controls. The DACL or predictable name alone cannot
-authorize a session. LFI-053 must verify the peer token and an endpoint-specific
-capability and verify the OS server before any client sends a secret. Same-user
-tests of the live descriptor and native creation settings do not prove
+authorize a session. The LFI-052 client sends no handshake or secret in production;
+it closes locally until server verification is available. The foreground instance
+UUID only routes a connection. LFI-053 must verify the peer token and an
+endpoint-specific capability and verify the OS server before a client sends a
+secret. Same-user tests of the live descriptor and native creation settings do not prove
 installed SCM behavior, cross-user or remote denial, or spoofed-server
 rejection. Those release checks require approved disposable Windows VM evidence.
 

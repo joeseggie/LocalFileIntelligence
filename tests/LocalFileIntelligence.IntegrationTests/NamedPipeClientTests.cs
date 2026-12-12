@@ -1,0 +1,571 @@
+using System.Buffers.Binary;
+using System.IO.Pipes;
+using System.Runtime.Versioning;
+using System.Security.Principal;
+using System.Text;
+using System.Threading.Channels;
+using LocalFileIntelligence.Contracts.V1;
+using LocalFileIntelligence.Infrastructure.Identity;
+using LocalFileIntelligence.Infrastructure.Ipc;
+using LocalFileIntelligence.WindowsService.Ipc;
+using static LocalFileIntelligence.IntegrationTests.NamedPipeEndpointTests;
+using static LocalFileIntelligence.IntegrationTests.RootTreeEnumeratorTests;
+using static LocalFileIntelligence.IntegrationTests.SqliteConnectionFactoryTests;
+
+namespace LocalFileIntelligence.IntegrationTests;
+
+[SupportedOSPlatform("windows")]
+public sealed class NamedPipeClientTests
+{
+    private const string Profile = "synthetic-client";
+    private const string Capability = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    private static readonly TimeSpan Limit = TimeSpan.FromSeconds(15);
+    private static readonly TimeSpan Budget = TimeSpan.FromSeconds(2);
+    private static readonly PipeClientHooks Verified = new(
+        VerifyServer: static (_, _, _) => ValueTask.FromResult(true),
+        ReadCapability: static (_, _) => ValueTask.FromResult(new OpenSessionRequest { ProfileId = Profile, Capability = Capability }));
+
+    [WindowsFact]
+    public async Task SeparateEndpointsSupportConcurrentRequestsAndFreshSessionsAfterReconnect()
+    {
+        await using Fixture fixture = new(new(Authenticate: VerifyFixtureAsync,
+            Query: static (_, _, _) => ValueTask.FromResult<PipeReply>(new PipeReply.Result<ListIndexRootsResult>(new() { Roots = [] })),
+            Control: static (_, _, _) => ValueTask.FromResult<PipeReply>(
+                new PipeReply.Result<ListManagedRootsResult>(new() { Roots = [], NextAfterRootId = null }))));
+        using CancellationTokenSource test = new(Limit);
+        await using NamedPipeClient query = NewAdapter(fixture, IpcEndpoint.Query);
+        await using NamedPipeClient control = NewAdapter(fixture, IpcEndpoint.Control);
+        await Task.WhenAll(query.ConnectAsync(test.Token), control.ConnectAsync(test.Token));
+
+        await FailsAsync(IpcClientFailureKind.SessionRequired, () => ListRootsAsync(query, test.Token));
+        await FailsAsync(IpcClientFailureKind.InvalidOperation, () => query.OpenControlSessionAsync(test.Token));
+        await FailsAsync(IpcClientFailureKind.InvalidOperation, () => control.OpenQuerySessionAsync(test.Token));
+        Task<IpcResponse<OpenSessionResult>> openQuery = query.OpenQuerySessionAsync(test.Token);
+        Task<IpcResponse<OpenControlSessionResult>> openControl = control.OpenControlSessionAsync(test.Token);
+        await Task.WhenAll(openQuery, openControl);
+        OpenSessionResult session = Assert.IsType<OpenSessionResult>((await openQuery).Result);
+        Assert.NotEqual(session.SessionId, Assert.IsType<OpenControlSessionResult>((await openControl).Result).SessionId);
+
+        await FailsAsync(IpcClientFailureKind.SessionAlreadyOpen, () => query.OpenQuerySessionAsync(test.Token));
+        await FailsAsync(IpcClientFailureKind.InvalidOperation, () =>
+            query.SendAsync<OpenSessionRequest, OpenSessionResult>(QueryOperations.OpenSession, new()
+            {
+                ProfileId = Profile,
+                Capability = Capability,
+            }, test.Token));
+        await FailsAsync(IpcClientFailureKind.InvalidOperation, () =>
+            control.SendAsync<ListIndexRootsRequest, ListIndexRootsResult>(QueryOperations.ListIndexRoots, new(), test.Token));
+        await FailsAsync(IpcClientFailureKind.InvalidOperation, () =>
+            query.SendAsync<ListIndexRootsRequest, OpenSessionResult>(QueryOperations.ListIndexRoots, new(), test.Token));
+
+        Task<IpcResponse<ListIndexRootsResult>> queryCall = ListRootsAsync(query, test.Token);
+        Task<IpcResponse<ListManagedRootsResult>> controlCall = ListManagedRootsAsync(control, test.Token);
+        await Task.WhenAll(queryCall, controlCall);
+        IpcResponse<ListIndexRootsResult> first = await queryCall;
+        Assert.Empty(Assert.IsType<ListIndexRootsResult>(first.Result).Roots);
+        Assert.Empty(Assert.IsType<ListManagedRootsResult>((await controlCall).Result).Roots);
+        Assert.NotEqual(first.RequestId, (await controlCall).RequestId);
+
+        await query.DisconnectAsync();
+        await FailsAsync(IpcClientFailureKind.NotConnected, () => ListRootsAsync(query, test.Token));
+        await query.ConnectAsync(test.Token);
+        Assert.NotEqual(session.SessionId,
+            Assert.IsType<OpenSessionResult>((await query.OpenQuerySessionAsync(test.Token)).Result).SessionId);
+        Assert.NotEqual(first.RequestId, (await ListRootsAsync(query, test.Token)).RequestId);
+    }
+
+    [WindowsTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task UnverifiedConnectionsCloseWithoutLoadingOrSendingACapability(bool verifierRejects)
+    {
+        using CancellationTokenSource test = new(Limit);
+        using Peer peer = new(IpcEndpoint.Query);
+        PipeClientHooks? hooks = verifierRejects ? Verified with
+        {
+            VerifyServer = static (_, _, _) => ValueTask.FromResult(false),
+            ReadCapability = static (_, _) => throw new InvalidOperationException("The capability must not be requested."),
+        } : null;
+        await using NamedPipeClient client = peer.CreateClient(hooks);
+        Task accept = peer.Pipe.WaitForConnectionAsync(test.Token);
+        await client.ConnectAsync(test.Token);
+        await accept;
+
+        IpcClientException failure = await FailsAsync(verifierRejects ? IpcClientFailureKind.ServerVerificationFailed
+            : IpcClientFailureKind.ServerVerificationUnavailable, () => client.OpenQuerySessionAsync(test.Token));
+        Assert.Null(failure.ProtocolCode);
+        Assert.DoesNotContain(peer.Owner.Value, failure.Message);
+        await AssertClosedAsync(peer.Pipe, test.Token);
+    }
+
+    [WindowsFact]
+    public async Task CapabilityIsLoadedOnlyAfterVerificationAndWireDenialRetainsCorrelation()
+    {
+        await using Fixture fixture = new(new(Authenticate: static (_, _, request, _) =>
+        {
+            Assert.Equal(Profile, request.ProfileId);
+            Assert.Equal(Capability, request.Capability);
+            return ValueTask.FromResult<VerifiedPipeClient?>(null);
+        }));
+        using CancellationTokenSource test = new(Limit);
+        bool verified = false;
+        await using NamedPipeClient client = NewAdapter(fixture, IpcEndpoint.Query, Verified with
+        {
+            VerifyServer = (pipe, owner, _) =>
+            {
+                Assert.True(pipe.IsConnected);
+                Assert.Equal(fixture.OwnerSid, owner.Value);
+                verified = true;
+                return ValueTask.FromResult(true);
+            },
+            ReadCapability = (endpoint, _) =>
+            {
+                Assert.True(verified);
+                Assert.Equal(IpcEndpoint.Query, endpoint);
+                return ValueTask.FromResult(new OpenSessionRequest { ProfileId = Profile, Capability = Capability });
+            },
+        });
+        await client.ConnectAsync(test.Token);
+        IpcResponse<OpenSessionResult> reply = await client.OpenQuerySessionAsync(test.Token);
+        IpcError error = Assert.IsType<IpcError>(reply.Error);
+        Assert.Equal(IpcErrorCodes.AccessDenied, error.Code);
+        Assert.False(error.Retryable);
+        Assert.Equal((await fixture.NextAsync(test.Token)).CorrelationId, error.CorrelationId);
+        await FailsAsync(IpcClientFailureKind.NotConnected, () => client.OpenQuerySessionAsync(test.Token));
+    }
+
+    [WindowsTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task MissingAndSaturatedPipesHaveBoundedConnects(bool saturated)
+    {
+        using CancellationTokenSource test = new(Limit);
+        await using Fixture? fixture = saturated ? new(new(), clock: new TestClock()) : null;
+        using NamedPipeClientStream? first = fixture is null ? null : await fixture.ConnectAsync(IpcEndpoint.Control, test.Token);
+        using NamedPipeClientStream? second = fixture is null ? null : await fixture.ConnectAsync(IpcEndpoint.Control, test.Token);
+        Channel<TimeSpan> timers = Channel.CreateUnbounded<TimeSpan>();
+        TestClock clock = new() { TimerCreated = due => timers.Writer.TryWrite(due) };
+        PipeClientHooks hooks = new(Clock: clock, ConnectBudget: Budget);
+        await using NamedPipeClient client = fixture is null
+            ? new(CurrentOwner(), IpcEndpoint.Control, Guid.NewGuid(), hooks) : NewAdapter(fixture, IpcEndpoint.Control, hooks);
+        CallerContext context = new();
+
+        Task connecting = await context.InvokeAsync(() => client.ConnectAsync(test.Token), test.Token);
+        Assert.Equal(Budget, await timers.Reader.ReadAsync(test.Token));
+        Assert.False(connecting.IsCompleted);
+        await FailsAsync(IpcClientFailureKind.OperationInProgress, () => client.ConnectAsync(test.Token));
+        clock.Advance(Budget);
+        await FailsAsync(IpcClientFailureKind.ConnectUnavailable, () => connecting);
+        Assert.Equal(0, context.Posts);
+
+        using CancellationTokenSource caller = CancellationTokenSource.CreateLinkedTokenSource(test.Token);
+        Task cancelled = client.ConnectAsync(caller.Token);
+        Assert.Equal(Budget, await timers.Reader.ReadAsync(test.Token));
+        await caller.CancelAsync();
+        OperationCanceledException error = await Assert.ThrowsAsync<OperationCanceledException>(() => cancelled.WaitAsync(Limit));
+        Assert.Equal(caller.Token, error.CancellationToken);
+    }
+
+    [WindowsFact]
+    public async Task DisposingAConnectRacingAnAvailableSlotDoesNotStrandTheHandle()
+    {
+        using CancellationTokenSource test = new(Limit);
+        await using Fixture fixture = new(new(), clock: new TestClock());
+        using NamedPipeClientStream first = await fixture.ConnectAsync(IpcEndpoint.Control, test.Token);
+        using NamedPipeClientStream second = await fixture.ConnectAsync(IpcEndpoint.Control, test.Token);
+        await using NamedPipeClient client = NewAdapter(fixture, IpcEndpoint.Control);
+        Task connecting = client.ConnectAsync(test.Token);
+        Assert.False(connecting.IsCompleted);
+        Task dispose = client.DisposeAsync().AsTask();
+        second.Dispose();
+
+        await dispose.WaitAsync(test.Token);
+        await FailsAsync(IpcClientFailureKind.Disconnected, () => connecting);
+        using NamedPipeClientStream available = await fixture.ConnectAsync(IpcEndpoint.Control, test.Token);
+        await FailsAsync(IpcClientFailureKind.Disposed, () => client.ConnectAsync(test.Token));
+    }
+
+    [WindowsTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task IdleHandshakeExpiryClosesTheHandleAndIsDistinctFromEarlyPeerClosure(bool serverClosesFirst)
+    {
+        using CancellationTokenSource test = new(Limit);
+        using Peer peer = new(IpcEndpoint.Query);
+        TestClock clock = new();
+        await using NamedPipeClient client = peer.CreateClient(Verified with { Clock = clock, HandshakeBudget = Budget });
+        Task accept = peer.Pipe.WaitForConnectionAsync(test.Token);
+        await client.ConnectAsync(test.Token);
+        await accept;
+        if (serverClosesFirst)
+        {
+            peer.Pipe.Dispose();
+        }
+        else
+        {
+            clock.Advance(Budget);
+            await AssertClosedAsync(peer.Pipe, test.Token);
+        }
+
+        await FailsAsync(serverClosesFirst ? IpcClientFailureKind.Disconnected : IpcClientFailureKind.HandshakeDeadline,
+            () => client.OpenQuerySessionAsync(test.Token));
+    }
+
+    [WindowsFact]
+    public async Task HandshakeDeadlineIncludesCallerDelayAndServerVerification()
+    {
+        using CancellationTokenSource test = new(Limit);
+        using Peer peer = new(IpcEndpoint.Query);
+        TestClock clock = new();
+        TaskCompletionSource verifying = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using NamedPipeClient client = peer.CreateClient(Verified with
+        {
+            Clock = clock,
+            HandshakeBudget = Budget,
+            VerifyServer = async (_, _, token) =>
+            {
+                verifying.TrySetResult();
+                await Task.Delay(Timeout.InfiniteTimeSpan, token);
+                return true;
+            },
+        });
+        Task accept = peer.Pipe.WaitForConnectionAsync(test.Token);
+        await client.ConnectAsync(test.Token);
+        await accept;
+
+        clock.Advance(Budget / 2);
+        Task<IpcResponse<OpenSessionResult>> opening = client.OpenQuerySessionAsync(test.Token);
+        await verifying.Task.WaitAsync(test.Token);
+        clock.Advance(Budget / 2);
+        await FailsAsync(IpcClientFailureKind.HandshakeDeadline, () => opening);
+        await AssertClosedAsync(peer.Pipe, test.Token);
+    }
+
+    [WindowsTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task StalledHandshakeAndReadDoNotCaptureCallerContextOrPreventClosing(bool dispose)
+    {
+        using CancellationTokenSource test = new(Limit);
+        using Peer peer = new(IpcEndpoint.Query);
+        await using NamedPipeClient client = peer.CreateClient(Verified with
+        {
+            VerifyServer = static (_, _, _) =>
+            {
+                Assert.Null(SynchronizationContext.Current);
+                return ValueTask.FromResult(true);
+            },
+        });
+        CallerContext context = new();
+        Task accept = peer.Pipe.WaitForConnectionAsync(test.Token);
+        await client.ConnectAsync(test.Token);
+        await accept;
+
+        Task<IpcResponse<OpenSessionResult>> opening = await context.InvokeAsync(() => client.OpenQuerySessionAsync(test.Token), test.Token);
+        IpcRequest handshake = await peer.ReadAsync(hasSession: false, test.Token);
+        Assert.False(opening.IsCompleted);
+        await peer.ReplyToHandshakeAsync(handshake, test.Token);
+        Assert.NotNull((await opening.WaitAsync(test.Token)).Result);
+
+        Task<IpcResponse<ListIndexRootsResult>> pending = await context.InvokeAsync(() => ListRootsAsync(client, test.Token), test.Token);
+        await peer.ReadAsync(hasSession: true, test.Token);
+        Assert.False(pending.IsCompleted);
+        await FailsAsync(IpcClientFailureKind.OperationInProgress, () => ListRootsAsync(client, test.Token));
+        Task close = await context.InvokeAsync(() => dispose ? client.DisposeAsync().AsTask() : client.DisconnectAsync(), test.Token);
+        await close.WaitAsync(test.Token);
+        await FailsAsync(IpcClientFailureKind.Disconnected, () => pending);
+        await AssertClosedAsync(peer.Pipe, test.Token);
+        Assert.Equal(0, context.Posts);
+        if (!dispose)
+        {
+            peer.Pipe.Disconnect();
+            await peer.ConnectSessionAsync(client, test.Token);
+        }
+    }
+
+    [WindowsTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ClientExpiryAndCorrelatedServerTimeoutAreDistinguishable(bool serverWins)
+    {
+        using CancellationTokenSource test = new(Limit);
+        TaskCompletionSource entered = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TestClock clientClock = new(), serverClock = new();
+        await using Fixture fixture = new(new(Authenticate: VerifyFixtureAsync, Query: async (_, _, token) =>
+        {
+            entered.TrySetResult();
+            await Task.Delay(Timeout.InfiniteTimeSpan, token);
+            throw new InvalidOperationException("The synthetic handler must not finish before cancellation.");
+        }), PipeServerTiming.Default with { Query = Budget }, serverClock);
+        await using NamedPipeClient client = NewAdapter(fixture, IpcEndpoint.Query, Verified with { Clock = clientClock, RequestBudget = Budget });
+        await client.ConnectAsync(test.Token);
+        Assert.NotNull((await client.OpenQuerySessionAsync(test.Token)).Result);
+        Task<IpcResponse<ListIndexRootsResult>> pending = ListRootsAsync(client, test.Token);
+        await entered.Task.WaitAsync(test.Token);
+
+        if (serverWins)
+        {
+            serverClock.Advance(Budget);
+            IpcError reply = Assert.IsType<IpcError>((await pending.WaitAsync(test.Token)).Error);
+            Assert.Equal(IpcErrorCodes.IndexBusy, reply.Code);
+            Assert.True(reply.Retryable);
+            Assert.Equal((await fixture.NextAsync(test.Token)).CorrelationId, reply.CorrelationId);
+        }
+        else
+        {
+            clientClock.Advance(Budget);
+            await FailsAsync(IpcClientFailureKind.RequestDeadline, () => pending);
+        }
+
+        await FailsAsync(IpcClientFailureKind.NotConnected, () => ListRootsAsync(client, test.Token));
+    }
+
+    [WindowsTheory]
+    [InlineData("stalled-prefix")]
+    [InlineData("truncated")]
+    [InlineData("oversized")]
+    [InlineData("json")]
+    [InlineData("request-id")]
+    [InlineData("operation")]
+    [InlineData("major")]
+    public async Task InvalidOrPartialRepliesRetireTheConnection(string scenario)
+    {
+        using CancellationTokenSource test = new(Limit);
+        using Peer peer = new(IpcEndpoint.Query);
+        TestClock clock = new();
+        await using NamedPipeClient client = peer.CreateClient(Verified with { Clock = clock, RequestBudget = Budget });
+        await peer.ConnectSessionAsync(client, test.Token);
+        Task<IpcResponse<ListIndexRootsResult>> pending = ListRootsAsync(client, test.Token);
+        IpcRequest request = await peer.ReadAsync(hasSession: true, test.Token);
+        if (scenario is "oversized" or "truncated" or "stalled-prefix")
+        {
+            byte[] prefix = new byte[IpcLimits.FramePrefixBytes];
+            BinaryPrimitives.WriteInt32LittleEndian(prefix, scenario == "oversized" ? IpcLimits.MaxBodyBytes + 1 : 16);
+            await peer.Pipe.WriteAsync(prefix.AsMemory(0, scenario == "stalled-prefix" ? 1 : prefix.Length), test.Token);
+            if (scenario == "stalled-prefix")
+            {
+                clock.Advance(Budget);
+                await FailsAsync(IpcClientFailureKind.RequestDeadline, () => pending);
+            }
+            else if (scenario == "truncated")
+            {
+                peer.Pipe.Dispose();
+                IpcClientException failure = await Assert.ThrowsAsync<IpcClientException>(() => pending.WaitAsync(test.Token));
+                Assert.True(failure.Kind is IpcClientFailureKind.ProtocolError or IpcClientFailureKind.Disconnected);
+            }
+            else
+            {
+                await FailsAsync(IpcClientFailureKind.ProtocolError, () => pending);
+            }
+        }
+        else
+        {
+            Guid id = scenario == "request-id" ? Guid.NewGuid() : request.RequestId;
+            int major = scenario == "major" ? 2 : 1;
+            string operation = scenario == "operation" ? QueryOperations.SearchFiles : request.Operation;
+            string body = scenario == "json" ? "{" :
+                $$$"""{"protocolVersion":{"major":{{{major}}},"minor":0},"requestId":"{{{id:D}}}","operation":"{{{operation}}}","result":{"roots":[]}}""";
+            await IpcFrames.WriteAsync(peer.Pipe, Encoding.UTF8.GetBytes(body), test.Token);
+            IpcClientException failure = await FailsAsync(IpcClientFailureKind.ProtocolError, () => pending);
+            Assert.Equal(scenario == "major" ? IpcErrorCodes.ProtocolVersionMismatch : IpcErrorCodes.InvalidRequest, failure.ProtocolCode);
+        }
+
+        await FailsAsync(IpcClientFailureKind.NotConnected, () => ListRootsAsync(client, test.Token));
+    }
+
+    [WindowsTheory]
+    [InlineData("before-write")]
+    [InlineData("after-write")]
+    [InlineData("read-only-control")]
+    [InlineData("query")]
+    [InlineData("lost-reply")]
+    public async Task OnlyAnUnansweredMutatingFrameCanHaveAnUnknownOutcome(string scenario)
+    {
+        using CancellationTokenSource test = new(Limit);
+        using CancellationTokenSource caller = CancellationTokenSource.CreateLinkedTokenSource(test.Token);
+        IpcEndpoint endpoint = scenario == "query" ? IpcEndpoint.Query : IpcEndpoint.Control;
+        TestClock clock = new()
+        {
+            TimerCreated = due =>
+            {
+                if (scenario == "before-write" && due == Budget)
+                {
+                    caller.Cancel();
+                }
+            },
+        };
+        using Peer peer = new(endpoint);
+        await using NamedPipeClient client = peer.CreateClient(Verified with { Clock = clock, RequestBudget = Budget });
+        await peer.ConnectSessionAsync(client, test.Token);
+        Task pending = scenario switch
+        {
+            "query" => ListRootsAsync(client, caller.Token),
+            "read-only-control" => ListManagedRootsAsync(client, caller.Token),
+            _ => client.SendAsync<RootIdRequest, RemoveRootResult>(ControlOperations.RemoveRoot, new() { RootId = 1 }, caller.Token),
+        };
+        if (scenario != "before-write")
+        {
+            await peer.ReadAsync(hasSession: true, test.Token);
+        }
+
+        if (scenario == "lost-reply")
+        {
+            peer.Pipe.Dispose();
+            IpcClientException failure = await FailsAsync(IpcClientFailureKind.Disconnected, () => pending);
+            Assert.True(failure.OutcomeUnknown);
+            Assert.Contains("Refresh the managed roots", failure.Message);
+        }
+        else
+        {
+            await caller.CancelAsync();
+            OperationCanceledException failure = await Assert.ThrowsAnyAsync<OperationCanceledException>(() => pending.WaitAsync(test.Token));
+            Assert.Equal(caller.Token, failure.CancellationToken);
+            if (scenario == "after-write")
+            {
+                Assert.True(Assert.IsType<IpcControlCanceledException>(failure).OutcomeUnknown);
+                Assert.Contains("Refresh the managed roots", failure.Message);
+            }
+            else
+            {
+                Assert.IsType<OperationCanceledException>(failure);
+            }
+
+            await AssertClosedAsync(peer.Pipe, test.Token);
+        }
+
+        await FailsAsync(IpcClientFailureKind.NotConnected, () => endpoint == IpcEndpoint.Query
+            ? ListRootsAsync(client, test.Token) : ListManagedRootsAsync(client, test.Token));
+    }
+
+    [WindowsFact]
+    public async Task CancellationAfterThePrefixDoesNotMarkTheBodyAsIssued()
+    {
+        using CancellationTokenSource caller = new();
+        using CancelAfterPrefixStream stream = new(caller);
+        bool issued = false;
+        await Assert.ThrowsAsync<OperationCanceledException>(
+            () => IpcFrames.WriteAsync(stream, new byte[16], caller.Token, () => issued = true).AsTask());
+        Assert.False(issued);
+        Assert.Equal(IpcLimits.FramePrefixBytes, stream.Length);
+    }
+
+    [WindowsFact]
+    public void PublicIpcSurfaceDoesNotExposeVerificationOrTransportInternals()
+    {
+        Type[] expected = [typeof(NamedPipeClient), typeof(IpcClientException), typeof(IpcControlCanceledException), typeof(IpcClientFailureKind)];
+        Type[] actual = typeof(NamedPipeClient).Assembly.GetExportedTypes()
+            .Where(type => type.Namespace == typeof(NamedPipeClient).Namespace).ToArray();
+        Assert.Equal(expected.OrderBy(type => type.Name), actual.OrderBy(type => type.Name));
+        Assert.Equal(new[] { typeof(SecurityIdentifier), typeof(IpcEndpoint), typeof(Guid?) },
+            Assert.Single(typeof(NamedPipeClient).GetConstructors()).GetParameters().Select(parameter => parameter.ParameterType));
+    }
+
+    private static NamedPipeClient NewAdapter(Fixture fixture, IpcEndpoint endpoint, PipeClientHooks? hooks = null) =>
+        new(new SecurityIdentifier(fixture.OwnerSid), endpoint, fixture.Instance, hooks ?? Verified);
+
+    private static SecurityIdentifier CurrentOwner() => new(WindowsServiceTokenFactsReader.ReadPrimaryUserSid());
+
+    private static Task<IpcResponse<ListIndexRootsResult>> ListRootsAsync(NamedPipeClient client, CancellationToken token) =>
+        client.SendAsync<ListIndexRootsRequest, ListIndexRootsResult>(QueryOperations.ListIndexRoots, new(), token);
+
+    private static Task<IpcResponse<ListManagedRootsResult>> ListManagedRootsAsync(NamedPipeClient client, CancellationToken token) =>
+        client.SendAsync<ListManagedRootsRequest, ListManagedRootsResult>(ControlOperations.ListManagedRoots, new(), token);
+
+    private static async Task<IpcClientException> FailsAsync(IpcClientFailureKind kind, Func<Task> action)
+    {
+        IpcClientException failure = await Assert.ThrowsAsync<IpcClientException>(() => action().WaitAsync(Limit));
+        Assert.Equal(kind, failure.Kind);
+        Assert.Null(failure.InnerException);
+        return failure;
+    }
+
+    private sealed class Peer : IDisposable
+    {
+        private readonly Guid _instance = Guid.NewGuid();
+        private readonly IpcEndpoint _endpoint;
+
+        internal Peer(IpcEndpoint endpoint)
+        {
+            _endpoint = endpoint;
+            PipeNames names = PipeNames.For(Owner.Value, _instance);
+            Pipe = new(endpoint == IpcEndpoint.Query ? names.Query : names.Control, PipeDirection.InOut,
+                1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
+        }
+
+        internal SecurityIdentifier Owner { get; } = CurrentOwner();
+        internal NamedPipeServerStream Pipe { get; }
+
+        internal NamedPipeClient CreateClient(PipeClientHooks? hooks) => new(Owner, _endpoint, _instance, hooks);
+
+        internal async Task ConnectSessionAsync(NamedPipeClient client, CancellationToken token)
+        {
+            Task accept = Pipe.WaitForConnectionAsync(token);
+            await client.ConnectAsync(token);
+            await accept;
+            if (_endpoint == IpcEndpoint.Query)
+            {
+                Task<IpcResponse<OpenSessionResult>> open = client.OpenQuerySessionAsync(token);
+                await ReplyToHandshakeAsync(await ReadAsync(hasSession: false, token), token);
+                Assert.NotNull((await open).Result);
+            }
+            else
+            {
+                Task<IpcResponse<OpenControlSessionResult>> open = client.OpenControlSessionAsync(token);
+                await ReplyToHandshakeAsync(await ReadAsync(hasSession: false, token), token);
+                Assert.NotNull((await open).Result);
+            }
+        }
+
+        internal async Task<IpcRequest> ReadAsync(bool hasSession, CancellationToken token)
+        {
+            byte[] body = Assert.IsType<byte[]>(await IpcFrames.ReadAsync(Pipe, token, () => token));
+            return Assert.IsType<IpcRequestReadResult.Accepted>(IpcJson.ReadRequest(body, _endpoint, hasSession, Guid.NewGuid())).Request;
+        }
+
+        internal ValueTask ReplyToHandshakeAsync(IpcRequest request, CancellationToken token)
+        {
+            PipeReply reply = _endpoint == IpcEndpoint.Query
+                ? new PipeReply.Result<OpenSessionResult>(new() { SessionId = Guid.NewGuid(), Locality = DeclaredLocality.Unknown })
+                : new PipeReply.Result<OpenControlSessionResult>(new() { SessionId = Guid.NewGuid() });
+            return IpcFrames.WriteAsync(Pipe, reply.Encode(_endpoint, request, Guid.NewGuid()), token);
+        }
+
+        public void Dispose() => Pipe.Dispose();
+    }
+
+    private sealed class CallerContext : SynchronizationContext
+    {
+        private int _posts;
+        internal int Posts => Volatile.Read(ref _posts);
+
+        public override void Post(SendOrPostCallback d, object? state)
+        {
+            Interlocked.Increment(ref _posts);
+            base.Post(d, state);
+        }
+
+        internal Task<T> InvokeAsync<T>(Func<T> start, CancellationToken token) => Task.Factory.StartNew(() =>
+        {
+            SynchronizationContext? previous = Current;
+            SetSynchronizationContext(this);
+            try
+            {
+                return start();
+            }
+            finally
+            {
+                SetSynchronizationContext(previous);
+            }
+        }, token, TaskCreationOptions.DenyChildAttach, TaskScheduler.Default).WaitAsync(token);
+    }
+
+    private sealed class CancelAfterPrefixStream(CancellationTokenSource caller) : MemoryStream
+    {
+        public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            Write(buffer.Span);
+            caller.Cancel();
+            return ValueTask.CompletedTask;
+        }
+    }
+}
