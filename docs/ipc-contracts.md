@@ -78,25 +78,33 @@ unverified connection after 10 seconds. An earlier server closure reports a
 disconnect, not an inferred server timeout. Before obtaining or encoding a
 capability, the client requires OS verification on that handle. There is no
 production verifier or capability source yet: the client returns a local
-verification-unavailable failure, closes, and writes nothing.
+verification-unavailable failure, closes, and writes nothing. Verification and
+capability-loading failures likewise close without sending a handshake and
+report redacted local errors.
 
 An open session permits one async request at a time, with no client queue.
 The 10-second local budget covers admission through reply decoding, even if it
 expires before the server's correlated timeout or terminal-write grace. The
 client uses the existing v1 operation registry for pre-I/O endpoint and DTO
-validation; that helper is its only use of Contracts friend access. Local
-failures are distinct from correlated wire responses. EOF, cancellation,
-deadline, protocol failure, or any correlated error reply retires the
-connection. Disconnect/disposal cancels and drains local I/O without waiting
-for the peer. Explicit reconnect opens a fresh handle and requires a new
-handshake; nothing is replayed.
+validation; during review, check that Infrastructure's use of Contracts friend
+access stays confined to that helper. A request payload rejected by the encoder
+fails locally as `InvalidRequest` with the codec's code, sends no bytes, and
+preserves the open session. EOF, even mid-frame, is a disconnect. Invalid
+lengths or invalid replies are protocol errors. Disconnect, cancellation,
+deadline, protocol failure, or any correlated error reply retires the connection.
+Disconnect/disposal cancels and drains local I/O without waiting for the peer.
+An explicit reconnect waits asynchronously for pending idle cleanup (for example,
+after handshake expiry), opens a fresh handle, and requires a new handshake.
+Nothing is replayed.
 
 If the body write for a mutating control may have reached the server and no
 trustworthy reply arrives, the client reports `OutcomeUnknown`. For caller
 cancellation it uses `IpcControlCanceledException`, preserving the caller's
 token. Before the body write, or for a read-only request, cancellation stays
 ordinary cancellation. After reconnecting, refresh `list_managed_roots`
-before acting again. The client clears its own encoded request and response
+before acting again. Once a correlated reply has been decoded, return it even if
+cancellation, disconnect, or expiry races completion; the connection is not
+reused in that case. The client clears its own encoded request and response
 buffers after use; managed strings and serializer-internal copies cannot be
 reliably erased. Never log them.
 

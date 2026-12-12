@@ -65,8 +65,7 @@ LFI-051/052 cover bounded framing, fail-closed dispatch, explicit reconnect and
 cancellable client transport on same-user Windows fixtures. LFI-053 needs approved
 disposable Windows VM evidence of cross-user, remote and spoofed-server rejection,
 separate control and query capabilities, and revocation without data disclosure.
-LFI-054 needs live deadlines,
-disconnect cancellation, minor negotiation and independently correlated concurrent
-clients. Schema or codec tests do not stand in for those checks. No endpoints
-or new owner status consumers run in LFI-050; bound scan and job history reads
-before enabling any IPC status poller.
+LFI-054 needs live deadlines, disconnect cancellation, minor negotiation and
+independently correlated concurrent clients. Schema or codec tests do not stand
+in for those checks. No endpoints or new owner status consumers run in LFI-050;
+bound scan and job history reads before enabling any IPC status poller.

@@ -1,7 +1,10 @@
+using System.ComponentModel;
 using System.IO.Pipes;
 using System.Runtime.Versioning;
+using System.Security;
 using System.Security.Cryptography;
 using System.Security.Principal;
+using System.Text.Json;
 using LocalFileIntelligence.Contracts.V1;
 
 namespace LocalFileIntelligence.Infrastructure.Ipc;
@@ -13,7 +16,8 @@ internal sealed record PipeClientHooks(
     TimeSpan? HandshakeBudget = null,
     TimeSpan? RequestBudget = null,
     Func<NamedPipeClientStream, SecurityIdentifier, CancellationToken, ValueTask<bool>>? VerifyServer = null,
-    Func<IpcEndpoint, CancellationToken, ValueTask<OpenSessionRequest>>? ReadCapability = null);
+    Func<IpcEndpoint, CancellationToken, ValueTask<OpenSessionRequest>>? ReadCapability = null,
+    Action? ReplyDecoded = null);
 
 [SupportedOSPlatform("windows")]
 public sealed class NamedPipeClient : IAsyncDisposable
@@ -63,23 +67,34 @@ public sealed class NamedPipeClient : IAsyncDisposable
 
     public async Task ConnectAsync(CancellationToken cancellationToken = default)
     {
-        cancellationToken.ThrowIfCancellationRequested();
         Connection connection;
-        lock (_gate)
+        while (true)
         {
-            ThrowIfDisposed();
-            if (_connection is { } current)
+            Task closing;
+            lock (_gate)
             {
-                throw new IpcClientException(current.Operation is not null || current.Closing is not null
-                    ? IpcClientFailureKind.OperationInProgress : IpcClientFailureKind.AlreadyConnected);
+                cancellationToken.ThrowIfCancellationRequested();
+                ThrowIfDisposed();
+                if (_connection is not { } current)
+                {
+                    connection = new(new NamedPipeClientStream(".", _name, PipeDirection.InOut, PipeOptions.Asynchronous,
+                        TokenImpersonationLevel.Identification, HandleInheritability.None))
+                    {
+                        Operation = new(TaskCreationOptions.RunContinuationsAsynchronously),
+                    };
+                    _connection = connection;
+                    break;
+                }
+
+                if (current.Operation is not null)
+                {
+                    throw new IpcClientException(IpcClientFailureKind.OperationInProgress);
+                }
+
+                closing = current.Closing ?? throw new IpcClientException(IpcClientFailureKind.AlreadyConnected);
             }
 
-            connection = new(new NamedPipeClientStream(".", _name, PipeDirection.InOut, PipeOptions.Asynchronous,
-                TokenImpersonationLevel.Identification, HandleInheritability.None))
-            {
-                Operation = new(TaskCreationOptions.RunContinuationsAsynchronously),
-            };
-            _connection = connection;
+            await closing.WaitAsync(cancellationToken).ConfigureAwait(false);
         }
 
         bool keep = false;
@@ -174,7 +189,16 @@ public sealed class NamedPipeClient : IAsyncDisposable
                 Guid requestId = Guid.NewGuid();
                 Action? issuingBody = !opensSession && _endpoint == IpcEndpoint.Control
                     && operation != ControlOperations.ListManagedRoots ? () => controlBodyIssued = true : null;
-                byte[] request = IpcJson.WriteRequest(new IpcRequest<TRequest>(IpcProtocolVersion.Current, requestId, operation, payload));
+                byte[] request;
+                try
+                {
+                    request = IpcJson.WriteRequest(new IpcRequest<TRequest>(IpcProtocolVersion.Current, requestId, operation, payload));
+                }
+                catch (IpcProtocolException error) when (!opensSession)
+                {
+                    throw new IpcClientException(IpcClientFailureKind.InvalidRequest, protocolCode: error.Code);
+                }
+
                 try
                 {
                     await IpcFrames.WriteAsync(connection.Pipe, request, token, issuingBody).ConfigureAwait(false);
@@ -197,11 +221,12 @@ public sealed class NamedPipeClient : IAsyncDisposable
                     CryptographicOperations.ZeroMemory(response);
                 }
 
+                _hooks?.ReplyDecoded?.Invoke();
                 lock (_gate)
                 {
-                    CheckCompletionLocked(connection, cancellationToken, deadline);
-                    // Until v1 defines which errors allow reuse, every wire error ends the connection.
-                    keep = reply.Error is null;
+                    // Late cancellation cannot undo a validated reply, but the connection must not be reused.
+                    keep = reply.Error is null && connection.Closing is null
+                        && !cancellationToken.IsCancellationRequested && !deadline.IsCancellationRequested;
                     if (opensSession && keep)
                     {
                         connection.Stage = Stage.Session;
@@ -212,8 +237,10 @@ public sealed class NamedPipeClient : IAsyncDisposable
             }
             catch (Exception error) when (IsTransportFailure(error) || error is InvalidDataException or IpcProtocolException or IpcClientException)
             {
-                throw Classify(error, connection, cancellationToken, deadline,
+                Exception failure = Classify(error, connection, cancellationToken, deadline,
                     opensSession ? IpcClientFailureKind.HandshakeDeadline : IpcClientFailureKind.RequestDeadline, controlBodyIssued);
+                keep = failure is IpcClientException { Kind: IpcClientFailureKind.InvalidRequest };
+                throw failure;
             }
         }
         finally
@@ -271,14 +298,30 @@ public sealed class NamedPipeClient : IAsyncDisposable
             throw new IpcClientException(IpcClientFailureKind.ServerVerificationUnavailable);
         }
 
-        if (!await verify(connection.Pipe, _expectedOwner, token).ConfigureAwait(false))
+        bool verified;
+        try
         {
-            token.ThrowIfCancellationRequested();
+            verified = await verify(connection.Pipe, _expectedOwner, token).ConfigureAwait(false);
+        }
+        catch (Exception error) when (IsHandshakeDependencyFailure(error))
+        {
             throw new IpcClientException(IpcClientFailureKind.ServerVerificationFailed);
         }
 
         token.ThrowIfCancellationRequested();
-        return await read(_endpoint, token).ConfigureAwait(false);
+        if (!verified)
+        {
+            throw new IpcClientException(IpcClientFailureKind.ServerVerificationFailed);
+        }
+
+        try
+        {
+            return await read(_endpoint, token).ConfigureAwait(false);
+        }
+        catch (Exception error) when (IsHandshakeDependencyFailure(error))
+        {
+            throw new IpcClientException(IpcClientFailureKind.CapabilityUnavailable);
+        }
     }
 
     private static bool HasExpiredHandshake(Connection connection) => connection.Stage == Stage.Connected
@@ -394,7 +437,7 @@ public sealed class NamedPipeClient : IAsyncDisposable
         {
             UnauthorizedAccessException => new IpcClientException(IpcClientFailureKind.ConnectionAccessDenied, outcomeUnknown),
             IpcProtocolException protocol => new IpcClientException(IpcClientFailureKind.ProtocolError, outcomeUnknown, protocol.Code),
-            InvalidDataException or EndOfStreamException => new IpcClientException(
+            InvalidDataException => new IpcClientException(
                 IpcClientFailureKind.ProtocolError, outcomeUnknown, IpcErrorCodes.InvalidRequest),
             IpcClientException local => local,
             _ => new IpcClientException(expiry == IpcClientFailureKind.ConnectUnavailable
@@ -412,6 +455,10 @@ public sealed class NamedPipeClient : IAsyncDisposable
 
     private static bool IsTransportFailure(Exception error) =>
         error is IOException or UnauthorizedAccessException or OperationCanceledException or ObjectDisposedException;
+
+    private static bool IsHandshakeDependencyFailure(Exception error) =>
+        error is Win32Exception or SecurityException or IOException or InvalidDataException or UnauthorizedAccessException
+            or CryptographicException or JsonException or InvalidOperationException or FormatException;
 
     private enum Stage { Connecting, Connected, Session }
 

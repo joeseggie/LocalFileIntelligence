@@ -17,6 +17,8 @@ public enum IpcClientFailureKind
     ServerVerificationFailed,
     InvalidOperation,
     ProtocolError,
+    InvalidRequest,
+    CapabilityUnavailable,
 }
 
 public sealed class IpcClientException : Exception
@@ -51,6 +53,8 @@ public sealed class IpcClientException : Exception
         IpcClientFailureKind.ServerVerificationUnavailable => "IPC server identity verification is unavailable.",
         IpcClientFailureKind.ServerVerificationFailed => "The IPC server identity could not be verified.",
         IpcClientFailureKind.InvalidOperation => "The IPC operation or its types are not valid for this endpoint.",
+        IpcClientFailureKind.InvalidRequest => "The IPC request payload is invalid or exceeds a size limit.",
+        IpcClientFailureKind.CapabilityUnavailable => "The IPC session capability is unavailable.",
         _ => "The IPC message violates the v1 protocol.",
     };
 }
