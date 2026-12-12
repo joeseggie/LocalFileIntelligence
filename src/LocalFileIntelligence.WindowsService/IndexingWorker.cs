@@ -8,9 +8,11 @@ using LocalFileIntelligence.Indexer;
 using LocalFileIntelligence.Infrastructure.Enrollment;
 using LocalFileIntelligence.Infrastructure.Enumeration;
 using LocalFileIntelligence.Infrastructure.Identity;
+using LocalFileIntelligence.Infrastructure.Ipc;
 using LocalFileIntelligence.Infrastructure.Watching;
 using LocalFileIntelligence.Storage;
 using LocalFileIntelligence.WindowsService.Diagnostics;
+using LocalFileIntelligence.WindowsService.Ipc;
 using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.Hosting;
 
@@ -19,7 +21,8 @@ namespace LocalFileIntelligence.WindowsService;
 [SupportedOSPlatform("windows")]
 internal sealed class IndexingWorker(
     string dataDirectory, TextWriter output, IHostApplicationLifetime lifetime, WorkerHealthQueries health,
-    WorkerDiagnosticFallback fallback, WorkerRunHooks? hooks, InstalledWorkerOptions? installed, Action<int> setServiceExitCode)
+    WorkerDiagnosticFallback fallback, WorkerRunHooks? hooks, InstalledWorkerOptions? installed,
+    string? foregroundSid, Action<int> setServiceExitCode)
     : BackgroundService
 {
     internal WorkerFailure? Failure { get; private set; }
@@ -42,13 +45,17 @@ internal sealed class IndexingWorker(
         using CancellationTokenSource readStop = CancellationTokenSource.CreateLinkedTokenSource(lifetime.ApplicationStopping);
         try
         {
+            string ownerSid;
             if (installed is null)
             {
+                ownerSid = foregroundSid ?? throw new InvalidOperationException("The foreground owner was not verified.");
                 storage = await (hooks?.OpenStorage ?? SqliteConnectionFactory.CreateForWorkerAsync)(dataDirectory, stoppingToken);
             }
             else
             {
                 InstalledStorageOwner owner = await VerifyInstalledOwnerAsync(installed, stoppingToken);
+                stoppingToken.ThrowIfCancellationRequested();
+                ownerSid = ReadInstalledPipeOwner(owner.Sid);
                 storage = await SqliteConnectionFactory.CreateForInstalledWorkerAsync(dataDirectory, owner, stoppingToken);
             }
 
@@ -76,7 +83,7 @@ internal sealed class IndexingWorker(
 
             diagnostics.Write(new(DiagnosticCode.MigrationCompleted, Phase: ServicePhase.Migrating));
             health.BeginRecovery(new(storage.Factory, hooks?.HealthReadCheckpoint), readStop.Token);
-            await RunIndexingAsync(storage, diagnostics, stoppingToken);
+            await RunIndexingAsync(storage, diagnostics, ownerSid, stoppingToken);
         }
         catch (WorkerStorageOpenException error)
         {
@@ -213,6 +220,21 @@ internal sealed class IndexingWorker(
         }
     }
 
+    private static string ReadInstalledPipeOwner(string expectedSid)
+    {
+        string sid;
+        try
+        {
+            sid = WindowsServiceTokenFactsReader.ReadPrimaryUserSid();
+        }
+        catch (Exception error) when (error is Win32Exception or InvalidDataException or UnauthorizedAccessException)
+        {
+            throw new ServiceIdentityException(WorkerFailure.IdentityUnavailable, error);
+        }
+
+        return sid == expectedSid ? sid : throw new ServiceIdentityException(WorkerFailure.OwnerMismatch);
+    }
+
     private WorkerDiagnostics CreateDiagnostics(WorkerStorageOwner storage)
     {
         WorkerDiagnosticHooks? diagnosticHooks = hooks?.Diagnostics;
@@ -244,7 +266,48 @@ internal sealed class IndexingWorker(
         }
     }
 
-    private async Task RunIndexingAsync(WorkerStorageOwner storage, WorkerDiagnostics diagnostics, CancellationToken stoppingToken)
+    private async Task RunIndexingAsync(WorkerStorageOwner storage, WorkerDiagnostics diagnostics, string ownerSid,
+        CancellationToken stoppingToken)
+    {
+        WorkerPipeHooks? ipc = hooks?.Ipc;
+        Guid? instance = ipc?.NameSuffix ?? (installed is null || hooks?.Installed?.IsServiceContext is not null
+            ? fallback.WorkerId : null);
+        PipeServerTiming timing = ipc?.Timing ?? PipeServerTiming.Default;
+        TimeProvider clock = ipc?.Clock ?? TimeProvider.System;
+        WorkerPipeDiagnostics pipeDiagnostics = new(diagnostics, clock, timing.DiagnosticRepeat);
+        PipeSessionDispatcher dispatcher = new(timing, clock, Observe, ipc?.Dispatch);
+        NamedPipeEndpoint endpoint = new(ownerSid, PipeNames.For(ownerSid, instance), timing, clock, Observe, ipc?.Transport);
+
+        using CancellationTokenSource peers = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
+        Task transport = endpoint.RunAsync(dispatcher.RunAsync, peers.Token);
+        Task indexing = RunIndexingLoopsAsync(storage, diagnostics, peers.Token);
+        try
+        {
+            await Task.WhenAny(transport, indexing);
+        }
+        finally
+        {
+            try
+            {
+                await peers.CancelAsync();
+            }
+            finally
+            {
+                await Task.WhenAll(DrainAsync(transport, peers.Token), DrainAsync(indexing, peers.Token));
+            }
+        }
+
+        stoppingToken.ThrowIfCancellationRequested();
+        throw new InvalidOperationException("An indexing or IPC loop stopped unexpectedly.");
+
+        void Observe(PipeObservation observation)
+        {
+            pipeDiagnostics.Observe(observation);
+            ipc?.Observe?.Invoke(observation);
+        }
+    }
+
+    private async Task RunIndexingLoopsAsync(WorkerStorageOwner storage, WorkerDiagnostics diagnostics, CancellationToken stoppingToken)
     {
         SqliteIndexRootRepository roots = new(storage.Factory);
         SqliteScanRunRepository scans = new(storage.Factory);

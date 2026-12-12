@@ -44,9 +44,12 @@ to sweep safety for persistently expected gaps needs a separate ADR. The first
 product milestone is a working local index through Phases 1-6, not the engineering
 scaffold or an AI demo.
 
-LFI-050 defines the [internal v1 IPC contract](ipc-contracts.md), not a listener
-or serving path. LFI-051 through LFI-054 must still prove framed transport,
-authenticated endpoint separation, concurrency, negotiation and cancellation.
+LFI-050 defines the [internal v1 IPC contract](ipc-contracts.md). LFI-051 hosts
+bounded local query and control pipes with frame checks, isolated dispatch and
+degraded retry. Both handshakes fail closed; the service exposes no index data
+or controls. LFI-052 through LFI-054 must still deliver clients, live mutual
+identity and capability checks, negotiation and full disconnect semantics.
+The Phase 5 gate for concurrent authorized clients remains open.
 
 Before adding an IPC or polling consumer for index status (including LFI-061),
 bound read costs as job and scan histories grow. Define bounded history retention

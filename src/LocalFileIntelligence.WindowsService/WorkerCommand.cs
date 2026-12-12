@@ -1,14 +1,17 @@
+using System.ComponentModel;
 using System.Globalization;
 using System.Runtime.Versioning;
 using System.Security;
-using System.Security.Principal;
 using LocalFileIntelligence.Application.Enumeration;
 using LocalFileIntelligence.Application.Health;
 using LocalFileIntelligence.Application.Persistence;
 using LocalFileIntelligence.Application.Watching;
 using LocalFileIntelligence.Indexer;
+using LocalFileIntelligence.Infrastructure.Identity;
+using LocalFileIntelligence.Infrastructure.Ipc;
 using LocalFileIntelligence.Storage;
 using LocalFileIntelligence.WindowsService.Diagnostics;
+using LocalFileIntelligence.WindowsService.Ipc;
 using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
@@ -46,7 +49,7 @@ internal sealed record WorkerRunHooks(
     Func<IEnrolledTreeReader, IEnrolledTreeReader>? DecorateReader = null,
     TimeSpan? ShutdownTimeout = null,
     TimeSpan? DrainTimeout = null,
-    Func<string?>? GetUserSid = null,
+    Func<string?>? ExpectedUserSid = null,
     Func<string, CancellationToken, Task<WorkerStorageOwner>>? OpenStorage = null,
     Action<IServiceHealthQueries>? CaptureHealthQueries = null,
     Func<CancellationToken, ValueTask>? HealthReadCheckpoint = null,
@@ -57,7 +60,16 @@ internal sealed record WorkerRunHooks(
     WorkerWatchHooks? Watching = null,
     WorkerPathJobHooks? PathJobs = null,
     TimeProvider? IndexingClock = null,
-    WorkerReconciliationHooks? Reconciliation = null);
+    WorkerReconciliationHooks? Reconciliation = null,
+    WorkerPipeHooks? Ipc = null);
+
+internal sealed record WorkerPipeHooks(
+    Guid? NameSuffix = null,
+    PipeServerTiming? Timing = null,
+    TimeProvider? Clock = null,
+    PipeTransportHooks? Transport = null,
+    PipeDispatch? Dispatch = null,
+    Action<PipeObservation>? Observe = null);
 
 internal sealed record WorkerWatchHooks(
     Func<IRootWatcherFactory, IRootWatcherFactory>? DecorateFactory = null,
@@ -137,7 +149,8 @@ internal static class WorkerCommand
         WorkerHealthQueries health = new(hooks?.HealthClock ?? hooks?.IndexingClock ?? TimeProvider.System,
             hooks?.HealthReadBudget ?? TimeSpan.FromSeconds(3));
         hooks?.CaptureHealthQueries?.Invoke(health);
-        if (!serviceMode && !IsOwnerSid((hooks?.GetUserSid ?? GetCurrentUserSid)()))
+        string? foregroundSid = serviceMode ? null : GetForegroundOwnerSid(hooks?.ExpectedUserSid);
+        if (!serviceMode && foregroundSid is null)
         {
             health.BeginStopping(WorkerFailure.IdentityUnsupported);
             health.MarkStopped();
@@ -145,13 +158,13 @@ internal static class WorkerCommand
             return fallback.ReportExit(WorkerFailure.IdentityUnsupported);
         }
 
-        WorkerFailure? failure = await RunHostAsync(installed, dataDirectory, output, stopToken, health, fallback, hooks);
+        WorkerFailure? failure = await RunHostAsync(installed, foregroundSid, dataDirectory, output, stopToken, health, fallback, hooks);
         return failure is { } known ? fallback.ReportExit(known) : 0;
     }
 
     [SupportedOSPlatform("windows")]
     private static async Task<WorkerFailure?> RunHostAsync(
-        InstalledWorkerOptions? installed, string dataDirectory, TextWriter output, CancellationToken stopToken, WorkerHealthQueries health,
+        InstalledWorkerOptions? installed, string? foregroundSid, string dataDirectory, TextWriter output, CancellationToken stopToken, WorkerHealthQueries health,
         WorkerDiagnosticFallback fallback, WorkerRunHooks? hooks)
     {
         IHost host;
@@ -177,7 +190,7 @@ internal static class WorkerCommand
             builder.Services.AddSingleton<IServiceHealthQueries>(health);
             builder.Services.AddHostedService<IndexingWorker>(services =>
                 worker = new(dataDirectory, output, services.GetRequiredService<IHostApplicationLifetime>(), health, fallback,
-                    hooks, installed, code => setServiceExitCode?.Invoke(code)));
+                    hooks, installed, foregroundSid, code => setServiceExitCode?.Invoke(code)));
             host = builder.Build();
             lifetime = host.Services.GetRequiredService<IHostApplicationLifetime>();
             if (installed is not null && hooks?.Installed?.IsServiceContext is null)
@@ -294,14 +307,14 @@ internal static class WorkerCommand
     }
 
     [SupportedOSPlatform("windows")]
-    private static string? GetCurrentUserSid()
+    private static string? GetForegroundOwnerSid(Func<string?>? expectedSid)
     {
         try
         {
-            using WindowsIdentity identity = WindowsIdentity.GetCurrent();
-            return identity.User?.Value;
+            string sid = WindowsServiceTokenFactsReader.ReadPrimaryUserSid();
+            return IsOwnerSid(sid) && (expectedSid is null || expectedSid() == sid) ? sid : null;
         }
-        catch (Exception error) when (error is SecurityException or UnauthorizedAccessException)
+        catch (Exception error) when (error is Win32Exception or InvalidDataException or SecurityException or UnauthorizedAccessException)
         {
             return null;
         }

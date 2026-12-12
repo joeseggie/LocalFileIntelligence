@@ -45,6 +45,21 @@ public sealed class StartupIndexingPass(
     public async Task<StartupIndexingSummary> RunAsync(
         Action<StartupIndexingEvent> report, IStartupPassObserver? observer, CancellationToken cancellationToken)
     {
+        try
+        {
+            return await RunPassAsync(report, observer, cancellationToken).ConfigureAwait(false);
+        }
+        catch (TaskCanceledException error) when (error.CancellationToken != cancellationToken
+            && BackgroundJobProcessor.IsOwnedCancellation(error, cancellationToken))
+        {
+            // ADO.NET can return a task canceled with its generic token instead of the supplied token.
+            throw new OperationCanceledException(error.Message, error, cancellationToken);
+        }
+    }
+
+    private async Task<StartupIndexingSummary> RunPassAsync(
+        Action<StartupIndexingEvent> report, IStartupPassObserver? observer, CancellationToken cancellationToken)
+    {
         IReadOnlyList<IndexRoot> registeredRoots = await roots.ListAsync(cancellationToken).ConfigureAwait(false);
         HashSet<long> deferred = [];
         int recoveredScans = 0;

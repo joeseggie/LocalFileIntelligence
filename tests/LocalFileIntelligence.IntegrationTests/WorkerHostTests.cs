@@ -57,21 +57,6 @@ public sealed partial class WorkerHostTests : IDisposable
         Assert.Equal(allowed, WorkerCommand.IsOwnerSid(sid));
 
     [WindowsFact]
-    public async Task UnsupportedIdentityFailsBeforeCreatingStorage()
-    {
-        IServiceHealthQueries? health = null;
-        (int exit, string output, string error) = await RunSinglePassAsync(Data,
-            new(GetUserSid: () => "S-1-5-18", CaptureHealthQueries: value => health = value));
-
-        Assert.Equal(4, exit);
-        Assert.Empty(output);
-        Assert.Contains("HOST_IDENTITY_UNSUPPORTED", error);
-        AssertRedacted(error);
-        Assert.False(Directory.Exists(Data));
-        await AssertHostFailureAsync(health, ServicePhase.Starting, "HOST_IDENTITY_UNSUPPORTED");
-    }
-
-    [WindowsFact]
     public async Task ForegroundIndexesEnabledRootsWithoutClientsAndKeepsGoingAfterAReplacedRoot()
     {
         string replaced = CreateDirectory("replaced");
@@ -351,10 +336,14 @@ public sealed partial class WorkerHostTests : IDisposable
         }
 
         IServiceHealthQueries? health = null;
-        (int exit, string output, string error) = await RunSinglePassAsync(Data, new(CaptureHealthQueries: value => health = value));
+        int creates = 0;
+        (int exit, string output, string error) = await RunSinglePassAsync(Data, new(CaptureHealthQueries: value => health = value,
+            Ipc: new(Transport: new(Creating: (_, _) => Interlocked.Increment(ref creates)))));
         Assert.Equal(7, exit);
         Assert.Contains("MIGRATION_FAILED", error);
         Assert.Empty(output);
+        Assert.Equal(0, Volatile.Read(ref creates));
+        AssertNoIpcDiagnostics(Data);
         AssertRedacted(error);
         await AssertHostFailureAsync(health, ServicePhase.Migrating, "MIGRATION_FAILED");
         using WorkerStorageOwner next = await SqliteConnectionFactory.CreateForWorkerAsync(Data);

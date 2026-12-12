@@ -65,6 +65,25 @@ impersonation, or enabling backup/restore privileges is permitted. The proposed
 account matrix in [ADR-016](decisions/016-service-owner-validation.md) remains gated
 on approval and live SCM evidence.
 
+## Local IPC admission
+
+Before normal startup opens storage, the worker verifies the primary process
+token user used for the pipe descriptor; installed mode also requires it to
+match the independently verified owner. The [local query and control pools](ipc-contracts.md#hosted-transport)
+use a protected DACL containing only the owner and SYSTEM and reject remote
+clients at creation. Only the owner has create-instance access. Each name
+must be claimed as the first instance. If a name is occupied or otherwise
+unavailable, the worker does not join it or weaken permissions; it keeps
+indexing and retries the secured pair.
+
+LFI-051 denies all production session handshakes and does not expose health
+queries, database data or controls. The DACL or predictable name alone cannot
+authorize a session. LFI-053 must verify the peer token and an endpoint-specific
+capability and verify the OS server before any client sends a secret. Same-user
+tests of the live descriptor and native creation settings do not prove
+installed SCM behavior, cross-user or remote denial, or spoofed-server
+rejection. Those release checks require approved disposable Windows VM evidence.
+
 ## Root consent and revocation
 
 Consent identifies an exact root, its canonical identity, and the current policy.

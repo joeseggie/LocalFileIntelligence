@@ -127,24 +127,33 @@ Metadata, counts, resource events, and status are scoped to the caller.
 Named Pipes is internal IPC, not a custom MCP transport. Separate query and control
 endpoints; a query client cannot enroll roots, grant consent, pause, purge, or reindex.
 LFI-050 defines the [v1 IPC wire contract](ipc-contracts.md) under
-[ADR-023](decisions/023-versioned-ipc-contract.md); neither endpoint runs yet.
+[ADR-023](decisions/023-versioned-ipc-contract.md). LFI-051 starts both local endpoint
+pools after migration and before startup recovery and scanning. The worker drains
+them before closing diagnostics or releasing storage. A bind or instance failure
+retires the pair and triggers bounded retries without stopping indexing.
 
-- Owner/SYSTEM-only ACLs, remote-client rejection, Windows peer-token checks, and
-  authenticated server identity. A SID in a predictable pipe name is not authentication.
-- Owner-approved, cryptographically random client capabilities supplement SID checks.
-  Store hashes in SQLite and protect local credentials with DPAPI; no secrets in args.
-  Bind a session to a verified connection using an endpoint-specific capability.
+- The server uses a protected owner/SYSTEM-only DACL, the verified primary-token
+  user as descriptor owner, and native remote-client rejection. First-instance
+  guards prevent joining an occupied pipe. A SID in the name is not authentication.
+- Live peer/server identity and endpoint capability verification are deferred to
+  LFI-053. Both production endpoints deny session handshakes; neither can reach
+  SQLite, owner health queries or root controls. Client capabilities will
+  supplement SID checks, with hashes in SQLite and local credentials protected
+  by DPAPI; never pass secrets in arguments.
 - Frame: 4-byte little-endian length followed by UTF-8 JSON. Check length before
   allocation; maximum 1 MiB/frame and 64 KiB/request payload.
 - Request envelope: `protocolVersion`, `requestId` (UUID), `operation`, `payload`.
   Responses match the ID and echo the operation on success, or carry a stable
   error. Reject major-version mismatch.
-- Initially one in-flight request per connection with a bounded pool; support
-  cancellation, broken pipes, 10-second query/control deadlines, and bounded concurrency.
+- Four query slots and two control slots, one in-flight request per connection,
+  no application accept queue. Both use a 10-second request deadline and reuse
+  healthy handles across disconnects. See [runtime behavior](ipc-contracts.md#hosted-transport).
 - Control commands originate in owner-approved desktop workflows, never in model tools.
 
-Phase 5 must test cross-user/remote/spoofed-server rejection with isolated Windows
-identities. A build or schema test cannot prove those properties.
+LFI-052 owns clients and foreground discovery. LFI-054 owns negotiation and
+end-to-end shutdown/disconnect behavior. Phase 5 must test cross-user, remote and
+spoofed-server rejection on an approved disposable Windows VM with isolated
+identities. Same-user pipe tests verify creation settings, not those properties.
 
 ## Storage and extraction
 
