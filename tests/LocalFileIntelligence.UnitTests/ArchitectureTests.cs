@@ -28,7 +28,8 @@ public sealed class ArchitectureTests
         string[] bcl =
         [
             "System.Runtime", "System.Collections", "System.Collections.Immutable", "System.Linq",
-            "System.Memory", "System.Text.Encoding.Extensions", "System.Text.Encodings.Web", "System.Text.Json",
+            "System.Memory", "System.Security.Cryptography",
+            "System.Text.Encoding.Extensions", "System.Text.Encodings.Web", "System.Text.Json",
         ];
         Assert.All(contracts.GetReferencedAssemblies(), reference => Assert.Contains(reference.Name, bcl));
         const BindingFlags publicDeclared = BindingFlags.Public | BindingFlags.Instance | BindingFlags.Static | BindingFlags.DeclaredOnly;

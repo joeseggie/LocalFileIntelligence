@@ -17,7 +17,8 @@ internal sealed record PipeClientHooks(
     TimeSpan? RequestBudget = null,
     Func<NamedPipeClientStream, SecurityIdentifier, CancellationToken, ValueTask<bool>>? VerifyServer = null,
     Func<IpcEndpoint, CancellationToken, ValueTask<OpenSessionRequest>>? ReadCapability = null,
-    Action? ReplyDecoded = null);
+    Action? ReplyDecoded = null,
+    Func<NamedPipeClientStream, CancellationToken, Task>? ConnectPipe = null);
 
 [SupportedOSPlatform("windows")]
 public sealed class NamedPipeClient : IAsyncDisposable
@@ -106,7 +107,8 @@ public sealed class NamedPipeClient : IAsyncDisposable
             await Task.CompletedTask.ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
             try
             {
-                await connection.Pipe.ConnectAsync(Timeout.Infinite, linked.Token).ConfigureAwait(false);
+                await (_hooks?.ConnectPipe is { } connect ? connect(connection.Pipe, linked.Token)
+                    : connection.Pipe.ConnectAsync(Timeout.Infinite, linked.Token)).ConfigureAwait(false);
                 connection.HandshakeDeadline = new(_handshakeBudget, _clock);
                 connection.HandshakeExpiry = connection.HandshakeDeadline.Token.UnsafeRegister(
                     _ => ExpireIdleHandshake(connection), null);
@@ -194,9 +196,10 @@ public sealed class NamedPipeClient : IAsyncDisposable
                 {
                     request = IpcJson.WriteRequest(new IpcRequest<TRequest>(IpcProtocolVersion.Current, requestId, operation, payload));
                 }
-                catch (IpcProtocolException error) when (!opensSession)
+                catch (IpcProtocolException error)
                 {
-                    throw new IpcClientException(IpcClientFailureKind.InvalidRequest, protocolCode: error.Code);
+                    throw opensSession ? new IpcClientException(IpcClientFailureKind.CapabilityUnavailable)
+                        : new IpcClientException(IpcClientFailureKind.InvalidRequest, protocolCode: error.Code);
                 }
 
                 try
@@ -222,14 +225,22 @@ public sealed class NamedPipeClient : IAsyncDisposable
                 }
 
                 _hooks?.ReplyDecoded?.Invoke();
-                lock (_gate)
+                if (reply.Error is null)
                 {
-                    // Late cancellation cannot undo a validated reply, but the connection must not be reused.
-                    keep = reply.Error is null && connection.Closing is null
-                        && !cancellationToken.IsCancellationRequested && !deadline.IsCancellationRequested;
-                    if (opensSession && keep)
+                    lock (_gate)
                     {
-                        connection.Stage = Stage.Session;
+                        if (opensSession)
+                        {
+                            CheckCompletionLocked(connection, cancellationToken, deadline);
+                            connection.Stage = Stage.Session;
+                            keep = true;
+                        }
+                        else
+                        {
+                            // Late cancellation cannot undo an established session's reply, but prevents reuse.
+                            keep = connection.Closing is null && !cancellationToken.IsCancellationRequested
+                                && !deadline.IsCancellationRequested;
+                        }
                     }
                 }
 
@@ -371,32 +382,41 @@ public sealed class NamedPipeClient : IAsyncDisposable
         await Task.CompletedTask.ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
         try
         {
-            await cancellation.ConfigureAwait(false);
+            try
+            {
+                await cancellation.ConfigureAwait(false);
+            }
+            finally
+            {
+                // ConnectAsync can still attach a handle after cancellation. Let it settle before disposing its stream.
+                if (!connecting)
+                {
+                    connection.Pipe.Dispose();
+                }
+
+                if (drain is not null)
+                {
+                    await drain.ConfigureAwait(false);
+                }
+
+                if (connecting)
+                {
+                    connection.Pipe.Dispose();
+                }
+
+                await connection.HandshakeExpiry.DisposeAsync().ConfigureAwait(false);
+                connection.HandshakeDeadline?.Dispose();
+                connection.Stop.Dispose();
+            }
         }
         finally
         {
-            // ConnectAsync can still attach a handle after cancellation. Let it settle before disposing its stream.
-            if (!connecting)
-            {
-                connection.Pipe.Dispose();
-            }
-
-            if (drain is not null)
-            {
-                await drain.ConfigureAwait(false);
-            }
-
-            if (connecting)
-            {
-                connection.Pipe.Dispose();
-            }
-
-            await connection.HandshakeExpiry.DisposeAsync().ConfigureAwait(false);
-            connection.HandshakeDeadline?.Dispose();
-            connection.Stop.Dispose();
             lock (_gate)
             {
-                _connection = null;
+                if (_connection == connection)
+                {
+                    _connection = null;
+                }
             }
         }
     }

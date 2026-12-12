@@ -80,7 +80,11 @@ capability, the client requires OS verification on that handle. There is no
 production verifier or capability source yet: the client returns a local
 verification-unavailable failure, closes, and writes nothing. Verification and
 capability-loading failures likewise close without sending a handshake and
-report redacted local errors.
+report redacted local errors. An invalid local credential is reported as
+`CapabilityUnavailable`, without a wire code. A decoded handshake success opens
+a session only if promoted before caller cancellation, disconnect, or handshake
+expiry. If one of these wins, the client returns a local failure rather than a
+success for a closed session. Correlated handshake denials are preserved.
 
 An open session permits one async request at a time, with no client queue.
 The 10-second local budget covers admission through reply decoding, even if it
@@ -102,11 +106,12 @@ trustworthy reply arrives, the client reports `OutcomeUnknown`. For caller
 cancellation it uses `IpcControlCanceledException`, preserving the caller's
 token. Before the body write, or for a read-only request, cancellation stays
 ordinary cancellation. After reconnecting, refresh `list_managed_roots`
-before acting again. Once a correlated reply has been decoded, return it even if
-cancellation, disconnect, or expiry races completion; the connection is not
-reused in that case. The client clears its own encoded request and response
-buffers after use; managed strings and serializer-internal copies cannot be
-reliably erased. Never log them.
+before acting again. Within an established session, a decoded correlated reply
+survives late cancellation, disconnect, or expiry, but the connection is not
+reused in that case. The client clears its encoded request and response buffers
+after use. The codec clears its intermediate request payload and encoding
+buffers, including backing arrays replaced during growth. Managed strings and
+serializer-internal copies cannot be reliably erased. Never log them.
 
 ## Envelopes and byte budgets
 
