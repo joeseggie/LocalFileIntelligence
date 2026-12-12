@@ -139,10 +139,45 @@ public sealed class ConfigurationCommandTests
 
         Assert.Equal(0, await ConfigurationCommand.RunAsync(explicitHelp ? ["--help"] : [], output, error));
         Assert.Contains("--foreground --data-directory", output.ToString());
+        Assert.Contains("[--ipc-instance <guid>]", output.ToString());
         Assert.Contains("--owner-sid <SID>", output.ToString());
         Assert.Contains("--validate-installation <attempt-guid>", output.ToString());
         Assert.Contains("No mode installs a service", output.ToString());
         Assert.Empty(error.ToString());
+    }
+
+    [Theory]
+    [InlineData("missing")]
+    [InlineData("empty")]
+    [InlineData("uppercase")]
+    [InlineData("braced")]
+    [InlineData("repeated")]
+    [InlineData("wrong-order")]
+    [InlineData("extra")]
+    public async Task InvalidForegroundInstanceArgumentsDoNotOpenStorage(string scenario)
+    {
+        string data = Path.Combine(Path.GetTempPath(), $"lfi-not-created-{Guid.NewGuid():N}");
+        const string id = "abcdef00-0001-0002-0003-000000000004";
+        string[] prefix = ["--foreground", "--data-directory", data, "--ipc-instance"];
+        string[] arguments = scenario switch
+        {
+            "missing" => prefix,
+            "empty" => [.. prefix, Guid.Empty.ToString("D")],
+            "uppercase" => [.. prefix, id.ToUpperInvariant()],
+            "braced" => [.. prefix, "{" + id + "}"],
+            "repeated" => [.. prefix, id, "--ipc-instance", id],
+            "wrong-order" => ["--foreground", "--ipc-instance", id, "--data-directory", data],
+            "extra" => [.. prefix, id, "extra"],
+            _ => throw new ArgumentOutOfRangeException(nameof(scenario)),
+        };
+        using StringWriter output = new();
+        using StringWriter error = new();
+
+        Assert.Equal(2, await ConfigurationCommand.RunAsync(arguments, output, error));
+        Assert.Contains("USAGE_ERROR", error.ToString());
+        Assert.DoesNotContain(data, error.ToString());
+        Assert.Empty(output.ToString());
+        Assert.False(Directory.Exists(data));
     }
 
     [Theory]
