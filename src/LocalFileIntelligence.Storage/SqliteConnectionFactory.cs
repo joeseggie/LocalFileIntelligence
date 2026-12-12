@@ -358,7 +358,7 @@ public sealed partial class SqliteConnectionFactory : IDisposable
             : throw new ConnectionSettingsException("SQLite returned an invalid value for a required connection setting.");
     }
 
-    private sealed class ConnectionSettingsException(string message) : InvalidOperationException(message);
+    internal sealed class ConnectionSettingsException(string message) : InvalidOperationException(message);
 
     private static async Task ExecuteNonQueryAsync(
         SqliteConnection connection,

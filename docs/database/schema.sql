@@ -299,7 +299,9 @@ CREATE TABLE mcp_clients (
     locality TEXT NOT NULL DEFAULT 'unknown' CHECK (locality IN ('local', 'cloud', 'unknown')),
     created_at TEXT NOT NULL CHECK (created_at GLOB '????-??-??T??:??:??.???Z'),
     last_seen_at TEXT CHECK (last_seen_at GLOB '????-??-??T??:??:??.???Z')
-) STRICT;
+, ipc_endpoint TEXT NOT NULL DEFAULT 'query'
+    CHECK (ipc_endpoint IN ('query', 'control') AND (ipc_endpoint = 'query' OR locality = 'unknown')), credential_generation INTEGER NOT NULL DEFAULT 1
+    CHECK (credential_generation > 0)) STRICT;
 
 CREATE TABLE client_root_grants (
     client_id INTEGER NOT NULL REFERENCES mcp_clients(id) ON DELETE CASCADE,
@@ -310,6 +312,41 @@ CREATE TABLE client_root_grants (
     PRIMARY KEY (client_id, root_id),
     CHECK (allow_content <= allow_metadata)
 ) STRICT;
+
+CREATE TRIGGER ipc_endpoint_immutable
+BEFORE UPDATE OF ipc_endpoint ON mcp_clients
+WHEN NEW.ipc_endpoint IS NOT OLD.ipc_endpoint
+BEGIN
+    SELECT RAISE(ABORT, 'IPC credential endpoint is immutable');
+END;
+
+CREATE TRIGGER ipc_credential_generation_increases
+BEFORE UPDATE OF credential_generation ON mcp_clients
+WHEN NEW.credential_generation <= OLD.credential_generation
+BEGIN
+    SELECT RAISE(ABORT, 'IPC credential generation must increase');
+END;
+
+CREATE TRIGGER ipc_credential_changed
+AFTER UPDATE OF capability_sha256, enabled ON mcp_clients
+WHEN NEW.capability_sha256 IS NOT OLD.capability_sha256 OR NEW.enabled IS NOT OLD.enabled
+BEGIN
+    UPDATE mcp_clients SET credential_generation = credential_generation + 1 WHERE id = NEW.id;
+END;
+
+CREATE TRIGGER ipc_query_grants_insert
+BEFORE INSERT ON client_root_grants
+WHEN (SELECT ipc_endpoint FROM mcp_clients WHERE id = NEW.client_id) = 'control'
+BEGIN
+    SELECT RAISE(ABORT, 'Control credentials do not have query grants');
+END;
+
+CREATE TRIGGER ipc_query_grants_update
+BEFORE UPDATE OF client_id ON client_root_grants
+WHEN (SELECT ipc_endpoint FROM mcp_clients WHERE id = NEW.client_id) = 'control'
+BEGIN
+    SELECT RAISE(ABORT, 'Control credentials do not have query grants');
+END;
 
 CREATE TABLE agent_sessions (
     id TEXT PRIMARY KEY NOT NULL,

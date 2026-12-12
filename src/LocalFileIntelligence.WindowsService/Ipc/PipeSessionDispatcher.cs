@@ -1,18 +1,17 @@
 using System.IO.Pipes;
 using System.Runtime.Versioning;
 using System.Security.Cryptography;
+using LocalFileIntelligence.Application.Persistence;
 using LocalFileIntelligence.Contracts.V1;
 using LocalFileIntelligence.Infrastructure.Ipc;
 
 namespace LocalFileIntelligence.WindowsService.Ipc;
 
-internal sealed record VerifiedPipeClient(DeclaredLocality Locality);
 internal sealed record PipeSession(IpcEndpoint Endpoint, Guid Id, VerifiedPipeClient Client);
 
 internal sealed record PipeDispatch(
-    Func<NamedPipeServerStream, IpcEndpoint, OpenSessionRequest, CancellationToken, ValueTask<VerifiedPipeClient?>>? Authenticate = null,
-    Func<PipeSession, IpcRequest, CancellationToken, ValueTask<PipeReply>>? Query = null,
-    Func<PipeSession, IpcRequest, CancellationToken, ValueTask<PipeReply>>? Control = null);
+    Func<PipeRequestContext, IpcRequest, CancellationToken, ValueTask<PipeReply>>? Query = null,
+    Func<PipeRequestContext, IpcRequest, CancellationToken, ValueTask<PipeReply>>? Control = null);
 
 internal sealed record PipeCodecHooks(
     Func<ReadOnlyMemory<byte>, IpcEndpoint, bool, Guid, IpcRequestReadResult>? ReadRequest = null,
@@ -20,6 +19,9 @@ internal sealed record PipeCodecHooks(
 
 internal abstract record PipeReply
 {
+    internal PipeReplyScope? Scope { get; init; }
+    internal bool Committed { get; init; }
+
     internal abstract byte[] Encode(IpcEndpoint endpoint, IpcRequest request, Guid correlationId);
 
     internal sealed record Result<T>(T Value) : PipeReply where T : class
@@ -38,7 +40,8 @@ internal abstract record PipeReply
 
 [SupportedOSPlatform("windows")]
 internal sealed class PipeSessionDispatcher(
-    PipeServerTiming timing, TimeProvider clock, Action<PipeObservation> observe, PipeDispatch? dispatch = null, PipeCodecHooks? codec = null)
+    PipeServerTiming timing, TimeProvider clock, Action<PipeObservation> observe, PipeAuthorization? authorization,
+    PipeDispatch? dispatch = null, PipeCodecHooks? codec = null)
 {
     internal async Task RunAsync(NamedPipeServerStream stream, IpcEndpoint endpoint, Action disconnect, CancellationToken stop)
     {
@@ -52,7 +55,7 @@ internal sealed class PipeSessionDispatcher(
             using CancellationTokenSource idle = CancellationTokenSource.CreateLinkedTokenSource(stop, idleBudget.Token);
             CancellationTokenSource? deadline = null;
             CancellationTokenSource? request = null;
-            Task<DispatchResult>? outstanding = null;
+            Task<PreparedReply>? outstanding = null;
             try
             {
                 byte[]? body;
@@ -112,52 +115,26 @@ internal sealed class PipeSessionDispatcher(
                 requestId = accepted.RequestId;
                 CancellationToken token = request?.Token ?? throw new InvalidOperationException("The IPC frame has no deadline.");
                 token.ThrowIfCancellationRequested();
-                DispatchResult result;
-                try
-                {
-                    outstanding = DispatchAsync(stream, endpoint, session, accepted, token);
-                    result = await outstanding.WaitAsync(token).ConfigureAwait(false);
-                    outstanding = null;
-                }
-                catch (OperationCanceledException) when (token.IsCancellationRequested)
-                {
-                    token.ThrowIfCancellationRequested();
-                    throw;
-                }
-                catch (Exception error) when (error is not OutOfMemoryException)
-                {
-                    outstanding = null;
-                    token.ThrowIfCancellationRequested();
-                    await RejectAsync(PipeReason.HandlerFailed, IpcErrorCodes.ServiceUnavailable).ConfigureAwait(false);
-                    return;
-                }
-
+                outstanding = PrepareAsync(stream, endpoint, session, accepted, correlationId, token);
+                using PreparedReply result = await outstanding.WaitAsync(token).ConfigureAwait(false);
+                outstanding = null;
                 token.ThrowIfCancellationRequested();
-                if (result.Denial is { } denial)
+                if (result.Rejection is { } denial)
                 {
-                    await RejectAsync(denial, IpcErrorCodes.AccessDenied).ConfigureAwait(false);
-                    return;
-                }
-
-                byte[]? reply;
-                try
-                {
-                    reply = result.Reply?.Encode(endpoint, accepted, correlationId);
-                }
-                catch (Exception error) when (IsCodecFailure(error))
-                {
-                    reply = null;
-                }
-
-                token.ThrowIfCancellationRequested();
-                if (reply is null)
-                {
-                    await RejectAsync(PipeReason.InvalidReply, IpcErrorCodes.ServiceUnavailable).ConfigureAwait(false);
+                    if (result.Committed)
+                    {
+                        Report(denial.Reason);
+                    }
+                    else
+                    {
+                        await RejectAsync(denial.Reason, denial.Code, denial.Retryable).ConfigureAwait(false);
+                    }
                     return;
                 }
 
                 writeStarted = true;
-                if (!await WriteAsync(reply, token).ConfigureAwait(false))
+                if (!await WriteAsync(result.Body ?? throw new InvalidOperationException("The IPC reply is missing."), token)
+                    .ConfigureAwait(false))
                 {
                     return;
                 }
@@ -194,10 +171,10 @@ internal sealed class PipeSessionDispatcher(
                     if (outstanding is not null)
                     {
                         disconnect();
-                        // Retain this instance until a timed-out handler (including its commit, if any) settles.
+                        // Retain the instance until the timed-out handler and authorization I/O settle.
                         try
                         {
-                            await outstanding.ConfigureAwait(false);
+                            using PreparedReply drained = await outstanding.ConfigureAwait(false);
                         }
                         catch (OperationCanceledException) when (request?.IsCancellationRequested == true)
                         {
@@ -291,38 +268,139 @@ internal sealed class PipeSessionDispatcher(
         }
     }
 
-    private async Task<DispatchResult> DispatchAsync(NamedPipeServerStream stream, IpcEndpoint endpoint,
-        PipeSession? session, IpcRequest request, CancellationToken token)
+    private async Task<PreparedReply> PrepareAsync(NamedPipeServerStream stream, IpcEndpoint endpoint,
+        PipeSession? session, IpcRequest request, Guid correlationId, CancellationToken token)
     {
-        if (session is null)
+        byte[]? body = null;
+        bool committed = false;
+        try
         {
-            if (request is not IpcRequest<OpenSessionRequest> handshake)
+            // SQLite can complete its async calls synchronously; keep the deadline waiter independent.
+            await Task.CompletedTask.ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
+            token.ThrowIfCancellationRequested();
+            if (authorization is null)
             {
-                throw new InvalidOperationException("An IPC session must start with a handshake.");
+                return Rejected(PipeRejection.Denied(PipeReason.AuthenticationUnavailable));
             }
 
-            if (dispatch?.Authenticate is not { } authenticate)
+            PipeSession? opened = null;
+            IReadOnlyList<IpcRootGrant>? admitted = null;
+            PipeReply reply;
+            if (session is null)
             {
-                return new(Reply: null, Denial: PipeReason.AuthenticationUnavailable);
+                if (request is not IpcRequest<OpenSessionRequest> handshake)
+                {
+                    throw new InvalidOperationException("An IPC session must start with a handshake.");
+                }
+
+                (VerifiedPipeClient? client, PipeRejection? rejection) = await authorization
+                    .AuthenticateAsync(stream, endpoint, handshake.Payload, token).ConfigureAwait(false);
+                if (rejection is { } denied)
+                {
+                    return Rejected(denied);
+                }
+
+                opened = new(endpoint, Guid.NewGuid(),
+                    client ?? throw new InvalidOperationException("The IPC authorizer did not bind a credential."));
+                reply = endpoint == IpcEndpoint.Query
+                    ? new PipeReply.Result<OpenSessionResult>(new() { SessionId = opened.Id, Locality = opened.Client.Locality })
+                    : new PipeReply.Result<OpenControlSessionResult>(new() { SessionId = opened.Id });
+            }
+            else
+            {
+                admitted = await authorization.ReadGrantsAsync(session, token).ConfigureAwait(false);
+                token.ThrowIfCancellationRequested();
+                if (admitted is null)
+                {
+                    return Rejected(PipeRejection.Denied(PipeReason.AuthenticationFailed));
+                }
+
+                var handler = endpoint == IpcEndpoint.Query ? dispatch?.Query : dispatch?.Control;
+                if (handler is null)
+                {
+                    return Rejected(PipeRejection.Unavailable(PipeReason.HandlerFailed));
+                }
+
+                reply = await handler(new(session.Id, session.Client.Credential.Id, session.Endpoint, admitted), request, token).ConfigureAwait(false);
             }
 
-            if (await authenticate(stream, endpoint, handshake.Payload, token).ConfigureAwait(false) is not { } client)
+            token.ThrowIfCancellationRequested();
+            if (reply is null)
             {
-                return new(Reply: null, Denial: PipeReason.AuthenticationFailed);
+                return Rejected(PipeRejection.Unavailable(PipeReason.InvalidReply));
             }
 
-            PipeSession opened = new(endpoint, Guid.NewGuid(), client);
-            PipeReply reply = endpoint == IpcEndpoint.Query
-                ? new PipeReply.Result<OpenSessionResult>(new() { SessionId = opened.Id, Locality = client.Locality })
-                : new PipeReply.Result<OpenControlSessionResult>(new() { SessionId = opened.Id });
-            return new(reply, opened);
+            committed = endpoint == IpcEndpoint.Control && reply.Committed;
+            try
+            {
+                body = reply.Encode(endpoint, request, correlationId);
+            }
+            catch (Exception error) when (IsCodecFailure(error))
+            {
+                return Rejected(PipeRejection.Unavailable(PipeReason.InvalidReply));
+            }
+
+            token.ThrowIfCancellationRequested();
+            if (session is not null && admitted is not null)
+            {
+                IReadOnlyList<IpcRootGrant>? current = await authorization.ReadGrantsAsync(session, token).ConfigureAwait(false);
+                token.ThrowIfCancellationRequested();
+                if (current is null)
+                {
+                    return Rejected(PipeRejection.Denied(PipeReason.AuthenticationFailed));
+                }
+
+                if (reply.Scope is { } scope)
+                {
+                    if (endpoint != IpcEndpoint.Query || !scope.IsValid || scope.Check(admitted) is not null)
+                    {
+                        return Rejected(PipeRejection.Unavailable(PipeReason.InvalidReply));
+                    }
+
+                    if (scope.Check(current) is { } denied)
+                    {
+                        return Rejected(new(PipeReason.GrantRevoked, denied, denied == IpcErrorCodes.IndexBusy));
+                    }
+                }
+                else if (endpoint == IpcEndpoint.Query && RequiresQueryScope(reply))
+                {
+                    return Rejected(PipeRejection.Unavailable(PipeReason.InvalidReply));
+                }
+            }
+
+            PreparedReply prepared = new(body, opened);
+            body = null;
+            return prepared;
+        }
+        catch (PipeAuthorizationStoreException)
+        {
+            return Rejected(PipeRejection.Unavailable(PipeReason.AuthorizationStoreFailed));
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception error) when (error is not OutOfMemoryException)
+        {
+            return Rejected(PipeRejection.Unavailable(PipeReason.HandlerFailed));
+        }
+        finally
+        {
+            if (body is not null)
+            {
+                CryptographicOperations.ZeroMemory(body);
+            }
         }
 
-        var handler = endpoint == IpcEndpoint.Query ? dispatch?.Query : dispatch?.Control;
-        return new(handler is null
-            ? new PipeReply.Failure(IpcErrorCodes.ServiceUnavailable)
-            : await handler(session, request, token).ConfigureAwait(false));
+        PreparedReply Rejected(PipeRejection rejection) => new(Rejection: rejection, Committed: committed);
     }
+
+    // These fixed errors reveal no existence or state of an indexed object.
+    private static bool RequiresQueryScope(PipeReply reply) => reply is not PipeReply.Failure
+    {
+        Code: IpcErrorCodes.IndexBusy or IpcErrorCodes.ServiceUnavailable or IpcErrorCodes.RootNotFound
+            or IpcErrorCodes.FileNotFound or IpcErrorCodes.PathOutsideRoot,
+    };
 
     private static bool IsStreamFailure(Exception error) => error is IOException or InvalidOperationException;
 
@@ -337,5 +415,15 @@ internal sealed class PipeSessionDispatcher(
         _ => PipeReason.InvalidRequest,
     };
 
-    private readonly record struct DispatchResult(PipeReply? Reply, PipeSession? Session = null, PipeReason? Denial = null);
+    private sealed record PreparedReply(byte[]? Body = null, PipeSession? Session = null,
+        PipeRejection? Rejection = null, bool Committed = false) : IDisposable
+    {
+        public void Dispose()
+        {
+            if (Body is not null)
+            {
+                CryptographicOperations.ZeroMemory(Body);
+            }
+        }
+    }
 }

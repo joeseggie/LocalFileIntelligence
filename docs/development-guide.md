@@ -125,6 +125,58 @@ These are release gates, not ordinary CI checks. The integration suite uses
 synthetic permissions and a simulated service context; it does not install SCM
 entries or establish live account support.
 
+## Approved IPC identity VM checks
+
+The [ADR-023 gate](decisions/023-versioned-ipc-contract.md#validation-and-release-gates)
+requires explicitly approved disposable Windows 11 VMs, synthetic accounts and no
+real roots. `NamedPipeIdentityVmTests` is skipped in ordinary runs. It creates no
+accounts, tasks, service entries or filesystem ACLs. Use a trusted, read-only staged
+test build for any elevated runner; do not run checkout code as SYSTEM. Do not seed
+credentials outside the disposable test store.
+
+Set `LFI_IPC_VM_FIXTURE_DIR` in each runner to its own dedicated, existing local
+fixed-NTFS fixture directory with no reparse components. The `host` directory must
+be empty. Set `LFI_IPC_VM_ROLE` to exactly one role per invocation and use the staged
+integration test assembly:
+
+```powershell
+dotnet vstest $stagedIntegrationTests '--TestCaseFilter:FullyQualifiedName~NamedPipeIdentityVmTests'
+```
+
+Start `host` as the synthetic non-elevated standard owner. It verifies both local
+endpoints using its trusted process handle, checks both wrong-endpoint capabilities,
+and checks that a control operation on query never reaches the control handler.
+It writes `ready.txt` with four lines: owner SID, live pair instance GUID, inert
+query instance GUID, and host session ID. These are synthetic routing facts, not
+credentials. Run the probes within the host's eight-minute budget. Copy the SID to
+`LFI_IPC_VM_OWNER_SID` and the live instance to `LFI_IPC_VM_INSTANCE`, except as noted.
+
+| Role | Runner and required evidence |
+| --- | --- |
+| `unrelated` | A different non-admin local user. Expect native access denied at the live pipe, not timeout. |
+| `remote` | On an approved second isolated VM, set `LFI_IPC_VM_SERVER` to the host VM. Verify in advance that the expected owner identity can reach a separately approved inert named-pipe control of equivalent ACL over authenticated SMB on that host. Expect access denied on the live pair, not a firewall, connection, logon or missing-name failure. If the control cannot be established, record this gate as unproven rather than changing machine policies here. No IPC handshake is sent. |
+| `other-session` | The same owner in another Windows session. Set `LFI_IPC_VM_HOST_SESSION` from line 4. Expect a successful synthetic handshake. |
+| `different-process` | A separate runner as the same owner. Set `LFI_IPC_VM_INSTANCE` from line 3 instead. Its trusted process handle does not identify the inert listener. Expect verification failure, zero capability reads, and no frame on the listener. |
+| `system` | An already approved SYSTEM runner, last. Expect connection under the DACL but a terminal `ACCESS_DENIED`. The host must observe peer rejection with no additional authorization reads and no bytes on the inert listener. |
+| `different-owner` | A separate non-owner synthetic account. Creates only its own inert local endpoint and needs no live pair or instance input. Expect descriptor verification failure, zero capability reads, and no frame. |
+
+On the same VM as the non-elevated owner, also run the focused live SQLite release
+cases in `IpcReleaseRechecksLiveSqliteStateWithoutBlockingAnotherClient`. They pause
+the reply, change synthetic grants or rotate a credential, and verify no withheld
+payload is delivered while an independent client can complete.
+
+With **separate installation approval** only, follow the
+[Windows Service runbook](windows-service.md) and run `installed` under the verified
+least-privilege owner from interactive and non-interactive sessions. Set the expected
+owner SID and fixture directory; the role uses the fixed SCM entry and sends no
+credential. `CapabilityUnavailable` after connection proves the native verifier
+completed; unavailable SCM evidence is a failed gate, not a reason to elevate or
+change permissions.
+
+Record each role's result and the remote control observation separately; a skipped
+or inconclusive role does not pass. Do not publish fixture IDs, credentials or raw
+logs. Clear the role variables and discard the synthetic VM fixtures afterward.
+
 ## Dependencies and network
 
 All package versions live in Directory.Packages.props. Commit per-project lockfiles

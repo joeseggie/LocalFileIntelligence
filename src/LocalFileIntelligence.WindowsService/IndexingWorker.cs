@@ -279,7 +279,9 @@ internal sealed class IndexingWorker(
         PipeServerTiming timing = ipc?.Timing ?? PipeServerTiming.Default;
         TimeProvider clock = ipc?.Clock ?? TimeProvider.System;
         WorkerPipeDiagnostics pipeDiagnostics = new(diagnostics, clock, timing.DiagnosticRepeat);
-        PipeSessionDispatcher dispatcher = new(timing, clock, Observe, ipc?.Dispatch);
+        IIpcAuthorizationReader authorization = new SqliteIpcAuthorizationReader(storage.Factory);
+        authorization = ipc?.DecorateAuthorization?.Invoke(authorization) ?? authorization;
+        PipeSessionDispatcher dispatcher = new(timing, clock, Observe, new(ownerSid, authorization), ipc?.Dispatch);
         NamedPipeEndpoint endpoint = new(ownerSid, PipeNames.For(ownerSid, instance), timing, clock, Observe, ipc?.Transport);
 
         using CancellationTokenSource peers = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);

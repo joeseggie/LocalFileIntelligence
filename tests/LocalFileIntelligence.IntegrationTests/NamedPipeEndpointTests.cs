@@ -3,13 +3,16 @@ using System.ComponentModel;
 using System.IO.Pipes;
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
+using System.Security.Principal;
 using System.Text;
 using System.Threading.Channels;
+using LocalFileIntelligence.Application.Persistence;
 using LocalFileIntelligence.Contracts.V1;
 using LocalFileIntelligence.Infrastructure.Identity;
 using LocalFileIntelligence.Infrastructure.Ipc;
 using LocalFileIntelligence.WindowsService.Ipc;
 using Microsoft.Win32.SafeHandles;
+using static LocalFileIntelligence.IntegrationTests.PipeAuthorizationFixture;
 using static LocalFileIntelligence.IntegrationTests.RootTreeEnumeratorTests;
 using static LocalFileIntelligence.IntegrationTests.SqliteConnectionFactoryTests;
 
@@ -18,9 +21,8 @@ namespace LocalFileIntelligence.IntegrationTests;
 [SupportedOSPlatform("windows")]
 public sealed class NamedPipeEndpointTests
 {
-    private const string Capability = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
     private static readonly TimeSpan Limit = TimeSpan.FromSeconds(10);
-    private static readonly PipeDispatch Authenticated = new(Authenticate: VerifyFixtureAsync,
+    private static readonly PipeDispatch Authenticated = new(
         Query: static (_, _, _) => ValueTask.FromResult<PipeReply>(QueryResult()),
         Control: static (_, _, _) => ValueTask.FromResult<PipeReply>(ControlResult()));
 
@@ -30,7 +32,7 @@ public sealed class NamedPipeEndpointTests
     public async Task NoHandlerCanRunWithoutVerifiedSession(IpcEndpoint endpoint, string handshake, string operation)
     {
         int called = 0;
-        await using Fixture fixture = new(new(Query: Invoked, Control: Invoked));
+        await using Fixture fixture = new(new(Query: Invoked, Control: Invoked), authorizationUnavailable: true);
         using CancellationTokenSource test = new(Limit);
         using (NamedPipeClientStream client = await fixture.ConnectAsync(endpoint, test.Token))
         {
@@ -48,7 +50,7 @@ public sealed class NamedPipeEndpointTests
         }
 
         Assert.Equal(0, Volatile.Read(ref called));
-        ValueTask<PipeReply> Invoked(PipeSession _, IpcRequest __, CancellationToken ___)
+        ValueTask<PipeReply> Invoked(PipeRequestContext _, IpcRequest __, CancellationToken ___)
         {
             Interlocked.Increment(ref called);
             return ValueTask.FromResult<PipeReply>(new PipeReply.Failure(IpcErrorCodes.ServiceUnavailable));
@@ -58,10 +60,8 @@ public sealed class NamedPipeEndpointTests
     [WindowsFact]
     public async Task RejectedCredentialsDoNotLookLikeAnUnavailableAuthenticator()
     {
-        await using Fixture fixture = new(Authenticated with
-        {
-            Authenticate = static (_, _, _, _) => ValueTask.FromResult<VerifiedPipeClient?>(null),
-        });
+        await using Fixture fixture = new(Authenticated, reader: new FixturePipeAuthorizationReader(
+            find: static (_, _) => Task.FromResult<IpcCredential?>(null)));
         using CancellationTokenSource test = new(Limit);
         using NamedPipeClientStream client = await fixture.ConnectAsync(IpcEndpoint.Query, test.Token);
         Guid id = await SendAsync(client, QueryOperations.OpenSession, Handshake(), test.Token);
@@ -84,12 +84,13 @@ public sealed class NamedPipeEndpointTests
         TaskCompletionSource release = new(TaskCreationOptions.RunContinuationsAsynchronously);
         PipeServerTiming timing = ShortWindows with { Handshake = TimeSpan.FromSeconds(2) };
         TestClock clock = new();
-        await using Fixture fixture = new(Authenticated with { Authenticate = DelayFirstHandshakeAsync }, timing, clock);
+        await using Fixture fixture = new(Authenticated, timing, clock,
+            reader: new FixturePipeAuthorizationReader(find: DelayFirstHandshakeAsync));
         using CancellationTokenSource test = new(Limit);
         try
         {
             using NamedPipeClientStream client = await fixture.ConnectAsync(endpoint, test.Token);
-            await SendAsync(client, handshake, Handshake(), test.Token);
+            await SendAsync(client, handshake, Handshake(endpoint), test.Token);
             CancellationToken request = await entered.Task.WaitAsync(test.Token);
             clock.Advance(timing.Handshake);
 
@@ -105,15 +106,14 @@ public sealed class NamedPipeEndpointTests
         using NamedPipeClientStream next = await fixture.ConnectAsync(endpoint, test.Token);
         await OpenAsync(next, endpoint, test.Token);
 
-        async ValueTask<VerifiedPipeClient?> DelayFirstHandshakeAsync(
-            NamedPipeServerStream _, IpcEndpoint __, OpenSessionRequest ___, CancellationToken token)
+        async Task<IpcCredential?> DelayFirstHandshakeAsync(string profileId, CancellationToken token)
         {
             if (entered.TrySetResult(token))
             {
                 await release.Task;
             }
 
-            return new(DeclaredLocality.Unknown);
+            return FixturePipeAuthorizationReader.Find(profileId);
         }
     }
 
@@ -235,7 +235,15 @@ public sealed class NamedPipeEndpointTests
     [WindowsFact]
     public async Task AuthenticatedConnectionsCorrelateTheirOwnEndpointAndCannotReuseASession()
     {
-        await using Fixture fixture = new(Authenticated);
+        int controlCalls = 0;
+        await using Fixture fixture = new(Authenticated with
+        {
+            Control = (_, _, _) =>
+            {
+                Interlocked.Increment(ref controlCalls);
+                return ValueTask.FromResult(ControlResult());
+            },
+        });
         using CancellationTokenSource test = new(Limit);
         using NamedPipeClientStream query = await fixture.ConnectAsync(IpcEndpoint.Query, test.Token);
         using NamedPipeClientStream control = await fixture.ConnectAsync(IpcEndpoint.Control, test.Token);
@@ -254,6 +262,7 @@ public sealed class NamedPipeEndpointTests
         Assert.Equal(IpcErrorCodes.AccessDenied, (await ErrorAsync(control, IpcEndpoint.Control, reopen, test.Token)).Code);
         await AssertClosedAsync(query, test.Token);
         await AssertClosedAsync(control, test.Token);
+        Assert.Equal(1, Volatile.Read(ref controlCalls));
 
         using NamedPipeClientStream reconnected = await fixture.ConnectAsync(IpcEndpoint.Query, test.Token);
         Assert.NotEqual(firstSession, await OpenAsync(reconnected, IpcEndpoint.Query, test.Token));
@@ -314,7 +323,8 @@ public sealed class NamedPipeEndpointTests
             RelativePath = string.Empty,
             Entries = entries,
             Truncated = false,
-        });
+        })
+        { Scope = new(PipeScopeKind.Root, [new(1)]) };
         await using Fixture fixture = new(Authenticated with { Query = (_, _, _) => ValueTask.FromResult<PipeReply>(result) });
         using CancellationTokenSource test = new(Limit);
         using NamedPipeClientStream client = await fixture.ConnectAsync(IpcEndpoint.Query, test.Token);
@@ -535,12 +545,12 @@ public sealed class NamedPipeEndpointTests
             peers.ForEach(static peer => peer.Dispose());
         }
 
-        async ValueTask<PipeReply> SlowAsync(PipeSession session, IpcRequest _, CancellationToken __)
+        async ValueTask<PipeReply> SlowAsync(PipeRequestContext context, IpcRequest _, CancellationToken __)
         {
             Interlocked.Increment(ref calls);
             entered.TrySetResult();
             await release.Task;
-            return session.Endpoint == IpcEndpoint.Query ? QueryResult() : ControlResult();
+            return context.Endpoint == IpcEndpoint.Query ? QueryResult() : ControlResult();
         }
     }
 
@@ -559,7 +569,7 @@ public sealed class NamedPipeEndpointTests
         await stalled.ReadExactlyAsync(new byte[IpcLimits.FramePrefixBytes], test.Token);
         await fixture.StopAsync().WaitAsync(test.Token);
 
-        ValueTask<PipeReply> LargeReply(PipeSession _, IpcRequest __, CancellationToken ___)
+        ValueTask<PipeReply> LargeReply(PipeRequestContext _, IpcRequest __, CancellationToken ___)
         {
             large.TrySetResult();
             return ValueTask.FromResult<PipeReply>(new PipeReply.Result<ReadFileResult>(new()
@@ -569,20 +579,19 @@ public sealed class NamedPipeEndpointTests
                 Encoding = TextEncoding.Utf8,
                 BytesRead = 65_536,
                 Text = new string('x', 65_536),
-            }));
+            })
+            { Scope = new(PipeScopeKind.File, [new(1, Content: true)]) });
         }
     }
 
     internal static NamedPipeClientStream NewClient(PipeNames names, IpcEndpoint endpoint) =>
-        new(".", endpoint == IpcEndpoint.Query ? names.Query : names.Control, PipeDirection.InOut, PipeOptions.Asynchronous);
-
-    internal static ValueTask<VerifiedPipeClient?> VerifyFixtureAsync(NamedPipeServerStream _, IpcEndpoint __,
-        OpenSessionRequest ___, CancellationToken ____) => ValueTask.FromResult<VerifiedPipeClient?>(new(DeclaredLocality.Unknown));
+        new(".", endpoint == IpcEndpoint.Query ? names.Query : names.Control, PipeDirection.InOut, PipeOptions.Asynchronous,
+            TokenImpersonationLevel.Identification);
 
     internal static async Task<Guid> OpenAsync(NamedPipeClientStream pipe, IpcEndpoint endpoint, CancellationToken token)
     {
         string operation = endpoint == IpcEndpoint.Query ? QueryOperations.OpenSession : ControlOperations.OpenSession;
-        Guid id = await SendAsync(pipe, operation, Handshake(), token);
+        Guid id = await SendAsync(pipe, operation, Handshake(endpoint), token);
         return endpoint == IpcEndpoint.Query
             ? Assert.IsType<OpenSessionResult>((await ReplyAsync<OpenSessionResult>(pipe, endpoint, operation, id, token)).Result).SessionId
             : Assert.IsType<OpenControlSessionResult>((await ReplyAsync<OpenControlSessionResult>(pipe, endpoint, operation, id, token)).Result).SessionId;
@@ -600,7 +609,7 @@ public sealed class NamedPipeEndpointTests
             ? SendAsync(pipe, QueryOperations.ListIndexRoots, new ListIndexRootsRequest(), token)
             : SendAsync(pipe, ControlOperations.ListManagedRoots, new ListManagedRootsRequest(), token);
 
-    private static async Task<IpcResponse<T>> ReplyAsync<T>(
+    internal static async Task<IpcResponse<T>> ReplyAsync<T>(
         Stream pipe, IpcEndpoint endpoint, string operation, Guid id, CancellationToken token) where T : class
     {
         byte[] body = Assert.IsType<byte[]>(await IpcFrames.ReadAsync(pipe, token, () => token));
@@ -639,8 +648,8 @@ public sealed class NamedPipeEndpointTests
         }
     }
 
-    private static OpenSessionRequest Handshake() => new() { ProfileId = "synthetic-pipe-client", Capability = Capability };
-    private static PipeReply QueryResult() => new PipeReply.Result<ListIndexRootsResult>(new() { Roots = [] });
+    internal static PipeReply QueryResult() =>
+        new PipeReply.Result<ListIndexRootsResult>(new() { Roots = [] }) { Scope = new(PipeScopeKind.Aggregate, []) };
     private static PipeReply ControlResult() => new PipeReply.Result<ListManagedRootsResult>(new() { Roots = [], NextAfterRootId = null });
 
     private static PipeServerTiming ShortWindows { get; } = new()
@@ -682,14 +691,17 @@ public sealed class NamedPipeEndpointTests
         private readonly Task _loop;
 
         internal Fixture(PipeDispatch dispatch, PipeServerTiming? timing = null, TimeProvider? clock = null,
-            PipeTransportHooks? hooks = null, PipeCodecHooks? codec = null)
+            PipeTransportHooks? hooks = null, PipeCodecHooks? codec = null, IIpcAuthorizationReader? reader = null,
+            bool authorizationUnavailable = false, Func<NamedPipeServerStream, string?>? readPeerSid = null)
         {
             OwnerSid = WindowsServiceTokenFactsReader.ReadPrimaryUserSid();
             Instance = Guid.NewGuid();
             Names = PipeNames.For(OwnerSid, Instance);
             timing ??= PipeServerTiming.Default;
             clock ??= TimeProvider.System;
-            PipeSessionDispatcher handler = new(timing, clock, Observe, dispatch, codec);
+            PipeAuthorization? authorization = authorizationUnavailable
+                ? null : new(OwnerSid, reader ?? new FixturePipeAuthorizationReader(), readPeerSid);
+            PipeSessionDispatcher handler = new(timing, clock, Observe, authorization, dispatch, codec);
             _loop = new NamedPipeEndpoint(OwnerSid, Names, timing, clock, Observe, hooks).RunAsync(handler.RunAsync, _stop.Token);
         }
 

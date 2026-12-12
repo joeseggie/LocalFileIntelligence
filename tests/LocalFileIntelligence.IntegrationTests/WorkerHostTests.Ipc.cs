@@ -14,7 +14,9 @@ using LocalFileIntelligence.Infrastructure.Ipc;
 using LocalFileIntelligence.Storage;
 using LocalFileIntelligence.WindowsService;
 using LocalFileIntelligence.WindowsService.Ipc;
+using static LocalFileIntelligence.IntegrationTests.NamedPipeAuthorizationTests;
 using static LocalFileIntelligence.IntegrationTests.NamedPipeEndpointTests;
+using static LocalFileIntelligence.IntegrationTests.PipeAuthorizationFixture;
 using static LocalFileIntelligence.IntegrationTests.RootTreeEnumeratorTests;
 using static LocalFileIntelligence.IntegrationTests.SqliteConnectionFactoryTests;
 using static LocalFileIntelligence.IntegrationTests.WorkerDiagnosticsTests;
@@ -59,6 +61,105 @@ public sealed partial class WorkerHostTests
 
         Assert.Empty(error.ToString());
         await AssertNoPipePairAsync(expected);
+    }
+
+    [WindowsFact]
+    public async Task IpcAuthorizationFaultsAreConnectionScopedDuringAnActiveScan()
+    {
+        using (SqliteConnectionFactory seed = await CreateMigratedAsync(Data))
+        {
+            await EnrollAsync(new(seed), CreateDirectory("synthetic-selected"));
+            await SeedCredentialAsync(seed, IpcEndpoint.Query);
+            await SeedCredentialAsync(seed, IpcEndpoint.Control);
+        }
+
+        Guid suffix = Guid.NewGuid();
+        PipeNames names = PipeNames.For(WindowsServiceTokenFactsReader.ReadPrimaryUserSid(), suffix);
+        TaskCompletionSource scanning = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        using ManualResetEventSlim releaseScan = new();
+        using CancellationTokenSource stop = new(TestTimeout);
+        using StartupOutput output = new();
+        using StringWriter error = new(CultureInfo.InvariantCulture);
+        int finds = 0, grantReads = 0;
+        Channel<PipeObservation> failures = Channel.CreateUnbounded<PipeObservation>();
+        Task<int> host = RunForegroundAsync(Data, output, error, stop.Token, new(
+            DecorateReader: inner => new ObservedReader(inner, (_, token) =>
+            {
+                scanning.TrySetResult();
+                releaseScan.Wait(token);
+            }),
+            Ipc: new(NameSuffix: suffix, Dispatch: new(
+                Query: static (_, _, _) => ValueTask.FromResult(QueryResult()),
+                Control: static (_, _, _) => ValueTask.FromResult<PipeReply>(
+                    new PipeReply.Result<ListManagedRootsResult>(new() { Roots = [], NextAfterRootId = null }))),
+                DecorateAuthorization: reader => new FixturePipeAuthorizationReader(
+                    find: (profile, token) => Interlocked.Increment(ref finds) == 1
+                        ? throw new IOException("private-synthetic-authentication-store-fault") : reader.FindCredentialAsync(profile, token),
+                    read: (credential, token) => Interlocked.Increment(ref grantReads) == 2
+                        ? throw new OperationCanceledException("private-synthetic-release-store-fault")
+                        : reader.ReadCurrentGrantsAsync(credential, token)),
+                Observe: value => failures.Writer.TryWrite(value))));
+        try
+        {
+            await scanning.Task.WaitAsync(stop.Token);
+            using (NamedPipeClientStream handshake = NewClient(names, IpcEndpoint.Query))
+            {
+                await handshake.ConnectAsync(stop.Token);
+                Guid id = await SendAsync(handshake, QueryOperations.OpenSession, Handshake(), stop.Token);
+                await StoreFailedAsync(handshake, id);
+            }
+
+            using (NamedPipeClientStream release = NewClient(names, IpcEndpoint.Query))
+            {
+                await release.ConnectAsync(stop.Token);
+                await OpenAsync(release, IpcEndpoint.Query, stop.Token);
+                Guid id = await SendAsync(release, QueryOperations.ListIndexRoots, new ListIndexRootsRequest(), stop.Token);
+                await StoreFailedAsync(release, id);
+            }
+
+            using CancellationTokenSource concurrent = CancellationTokenSource.CreateLinkedTokenSource(stop.Token);
+            concurrent.CancelAfter(TimeSpan.FromSeconds(8));
+            await Task.WhenAll(QueryAsync(concurrent.Token), ControlAsync(concurrent.Token));
+            Assert.False(host.IsCompleted);
+        }
+        finally
+        {
+            await stop.CancelAsync();
+            releaseScan.Set();
+            Assert.Equal(0, await host.WaitAsync(TestTimeout));
+        }
+
+        Assert.Empty(error.ToString());
+        JsonElement diagnostic = Assert.Single(ReadDiagnostics(Data), entry =>
+            Code(entry) == "IPC_REQUEST_FAILED" && entry.GetProperty("ipc_reason").GetString() == "authorization_store_failed");
+        Assert.DoesNotContain("private-synthetic", diagnostic.GetRawText());
+
+        async Task StoreFailedAsync(NamedPipeClientStream stream, Guid id)
+        {
+            IpcError reply = await AssertRejectionAsync(stream, IpcEndpoint.Query, id, IpcErrorCodes.ServiceUnavailable, false, stop.Token);
+            PipeObservation failure = await failures.Reader.ReadAsync(stop.Token);
+            Assert.Equal(PipeReason.AuthorizationStoreFailed, failure.Reason);
+            Assert.Equal(reply.CorrelationId, failure.CorrelationId);
+        }
+
+        async Task QueryAsync(CancellationToken token)
+        {
+            using NamedPipeClientStream client = NewClient(names, IpcEndpoint.Query);
+            await client.ConnectAsync(token);
+            await OpenAsync(client, IpcEndpoint.Query, token);
+            Guid id = await SendAsync(client, QueryOperations.ListIndexRoots, new ListIndexRootsRequest(), token);
+            Assert.NotNull((await ReplyAsync<ListIndexRootsResult>(client, IpcEndpoint.Query, QueryOperations.ListIndexRoots, id, token)).Result);
+        }
+
+        async Task ControlAsync(CancellationToken token)
+        {
+            using NamedPipeClientStream client = NewClient(names, IpcEndpoint.Control);
+            await client.ConnectAsync(token);
+            await OpenAsync(client, IpcEndpoint.Control, token);
+            Guid id = await SendAsync(client, ControlOperations.ListManagedRoots, new ListManagedRootsRequest(), token);
+            Assert.NotNull((await ReplyAsync<ListManagedRootsResult>(
+                client, IpcEndpoint.Control, ControlOperations.ListManagedRoots, id, token)).Result);
+        }
     }
 
     [WindowsFact]
@@ -140,8 +241,122 @@ public sealed partial class WorkerHostTests
         {
             Assert.Equal("info", record.GetProperty("level").GetString());
             Assert.Equal(endpoint, record.GetProperty("endpoint").GetString());
-            Assert.Equal("authentication_unavailable", record.GetProperty("ipc_reason").GetString());
+            Assert.Equal("authentication_failed", record.GetProperty("ipc_reason").GetString());
             Assert.Equal(correlation, record.GetProperty("correlation_id").GetGuid());
+        }
+    }
+
+    [WindowsTheory]
+    [InlineData("grant-removed", IpcErrorCodes.RootNotFound)]
+    [InlineData("content-downgraded", IpcErrorCodes.AccessDenied)]
+    [InlineData("rotated-and-removed", IpcErrorCodes.AccessDenied)]
+    [InlineData("unrelated-grant-added", null)]
+    public async Task IpcReleaseRechecksLiveSqliteStateWithoutBlockingAnotherClient(string change, string? code)
+    {
+        OpenSessionRequest independent = new()
+        {
+            ProfileId = "synthetic-independent-query",
+            Capability = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        };
+        long root, unrelated, clientId;
+        const string addGrant = """
+            INSERT INTO client_root_grants (client_id, root_id, allow_metadata, allow_content, granted_at)
+            VALUES ($client, $root, 1, 1, '2026-01-01T00:00:00.000Z');
+            """;
+        using (SqliteConnectionFactory seed = await CreateMigratedAsync(Data))
+        {
+            SqliteIndexRootRepository roots = new(seed);
+            root = (await EnrollAsync(roots, CreateDirectory("synthetic-main"))).Id;
+            unrelated = (await EnrollAsync(roots, CreateDirectory("synthetic-unrelated"))).Id;
+            await SeedCredentialAsync(seed, IpcEndpoint.Query);
+            await InsertCredentialAsync(seed, independent, "query", default);
+            SqliteIpcAuthorizationReader reader = new(seed);
+            clientId = Assert.IsType<IpcCredential>(await reader.FindCredentialAsync(QueryProfile, default)).Id;
+            long secondClient = Assert.IsType<IpcCredential>(await reader.FindCredentialAsync(independent.ProfileId, default)).Id;
+            await ExecuteAsync(seed, addGrant, ("$client", clientId), ("$root", root));
+            await ExecuteAsync(seed, addGrant, ("$client", secondClient), ("$root", root));
+        }
+
+        PipeReplyScope scope = new(PipeScopeKind.Root, [new(root, Content: true)]);
+        TaskCompletionSource<SqliteConnectionFactory> liveStore = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource<PipeNames> bound = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource paused = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource proceed = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        int checks = 0;
+        using CancellationTokenSource stop = new(TestTimeout);
+        using StartupOutput output = new();
+        using StringWriter error = new(CultureInfo.InvariantCulture);
+        Task<int> host = RunForegroundAsync(Data, output, error, stop.Token, new(
+            BeforeMigration: (factory, _) =>
+            {
+                liveStore.SetResult(factory);
+                return Task.CompletedTask;
+            },
+            Ipc: new(NameSuffix: Guid.NewGuid(), Transport: new(Bound: bound.SetResult),
+                Dispatch: new(Query: (_, _, _) => ValueTask.FromResult(SyntheticReply(scope, root))),
+                DecorateAuthorization: reader => new FixturePipeAuthorizationReader(reader.FindCredentialAsync,
+                    async (credential, token) =>
+                    {
+                        if (credential.Id == clientId && Interlocked.Increment(ref checks) == 2)
+                        {
+                            paused.TrySetResult();
+                            await proceed.Task.WaitAsync(token);
+                        }
+
+                        return await reader.ReadCurrentGrantsAsync(credential, token);
+                    }))));
+        try
+        {
+            PipeNames names = await bound.Task.WaitAsync(stop.Token);
+            SqliteConnectionFactory factory = await liveStore.Task.WaitAsync(stop.Token);
+            using NamedPipeClientStream withheld = NewClient(names, IpcEndpoint.Query);
+            await withheld.ConnectAsync(stop.Token);
+            await OpenAsync(withheld, IpcEndpoint.Query, stop.Token);
+            Guid withheldId = await SendAsync(withheld, QueryOperations.ListIndexRoots, new ListIndexRootsRequest(), stop.Token);
+            await paused.Task.WaitAsync(stop.Token);
+
+            string sql = change switch
+            {
+                "grant-removed" => "DELETE FROM client_root_grants WHERE client_id = $client AND root_id = $root;",
+                "content-downgraded" => "UPDATE client_root_grants SET allow_content = 0 WHERE client_id = $client AND root_id = $root;",
+                "rotated-and-removed" => """
+                    UPDATE mcp_clients SET capability_sha256 = randomblob(32) WHERE id = $client;
+                    DELETE FROM client_root_grants WHERE client_id = $client AND root_id = $root;
+                    """,
+                _ => addGrant,
+            };
+            await ExecuteAsync(factory, sql, ("$client", clientId), ("$root", code is null ? unrelated : root));
+
+            using NamedPipeClientStream unaffected = NewClient(names, IpcEndpoint.Query);
+            await unaffected.ConnectAsync(stop.Token);
+            Guid open = await SendAsync(unaffected, QueryOperations.OpenSession, independent, stop.Token);
+            Assert.NotNull((await ReplyAsync<OpenSessionResult>(unaffected, IpcEndpoint.Query, QueryOperations.OpenSession, open, stop.Token)).Result);
+            Guid request = await SendAsync(unaffected, QueryOperations.ListIndexRoots, new ListIndexRootsRequest(), stop.Token);
+            await AssertRootAsync(unaffected, request);
+
+            proceed.TrySetResult();
+            if (code is null)
+            {
+                await AssertRootAsync(withheld, withheldId);
+            }
+            else
+            {
+                await AssertRejectionAsync(withheld, IpcEndpoint.Query, withheldId, code, false, stop.Token);
+            }
+        }
+        finally
+        {
+            await stop.CancelAsync();
+            proceed.TrySetResult();
+            Assert.Equal(0, await host.WaitAsync(TestTimeout));
+        }
+
+        Assert.Empty(error.ToString());
+
+        async Task AssertRootAsync(Stream pipe, Guid id)
+        {
+            var reply = await ReplyAsync<ListIndexRootsResult>(pipe, IpcEndpoint.Query, QueryOperations.ListIndexRoots, id, stop.Token);
+            Assert.Equal(root, Assert.Single(Assert.IsType<ListIndexRootsResult>(reply.Result).Roots).RootId);
         }
     }
 
@@ -336,6 +551,12 @@ public sealed partial class WorkerHostTests
     [WindowsFact]
     public async Task IpcStopDisconnectsActiveAndIdleClientsWhileTheHandlerDrains()
     {
+        using (SqliteConnectionFactory seed = await CreateMigratedAsync(Data))
+        {
+            await SeedCredentialAsync(seed, IpcEndpoint.Query);
+            await SeedCredentialAsync(seed, IpcEndpoint.Control);
+        }
+
         Guid suffix = Guid.NewGuid();
         PipeNames names = PipeNames.For(WindowsServiceTokenFactsReader.ReadPrimaryUserSid(), suffix);
         TaskCompletionSource entered = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -346,7 +567,7 @@ public sealed partial class WorkerHostTests
         using StringWriter error = new(CultureInfo.InvariantCulture);
         int exit;
         Task<int> host = RunForegroundAsync(Data, output, error, stop.Token, new(DrainTimeout: TestTimeout,
-            Ipc: new(NameSuffix: suffix, Dispatch: new(Authenticate: VerifyFixtureAsync, Query: WaitForDrainAsync))));
+            Ipc: new(NameSuffix: suffix, Dispatch: new(Query: WaitForDrainAsync))));
         try
         {
             using NamedPipeClientStream idle = NewClient(names, IpcEndpoint.Control);
@@ -382,12 +603,12 @@ public sealed partial class WorkerHostTests
         using WorkerStorageOwner next = await SqliteConnectionFactory.CreateForWorkerAsync(Data);
         await AssertNoPipePairAsync(names);
 
-        async ValueTask<PipeReply> WaitForDrainAsync(PipeSession _, IpcRequest __, CancellationToken token)
+        async ValueTask<PipeReply> WaitForDrainAsync(PipeRequestContext _, IpcRequest __, CancellationToken token)
         {
             using CancellationTokenRegistration registration = token.Register(() => cancelled.TrySetResult());
             entered.TrySetResult();
             await release.Task;
-            return new PipeReply.Result<ListIndexRootsResult>(new() { Roots = [] });
+            return QueryResult();
         }
     }
 

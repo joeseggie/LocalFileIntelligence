@@ -92,11 +92,13 @@ source files. Watch attachment at the 32-root limit can still take roughly five 
 LFI-050 defines the [internal v1 IPC contract](docs/ipc-contracts.md): JSON envelopes,
 session handshakes, query/control DTOs and stable errors. LFI-051 hosts separate,
 bounded local query and control pipes before the startup pass. If either pipe
-cannot bind safely, indexing continues while the worker retries. Both endpoints
-deny session handshakes; no index data or controls are exposed. LFI-052 adds
+cannot bind safely, indexing continues while the worker retries. LFI-052 adds
 the async v1 client and [explicit foreground routing](docs/ipc-contracts.md#client-transport-and-foreground-routing).
-The client sends no handshake until server verification is available. Neither
-Desktop nor MCP connects yet.
+LFI-053 verifies Windows pipe identities, separates query and control credentials,
+and rechecks credentials and reply grants before sending results. Credentials cannot
+yet be provisioned in normal deployments, and no index or control handlers are wired.
+Neither Desktop nor MCP connects yet. [Approved VM evidence](docs/development-guide.md#approved-ipc-identity-vm-checks)
+is still pending.
 
 `McpServer` fails explicitly until Phase 8; Desktop is a boundary-only library until Phase 6.
 

@@ -109,9 +109,10 @@ retirement and cache fencing.
 
 ## Identity, consent, and query boundary
 
-Selected roots do not automatically grant an agent access. Registered clients and
-sessions carry per-root metadata/content grants. All authorization is enforced in the
-service, before querying and again before releasing a result.
+Selected roots do not automatically grant an agent access. Query credentials have
+per-root metadata/content grants resolved by the service. LFI-053 checks those at
+admission and before releasing a declared reply scope; real query handlers and their
+object-specific checks are not yet wired.
 
 Content search, excerpts, raw supported-text reads, hashes, and duplicate groups require
 content consent because even matching without an excerpt can disclose source content.
@@ -135,11 +136,11 @@ retires the pair and triggers bounded retries without stopping indexing.
 - The server uses a protected owner/SYSTEM-only DACL, the verified primary-token
   user as descriptor owner, and native remote-client rejection. First-instance
   guards prevent joining an occupied pipe. A SID in the name is not authentication.
-- Live peer/server identity and endpoint capability verification are deferred to
-  LFI-053. Both production endpoints deny session handshakes; neither can reach
-  SQLite, owner health queries or root controls. Client capabilities will
-  supplement SID checks, with hashes in SQLite and local credentials protected
-  by DPAPI; never pass secrets in arguments.
+- [ADR-024](decisions/024-ipc-identity-and-authorization.md) verifies the connected
+  Windows peer and server and adds separate query and control credentials. Only the
+  service reads their digests and grants from SQLite; the client must verify the server
+  before loading a capability. Provisioning and DPAPI are deferred; no owner health,
+  index query or root control handler is exposed.
 - Frame: 4-byte little-endian length followed by UTF-8 JSON. Check length before
   allocation; maximum 1 MiB/frame and 64 KiB/request payload.
 - Request envelope: `protocolVersion`, `requestId` (UUID), `operation`, `payload`.
@@ -152,11 +153,12 @@ retires the pair and triggers bounded retries without stopping indexing.
 
 LFI-052 provides a Windows-only async Infrastructure client with a fixed endpoint,
 bounded deadlines and explicit reconnect, plus opt-in foreground instance routing.
-The client refuses to send credentials before OS server verification; no production
-verifier or consumer wiring exists yet. LFI-054 owns negotiation and end-to-end
-shutdown/disconnect behavior. Phase 5 must test cross-user, remote and spoofed-server
-rejection on an approved disposable Windows VM with isolated identities. Same-user
-pipe tests verify transport behavior and creation settings, not those properties.
+Installed verification checks the handle's descriptor and read-only SCM identity;
+foreground verification also needs a trusted live process handle and is test-only.
+LFI-054 owns negotiation and end-to-end shutdown/disconnect behavior. Phase 5 needs
+[approved Windows VM evidence](development-guide.md#approved-ipc-identity-vm-checks)
+and concurrent authorized Desktop/MCP clients. Same-user pipe tests do not establish
+those properties.
 
 ## Storage and extraction
 

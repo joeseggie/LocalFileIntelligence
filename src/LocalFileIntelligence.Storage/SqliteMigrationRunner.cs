@@ -176,6 +176,7 @@ public static class SqliteMigrationRunner
             LoadMigration(9, "root_reconciliation_pacing"),
             LoadMigration(10, "tombstone_retention"),
             LoadMigration(RootCacheFenceVersion, "root_cache_fence"),
+            LoadMigration(12, "ipc_authorization"),
         ];
     }
 
