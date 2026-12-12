@@ -8,6 +8,7 @@ using LocalFileIntelligence.Application.Health;
 using LocalFileIntelligence.Application.Persistence;
 using LocalFileIntelligence.Contracts.V1;
 using LocalFileIntelligence.Indexer;
+using LocalFileIntelligence.Infrastructure.Enumeration;
 using LocalFileIntelligence.Infrastructure.Identity;
 using LocalFileIntelligence.Infrastructure.Ipc;
 using LocalFileIntelligence.Storage;
@@ -22,6 +23,44 @@ namespace LocalFileIntelligence.IntegrationTests;
 
 public sealed partial class WorkerHostTests
 {
+    [WindowsFact]
+    public async Task ForegroundIpcUsesExplicitInstance()
+    {
+        string ownerSid = WindowsServiceTokenFactsReader.ReadPrimaryUserSid();
+        Guid instance = Guid.NewGuid(), workerId = Guid.Empty;
+        PipeNames expected = PipeNames.For(ownerSid, instance);
+        TaskCompletionSource<PipeNames> bound = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        using CancellationTokenSource stop = new(TestTimeout);
+        using StartupOutput output = new();
+        using StringWriter error = new(CultureInfo.InvariantCulture);
+        Task<int> host = ConfigurationCommand.RunAsync(
+            ["--foreground", "--data-directory", Data, "--ipc-instance", instance.ToString("D")],
+            output, error, stop.Token, new(Diagnostics: new(Budget: TestTimeout, CaptureFallback: value => workerId = value.WorkerId),
+                Ipc: new(Transport: new(Bound: bound.SetResult))));
+        try
+        {
+            PipeNames actual = await bound.Task.WaitAsync(stop.Token);
+            Assert.Equal(expected, actual);
+            Assert.NotEqual(PipeNames.For(ownerSid, workerId), actual);
+            Assert.NotEqual(PipeNames.For(ownerSid, null), actual);
+
+            SecurityIdentifier owner = new(ownerSid);
+            await using NamedPipeClient query = new(owner, IpcEndpoint.Query, instance);
+            await using NamedPipeClient control = new(owner, IpcEndpoint.Control, instance);
+            await Task.WhenAll(query.ConnectAsync(stop.Token), control.ConnectAsync(stop.Token));
+            IpcClientException denied = await Assert.ThrowsAsync<IpcClientException>(() => query.OpenQuerySessionAsync(stop.Token));
+            Assert.Equal(IpcClientFailureKind.ServerVerificationUnavailable, denied.Kind);
+        }
+        finally
+        {
+            await stop.CancelAsync();
+            Assert.Equal(0, await host.WaitAsync(TestTimeout));
+        }
+
+        Assert.Empty(error.ToString());
+        await AssertNoPipePairAsync(expected);
+    }
+
     [WindowsFact]
     public async Task IpcBindsBeforeTheStartupPassFinishesWithExplicitOwnerAndProtectedDacl()
     {
@@ -132,12 +171,14 @@ public sealed partial class WorkerHostTests
         TaskCompletionSource<SqliteConnectionFactory> storage = new(TaskCreationOptions.RunContinuationsAsynchronously);
         TaskCompletionSource<Action> wake = new(TaskCreationOptions.RunContinuationsAsynchronously);
         TaskCompletionSource<PathJobObservation> job = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        WindowsEnrolledTreeReaderTests.StableFileChangeTimes snapshots = new();
         using StartupOutput output = new();
         using StringWriter error = new(CultureInfo.InvariantCulture);
         Task<int> host = RunForegroundAsync(Data, output, error, stop.Token, new(
             BeforeMigration: (factory, _) => { storage.SetResult(factory); return Task.CompletedTask; },
             Watching: new(RootMarkersOnly: true), Reconciliation: new(Disabled: true, CaptureWake: wake.SetResult),
-            PathJobs: new(Observe: value => job.TrySetResult(value)),
+            PathJobs: new(DecorateReader: _ => new WindowsVerifiedPathReader(WindowsDirectoryCursor.QueryNamedPage, readBasic: snapshots.Read),
+                Observe: value => job.TrySetResult(value)),
             Ipc: new(NameSuffix: suffix, Clock: clock, Transport: new(Bound: bound.SetResult), Observe: observation =>
             {
                 if (observation.Event == PipeEvent.Available)
@@ -165,6 +206,7 @@ public sealed partial class WorkerHostTests
             const string leaf = "synthetic-ipc-outage.txt";
             string path = Path.Combine(selected, leaf);
             await File.WriteAllTextAsync(path, "synthetic recheck while IPC is unavailable", stop.Token);
+            snapshots.Capture(path);
             Assert.Equal(PathBatchOutcome.Queued, await new SqliteIndexJobRepository(factory).TryEnqueuePathsAsync(
                 root.Id, root.PolicyRevision, [leaf.ToUpperInvariant()], DateTimeOffset.UtcNow, stop.Token));
             signal();

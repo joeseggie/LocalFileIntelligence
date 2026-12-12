@@ -7,11 +7,16 @@ public static class ConfigurationCommand
 {
     private const int MaximumConfigurationBytes = 64 * 1024;
 
-    public static async Task<int> RunAsync(
+    public static Task<int> RunAsync(
         IReadOnlyList<string> arguments,
         TextWriter output,
         TextWriter error,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default) =>
+        RunAsync(arguments, output, error, cancellationToken, hooks: null);
+
+    internal static async Task<int> RunAsync(
+        IReadOnlyList<string> arguments, TextWriter output, TextWriter error,
+        CancellationToken cancellationToken, WorkerRunHooks? hooks)
     {
         if (arguments.Count == 0 || (arguments.Count == 1 && arguments[0] == "--help"))
         {
@@ -19,7 +24,7 @@ public static class ConfigurationCommand
                 """
                 Local File Intelligence
                   --validate-config <UTF-8 JSON file>   Validate syntax without indexing.
-                  --foreground --data-directory <absolute-path>   Run the worker outside SCM.
+                  --foreground --data-directory <absolute-path> [--ipc-instance <guid>]   Run the worker outside SCM.
                   --service --data-directory <absolute-path> --owner-sid <SID>   Run only under Windows SCM.
                     [--validate-installation <attempt-guid>]     Check a temporary SCM entry without indexing.
                 The worker scans only previously enrolled, enabled roots. No mode installs a service.
@@ -32,10 +37,18 @@ public static class ConfigurationCommand
             return await WorkerCommand.RunServiceAsync(arguments, output, error, cancellationToken);
         }
 
-        if (arguments.Count == 3 && arguments[0] == "--foreground"
-            && arguments[1] == "--data-directory" && !string.IsNullOrWhiteSpace(arguments[2]))
+        if (arguments is ["--foreground", "--data-directory", var directory, ..] && !string.IsNullOrWhiteSpace(directory))
         {
-            return await WorkerCommand.RunForegroundAsync(arguments[2], output, error, cancellationToken);
+            if (arguments.Count == 3)
+            {
+                return await WorkerCommand.RunForegroundAsync(directory, output, error, cancellationToken, hooks);
+            }
+
+            if (arguments is [_, _, _, "--ipc-instance", var value]
+                && Guid.TryParseExact(value, "D", out Guid instance) && instance != Guid.Empty && instance.ToString("D") == value)
+            {
+                return await WorkerCommand.RunForegroundAsync(directory, output, error, cancellationToken, hooks, instance);
+            }
         }
 
         if (arguments.Count != 2 || arguments[0] != "--validate-config")

@@ -675,7 +675,7 @@ public sealed class NamedPipeEndpointTests
             throw new NotSupportedException("private-synthetic-encode-error");
     }
 
-    private sealed class Fixture : IAsyncDisposable
+    internal sealed class Fixture : IAsyncDisposable
     {
         private readonly CancellationTokenSource _stop = new();
         private readonly Channel<PipeObservation> _observations = Channel.CreateUnbounded<PipeObservation>();
@@ -684,14 +684,17 @@ public sealed class NamedPipeEndpointTests
         internal Fixture(PipeDispatch dispatch, PipeServerTiming? timing = null, TimeProvider? clock = null,
             PipeTransportHooks? hooks = null, PipeCodecHooks? codec = null)
         {
-            string owner = WindowsServiceTokenFactsReader.ReadPrimaryUserSid();
-            Names = PipeNames.For(owner, Guid.NewGuid());
+            OwnerSid = WindowsServiceTokenFactsReader.ReadPrimaryUserSid();
+            Instance = Guid.NewGuid();
+            Names = PipeNames.For(OwnerSid, Instance);
             timing ??= PipeServerTiming.Default;
             clock ??= TimeProvider.System;
             PipeSessionDispatcher handler = new(timing, clock, Observe, dispatch, codec);
-            _loop = new NamedPipeEndpoint(owner, Names, timing, clock, Observe, hooks).RunAsync(handler.RunAsync, _stop.Token);
+            _loop = new NamedPipeEndpoint(OwnerSid, Names, timing, clock, Observe, hooks).RunAsync(handler.RunAsync, _stop.Token);
         }
 
+        internal string OwnerSid { get; }
+        internal Guid Instance { get; }
         internal PipeNames Names { get; }
         internal bool HasPendingObservation => _observations.Reader.TryPeek(out _);
         internal ValueTask<PipeObservation> NextAsync(CancellationToken token) => _observations.Reader.ReadAsync(token);

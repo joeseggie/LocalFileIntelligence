@@ -114,8 +114,11 @@ Malformed UTF-8/Unicode is rejected rather than replaced silently.
 
 ## Worker host commands
 
-- `WindowsService --foreground --data-directory <absolute-path>` starts the worker
-  under the current owner outside SCM, including with redirected output.
+- `WindowsService --foreground --data-directory <absolute-path> [--ipc-instance <guid>]`
+  starts the worker under the current owner outside SCM, including with redirected
+  output. The optional canonical lowercase `D` UUID selects the foreground pipe pair.
+  Pass the same fresh nonempty UUID to the client. It is not a credential, and the
+  default remains the generated worker UUID.
 - `WindowsService --service --data-directory <absolute-path> --owner-sid <SID>`
   requires Windows SCM context. It validates the actual service identity and
   private storage before the normal startup pass. No command installs a service.

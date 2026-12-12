@@ -27,6 +27,7 @@ public sealed partial class WorkerHostTests
     [InlineData("malformed-guid")]
     [InlineData("noncanonical-guid")]
     [InlineData("extra-option")]
+    [InlineData("foreground-instance")]
     public async Task InstalledModeRejectsMalformedArgumentsBeforeIdentityOrStorage(string scenario)
     {
         string sid = ServiceTokenFactsFixture.OwnerSid;
@@ -40,6 +41,7 @@ public sealed partial class WorkerHostTests
             "malformed-guid" => ServiceArguments(Data, sid, "not-a-guid"),
             "noncanonical-guid" => ServiceArguments(Data, sid, "ABCDEF00-0001-0002-0003-000000000004"),
             "extra-option" => [.. ServiceArguments(Data, sid), "--owner-sid", sid],
+            "foreground-instance" => [.. ServiceArguments(Data, sid), "--ipc-instance", Guid.NewGuid().ToString("D")],
             _ => throw new ArgumentOutOfRangeException(nameof(scenario)),
         };
         ServiceTokenFactsFixture facts = new() { BeforeLocalUser = _ => Assert.Fail("Identity must not run.") };

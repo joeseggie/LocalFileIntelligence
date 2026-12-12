@@ -40,13 +40,16 @@ internal static class IpcFrames
         }
     }
 
-    internal static async ValueTask WriteAsync(Stream stream, ReadOnlyMemory<byte> body, CancellationToken token)
+    internal static async ValueTask WriteAsync(
+        Stream stream, ReadOnlyMemory<byte> body, CancellationToken token, Action? issuingBody = null)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(body.Length);
         ArgumentOutOfRangeException.ThrowIfGreaterThan(body.Length, IpcLimits.MaxBodyBytes);
         byte[] prefix = new byte[IpcLimits.FramePrefixBytes];
         BinaryPrimitives.WriteInt32LittleEndian(prefix, body.Length);
         await stream.WriteAsync(prefix, token).ConfigureAwait(false);
+        token.ThrowIfCancellationRequested();
+        issuingBody?.Invoke();
         await stream.WriteAsync(body, token).ConfigureAwait(false);
     }
 }

@@ -216,9 +216,10 @@ public sealed partial class WindowsEnrolledTreeReaderTests
     [InlineData(false)]
     public async Task ReplacedLeafOrChangedNativeSnapshotDiscardsDigestUntilRescan(bool swap)
     {
-        const string watched = "a-watched.bin";
-        WriteHashFixtures(watched, "z-safe.bin");
+        const string watched = "a-watched.bin", sibling = "z-safe.bin";
+        WriteHashFixtures(watched, sibling);
         string path = Path.Combine(Selected, watched);
+        StableFileChangeTimes snapshots = new(path, Path.Combine(Selected, sibling));
         string replacement = Path.Combine(_fixture, "replacement.bin");
         File.WriteAllText(replacement, "different synthetic bytes");
         SafeFileHandle? watchedHandle = null;
@@ -248,7 +249,7 @@ public sealed partial class WindowsEnrolledTreeReaderTests
             return RandomAccess.ReadAsync(handle, buffer, offset, token);
         }, readBasicInfo: handle =>
         {
-            RootDirectoryHandles.BasicInfo basic = RootDirectoryHandles.GetBasicInfo(handle);
+            RootDirectoryHandles.BasicInfo basic = snapshots.Read(handle);
             if (handle == watchedHandle && readWatched)
             {
                 basic.ChangeTime++;
@@ -270,10 +271,16 @@ public sealed partial class WindowsEnrolledTreeReaderTests
         FileEntry stale = await ReadEntryAsync(entries, root.Id, watched);
         Assert.Null(stale.Sha256);
 
+        if (swap)
+        {
+            snapshots.Capture(path);
+        }
+
         run = await RestartHashScanAsync(scans, run);
-        RootMetadataCollectionResult retry = await new RootMetadataCollector(new(roots, new WindowsEnrolledTreeReader()), entries)
+        WindowsEnrolledTreeReader retryReader = new(WindowsDirectoryCursor.QueryPage, readBasicInfo: snapshots.Read);
+        RootMetadataCollectionResult retry = await new RootMetadataCollector(new(roots, retryReader), entries)
             .CollectAndHashAsync(run, Budget, HashBudget);
-        Assert.True(retry.HashCoverageComplete, retry.Enumeration.Failure?.ToString());
+        Assert.True(retry.HashCoverageComplete, retry.Enumeration.Failure?.ToString() ?? DescribeHashOutcomes(retry));
         FileEntry current = await ReadEntryAsync(entries, root.Id, watched);
         Assert.Equal(stale.Revision + (swap ? 1 : 0), current.Revision);
         Assert.Equal(Convert.ToHexStringLower(SHA256.HashData(File.ReadAllBytes(path))), current.Sha256);

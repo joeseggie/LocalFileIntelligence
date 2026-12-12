@@ -22,7 +22,7 @@ namespace LocalFileIntelligence.WindowsService;
 internal sealed class IndexingWorker(
     string dataDirectory, TextWriter output, IHostApplicationLifetime lifetime, WorkerHealthQueries health,
     WorkerDiagnosticFallback fallback, WorkerRunHooks? hooks, InstalledWorkerOptions? installed,
-    string? foregroundSid, Action<int> setServiceExitCode)
+    string? foregroundSid, Guid? foregroundIpcInstance, Action<int> setServiceExitCode)
     : BackgroundService
 {
     internal WorkerFailure? Failure { get; private set; }
@@ -270,8 +270,12 @@ internal sealed class IndexingWorker(
         CancellationToken stoppingToken)
     {
         WorkerPipeHooks? ipc = hooks?.Ipc;
-        Guid? instance = ipc?.NameSuffix ?? (installed is null || hooks?.Installed?.IsServiceContext is not null
-            ? fallback.WorkerId : null);
+        Guid? instance = ipc?.NameSuffix;
+        if (instance is null && (installed is null || hooks?.Installed?.IsServiceContext is not null))
+        {
+            instance = foregroundIpcInstance ?? fallback.WorkerId;
+        }
+
         PipeServerTiming timing = ipc?.Timing ?? PipeServerTiming.Default;
         TimeProvider clock = ipc?.Clock ?? TimeProvider.System;
         WorkerPipeDiagnostics pipeDiagnostics = new(diagnostics, clock, timing.DiagnosticRepeat);

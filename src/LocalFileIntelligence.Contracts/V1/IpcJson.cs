@@ -1,5 +1,6 @@
 using System.Buffers;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Encodings.Web;
 using System.Text.Json;
@@ -108,14 +109,21 @@ public static class IpcJson
 
         byte[] payload = Encode(writer => JsonSerializer.Serialize(writer, request.Payload, RequestOptions),
             IpcLimits.MaxRequestPayloadBytes);
-        return Encode(writer =>
+        try
         {
-            StartEnvelope(writer, request.ProtocolVersion, request.RequestId);
-            writer.WriteString("operation", request.Operation);
-            writer.WritePropertyName("payload");
-            writer.WriteRawValue(payload, skipInputValidation: true);
-            writer.WriteEndObject();
-        }, IpcLimits.MaxBodyBytes);
+            return Encode(writer =>
+            {
+                StartEnvelope(writer, request.ProtocolVersion, request.RequestId);
+                writer.WriteString("operation", request.Operation);
+                writer.WritePropertyName("payload");
+                writer.WriteRawValue(payload, skipInputValidation: true);
+                writer.WriteEndObject();
+            }, IpcLimits.MaxBodyBytes);
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(payload);
+        }
     }
 
     public static IpcResponse<TResult> ReadResponse<TResult>(
@@ -381,7 +389,7 @@ public static class IpcJson
 
     private static byte[] Encode(Action<Utf8JsonWriter> write, int limit)
     {
-        BoundedJsonBuffer buffer = new(limit);
+        using BoundedJsonBuffer buffer = new(limit);
         using Utf8JsonWriter writer = new(buffer, new JsonWriterOptions { Encoder = Encoder, MaxDepth = IpcLimits.MaxJsonDepth });
         try
         {
@@ -441,27 +449,50 @@ public static class IpcJson
         }
     }
 
-    private sealed class BoundedJsonBuffer(int limit) : IBufferWriter<byte>
+    private sealed class BoundedJsonBuffer(int limit) : IBufferWriter<byte>, IDisposable
     {
-        private readonly ArrayBufferWriter<byte> _buffer = new();
+        private byte[] _buffer = [];
+        private int _written;
 
         public void Advance(int count)
         {
-            if (count > limit - _buffer.WrittenCount)
+            ArgumentOutOfRangeException.ThrowIfNegative(count);
+            if (count > limit - _written)
             {
                 throw new IpcProtocolException(IpcErrorCodes.SizeLimitExceeded);
             }
 
-            _buffer.Advance(count);
+            if (count > _buffer.Length - _written)
+            {
+                throw new InvalidOperationException("Cannot advance past the end of the JSON buffer.");
+            }
+
+            _written += count;
         }
 
-        public Memory<byte> GetMemory(int sizeHint = 0) => _buffer.GetMemory(CheckHint(sizeHint));
-        public Span<byte> GetSpan(int sizeHint = 0) => _buffer.GetSpan(CheckHint(sizeHint));
-        public byte[] ToArray() => _buffer.WrittenSpan.ToArray();
+        public Memory<byte> GetMemory(int sizeHint = 0)
+        {
+            ArgumentOutOfRangeException.ThrowIfNegative(sizeHint);
+            // Writer growth hints include worst-case escaping and need not equal bytes actually committed.
+            if (sizeHint > 4 * IpcLimits.MaxBodyBytes)
+            {
+                throw new IpcProtocolException(IpcErrorCodes.SizeLimitExceeded);
+            }
 
-        // Writer growth hints include worst-case escaping and need not equal bytes actually committed.
-        private static int CheckHint(int sizeHint) => sizeHint <= 4 * IpcLimits.MaxBodyBytes
-            ? sizeHint
-            : throw new IpcProtocolException(IpcErrorCodes.SizeLimitExceeded);
+            sizeHint = Math.Max(sizeHint, 1);
+            if (sizeHint > _buffer.Length - _written)
+            {
+                byte[] grown = new byte[Math.Max(256, _buffer.Length + Math.Max(sizeHint, _buffer.Length))];
+                _buffer.AsSpan(0, _written).CopyTo(grown);
+                CryptographicOperations.ZeroMemory(_buffer);
+                _buffer = grown;
+            }
+
+            return _buffer.AsMemory(_written);
+        }
+
+        public Span<byte> GetSpan(int sizeHint = 0) => GetMemory(sizeHint).Span;
+        public byte[] ToArray() => _buffer.AsSpan(0, _written).ToArray();
+        public void Dispose() => CryptographicOperations.ZeroMemory(_buffer);
     }
 }
