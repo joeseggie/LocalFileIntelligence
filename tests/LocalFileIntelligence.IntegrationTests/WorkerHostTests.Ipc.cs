@@ -8,6 +8,7 @@ using LocalFileIntelligence.Application.Health;
 using LocalFileIntelligence.Application.Persistence;
 using LocalFileIntelligence.Contracts.V1;
 using LocalFileIntelligence.Indexer;
+using LocalFileIntelligence.Infrastructure.Enumeration;
 using LocalFileIntelligence.Infrastructure.Identity;
 using LocalFileIntelligence.Infrastructure.Ipc;
 using LocalFileIntelligence.Storage;
@@ -170,12 +171,14 @@ public sealed partial class WorkerHostTests
         TaskCompletionSource<SqliteConnectionFactory> storage = new(TaskCreationOptions.RunContinuationsAsynchronously);
         TaskCompletionSource<Action> wake = new(TaskCreationOptions.RunContinuationsAsynchronously);
         TaskCompletionSource<PathJobObservation> job = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        WindowsEnrolledTreeReaderTests.StableFileChangeTimes snapshots = new();
         using StartupOutput output = new();
         using StringWriter error = new(CultureInfo.InvariantCulture);
         Task<int> host = RunForegroundAsync(Data, output, error, stop.Token, new(
             BeforeMigration: (factory, _) => { storage.SetResult(factory); return Task.CompletedTask; },
             Watching: new(RootMarkersOnly: true), Reconciliation: new(Disabled: true, CaptureWake: wake.SetResult),
-            PathJobs: new(Observe: value => job.TrySetResult(value)),
+            PathJobs: new(DecorateReader: _ => new WindowsVerifiedPathReader(WindowsDirectoryCursor.QueryNamedPage, readBasic: snapshots.Read),
+                Observe: value => job.TrySetResult(value)),
             Ipc: new(NameSuffix: suffix, Clock: clock, Transport: new(Bound: bound.SetResult), Observe: observation =>
             {
                 if (observation.Event == PipeEvent.Available)
@@ -203,6 +206,7 @@ public sealed partial class WorkerHostTests
             const string leaf = "synthetic-ipc-outage.txt";
             string path = Path.Combine(selected, leaf);
             await File.WriteAllTextAsync(path, "synthetic recheck while IPC is unavailable", stop.Token);
+            snapshots.Capture(path);
             Assert.Equal(PathBatchOutcome.Queued, await new SqliteIndexJobRepository(factory).TryEnqueuePathsAsync(
                 root.Id, root.PolicyRevision, [leaf.ToUpperInvariant()], DateTimeOffset.UtcNow, stop.Token));
             signal();
