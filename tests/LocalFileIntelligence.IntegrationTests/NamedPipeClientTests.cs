@@ -13,6 +13,7 @@ using LocalFileIntelligence.Contracts.V1;
 using LocalFileIntelligence.Infrastructure.Identity;
 using LocalFileIntelligence.Infrastructure.Ipc;
 using LocalFileIntelligence.WindowsService.Ipc;
+using Microsoft.Win32.SafeHandles;
 using static LocalFileIntelligence.IntegrationTests.NamedPipeEndpointTests;
 using static LocalFileIntelligence.IntegrationTests.PipeAuthorizationFixture;
 using static LocalFileIntelligence.IntegrationTests.RootTreeEnumeratorTests;
@@ -231,6 +232,53 @@ public sealed class NamedPipeClientTests
         {
             Interlocked.Increment(ref reads);
             return ValueTask.FromResult(Handshake(endpoint));
+        }
+    }
+
+    [WindowsTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ForegroundPinRejectsADifferentProcessEvenWithTheExpectedDescriptor(bool exited)
+    {
+        using CancellationTokenSource test = new(Limit);
+        ProcessStartInfo start = new(Path.Combine(Environment.SystemDirectory, "cmd.exe"), "/d /c set /p lfiFixture=")
+        {
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardInput = true,
+        };
+        using Process child = Process.Start(start) ?? throw new InvalidOperationException("Could not launch the process fixture.");
+        try
+        {
+            SafeProcessHandle pin = child.SafeHandle;
+            if (exited)
+            {
+                child.StandardInput.Close();
+                await child.WaitForExitAsync(test.Token);
+            }
+
+            int reads = 0;
+            using Peer peer = new(IpcEndpoint.Query, expectedDescriptor: true);
+            Task listening = peer.Pipe.WaitForConnectionAsync(test.Token);
+            await using NamedPipeClient client = new(peer.Owner, IpcEndpoint.Query, peer.Instance, pin, (endpoint, _) =>
+            {
+                Interlocked.Increment(ref reads);
+                return ValueTask.FromResult(Handshake(endpoint));
+            });
+            await client.ConnectAsync(test.Token);
+            await listening;
+            Assert.Equal(exited, child.HasExited);
+            await FailsAsync(IpcClientFailureKind.ServerVerificationFailed, () => client.OpenQuerySessionAsync(test.Token));
+            Assert.Equal(0, reads);
+            await AssertClosedAsync(peer.Pipe, test.Token);
+        }
+        finally
+        {
+            if (!child.HasExited)
+            {
+                child.Kill();
+                await child.WaitForExitAsync().WaitAsync(Limit);
+            }
         }
     }
 
@@ -751,12 +799,15 @@ public sealed class NamedPipeClientTests
         private readonly Guid _instance = Guid.NewGuid();
         private readonly IpcEndpoint _endpoint;
 
-        internal Peer(IpcEndpoint endpoint)
+        internal Peer(IpcEndpoint endpoint, bool expectedDescriptor = false)
         {
             _endpoint = endpoint;
             PipeNames names = PipeNames.For(Owner.Value, _instance);
-            Pipe = new(endpoint == IpcEndpoint.Query ? names.Query : names.Control, PipeDirection.InOut,
-                1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
+            string name = endpoint == IpcEndpoint.Query ? names.Query : names.Control;
+            Pipe = expectedDescriptor
+                ? WindowsPipeHandles.Create(@"\\.\pipe\" + name, PipeCreateArguments.For(1, first: true),
+                    WindowsPipeHandles.SecurityDescriptor(Owner.Value))
+                : new(name, PipeDirection.InOut, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
         }
 
         internal SecurityIdentifier Owner { get; } = CurrentOwner();

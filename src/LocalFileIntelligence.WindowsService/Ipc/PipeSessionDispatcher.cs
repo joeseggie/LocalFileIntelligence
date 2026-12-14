@@ -350,19 +350,22 @@ internal sealed class PipeSessionDispatcher(
                     return Rejected(PipeRejection.Denied(PipeReason.AuthenticationFailed));
                 }
 
+                string? failureCode = (reply as PipeReply.Failure)?.Code;
                 if (reply.Scope is { } scope)
                 {
-                    if (endpoint != IpcEndpoint.Query || !scope.IsValid || scope.Check(admitted) is not null)
+                    if (endpoint != IpcEndpoint.Query || !scope.IsValid
+                        || failureCode is not null && !HasRequiredQueryFailureScope(failureCode, scope)
+                        || (scope.Check(admitted) is { } atAdmission && atAdmission != failureCode))
                     {
                         return Rejected(PipeRejection.Unavailable(PipeReason.InvalidReply));
                     }
 
-                    if (scope.Check(current) is { } denied)
+                    if (scope.Check(current) is { } denied && denied != failureCode)
                     {
                         return Rejected(new(PipeReason.GrantRevoked, denied, denied == IpcErrorCodes.IndexBusy));
                     }
                 }
-                else if (endpoint == IpcEndpoint.Query && RequiresQueryScope(reply))
+                else if (endpoint == IpcEndpoint.Query && !AllowsUnscopedQueryFailure(failureCode))
                 {
                     return Rejected(PipeRejection.Unavailable(PipeReason.InvalidReply));
                 }
@@ -395,12 +398,17 @@ internal sealed class PipeSessionDispatcher(
         PreparedReply Rejected(PipeRejection rejection) => new(Rejection: rejection, Committed: committed);
     }
 
-    // These fixed errors reveal no existence or state of an indexed object.
-    private static bool RequiresQueryScope(PipeReply reply) => reply is not PipeReply.Failure
+    private static bool HasRequiredQueryFailureScope(string code, PipeReplyScope scope) => code switch
     {
-        Code: IpcErrorCodes.IndexBusy or IpcErrorCodes.ServiceUnavailable or IpcErrorCodes.RootNotFound
-            or IpcErrorCodes.FileNotFound or IpcErrorCodes.PathOutsideRoot,
+        IpcErrorCodes.RootDisabled => scope.Kind == PipeScopeKind.Root,
+        IpcErrorCodes.ContentNotAvailable or IpcErrorCodes.UnsupportedFileType => scope.Kind == PipeScopeKind.File,
+        _ => scope.Roots.Count != 0 || AllowsUnscopedQueryFailure(code),
     };
+
+    // These fixed errors reveal no existence or state of an indexed object.
+    private static bool AllowsUnscopedQueryFailure(string? code) =>
+        code is IpcErrorCodes.IndexBusy or IpcErrorCodes.ServiceUnavailable or IpcErrorCodes.RootNotFound
+            or IpcErrorCodes.FileNotFound or IpcErrorCodes.PathOutsideRoot;
 
     private static bool IsStreamFailure(Exception error) => error is IOException or InvalidOperationException;
 

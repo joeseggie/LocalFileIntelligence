@@ -678,7 +678,7 @@ public sealed class NamedPipeEndpointTests
     private static extern bool GetNamedPipeHandleStateW(SafePipeHandle pipe, nint state, out uint instances,
         nint maxCollectionCount, nint collectDataTimeout, nint userName, uint maxUserNameSize);
 
-    private sealed record UnencodableReply : PipeReply
+    internal sealed record UnencodableReply : PipeReply
     {
         internal override byte[] Encode(IpcEndpoint endpoint, IpcRequest request, Guid correlationId) =>
             throw new NotSupportedException("private-synthetic-encode-error");

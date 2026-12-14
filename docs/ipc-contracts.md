@@ -42,7 +42,8 @@ write and give the peer time to read before disconnect. An unexpected request
 decode failure or a failure to encode a rejection closes only that connection
 without a reply. Missing or unencodable handler replies become correlated,
 non-retryable `SERVICE_UNAVAILABLE` errors before any original reply bytes are
-sent. A handshake timeout closes without a reply; `INDEX_BUSY` and
+sent, except that an unencodable reply marked already committed on control closes
+without a definitive reply. A handshake timeout closes without a reply; `INDEX_BUSY` and
 `CONTROL_TIMEOUT` apply to requests after a session is established. A timed-out
 handler or authorization read must settle before its slot accepts again. On
 shutdown, the worker disconnects accepted clients without waiting for that work,
@@ -182,9 +183,10 @@ control. Both take `OpenSessionRequest`: a `profileId` of 1-64 ASCII letters,
 digits, `.`, `_` or `-` and a `capability` of 43 canonical unpadded base64url
 characters (32 random bytes). Query returns `OpenSessionResult` with a
 server-assigned `sessionId` and saved, client-declared `locality` (`local`,
-`cloud` or `unknown`). Control returns `OpenControlSessionResult` with only
-the server-assigned `sessionId`. Bind at most one principal per connection;
-the ID is not a bearer credential. Reconnect starts a new session.
+`cloud` or `unknown`). Locality is informational and fixed at handshake for that
+session; edits apply on reconnect. Control returns `OpenControlSessionResult`
+with only the server-assigned `sessionId`. Bind at most one principal per
+connection; the ID is not a bearer credential. Reconnect starts a new session.
 
 Before sending the secret, verify the identity of the OS pipe server on the
 connected handle. The server verifies the Windows peer and rejects remote peers.
@@ -207,26 +209,39 @@ work on detection and abandons the response. A query deadline returns retryable
 best-effort `SERVICE_UNAVAILABLE`).
 
 For established requests, revalidate the active credential at admission and
-again after encoding the reply, before writing bytes. Query handlers must also
-declare which roots contributed metadata or content to the reply. Unrelated
-grant changes do not invalidate that scope. Deadline and shutdown win over
-authorization failures; otherwise a revoked binding gets `ACCESS_DENIED`
-before evaluating any scope. Missing grants get `ROOT_NOT_FOUND` for an
-explicit root or `FILE_NOT_FOUND` for a file. A still-granted explicit root
-may report `ROOT_DISABLED`, or `ACCESS_DENIED` on a content downgrade, when
-disclosure is permitted. Invalidated aggregates get retryable `INDEX_BUSY`;
-failed store reads or invalid scope declarations get non-retryable
-`SERVICE_UNAVAILABLE`. Authorization denials close the connection; no original
-result bytes are sent. Those snapshots do not replace later object-level and
+again after encoding the reply, before writing bytes. Query handlers declare
+which roots contributed metadata or content to the reply. Only these
+non-disclosing handler errors may omit scope: `INDEX_BUSY`, `SERVICE_UNAVAILABLE`,
+`ROOT_NOT_FOUND`, `FILE_NOT_FOUND`, and `PATH_OUTSIDE_ROOT`. `ROOT_DISABLED`
+requires an explicit root scope; `CONTENT_NOT_AVAILABLE` and
+`UNSUPPORTED_FILE_TYPE` require a file scope. Other handler errors (including
+`ACCESS_DENIED` and `SIZE_LIMIT_EXCEEDED`) require a nonempty scope matching what
+they disclose: explicit root, file, or all contributing aggregate roots. Codec
+rejections of incoming requests are not handler errors. An empty aggregate scope
+must never carry a root-specific or file-specific result or error.
+
+A scoped failure may reflect the denial in the admission snapshot, such as a
+still-granted disabled root. At release, preserve that failure only when the
+fresh scope check allows the reply or yields the same code. Otherwise use the
+fresh denial: missing grants get `ROOT_NOT_FOUND` for an explicit root or
+`FILE_NOT_FOUND` for a file, and invalidated aggregates get retryable `INDEX_BUSY`.
+A still-granted explicit root can report `ROOT_DISABLED`, or `ACCESS_DENIED` on
+content downgrade, only when that scope can be disclosed. Unrelated grant changes
+do not invalidate a reply. Deadline and shutdown win over authorization failures;
+otherwise a revoked binding gets `ACCESS_DENIED` before evaluating scope.
+Failed store reads or invalid scope declarations get non-retryable
+`SERVICE_UNAVAILABLE`. Fence rejections close the connection without sending
+the original reply. These snapshots do not replace later object-level and
 filesystem checks, and bytes already admitted to the write cannot be recalled.
 
 A control deadline or disconnect cancels work before its commit region. Once
 a bounded commit starts, let it finish without sending a late success reply.
 A connected caller gets non-retryable `CONTROL_TIMEOUT` on deadline; after a
-lost reply, show unknown-outcome guidance locally. A committed reply withheld
-by the authorization fence also closes without a definitive denial. Refresh `list_managed_roots`
-before acting again; do not automatically replay an uncertain write. There is
-no cancel message or cancellation reply in v1. The control response reader
+lost reply, show unknown-outcome guidance locally. A committed reply that cannot
+be encoded or is withheld by the authorization fence also closes without a
+definitive reply, so the client reports an unknown outcome. Refresh
+`list_managed_roots` before acting again; do not automatically replay an uncertain
+write. There is no cancel message or cancellation reply in v1. The control response reader
 treats `SERVICE_UNAVAILABLE` as non-retryable even if the peer marks it retryable.
 
 Never log or destructure DTOs, protocol JSON, paths, query strings, file text or

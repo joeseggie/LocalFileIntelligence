@@ -20,6 +20,7 @@ public sealed class NamedPipeIdentityVmTests
 {
     private const string DirectoryVariable = "LFI_IPC_VM_FIXTURE_DIR";
     private const string RoleVariable = "LFI_IPC_VM_ROLE";
+    private const string RemoteControlPrefix = "LocalFileIntelligence.ipc-vm-control.";
     private static readonly TimeSpan ProbeBudget = TimeSpan.FromSeconds(15);
 
     [ApprovedVmFact("host")]
@@ -128,7 +129,8 @@ public sealed class NamedPipeIdentityVmTests
         Assert.False(new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator));
         Assert.NotEqual(owner, identity.User);
         Assert.False(identity.IsSystem);
-        await AssertConnectDeniedAsync(".", PipeNames.For(owner.Value, instance));
+        using CancellationTokenSource limit = new(ProbeBudget);
+        await AssertConnectDeniedAsync(".", PipeNames.For(owner.Value, instance), limit.Token);
     }
 
     [ApprovedVmFact("system")]
@@ -161,7 +163,18 @@ public sealed class NamedPipeIdentityVmTests
         Assert.False(string.Equals(server, "localhost", StringComparison.OrdinalIgnoreCase)
             || string.Equals(server, Environment.MachineName, StringComparison.OrdinalIgnoreCase)
             || IPAddress.TryParse(server, out IPAddress? address) && IPAddress.IsLoopback(address));
-        await AssertConnectDeniedAsync(server, PipeNames.For(owner.Value, instance));
+        string controlName = Required("LFI_IPC_VM_REMOTE_CONTROL");
+        Assert.StartsWith(RemoteControlPrefix, controlName, StringComparison.Ordinal);
+        Assert.True(Guid.TryParseExact(controlName[RemoteControlPrefix.Length..], "N", out Guid controlId));
+        Assert.NotEqual(Guid.Empty, controlId);
+
+        using CancellationTokenSource limit = new(ProbeBudget);
+        using (NamedPipeClientStream control = CreateIdentityProbe(server, controlName))
+        {
+            await control.ConnectAsync(limit.Token);
+        }
+
+        await AssertConnectDeniedAsync(server, PipeNames.For(owner.Value, instance), limit.Token);
     }
 
     [ApprovedVmFact("different-owner")]
@@ -206,14 +219,15 @@ public sealed class NamedPipeIdentityVmTests
         WindowsPipeHandles.Create(@"\\.\pipe\" + PipeNames.For(routeOwner.Value, instance).Query,
             PipeCreateArguments.For(1, first: true), WindowsPipeHandles.SecurityDescriptor(descriptorOwner));
 
-    private static async Task AssertConnectDeniedAsync(string server, PipeNames names)
+    private static NamedPipeClientStream CreateIdentityProbe(string server, string name) =>
+        new(server, name, PipeDirection.InOut, PipeOptions.Asynchronous, TokenImpersonationLevel.Identification);
+
+    private static async Task AssertConnectDeniedAsync(string server, PipeNames names, CancellationToken token)
     {
-        using CancellationTokenSource limit = new(ProbeBudget);
         foreach (string name in new[] { names.Query, names.Control })
         {
-            using NamedPipeClientStream pipe = new(server, name, PipeDirection.InOut, PipeOptions.Asynchronous,
-                TokenImpersonationLevel.Identification);
-            Exception failure = Assert.IsAssignableFrom<Exception>(await Record.ExceptionAsync(() => pipe.ConnectAsync(limit.Token)));
+            using NamedPipeClientStream pipe = CreateIdentityProbe(server, name);
+            Exception failure = Assert.IsAssignableFrom<Exception>(await Record.ExceptionAsync(() => pipe.ConnectAsync(token)));
             Assert.Equal(WindowsPipeHandles.AccessDenied, WindowsPipeHandles.ErrorCode(failure));
         }
     }

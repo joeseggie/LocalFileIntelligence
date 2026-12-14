@@ -154,11 +154,19 @@ credentials. Run the probes within the host's eight-minute budget. Copy the SID 
 | Role | Runner and required evidence |
 | --- | --- |
 | `unrelated` | A different non-admin local user. Expect native access denied at the live pipe, not timeout. |
-| `remote` | On an approved second isolated VM, set `LFI_IPC_VM_SERVER` to the host VM. Verify in advance that the expected owner identity can reach a separately approved inert named-pipe control of equivalent ACL over authenticated SMB on that host. Expect access denied on the live pair, not a firewall, connection, logon or missing-name failure. If the control cannot be established, record this gate as unproven rather than changing machine policies here. No IPC handshake is sent. |
+| `remote` | On an approved second isolated VM, set `LFI_IPC_VM_SERVER` to the host VM and `LFI_IPC_VM_REMOTE_CONTROL` to the approved inert pipe name (see below). In the same invocation the runner must connect to the control before checking for native access denied on both live endpoints. No IPC handshake is sent. |
 | `other-session` | The same owner in another Windows session. Set `LFI_IPC_VM_HOST_SESSION` from line 4. Expect a successful synthetic handshake. |
 | `different-process` | A separate runner as the same owner. Set `LFI_IPC_VM_INSTANCE` from line 3 instead. Its trusted process handle does not identify the inert listener. Expect verification failure, zero capability reads, and no frame on the listener. |
 | `system` | An already approved SYSTEM runner, last. Expect connection under the DACL but a terminal `ACCESS_DENIED`. The host must observe peer rejection with no additional authorization reads and no bytes on the inert listener. |
 | `different-owner` | A separate non-owner synthetic account. Creates only its own inert local endpoint and needs no live pair or instance input. Expect descriptor verification failure, zero capability reads, and no frame. |
+
+For the remote probe, the separately approved inert control must be on the same host
+with the same protected owner/SYSTEM descriptor, but allow remote connections. Use
+the name `LocalFileIntelligence.ipc-vm-control.<guid>` with 32 hex digits and no
+pipe path prefix. Confirm the control's descriptor on the host. Record that the
+same authenticated synthetic owner identity was used for both the control and live
+attempts. A missing or unreachable control leaves remote rejection unproven; do not
+change machine policies to make the probe pass.
 
 On the same VM as the non-elevated owner, also run the focused live SQLite release
 cases in `IpcReleaseRechecksLiveSqliteStateWithoutBlockingAnotherClient`. They pause

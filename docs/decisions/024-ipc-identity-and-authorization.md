@@ -39,17 +39,26 @@ and rotation, immutable endpoint assignment, no query grants or locality on cont
 rows (stored as `unknown`), and query-only reads/writes in future agent-registration
 code. Existing rows remain query-only. Do not seed credentials, persist sessions, or
 ship provisioning here; LFI-083 owns it. The handshake returns only a new session ID
-and, for query, the saved client-declared locality.
+and, for query, the saved client-declared locality. Locality is informational and
+changes apply on reconnect without invalidating the credential.
 
 For each established request, read the bound credential and grants in one short snapshot
 at admission. A trusted query handler declares its reply's metadata/content dependencies
 and disclosure class (explicit root, file, or aggregate). The dispatcher validates the
 declaration against admission and a fresh snapshot after encoding, before sending any
-reply bytes. Check the credential again even for unscoped control reads or fixed,
-non-disclosing handler errors. Changes unrelated to the reply do not deny it. Reads use
-the shared guarded connection lifecycle gate: they contend with indexing and health,
-honor the request budget, and have no grant cache or unbounded retries. A timed-out
-read drains before its slot accepts again; no storage lease spans pipe writes.
+reply bytes. Check the credential again even for unscoped control reads or the only
+unscoped query handler errors: `INDEX_BUSY`, `SERVICE_UNAVAILABLE`, `ROOT_NOT_FOUND`,
+`FILE_NOT_FOUND`, and `PATH_OUTSIDE_ROOT`. `ROOT_DISABLED` needs explicit root scope;
+`CONTENT_NOT_AVAILABLE` and `UNSUPPORTED_FILE_TYPE` need file scope. Other errors need
+a nonempty scope matching their disclosure; an empty aggregate scope cannot carry a
+root-specific or file-specific result or error.
+
+A scoped failure may match an admission denial. Release that failure unchanged only
+if the current scope check allows it or has the same denial; otherwise use the current
+denial. Changes unrelated to the reply do not deny it. Reads use the shared guarded
+connection lifecycle gate: they contend with indexing and health, honor the request
+budget, and have no grant cache or unbounded retries. A timed-out read drains before
+its slot accepts again; no storage lease spans pipe writes.
 
 Shutdown and deadlines take precedence. On a live request, check the credential before
 disclosing scope. Missing grants outrank disabled state; file denial conceals both root
@@ -57,8 +66,8 @@ and file; invalidated aggregates return retryable `INDEX_BUSY`. An unreadable re
 snapshot or an invalid scope declaration is a non-retryable `SERVICE_UNAVAILABLE`, not
 a successful or partially authorized reply. Use fixed errors, retire the connection on
 authorization denial, and clear withheld bytes. An already-committed control result
-withheld by the fence closes without an ordinary denial; the client sees unknown
-outcome (or `CONTROL_TIMEOUT` on deadline). LFI-062/LFI-066 must still fence
+that cannot be encoded or is withheld by the fence closes without a definitive reply;
+the client sees unknown outcome (or `CONTROL_TIMEOUT` on deadline). LFI-062/LFI-066 must still fence
 authorization before mutation and define the commit/cancellation boundary with LFI-054.
 
 ## Compatibility, limits and evidence

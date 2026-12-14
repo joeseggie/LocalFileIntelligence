@@ -51,11 +51,13 @@ are bounded strings validated by the v1 codec.
 Migration 0012 keeps existing clients on `query`; new `control` rows must have
 `unknown` locality and separate digests and cannot receive grants. An actual digest
 or enabled-state change advances `credential_generation`; an explicit generation
-write must increase it. Grant updates do not advance it. The dispatcher checks the
-bound row ID, endpoint, digest, generation and enabled state in the same read snapshot
-as up to 32 metadata/content grants and their root enabled flags. A deleted or changed
-credential invalidates the old session. Grant rows cascade with client/root deletion.
-No provisioning or session persistence is implemented by this migration.
+write must increase it. Grant and locality updates do not advance it. Declared query
+locality is informational and captured at handshake; edits take effect on reconnect.
+The dispatcher checks the bound row ID, endpoint, digest, generation and enabled state
+in the same read snapshot as up to 32 metadata/content grants and their root enabled
+flags. Deletion, rotation, or an enabled-state change invalidates the old session.
+Grant rows cascade with client/root deletion. No provisioning or session persistence
+is implemented by this migration.
 
 Times are UTC ISO 8601 text with a uniform millisecond form:
 `2026-01-01T00:00:00.000Z`. The application validates real calendar values and converts

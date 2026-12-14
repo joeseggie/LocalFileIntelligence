@@ -121,14 +121,108 @@ public sealed class NamedPipeAuthorizationTests
     }
 
     [WindowsTheory]
+    [InlineData(IpcErrorCodes.IndexBusy, false, true)]
+    [InlineData(IpcErrorCodes.ServiceUnavailable, false, true)]
+    [InlineData(IpcErrorCodes.RootNotFound, false, true)]
+    [InlineData(IpcErrorCodes.FileNotFound, false, true)]
+    [InlineData(IpcErrorCodes.PathOutsideRoot, false, true)]
+    [InlineData(IpcErrorCodes.RootDisabled, false, false)]
+    [InlineData(IpcErrorCodes.AccessDenied, false, false)]
+    [InlineData(IpcErrorCodes.ContentNotAvailable, false, false)]
+    [InlineData(IpcErrorCodes.RootDisabled, true, false)]
+    [InlineData(IpcErrorCodes.UnsupportedFileType, true, false)]
+    public async Task OnlyNonDisclosingQueryFailuresCanOmitRootDependencies(string code, bool emptyAggregate, bool allowed)
+    {
+        int calls = 0;
+        PipeReply failure = new PipeReply.Failure(code) { Scope = emptyAggregate ? new(PipeScopeKind.Aggregate, []) : null };
+        await using Fixture fixture = new(new(Query: (_, _, _) =>
+            ValueTask.FromResult(Interlocked.Increment(ref calls) == 1 ? failure : QueryResult())));
+        using CancellationTokenSource timeout = new(Limit);
+        using NamedPipeClientStream pipe = await fixture.ConnectAsync(IpcEndpoint.Query, timeout.Token);
+        await OpenAsync(pipe, IpcEndpoint.Query, timeout.Token);
+
+        Guid id = await SendAsync(pipe, QueryOperations.ListIndexRoots, new ListIndexRootsRequest(), timeout.Token);
+        if (allowed)
+        {
+            Assert.Equal(code, (await ErrorAsync(pipe, IpcEndpoint.Query, id, timeout.Token)).Code);
+            // The raw client can verify the server has not retired the session on a handler error.
+            Guid next = await SendAsync(pipe, QueryOperations.ListIndexRoots, new ListIndexRootsRequest(), timeout.Token);
+            Assert.NotNull((await ReplyAsync<ListIndexRootsResult>(pipe, IpcEndpoint.Query, QueryOperations.ListIndexRoots,
+                next, timeout.Token)).Result);
+        }
+        else
+        {
+            IpcError reply = await AssertRejectionAsync(pipe, IpcEndpoint.Query, id, IpcErrorCodes.ServiceUnavailable, false, timeout.Token);
+            PipeObservation observation = await fixture.NextAsync(timeout.Token);
+            Assert.Equal(PipeReason.InvalidReply, observation.Reason);
+            Assert.Equal(reply.CorrelationId, observation.CorrelationId);
+        }
+    }
+
+    [WindowsTheory]
+    [InlineData(IpcErrorCodes.RootDisabled, false, false, IpcErrorCodes.RootDisabled)]
+    [InlineData(IpcErrorCodes.RootDisabled, false, true, IpcErrorCodes.RootDisabled)]
+    [InlineData(IpcErrorCodes.RootDisabled, false, null, IpcErrorCodes.RootNotFound)]
+    [InlineData(IpcErrorCodes.RootDisabled, null, false, IpcErrorCodes.ServiceUnavailable)]
+    [InlineData(IpcErrorCodes.ContentNotAvailable, true, true, IpcErrorCodes.ContentNotAvailable)]
+    [InlineData(IpcErrorCodes.ContentNotAvailable, true, null, IpcErrorCodes.FileNotFound)]
+    public async Task ScopedQueryFailureUsesBothGrantSnapshots(
+        string code, bool? enabledAtAdmission, bool? enabledAtRelease, string expected)
+    {
+        TaskCompletionSource atRelease = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource proceed = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        int checks = 0;
+        FixturePipeAuthorizationReader store = new(read: async (_, token) =>
+        {
+            if (Interlocked.Increment(ref checks) == 1)
+            {
+                return Grants(enabledAtAdmission);
+            }
+
+            atRelease.TrySetResult();
+            await proceed.Task.WaitAsync(token);
+            return Grants(enabledAtRelease);
+        });
+        bool file = code == IpcErrorCodes.ContentNotAvailable;
+        PipeReply failure = new PipeReply.Failure(code) { Scope = new(file ? PipeScopeKind.File : PipeScopeKind.Root, [new(1, Content: file)]) };
+        await using Fixture fixture = new(new(Query: (_, _, _) => ValueTask.FromResult(failure)), reader: store);
+        using CancellationTokenSource timeout = new(Limit);
+        using NamedPipeClientStream pipe = await fixture.ConnectAsync(IpcEndpoint.Query, timeout.Token);
+        await OpenAsync(pipe, IpcEndpoint.Query, timeout.Token);
+        Guid id = file
+            ? await SendAsync(pipe, QueryOperations.ReadFile, new ReadFileRequest { FileId = 1 }, timeout.Token)
+            : await SendAsync(pipe, QueryOperations.ListDirectory, new ListDirectoryRequest { RootId = 1, RelativePath = "" }, timeout.Token);
+        await atRelease.Task.WaitAsync(timeout.Token);
+        proceed.TrySetResult();
+
+        IpcError reply = await ErrorAsync(pipe, IpcEndpoint.Query, id, timeout.Token);
+        Assert.Equal(expected, reply.Code);
+        Assert.False(reply.Retryable);
+        if (code != expected)
+        {
+            await AssertClosedAsync(pipe, timeout.Token);
+            PipeObservation observation = await fixture.NextAsync(timeout.Token);
+            Assert.Equal(enabledAtAdmission is null ? PipeReason.InvalidReply : PipeReason.GrantRevoked, observation.Reason);
+            Assert.Equal(reply.CorrelationId, observation.CorrelationId);
+        }
+
+        Assert.Equal(1, store.Finds);
+        Assert.Equal(2, store.Reads);
+
+        static IReadOnlyList<IpcRootGrant> Grants(bool? enabled) => enabled is { } value ? [new(1, true, value)] : [];
+    }
+
+    [WindowsTheory]
     [InlineData("denied")]
     [InlineData("store-failure")]
     [InlineData("deadline")]
+    [InlineData("encode-failure")]
     public async Task CommittedControlWithWithheldReplyHasUnknownOutcome(string state)
     {
         using CancellationTokenSource timeout = new(Limit);
         using Process self = Process.GetCurrentProcess();
         TaskCompletionSource atRelease = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource<Guid> requestCorrelation = new(TaskCreationOptions.RunContinuationsAsynchronously);
         int checks = 0;
         FixturePipeAuthorizationReader store = new(read: async (_, token) =>
         {
@@ -143,16 +237,28 @@ public sealed class NamedPipeAuthorizationTests
                     return null;
                 case "store-failure":
                     throw new IOException(SyntheticLabel);
-                default:
+                case "deadline":
                     atRelease.TrySetResult();
                     await Task.Delay(Timeout.InfiniteTimeSpan, token);
                     throw new InvalidOperationException("The test did not cancel the release read.");
+                default:
+                    throw new InvalidOperationException("The test did not expect a release read.");
             }
         });
         TestClock clock = new();
         PipeServerTiming timing = PipeServerTiming.Default with { Control = TimeSpan.FromSeconds(2) };
-        await using Fixture fixture = new(new(Control: static (_, _, _) => ValueTask.FromResult<PipeReply>(
-            new PipeReply.Result<RemoveRootResult>(new() { RootId = 1 }) { Committed = true })), timing, clock, reader: store);
+        PipeReply reply = state == "encode-failure" ? new UnencodableReply { Committed = true }
+            : new PipeReply.Result<RemoveRootResult>(new() { RootId = 1 }) { Committed = true };
+        await using Fixture fixture = new(new(Control: (_, _, _) => ValueTask.FromResult(reply)), timing, clock, reader: store,
+            codec: new(ReadRequest: (body, endpoint, hasSession, correlationId) =>
+            {
+                if (endpoint == IpcEndpoint.Control && hasSession)
+                {
+                    requestCorrelation.TrySetResult(correlationId);
+                }
+
+                return IpcJson.ReadRequest(body, endpoint, hasSession, correlationId);
+            }));
         await using NamedPipeClient client = new(new(fixture.OwnerSid), IpcEndpoint.Control, fixture.Instance, self.SafeHandle,
             static (endpoint, _) => ValueTask.FromResult(Handshake(endpoint)));
         await client.ConnectAsync(timeout.Token);
@@ -167,13 +273,30 @@ public sealed class NamedPipeAuthorizationTests
             Assert.Equal(IpcErrorCodes.ControlTimeout, error.Code);
             Assert.False(error.Retryable);
             Assert.Contains("outcome is unknown", error.Message);
+            Assert.Equal(await requestCorrelation.Task.WaitAsync(timeout.Token), error.CorrelationId);
         }
         else
         {
             IpcClientException unavailable = await Assert.ThrowsAsync<IpcClientException>(() => remove);
+            Assert.Equal(IpcClientFailureKind.Disconnected, unavailable.Kind);
             Assert.True(unavailable.OutcomeUnknown);
             Assert.DoesNotContain(SyntheticLabel, unavailable.Message);
         }
+
+        PipeObservation observation = await fixture.NextAsync(timeout.Token);
+        Assert.Equal(PipeEvent.RequestFailed, observation.Event);
+        Assert.Equal(IpcEndpoint.Control, observation.Endpoint);
+        Assert.Equal(await requestCorrelation.Task.WaitAsync(timeout.Token), observation.CorrelationId);
+        Assert.Equal(state switch
+        {
+            "denied" => PipeReason.AuthenticationFailed,
+            "store-failure" => PipeReason.AuthorizationStoreFailed,
+            "deadline" => PipeReason.RequestDeadline,
+            "encode-failure" => PipeReason.InvalidReply,
+            _ => throw new ArgumentOutOfRangeException(nameof(state)),
+        }, observation.Reason);
+        Assert.Equal(1, store.Finds);
+        Assert.Equal(state == "encode-failure" ? 1 : 2, store.Reads);
     }
 
     [WindowsFact]
