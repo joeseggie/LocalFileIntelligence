@@ -545,7 +545,7 @@ public sealed class IpcContractTests
     [Theory]
     [InlineData(0)]
     [InlineData(1)]
-    public void OversizeEncodedResponseIsReplacedBeforeItCanBeSent(int minor)
+    public void OversizeEncodedResponseIsReplacedOnlyWhenFallbackIsAllowed(int minor)
     {
         IpcProtocolVersion version = new(1, minor);
         IpcVersionPolicy policy = new(new(1, 2));
@@ -557,27 +557,29 @@ public sealed class IpcContractTests
                 .ToArray(),
             NextAfterRootId = null,
         };
-        byte[] Build(int characters)
-        {
-            var response = IpcResponse<ListManagedRootsResult>.Success(version, RequestId, Page(characters));
-            return minor == 0
-                ? IpcJson.WriteResponse(response, IpcEndpoint.Control, ControlOperations.ListManagedRoots, CorrelationId)
-                : IpcJson.WriteResponse(response, IpcEndpoint.Control, ControlOperations.ListManagedRoots, CorrelationId, policy);
-        }
+        IpcResponse<ListManagedRootsResult> Response(int characters) =>
+            IpcResponse<ListManagedRootsResult>.Success(version, RequestId, Page(characters));
+        byte[] Build(IpcResponse<ListManagedRootsResult> response) => minor == 0
+            ? IpcJson.WriteResponse(response, IpcEndpoint.Control, ControlOperations.ListManagedRoots, CorrelationId)
+            : IpcJson.WriteResponse(response, IpcEndpoint.Control, ControlOperations.ListManagedRoots, CorrelationId, policy);
 
-        int remaining = IpcLimits.MaxBodyBytes - Build(0).Length;
-        byte[] atLimit = Build(remaining);
+        int remaining = IpcLimits.MaxBodyBytes - Build(Response(0)).Length;
+        byte[] atLimit = Build(Response(remaining));
         Assert.Equal(IpcLimits.MaxFrameBytes, atLimit.Length + IpcLimits.FramePrefixBytes);
         Assert.Null(IpcJson.ReadResponse<ListManagedRootsResult>(
             atLimit, IpcEndpoint.Control, ControlOperations.ListManagedRoots, RequestId).Error);
+        IpcResponse<ListManagedRootsResult> oversized = Response(remaining + 1);
         IpcResponse<ListManagedRootsResult> replacement =
-            IpcJson.ReadResponse<ListManagedRootsResult>(Build(remaining + 1), IpcEndpoint.Control, ControlOperations.ListManagedRoots, RequestId);
+            IpcJson.ReadResponse<ListManagedRootsResult>(Build(oversized), IpcEndpoint.Control, ControlOperations.ListManagedRoots, RequestId);
         Assert.Equal(version, replacement.ProtocolVersion);
         Assert.Null(replacement.Result);
         IpcError error = Assert.IsType<IpcError>(replacement.Error);
         Assert.Equal(IpcErrorCodes.SizeLimitExceeded, error.Code);
         Assert.Equal(CorrelationId, error.CorrelationId);
         Assert.False(error.Retryable);
+        IpcProtocolException withoutFallback = Assert.Throws<IpcProtocolException>(() => IpcJson.WriteResponse(
+            oversized, IpcEndpoint.Control, ControlOperations.ListManagedRoots, CorrelationId, policy, allowSizeFallback: false));
+        Assert.Equal(IpcErrorCodes.SizeLimitExceeded, withoutFallback.Code);
     }
 
     [Fact]

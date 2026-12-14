@@ -89,9 +89,11 @@ public sealed partial class NamedPipeEndpointTests
     }
 
     [WindowsTheory]
-    [InlineData(0)]
-    [InlineData(1)]
-    public async Task OversizedControlListingUsesThePinnedVersion(int minor)
+    [InlineData(0, false)]
+    [InlineData(1, false)]
+    [InlineData(0, true)]
+    [InlineData(1, true)]
+    public async Task OversizedControlResultUsesThePinOrClosesAfterCommit(int minor, bool committed)
     {
         string path = @"C:\" + new string('x', 32_760);
         ManagedRoot[] roots = Enumerable.Range(1, 32).Select(id => new ManagedRoot
@@ -105,38 +107,70 @@ public sealed partial class NamedPipeEndpointTests
             IndexRevision = 0,
             LastScanAt = null,
         }).ToArray();
-        var result = new PipeReply.Result<ListManagedRootsResult>(new() { Roots = roots, NextAfterRootId = null });
+        // Use the listing as a synthetic large reply to exercise the commit marker.
+        var result = new PipeReply.Result<ListManagedRootsResult>(new() { Roots = roots, NextAfterRootId = null })
+        { Committed = committed };
+        TaskCompletionSource<Guid> requestCorrelation = new(TaskCreationOptions.RunContinuationsAsynchronously);
         await using Fixture fixture = new(new(Control: (_, _, _) => ValueTask.FromResult<PipeReply>(result)),
-            codec: new(VersionPolicy: new(new(1, 2))));
+            codec: new(ReadRequest: ReadRequest, VersionPolicy: new(new(1, 2))));
         using CancellationTokenSource test = new(Limit);
         using NamedPipeClientStream client = await fixture.ConnectAsync(IpcEndpoint.Control, test.Token);
         IpcProtocolVersion pin = new(1, minor);
         await OpenAsync(client, IpcEndpoint.Control, test.Token, pin, pin);
         Guid id = await SendRequestAsync(client, IpcEndpoint.Control, test.Token, pin);
+        if (committed)
+        {
+            await AssertClosedAsync(client, test.Token);
+            PipeObservation observation = await fixture.NextAsync(test.Token);
+            Assert.Equal(PipeReason.InvalidReply, observation.Reason);
+            Assert.Equal(await requestCorrelation.Task.WaitAsync(test.Token), observation.CorrelationId);
+            return;
+        }
+
         (IpcProtocolVersion version, IpcError? failure) = await ReadListReplyAsync(client, IpcEndpoint.Control, id, test.Token);
         Assert.Equal(pin, version);
         IpcError error = Assert.IsType<IpcError>(failure);
         Assert.Equal(IpcErrorCodes.SizeLimitExceeded, error.Code);
         Assert.False(error.Retryable);
+
+        IpcDecodedRequest ReadRequest(ReadOnlyMemory<byte> body, IpcEndpoint endpoint, IpcProtocolVersion? pinned,
+            Guid correlationId, IpcVersionPolicy policy)
+        {
+            if (pinned.HasValue)
+            {
+                requestCorrelation.TrySetResult(correlationId);
+            }
+
+            return IpcJson.ReadRequest(body, endpoint, pinned, correlationId, policy);
+        }
     }
 
     [WindowsTheory]
-    [InlineData(IpcEndpoint.Query, "payload", IpcErrorCodes.InvalidRequest)]
-    [InlineData(IpcEndpoint.Control, "payload", IpcErrorCodes.InvalidRequest)]
-    [InlineData(IpcEndpoint.Query, "size", IpcErrorCodes.SizeLimitExceeded)]
-    [InlineData(IpcEndpoint.Control, "size", IpcErrorCodes.SizeLimitExceeded)]
-    [InlineData(IpcEndpoint.Query, "credential", IpcErrorCodes.AccessDenied)]
-    [InlineData(IpcEndpoint.Control, "credential", IpcErrorCodes.AccessDenied)]
-    [InlineData(IpcEndpoint.Query, "store", IpcErrorCodes.ServiceUnavailable)]
-    [InlineData(IpcEndpoint.Control, "store", IpcErrorCodes.ServiceUnavailable)]
-    public async Task SameMajorHandshakeFailuresUseTheOfferedMinimum(IpcEndpoint endpoint, string scenario, string code)
+    [InlineData(IpcEndpoint.Query, "payload", IpcErrorCodes.InvalidRequest, 1)]
+    [InlineData(IpcEndpoint.Query, "payload", IpcErrorCodes.InvalidRequest, 3)]
+    [InlineData(IpcEndpoint.Control, "payload", IpcErrorCodes.InvalidRequest, 1)]
+    [InlineData(IpcEndpoint.Control, "payload", IpcErrorCodes.InvalidRequest, 3)]
+    [InlineData(IpcEndpoint.Query, "size", IpcErrorCodes.SizeLimitExceeded, 1)]
+    [InlineData(IpcEndpoint.Query, "size", IpcErrorCodes.SizeLimitExceeded, 3)]
+    [InlineData(IpcEndpoint.Control, "size", IpcErrorCodes.SizeLimitExceeded, 1)]
+    [InlineData(IpcEndpoint.Control, "size", IpcErrorCodes.SizeLimitExceeded, 3)]
+    [InlineData(IpcEndpoint.Query, "credential", IpcErrorCodes.AccessDenied, 1)]
+    [InlineData(IpcEndpoint.Query, "credential", IpcErrorCodes.AccessDenied, 3)]
+    [InlineData(IpcEndpoint.Control, "credential", IpcErrorCodes.AccessDenied, 1)]
+    [InlineData(IpcEndpoint.Control, "credential", IpcErrorCodes.AccessDenied, 3)]
+    [InlineData(IpcEndpoint.Query, "store", IpcErrorCodes.ServiceUnavailable, 1)]
+    [InlineData(IpcEndpoint.Query, "store", IpcErrorCodes.ServiceUnavailable, 3)]
+    [InlineData(IpcEndpoint.Control, "store", IpcErrorCodes.ServiceUnavailable, 1)]
+    [InlineData(IpcEndpoint.Control, "store", IpcErrorCodes.ServiceUnavailable, 3)]
+    public async Task SameMajorHandshakeFailuresUseTheOfferedMinimum(IpcEndpoint endpoint, string scenario, string code, int offeredMinor)
     {
+        IpcProtocolVersion maximum = new(1, 2);
         FixturePipeAuthorizationReader store = new(find: (_, _) => scenario == "store"
             ? throw new IOException("synthetic authorization fault") : Task.FromResult<IpcCredential?>(null));
-        await using Fixture fixture = new(Authenticated, reader: store, codec: new(VersionPolicy: new(new(1, 2))));
+        await using Fixture fixture = new(Authenticated, reader: store, codec: new(VersionPolicy: new(maximum)));
         using CancellationTokenSource test = new(Limit);
         using NamedPipeClientStream client = await fixture.ConnectAsync(endpoint, test.Token);
-        IpcProtocolVersion offer = new(1, 1);
+        IpcProtocolVersion offer = new(1, offeredMinor);
         string operation = HandshakeOperation(endpoint);
         Guid id = scenario switch
         {
@@ -147,7 +181,7 @@ public sealed partial class NamedPipeEndpointTests
         };
 
         (IpcProtocolVersion version, IpcError? error) = await ReadListReplyAsync(client, endpoint, id, test.Token);
-        Assert.Equal(offer, version);
+        Assert.Equal(new IpcProtocolVersion(1, Math.Min(offeredMinor, maximum.Minor)), version);
         IpcError denial = Assert.IsType<IpcError>(error);
         Assert.Equal(code, denial.Code);
         Assert.Equal(denial.CorrelationId, (await fixture.NextAsync(test.Token)).CorrelationId);
@@ -205,19 +239,25 @@ public sealed partial class NamedPipeEndpointTests
     {
         TaskCompletionSource entered = new(TaskCreationOptions.RunContinuationsAsynchronously);
         TaskCompletionSource release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource slotReleased = new(TaskCreationOptions.RunContinuationsAsynchronously);
         Channel<TimeSpan> timers = Channel.CreateUnbounded<TimeSpan>();
         TestClock clock = new() { TimerCreated = due => timers.Writer.TryWrite(due) };
-        int calls = 0;
-        await using Fixture fixture = new(Authenticated with { Query = HandleAsync }, ShortWindows, clock);
+        int calls = 0, queryAccepts = 0;
+        await using Fixture fixture = new(Authenticated with { Query = HandleAsync }, ShortWindows, clock,
+            hooks: new(BeforeAccept: BeforeAcceptAsync));
         using CancellationTokenSource test = new(Limit);
         try
         {
             using (NamedPipeClientStream client = await fixture.ConnectAsync(IpcEndpoint.Query, test.Token))
             {
                 await OpenAsync(client, IpcEndpoint.Query, test.Token);
+                while (timers.Reader.TryRead(out _))
+                {
+                }
+
                 await SendRequestAsync(client, IpcEndpoint.Query, test.Token);
                 await entered.Task.WaitAsync(test.Token);
-                await WaitForTimerAsync(timers, ShortWindows.Query, test.Token);
+                await WaitForTimerAsync(timers, ShortWindows.PeerProbe, test.Token);
                 await SendRequestAsync(client, IpcEndpoint.Query, test.Token);
             }
 
@@ -227,13 +267,25 @@ public sealed partial class NamedPipeEndpointTests
             Assert.Contains(failure.Reason, new[] { PipeReason.RequestDeadline, PipeReason.ConnectionFailed });
             clock.Advance(ShortWindows.TerminalWrite);
             release.TrySetResult();
-            Assert.Equal(1, Volatile.Read(ref calls));
+            await slotReleased.Task.WaitAsync(test.Token);
             using NamedPipeClientStream next = await fixture.ConnectAsync(IpcEndpoint.Query, test.Token);
             await OpenAsync(next, IpcEndpoint.Query, test.Token);
+            Assert.Equal(1, Volatile.Read(ref calls));
         }
         finally
         {
             release.TrySetResult();
+        }
+
+        ValueTask BeforeAcceptAsync(IpcEndpoint endpoint, CancellationToken _)
+        {
+            // With one client, the next accept after the four initial slots follows its drain.
+            if (endpoint == IpcEndpoint.Query && Interlocked.Increment(ref queryAccepts) == 5)
+            {
+                slotReleased.TrySetResult();
+            }
+
+            return ValueTask.CompletedTask;
         }
 
         async ValueTask<PipeReply> HandleAsync(PipeRequestContext _, IpcRequest __, CancellationToken token)

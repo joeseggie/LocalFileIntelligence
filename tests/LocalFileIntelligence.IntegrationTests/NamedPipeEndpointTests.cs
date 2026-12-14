@@ -121,11 +121,13 @@ public sealed partial class NamedPipeEndpointTests
     [InlineData("bad_payload", IpcErrorCodes.InvalidRequest)]
     [InlineData("oversized_payload", IpcErrorCodes.SizeLimitExceeded)]
     [InlineData("other_major", IpcErrorCodes.ProtocolVersionMismatch)]
+    [InlineData("missing_version", IpcErrorCodes.InvalidRequest)]
     [InlineData("missing_id", null)]
     [InlineData("invalid_json", null)]
     public async Task RejectedFrameDoesNotConsumeAFollowingRequest(string variant, string? code)
     {
-        await using Fixture fixture = new(Authenticated);
+        IpcProtocolVersion maximum = new(1, 2);
+        await using Fixture fixture = new(Authenticated, codec: new(VersionPolicy: new(maximum)));
         using CancellationTokenSource test = new(Limit);
         using NamedPipeClientStream client = await fixture.ConnectAsync(IpcEndpoint.Query, test.Token);
         Guid id = Guid.NewGuid();
@@ -137,6 +139,7 @@ public sealed partial class NamedPipeEndpointTests
             "bad_payload" => $"{header}\"requestId\":\"{id:D}\",{operation}{{\"profileId\":15}}}}",
             "oversized_payload" => $"{header}\"requestId\":\"{id:D}\",{operation}{{\"profileId\":\"{new string('x', 65536)}\"}}}}",
             "other_major" => $"{header}\"requestId\":\"{id:D}\",{operation}{{}}}}",
+            "missing_version" => $"{{\"requestId\":\"{id:D}\",{operation}{{}}}}",
             "missing_id" => $"{header}{operation}{{}}}}",
             _ => "{",
         };
@@ -148,7 +151,9 @@ public sealed partial class NamedPipeEndpointTests
         await client.WriteAsync(combined.ToArray(), test.Token);
         if (code is not null)
         {
-            IpcError error = await ErrorAsync(client, IpcEndpoint.Query, id, test.Token);
+            (IpcProtocolVersion replyVersion, IpcError? failure) = await ReadListReplyAsync(client, IpcEndpoint.Query, id, test.Token);
+            Assert.Equal(variant is "other_major" or "missing_version" ? maximum : IpcProtocolVersion.Current, replyVersion);
+            IpcError error = Assert.IsType<IpcError>(failure);
             Assert.Equal(code, error.Code);
             Assert.NotEqual(id, error.CorrelationId);
             Assert.Equal(error.CorrelationId, (await fixture.NextAsync(test.Token)).CorrelationId);
