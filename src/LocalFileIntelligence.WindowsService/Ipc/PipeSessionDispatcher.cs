@@ -7,34 +7,39 @@ using LocalFileIntelligence.Infrastructure.Ipc;
 
 namespace LocalFileIntelligence.WindowsService.Ipc;
 
-internal sealed record PipeSession(IpcEndpoint Endpoint, Guid Id, VerifiedPipeClient Client);
+internal sealed record PipeSession(IpcEndpoint Endpoint, Guid Id, VerifiedPipeClient Client, IpcProtocolVersion Version);
 
 internal sealed record PipeDispatch(
     Func<PipeRequestContext, IpcRequest, CancellationToken, ValueTask<PipeReply>>? Query = null,
     Func<PipeRequestContext, IpcRequest, CancellationToken, ValueTask<PipeReply>>? Control = null);
 
 internal sealed record PipeCodecHooks(
-    Func<ReadOnlyMemory<byte>, IpcEndpoint, bool, Guid, IpcRequestReadResult>? ReadRequest = null,
-    Func<IpcRequestReadResult.Rejected, IpcEndpoint, Guid, byte[]>? WriteRejection = null);
+    Func<ReadOnlyMemory<byte>, IpcEndpoint, IpcProtocolVersion?, Guid, IpcVersionPolicy, IpcDecodedRequest>? ReadRequest = null,
+    Func<IpcRequestReadResult.Rejected, IpcEndpoint, Guid, IpcProtocolVersion, IpcVersionPolicy, byte[]>? WriteRejection = null,
+    IpcVersionPolicy? VersionPolicy = null);
 
 internal abstract record PipeReply
 {
     internal PipeReplyScope? Scope { get; init; }
     internal bool Committed { get; init; }
 
-    internal abstract byte[] Encode(IpcEndpoint endpoint, IpcRequest request, Guid correlationId);
+    internal abstract byte[] Encode(IpcEndpoint endpoint, IpcRequest request, Guid correlationId,
+        IpcProtocolVersion version, IpcVersionPolicy policy);
 
     internal sealed record Result<T>(T Value) : PipeReply where T : class
     {
-        internal override byte[] Encode(IpcEndpoint endpoint, IpcRequest request, Guid correlationId) =>
-            IpcJson.WriteResponse(IpcResponse<T>.Success(IpcProtocolVersion.Current, request.RequestId, Value),
-                endpoint, request.Operation, correlationId);
+        internal override byte[] Encode(IpcEndpoint endpoint, IpcRequest request, Guid correlationId,
+            IpcProtocolVersion version, IpcVersionPolicy policy) =>
+            IpcJson.WriteResponse(IpcResponse<T>.Success(version, request.RequestId, Value),
+                endpoint, request.Operation, correlationId, policy, allowSizeFallback: !Committed || endpoint != IpcEndpoint.Control);
     }
 
     internal sealed record Failure(string Code, bool Retryable = false) : PipeReply
     {
-        internal override byte[] Encode(IpcEndpoint endpoint, IpcRequest request, Guid correlationId) =>
-            IpcJson.WriteRejection(new(request.RequestId, IpcError.Create(Code, correlationId, Retryable)), endpoint, correlationId);
+        internal override byte[] Encode(IpcEndpoint endpoint, IpcRequest request, Guid correlationId,
+            IpcProtocolVersion version, IpcVersionPolicy policy) =>
+            IpcJson.WriteRejection(new(request.RequestId, IpcError.Create(Code, correlationId, Retryable)),
+                endpoint, correlationId, version, policy);
     }
 }
 
@@ -43,19 +48,28 @@ internal sealed class PipeSessionDispatcher(
     PipeServerTiming timing, TimeProvider clock, Action<PipeObservation> observe, PipeAuthorization? authorization,
     PipeDispatch? dispatch = null, PipeCodecHooks? codec = null)
 {
-    internal async Task RunAsync(NamedPipeServerStream stream, IpcEndpoint endpoint, Action disconnect, CancellationToken stop)
+    private readonly IpcVersionPolicy _versionPolicy = codec?.VersionPolicy ?? IpcVersionPolicy.Default;
+    private readonly TimeSpan _peerProbe = timing.PeerProbe > TimeSpan.Zero
+        && timing.PeerProbe <= timing.Query && timing.PeerProbe <= timing.Control
+        ? timing.PeerProbe : throw new ArgumentOutOfRangeException(nameof(timing), "Invalid IPC peer probe interval.");
+
+    internal async Task RunAsync(NamedPipeServerStream stream, IpcEndpoint endpoint, Action disconnect,
+        CancellationToken stop, CancellationToken retire)
     {
+        using CancellationTokenSource connection = CancellationTokenSource.CreateLinkedTokenSource(stop, retire);
         PipeSession? session = null;
-        while (!stop.IsCancellationRequested)
+        while (!connection.IsCancellationRequested)
         {
             Guid correlationId = Guid.NewGuid();
             Guid? requestId = null;
-            bool writeStarted = false;
+            IpcProtocolVersion replyVersion = session?.Version ?? _versionPolicy.Maximum;
             using CancellationTokenSource idleBudget = new(session is null ? timing.Handshake : timing.Idle, clock);
-            using CancellationTokenSource idle = CancellationTokenSource.CreateLinkedTokenSource(stop, idleBudget.Token);
+            using CancellationTokenSource idle = CancellationTokenSource.CreateLinkedTokenSource(connection.Token, idleBudget.Token);
+            using CancellationTokenSource peerLost = new();
             CancellationTokenSource? deadline = null;
             CancellationTokenSource? request = null;
             Task<PreparedReply>? outstanding = null;
+            Task? peerCancellation = null;
             try
             {
                 byte[]? body;
@@ -84,83 +98,139 @@ internal sealed class PipeSessionDispatcher(
                     return;
                 }
 
-                IpcRequestReadResult? read;
+                IpcDecodedRequest decoded;
                 try
                 {
-                    read = (codec?.ReadRequest ?? IpcJson.ReadRequest)(body, endpoint, session is not null, correlationId);
+                    decoded = (codec?.ReadRequest ?? IpcJson.ReadRequest)(
+                        body, endpoint, session?.Version, correlationId, _versionPolicy);
                 }
                 catch (Exception error) when (IsCodecFailure(error))
                 {
-                    read = null;
+                    Report(PipeReason.CodecFailed);
+                    return;
                 }
                 finally
                 {
                     CryptographicOperations.ZeroMemory(body);
                 }
 
-                if (read is null)
+                if (decoded.Outcome is not { } read)
                 {
                     Report(PipeReason.CodecFailed);
                     return;
                 }
 
-                if (read is IpcRequestReadResult.Rejected rejection)
+                requestId = read switch
                 {
-                    await WriteRejectionAsync(ReasonFor(rejection.Error.Code), rejection.RequestId, () => rejection.Error)
-                        .ConfigureAwait(false);
-                    return;
-                }
-
-                IpcRequest accepted = ((IpcRequestReadResult.Accepted)read).Request;
-                requestId = accepted.RequestId;
+                    IpcRequestReadResult.Accepted accepted => accepted.Request.RequestId,
+                    IpcRequestReadResult.Rejected rejected => rejected.RequestId,
+                    _ => throw new InvalidOperationException("The IPC decoder returned no outcome."),
+                };
+                replyVersion = session?.Version ?? _versionPolicy.SelectReplyVersion(decoded.OfferedVersion);
                 CancellationToken token = request?.Token ?? throw new InvalidOperationException("The IPC frame has no deadline.");
-                token.ThrowIfCancellationRequested();
-                outstanding = PrepareAsync(stream, endpoint, session, accepted, correlationId, token);
-                using PreparedReply result = await outstanding.WaitAsync(token).ConfigureAwait(false);
-                outstanding = null;
-                token.ThrowIfCancellationRequested();
-                if (result.Rejection is { } denial)
+                PreparedReply? prepared = null;
+                if (read is IpcRequestReadResult.Accepted entry && !token.IsCancellationRequested)
                 {
-                    if (result.Committed)
+                    outstanding = PrepareAsync(stream, endpoint, session, entry.Request, correlationId, replyVersion, token);
+                    using CancellationTokenSource probeStop = CancellationTokenSource.CreateLinkedTokenSource(token);
+                    Task<PeerFailure?> probe = WatchPeerAsync(stream, probeStop.Token);
+                    await Task.WhenAny(outstanding, probe).ConfigureAwait(false);
+                    await probeStop.CancelAsync().ConfigureAwait(false);
+                    if (await probe.ConfigureAwait(false) is { } failed)
                     {
-                        Report(denial.Reason);
+                        peerCancellation = peerLost.CancelAsync();
+                        Report(PipeReason.ConnectionFailed, failed.NativeError);
                     }
                     else
                     {
-                        await RejectAsync(denial.Reason, denial.Code, denial.Retryable).ConfigureAwait(false);
+                        try
+                        {
+                            prepared = await outstanding.WaitAsync(token).ConfigureAwait(false);
+                            outstanding = null;
+                        }
+                        catch (OperationCanceledException) when (token.IsCancellationRequested)
+                        {
+                        }
                     }
-                    return;
                 }
 
-                writeStarted = true;
-                if (!await WriteAsync(result.Body ?? throw new InvalidOperationException("The IPC reply is missing."), token)
-                    .ConfigureAwait(false))
+                using (prepared)
                 {
-                    return;
-                }
+                    bool expired = deadline?.IsCancellationRequested == true
+                        || session is null && idleBudget.IsCancellationRequested;
+                    // Select once from the sources, not the linked token. Stop wins over retirement.
+                    bool retiring = retire.IsCancellationRequested;
+                    if (peerLost.IsCancellationRequested)
+                    {
+                        return;
+                    }
 
-                session ??= result.Session;
-            }
-            catch (OperationCanceledException) when (stop.IsCancellationRequested)
-            {
-                return;
+                    if (stop.IsCancellationRequested)
+                    {
+                        if (session is not null && endpoint == IpcEndpoint.Query && requestId.HasValue)
+                        {
+                            await WriteTerminalAsync(IpcError.Create(IpcErrorCodes.ServiceUnavailable, correlationId, retryable: true),
+                                reason: null, stopping: true).ConfigureAwait(false);
+                        }
+
+                        return;
+                    }
+
+                    if (retiring)
+                    {
+                        return;
+                    }
+
+                    if (expired)
+                    {
+                        if (session is null)
+                        {
+                            Report(PipeReason.HandshakeTimeout);
+                        }
+                        else
+                        {
+                            bool query = endpoint == IpcEndpoint.Query;
+                            await WriteTerminalAsync(IpcError.Create(query ? IpcErrorCodes.IndexBusy : IpcErrorCodes.ControlTimeout,
+                                correlationId, retryable: query), PipeReason.RequestDeadline).ConfigureAwait(false);
+                        }
+
+                        return;
+                    }
+
+                    if (read is IpcRequestReadResult.Rejected rejection)
+                    {
+                        await WriteTerminalAsync(rejection.Error, ReasonFor(rejection.Error.Code)).ConfigureAwait(false);
+                        return;
+                    }
+
+                    if (prepared?.Rejection is { } denial)
+                    {
+                        if (prepared.Committed)
+                        {
+                            Report(denial.Reason);
+                        }
+                        else
+                        {
+                            await WriteTerminalAsync(IpcError.Create(denial.Code, correlationId, denial.Retryable), denial.Reason)
+                                .ConfigureAwait(false);
+                        }
+
+                        return;
+                    }
+
+                    if (!await WriteAsync(prepared?.Body ?? throw new InvalidOperationException("The IPC reply is missing."), token)
+                        .ConfigureAwait(false))
+                    {
+                        return;
+                    }
+
+                    session ??= prepared.Session;
+                }
             }
             catch (OperationCanceledException) when (request?.IsCancellationRequested ?? idle.IsCancellationRequested)
             {
-                if (session is null)
-                {
-                    Report(PipeReason.HandshakeTimeout);
-                }
-                else if (requestId.HasValue && !writeStarted)
-                {
-                    bool retryable = endpoint == IpcEndpoint.Query;
-                    await RejectAsync(PipeReason.RequestDeadline,
-                        retryable ? IpcErrorCodes.IndexBusy : IpcErrorCodes.ControlTimeout, retryable).ConfigureAwait(false);
-                }
-                else
-                {
-                    Report(deadline is null ? PipeReason.IdleTimeout : PipeReason.RequestDeadline);
-                }
+                Report(session is null ? PipeReason.HandshakeTimeout
+                    : deadline is null ? PipeReason.IdleTimeout : PipeReason.RequestDeadline);
 
                 return;
             }
@@ -171,7 +241,19 @@ internal sealed class PipeSessionDispatcher(
                     if (outstanding is not null)
                     {
                         disconnect();
-                        // Retain the instance until the timed-out handler and authorization I/O settle.
+                        // Retain the instance until cancellation, handler and authorization I/O settle.
+                        if (peerCancellation is not null)
+                        {
+                            try
+                            {
+                                await peerCancellation.ConfigureAwait(false);
+                            }
+                            catch (AggregateException)
+                            {
+                                Report(PipeReason.HandlerFailed);
+                            }
+                        }
+
                         try
                         {
                             using PreparedReply drained = await outstanding.ConfigureAwait(false);
@@ -195,60 +277,78 @@ internal sealed class PipeSessionDispatcher(
             CancellationToken BeginFrame()
             {
                 deadline = new(endpoint == IpcEndpoint.Query ? timing.Query : timing.Control, clock);
-                request = session is null
-                    ? CancellationTokenSource.CreateLinkedTokenSource(stop, deadline.Token, idleBudget.Token)
-                    : CancellationTokenSource.CreateLinkedTokenSource(stop, deadline.Token);
+                request = CancellationTokenSource.CreateLinkedTokenSource(connection.Token, deadline.Token, peerLost.Token,
+                    session is null ? idleBudget.Token : CancellationToken.None);
                 return request.Token;
             }
 
             void Report(PipeReason reason, int? nativeError = null)
             {
-                if (!stop.IsCancellationRequested)
+                if (!connection.IsCancellationRequested)
                 {
                     observe(new(PipeEvent.RequestFailed, reason, endpoint, correlationId, nativeError));
                 }
             }
 
-            Task RejectAsync(PipeReason reason, string code, bool retryable = false) =>
-                WriteRejectionAsync(reason, requestId, () => IpcError.Create(code, correlationId, retryable));
-
-            async Task WriteRejectionAsync(PipeReason reason, Guid? id, Func<IpcError> createError)
+            async Task WriteTerminalAsync(IpcError error, PipeReason? reason, bool stopping = false)
             {
-                if (stop.IsCancellationRequested)
+                if (requestId is null)
                 {
+                    if (reason.HasValue)
+                    {
+                        Report(reason.Value);
+                    }
                     return;
                 }
 
-                if (id is null)
-                {
-                    Report(reason);
-                    return;
-                }
-
-                byte[] reply;
-                try
-                {
-                    reply = (codec?.WriteRejection ?? IpcJson.WriteRejection)(new(id, createError()), endpoint, correlationId);
-                }
-                catch (Exception error) when (IsCodecFailure(error))
-                {
-                    Report(PipeReason.InvalidReply);
-                    return;
-                }
-
-                Report(reason);
                 using CancellationTokenSource budget = new(timing.TerminalWrite, clock);
-                using CancellationTokenSource terminal = CancellationTokenSource.CreateLinkedTokenSource(stop, budget.Token);
+                using CancellationTokenSource terminal = CancellationTokenSource.CreateLinkedTokenSource(
+                    budget.Token, stopping ? CancellationToken.None : retire);
+                byte[]? reply = null;
                 try
                 {
+                    if (terminal.IsCancellationRequested)
+                    {
+                        return;
+                    }
+
+                    if (ProbePeer(stream) is { } failed)
+                    {
+                        Report(PipeReason.ConnectionFailed, failed.NativeError);
+                        return;
+                    }
+
+                    try
+                    {
+                        reply = (codec?.WriteRejection ?? IpcJson.WriteRejection)(
+                            new(requestId, error), endpoint, correlationId, replyVersion, _versionPolicy);
+                    }
+                    catch (Exception failure) when (IsCodecFailure(failure))
+                    {
+                        Report(PipeReason.InvalidReply);
+                        return;
+                    }
+
+                    if (reason.HasValue)
+                    {
+                        Report(reason.Value);
+                    }
+
                     if (await WriteAsync(reply, terminal.Token).ConfigureAwait(false))
                     {
                         // DisconnectNamedPipe discards unread bytes. Give the peer the remaining budget to read.
-                        await Task.Delay(Timeout.InfiniteTimeSpan, terminal.Token).ConfigureAwait(false);
+                        await WatchPeerAsync(stream, terminal.Token).ConfigureAwait(false);
                     }
                 }
                 catch (OperationCanceledException) when (terminal.IsCancellationRequested)
                 {
+                }
+                finally
+                {
+                    if (reply is not null)
+                    {
+                        CryptographicOperations.ZeroMemory(reply);
+                    }
                 }
             }
 
@@ -268,8 +368,42 @@ internal sealed class PipeSessionDispatcher(
         }
     }
 
+    private async Task<PeerFailure?> WatchPeerAsync(NamedPipeServerStream stream, CancellationToken token)
+    {
+        try
+        {
+            while (true)
+            {
+                await Task.Delay(_peerProbe, clock, token).ConfigureAwait(false);
+                token.ThrowIfCancellationRequested();
+                if (ProbePeer(stream) is { } failure)
+                {
+                    return failure;
+                }
+            }
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+            return null;
+        }
+    }
+
+    private static PeerFailure? ProbePeer(NamedPipeServerStream stream)
+    {
+        try
+        {
+            return WindowsPipeHandles.PeekFailure(stream.SafePipeHandle) is { } error ? new(error) : null;
+        }
+        catch (ObjectDisposedException)
+        {
+            return new(null);
+        }
+    }
+
+    private sealed record PeerFailure(int? NativeError);
+
     private async Task<PreparedReply> PrepareAsync(NamedPipeServerStream stream, IpcEndpoint endpoint,
-        PipeSession? session, IpcRequest request, Guid correlationId, CancellationToken token)
+        PipeSession? session, IpcRequest request, Guid correlationId, IpcProtocolVersion version, CancellationToken token)
     {
         byte[]? body = null;
         bool committed = false;
@@ -301,7 +435,7 @@ internal sealed class PipeSessionDispatcher(
                 }
 
                 opened = new(endpoint, Guid.NewGuid(),
-                    client ?? throw new InvalidOperationException("The IPC authorizer did not bind a credential."));
+                    client ?? throw new InvalidOperationException("The IPC authorizer did not bind a credential."), version);
                 reply = endpoint == IpcEndpoint.Query
                     ? new PipeReply.Result<OpenSessionResult>(new() { SessionId = opened.Id, Locality = opened.Client.Locality })
                     : new PipeReply.Result<OpenControlSessionResult>(new() { SessionId = opened.Id });
@@ -333,7 +467,7 @@ internal sealed class PipeSessionDispatcher(
             committed = endpoint == IpcEndpoint.Control && reply.Committed;
             try
             {
-                body = reply.Encode(endpoint, request, correlationId);
+                body = reply.Encode(endpoint, request, correlationId, version, _versionPolicy);
             }
             catch (Exception error) when (IsCodecFailure(error))
             {

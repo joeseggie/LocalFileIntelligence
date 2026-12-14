@@ -32,6 +32,7 @@ public sealed class ArchitectureTests
             "System.Text.Encoding.Extensions", "System.Text.Encodings.Web", "System.Text.Json",
         ];
         Assert.All(contracts.GetReferencedAssemblies(), reference => Assert.Contains(reference.Name, bcl));
+        Assert.DoesNotContain(typeof(IpcVersionPolicy), contracts.GetExportedTypes());
         const BindingFlags publicDeclared = BindingFlags.Public | BindingFlags.Instance | BindingFlags.Static | BindingFlags.DeclaredOnly;
         foreach (Type type in contracts.GetExportedTypes())
         {
@@ -44,6 +45,7 @@ public sealed class ArchitectureTests
                     && !method.IsDefined(typeof(CompilerGeneratedAttribute), inherit: false))
                     .SelectMany(method => method.GetParameters().Select(parameter => parameter.ParameterType).Append(method.ReturnType))))
             {
+                Assert.NotEqual(typeof(IpcVersionPolicy), memberType);
                 Assert.True(IsWireType(memberType, contracts)
                     || (type == typeof(IpcJson) && (memberType == typeof(ReadOnlyMemory<byte>) || memberType == typeof(byte[]))),
                     $"{type.Name} exposes {memberType}, which is not an allowed IPC type.");

@@ -43,7 +43,7 @@ public static class IpcErrorCodes
         AccessDenied => "Access is denied.",
         InvalidRequest => "The IPC message is invalid.",
         UnknownOperation => "The IPC operation is not supported on this endpoint.",
-        ProtocolVersionMismatch => "The IPC protocol major version is not supported.",
+        ProtocolVersionMismatch => "The IPC protocol version is not supported for this connection.",
         RootPathUnsupported => "The selected root is not supported.",
         RootStorageOverlap => "The selected root overlaps the service data directory.",
         RootOverlap => "The selected root conflicts with an existing registration.",

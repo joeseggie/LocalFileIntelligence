@@ -542,9 +542,13 @@ public sealed class IpcContractTests
         Assert.Equal(RequestId, Reject(overLimit, IpcErrorCodes.SizeLimitExceeded).RequestId);
     }
 
-    [Fact]
-    public void OversizeEncodedResponseIsReplacedBeforeItCanBeSent()
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    public void OversizeEncodedResponseIsReplacedOnlyWhenFallbackIsAllowed(int minor)
     {
+        IpcProtocolVersion version = new(1, minor);
+        IpcVersionPolicy policy = new(new(1, 2));
         const int rowCount = 32;
         static ListManagedRootsResult Page(int pathCharacters) => new()
         {
@@ -553,21 +557,55 @@ public sealed class IpcContractTests
                 .ToArray(),
             NextAfterRootId = null,
         };
-        byte[] Build(int characters) =>
-            IpcJson.WriteResponse(Success(Page(characters)), IpcEndpoint.Control, ControlOperations.ListManagedRoots, CorrelationId);
+        IpcResponse<ListManagedRootsResult> Response(int characters) =>
+            IpcResponse<ListManagedRootsResult>.Success(version, RequestId, Page(characters));
+        byte[] Build(IpcResponse<ListManagedRootsResult> response) => minor == 0
+            ? IpcJson.WriteResponse(response, IpcEndpoint.Control, ControlOperations.ListManagedRoots, CorrelationId)
+            : IpcJson.WriteResponse(response, IpcEndpoint.Control, ControlOperations.ListManagedRoots, CorrelationId, policy);
 
-        int remaining = IpcLimits.MaxBodyBytes - Build(0).Length;
-        byte[] atLimit = Build(remaining);
+        int remaining = IpcLimits.MaxBodyBytes - Build(Response(0)).Length;
+        byte[] atLimit = Build(Response(remaining));
         Assert.Equal(IpcLimits.MaxFrameBytes, atLimit.Length + IpcLimits.FramePrefixBytes);
         Assert.Null(IpcJson.ReadResponse<ListManagedRootsResult>(
             atLimit, IpcEndpoint.Control, ControlOperations.ListManagedRoots, RequestId).Error);
+        IpcResponse<ListManagedRootsResult> oversized = Response(remaining + 1);
         IpcResponse<ListManagedRootsResult> replacement =
-            IpcJson.ReadResponse<ListManagedRootsResult>(Build(remaining + 1), IpcEndpoint.Control, ControlOperations.ListManagedRoots, RequestId);
+            IpcJson.ReadResponse<ListManagedRootsResult>(Build(oversized), IpcEndpoint.Control, ControlOperations.ListManagedRoots, RequestId);
+        Assert.Equal(version, replacement.ProtocolVersion);
         Assert.Null(replacement.Result);
         IpcError error = Assert.IsType<IpcError>(replacement.Error);
         Assert.Equal(IpcErrorCodes.SizeLimitExceeded, error.Code);
         Assert.Equal(CorrelationId, error.CorrelationId);
         Assert.False(error.Retryable);
+        IpcProtocolException withoutFallback = Assert.Throws<IpcProtocolException>(() => IpcJson.WriteResponse(
+            oversized, IpcEndpoint.Control, ControlOperations.ListManagedRoots, CorrelationId, policy, allowSizeFallback: false));
+        Assert.Equal(IpcErrorCodes.SizeLimitExceeded, withoutFallback.Code);
+    }
+
+    [Fact]
+    public void PinnedRequestRejectsVersionDriftBeforeBindingAnUnknownPayloadField()
+    {
+        var decoded = IpcJson.ReadRequest(RequestBody(QueryOperations.SearchFiles, """{"query":"synthetic","future":true}""", minor: 1),
+            IpcEndpoint.Query, CurrentVersion, CorrelationId, new(new(1, 2)));
+        Assert.Equal(new IpcProtocolVersion(1, 1), decoded.OfferedVersion);
+        var rejected = Assert.IsType<IpcRequestReadResult.Rejected>(decoded.Outcome);
+        Assert.Equal(RequestId, rejected.RequestId);
+        Assert.Equal(IpcErrorCodes.ProtocolVersionMismatch, rejected.Error.Code);
+    }
+
+    [Theory]
+    [InlineData(IpcEndpoint.Query, QueryOperations.OpenSession, false)]
+    [InlineData(IpcEndpoint.Control, ControlOperations.OpenSession, false)]
+    [InlineData(IpcEndpoint.Query, QueryOperations.OpenSession, true)]
+    [InlineData(IpcEndpoint.Control, ControlOperations.OpenSession, true)]
+    public void NegotiationDoesNotPermitExtraHandshakeMembers(IpcEndpoint endpoint, string operation, bool envelope)
+    {
+        string capability = Convert.ToBase64String(new byte[32]).TrimEnd('=');
+        string body = Encoding.UTF8.GetString(RequestBody(operation,
+            $$"""{"profileId":"synthetic","capability":"{{capability}}"}""", minor: 2));
+        body = body.Insert(body.Length - (envelope ? 1 : 2), ""","future":true""");
+        var decoded = IpcJson.ReadRequest(Encoding.UTF8.GetBytes(body), endpoint, pinned: null, CorrelationId, new(new(1, 2)));
+        Assert.Equal(IpcErrorCodes.InvalidRequest, Assert.IsType<IpcRequestReadResult.Rejected>(decoded.Outcome).Error.Code);
     }
 
     private static ManagedRoot Root(long id, string path,

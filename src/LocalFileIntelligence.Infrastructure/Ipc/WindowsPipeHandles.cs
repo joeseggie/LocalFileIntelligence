@@ -96,6 +96,9 @@ internal static class WindowsPipeHandles
 
     internal static bool IsDisconnected(int? error) => error is BrokenPipe or NoData or NotConnected;
 
+    internal static int? PeekFailure(SafePipeHandle handle) =>
+        PeekNamedPipe(handle, 0, 0, 0, 0, 0) ? null : Marshal.GetLastPInvokeError();
+
     internal static int? ErrorCode(Exception error) => error switch
     {
         Win32Exception native => native.NativeErrorCode,
@@ -119,4 +122,9 @@ internal static class WindowsPipeHandles
     [DllImport("kernel32.dll", ExactSpelling = true, SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool DisconnectNamedPipe(SafePipeHandle pipe);
+
+    [DllImport("kernel32.dll", ExactSpelling = true, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool PeekNamedPipe(SafePipeHandle pipe, nint buffer, uint bufferSize,
+        nint bytesRead, nint bytesAvailable, nint bytesLeftInMessage);
 }

@@ -19,7 +19,8 @@ internal sealed record PipeClientHooks(
     Func<NamedPipeClientStream, SecurityIdentifier, CancellationToken, ValueTask<PipeServerVerification>>? VerifyServer = null,
     Func<IpcEndpoint, CancellationToken, ValueTask<OpenSessionRequest>>? ReadCapability = null,
     Action? ReplyDecoded = null,
-    Func<NamedPipeClientStream, CancellationToken, Task>? ConnectPipe = null);
+    Func<NamedPipeClientStream, CancellationToken, Task>? ConnectPipe = null,
+    IpcVersionPolicy? VersionPolicy = null);
 
 [SupportedOSPlatform("windows")]
 public sealed class NamedPipeClient : IAsyncDisposable
@@ -32,6 +33,7 @@ public sealed class NamedPipeClient : IAsyncDisposable
     private readonly TimeSpan _connectBudget;
     private readonly TimeSpan _handshakeBudget;
     private readonly TimeSpan _requestBudget;
+    private readonly IpcVersionPolicy _versionPolicy;
     private readonly PipeClientHooks? _hooks;
     private readonly bool _foreground;
     private readonly Func<IpcEndpoint, CancellationToken, ValueTask<OpenSessionRequest>>? _readCapability;
@@ -89,6 +91,7 @@ public sealed class NamedPipeClient : IAsyncDisposable
         _handshakeBudget = hooks?.HandshakeBudget ?? TimeSpan.FromSeconds(10);
         _requestBudget = hooks?.RequestBudget ?? TimeSpan.FromSeconds(endpoint == IpcEndpoint.Query
             ? IpcLimits.QueryDeadlineSeconds : IpcLimits.ControlDeadlineSeconds);
+        _versionPolicy = hooks?.VersionPolicy ?? IpcVersionPolicy.Default;
         _hooks = hooks;
     }
 
@@ -196,8 +199,8 @@ public sealed class NamedPipeClient : IAsyncDisposable
         where TRequest : class where TResult : class
     {
         cancellationToken.ThrowIfCancellationRequested();
-        ValidateOperation<TRequest, TResult>(operation, opensSession);
-        Connection connection = AdmitExchange(opensSession);
+        IpcOperation definition = ValidateOperation<TRequest, TResult>(operation, opensSession);
+        Connection connection = AdmitExchange(operation, definition, opensSession, out IpcProtocolVersion version);
         bool keep = false;
         bool controlBodyIssued = false;
         try
@@ -220,7 +223,7 @@ public sealed class NamedPipeClient : IAsyncDisposable
                 byte[] request;
                 try
                 {
-                    request = IpcJson.WriteRequest(new IpcRequest<TRequest>(IpcProtocolVersion.Current, requestId, operation, payload));
+                    request = IpcJson.WriteRequest(new IpcRequest<TRequest>(version, requestId, operation, payload), _versionPolicy);
                 }
                 catch (IpcProtocolException error)
                 {
@@ -243,7 +246,8 @@ public sealed class NamedPipeClient : IAsyncDisposable
                 try
                 {
                     token.ThrowIfCancellationRequested();
-                    reply = IpcJson.ReadResponse<TResult>(response, _endpoint, operation, requestId);
+                    reply = IpcJson.ReadResponse<TResult>(response, _endpoint, operation, requestId, _versionPolicy,
+                        opensSession ? null : version);
                 }
                 finally
                 {
@@ -258,6 +262,7 @@ public sealed class NamedPipeClient : IAsyncDisposable
                         if (opensSession)
                         {
                             CheckCompletionLocked(connection, cancellationToken, deadline);
+                            connection.Version = reply.ProtocolVersion;
                             connection.Stage = Stage.Session;
                             keep = true;
                         }
@@ -286,7 +291,7 @@ public sealed class NamedPipeClient : IAsyncDisposable
         }
     }
 
-    private Connection AdmitExchange(bool opensSession)
+    private Connection AdmitExchange(string operation, IpcOperation definition, bool opensSession, out IpcProtocolVersion version)
     {
         lock (_gate)
         {
@@ -313,12 +318,18 @@ public sealed class NamedPipeClient : IAsyncDisposable
                     ? IpcClientFailureKind.SessionAlreadyOpen : IpcClientFailureKind.SessionRequired);
             }
 
+            version = opensSession ? _versionPolicy.Maximum : connection.Version;
+            if (!_versionPolicy.SupportsOperation(operation, definition, version))
+            {
+                throw new IpcClientException(IpcClientFailureKind.InvalidOperation);
+            }
+
             connection.Operation = new(TaskCreationOptions.RunContinuationsAsynchronously);
             return connection;
         }
     }
 
-    private void ValidateOperation<TRequest, TResult>(string operation, bool opensSession)
+    private IpcOperation ValidateOperation<TRequest, TResult>(string operation, bool opensSession)
     {
         if (opensSession != (operation is QueryOperations.OpenSession or ControlOperations.OpenSession)
             || IpcOperation.Find(operation) is not { } definition || definition.Endpoint != _endpoint
@@ -326,6 +337,8 @@ public sealed class NamedPipeClient : IAsyncDisposable
         {
             throw new IpcClientException(IpcClientFailureKind.InvalidOperation);
         }
+
+        return definition;
     }
 
     private async ValueTask<OpenSessionRequest> ReadHandshakeAsync(Connection connection, CancellationToken token)
@@ -516,6 +529,7 @@ public sealed class NamedPipeClient : IAsyncDisposable
         internal NamedPipeClientStream Pipe { get; } = pipe;
         internal CancellationTokenSource Stop { get; } = new();
         internal Stage Stage { get; set; }
+        internal IpcProtocolVersion Version { get; set; }
         internal TaskCompletionSource? Operation { get; set; }
         internal Task? Closing { get; set; }
         internal CancellationTokenSource? HandshakeDeadline { get; set; }

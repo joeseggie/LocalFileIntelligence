@@ -95,8 +95,11 @@ bounded local query and control pipes before the startup pass. If either pipe
 cannot bind safely, indexing continues while the worker retries. LFI-052 adds
 the async v1 client and [explicit foreground routing](docs/ipc-contracts.md#client-transport-and-foreground-routing).
 LFI-053 verifies Windows pipe identities, separates query and control credentials,
-and rechecks credentials and reply grants before sending results. Credentials cannot
-yet be provisioned in normal deployments, and no index or control handlers are wired.
+and rechecks credentials and reply grants before sending results. LFI-054 pins the
+negotiated version per connection and handles peer loss, deadlines and worker stop
+without replaying uncertain controls. Synthetic Windows pipe tests exercise concurrent
+authenticated clients. Credentials cannot yet be provisioned in normal deployments,
+and no index or control handlers are wired.
 Neither Desktop nor MCP connects yet. [Approved VM evidence](docs/development-guide.md#approved-ipc-identity-vm-checks)
 is still pending.
 
