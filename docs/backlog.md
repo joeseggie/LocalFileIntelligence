@@ -48,10 +48,10 @@ LFI-050 defines the [internal v1 IPC contract](ipc-contracts.md). LFI-051 hosts
 bounded local query and control pipes with frame checks, isolated dispatch and
 degraded retry. LFI-052 adds the async client and explicit foreground routing.
 LFI-053 adds mutual Windows identity checks, endpoint-specific credentials and a
-pre-reply authorization fence. Production credential provisioning and handlers
-are not wired. The approved disposable-VM checks remain open; LFI-054 still owns
-negotiation and full disconnect semantics. The Phase 5 gate for concurrent
-authorized clients is not met.
+pre-reply authorization fence. LFI-054 implements per-connection version pinning,
+peer-loss cancellation and bounded terminal replies. Production credential
+provisioning and handlers are not wired. The approved disposable-VM checks and
+Phase 5 gate for concurrent authorized Desktop/MCP clients remain open.
 
 Before adding an IPC or polling consumer for index status (including LFI-061),
 bound read costs as job and scan histories grow. Define bounded history retention

@@ -145,7 +145,8 @@ retires the pair and triggers bounded retries without stopping indexing.
   allocation; maximum 1 MiB/frame and 64 KiB/request payload.
 - Request envelope: `protocolVersion`, `requestId` (UUID), `operation`, `payload`.
   Responses match the ID and echo the operation on success, or carry a stable
-  error. Reject major-version mismatch.
+  error. [ADR-025](decisions/025-ipc-negotiation-and-request-lifecycle.md) pins the
+  same-major handshake selection in both directions and rejects version drift.
 - Four query slots and two control slots, one in-flight request per connection,
   no application accept queue. Both use a 10-second request deadline and reuse
   healthy handles across disconnects. See [runtime behavior](ipc-contracts.md#hosted-transport).
@@ -155,7 +156,8 @@ LFI-052 provides a Windows-only async Infrastructure client with a fixed endpoin
 bounded deadlines and explicit reconnect, plus opt-in foreground instance routing.
 Installed verification checks the handle's descriptor and read-only SCM identity;
 foreground verification also needs a trusted live process handle and is test-only.
-LFI-054 owns negotiation and end-to-end shutdown/disconnect behavior. Phase 5 needs
+LFI-054 cancels work on detected peer loss, bounds terminal replies and drains
+pending work before slot reuse or storage disposal. Phase 5 still needs
 [approved Windows VM evidence](development-guide.md#approved-ipc-identity-vm-checks)
 and concurrent authorized Desktop/MCP clients. Same-user pipe tests do not establish
 those properties.

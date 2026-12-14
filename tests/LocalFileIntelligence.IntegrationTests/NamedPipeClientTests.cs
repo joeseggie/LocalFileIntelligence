@@ -22,7 +22,7 @@ using static LocalFileIntelligence.IntegrationTests.SqliteConnectionFactoryTests
 namespace LocalFileIntelligence.IntegrationTests;
 
 [SupportedOSPlatform("windows")]
-public sealed class NamedPipeClientTests
+public sealed partial class NamedPipeClientTests
 {
     private const string Profile = QueryProfile;
     private const string Capability = QueryCapability;
@@ -343,35 +343,50 @@ public sealed class NamedPipeClientTests
     }
 
     [WindowsTheory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task MissingAndSaturatedPipesHaveBoundedConnects(bool saturated)
+    [InlineData(IpcEndpoint.Control, 0)]
+    [InlineData(IpcEndpoint.Control, 2)]
+    [InlineData(IpcEndpoint.Query, 4)]
+    public async Task MissingAndSaturatedPipesHaveBoundedConnects(IpcEndpoint endpoint, int slots)
     {
         using CancellationTokenSource test = new(Limit);
-        await using Fixture? fixture = saturated ? new(new(), clock: new TestClock()) : null;
-        using NamedPipeClientStream? first = fixture is null ? null : await fixture.ConnectAsync(IpcEndpoint.Control, test.Token);
-        using NamedPipeClientStream? second = fixture is null ? null : await fixture.ConnectAsync(IpcEndpoint.Control, test.Token);
+        await using Fixture? fixture = slots == 0 ? null : new(new(), clock: new TestClock());
+        List<NamedPipeClientStream> occupied = [];
         Channel<TimeSpan> timers = Channel.CreateUnbounded<TimeSpan>();
         TestClock clock = new() { TimerCreated = due => timers.Writer.TryWrite(due) };
         PipeClientHooks hooks = new(Clock: clock, ConnectBudget: Budget);
         await using NamedPipeClient client = fixture is null
-            ? new(CurrentOwner(), IpcEndpoint.Control, Guid.NewGuid(), hooks) : NewAdapter(fixture, IpcEndpoint.Control, hooks);
+            ? new(CurrentOwner(), endpoint, Guid.NewGuid(), hooks) : NewAdapter(fixture, endpoint, hooks);
         CallerContext context = new();
 
-        Task connecting = await context.InvokeAsync(() => client.ConnectAsync(test.Token), test.Token);
-        Assert.Equal(Budget, await timers.Reader.ReadAsync(test.Token));
-        Assert.False(connecting.IsCompleted);
-        await FailsAsync(IpcClientFailureKind.OperationInProgress, () => client.ConnectAsync(test.Token));
-        clock.Advance(Budget);
-        await FailsAsync(IpcClientFailureKind.ConnectUnavailable, () => connecting);
-        Assert.Equal(0, context.Posts);
+        try
+        {
+            if (fixture is not null)
+            {
+                for (int i = 0; i < slots; ++i)
+                {
+                    occupied.Add(await fixture.ConnectAsync(endpoint, test.Token));
+                }
+            }
 
-        using CancellationTokenSource caller = CancellationTokenSource.CreateLinkedTokenSource(test.Token);
-        Task cancelled = client.ConnectAsync(caller.Token);
-        Assert.Equal(Budget, await timers.Reader.ReadAsync(test.Token));
-        await caller.CancelAsync();
-        OperationCanceledException error = await Assert.ThrowsAsync<OperationCanceledException>(() => cancelled.WaitAsync(Limit));
-        Assert.Equal(caller.Token, error.CancellationToken);
+            Task connecting = await context.InvokeAsync(() => client.ConnectAsync(test.Token), test.Token);
+            Assert.Equal(Budget, await timers.Reader.ReadAsync(test.Token));
+            Assert.False(connecting.IsCompleted);
+            await FailsAsync(IpcClientFailureKind.OperationInProgress, () => client.ConnectAsync(test.Token));
+            clock.Advance(Budget);
+            await FailsAsync(IpcClientFailureKind.ConnectUnavailable, () => connecting);
+            Assert.Equal(0, context.Posts);
+
+            using CancellationTokenSource caller = CancellationTokenSource.CreateLinkedTokenSource(test.Token);
+            Task cancelled = client.ConnectAsync(caller.Token);
+            Assert.Equal(Budget, await timers.Reader.ReadAsync(test.Token));
+            await caller.CancelAsync();
+            OperationCanceledException error = await Assert.ThrowsAsync<OperationCanceledException>(() => cancelled.WaitAsync(Limit));
+            Assert.Equal(caller.Token, error.CancellationToken);
+        }
+        finally
+        {
+            occupied.ForEach(static connection => connection.Dispose());
+        }
     }
 
     [WindowsFact]
@@ -587,6 +602,7 @@ public sealed class NamedPipeClientTests
             Assert.Equal(IpcErrorCodes.IndexBusy, reply.Code);
             Assert.True(reply.Retryable);
             Assert.Equal((await fixture.NextAsync(test.Token)).CorrelationId, reply.CorrelationId);
+            serverClock.Advance(PipeServerTiming.Default.TerminalWrite);
         }
         else
         {
@@ -841,16 +857,17 @@ public sealed class NamedPipeClientTests
             return Assert.IsType<IpcRequestReadResult.Accepted>(IpcJson.ReadRequest(body, _endpoint, hasSession, Guid.NewGuid())).Request;
         }
 
-        internal ValueTask ReplyToHandshakeAsync(IpcRequest request, CancellationToken token)
+        internal ValueTask ReplyToHandshakeAsync(IpcRequest request, CancellationToken token, IpcProtocolVersion? version = null)
         {
             PipeReply reply = _endpoint == IpcEndpoint.Query
                 ? new PipeReply.Result<OpenSessionResult>(new() { SessionId = Guid.NewGuid(), Locality = DeclaredLocality.Unknown })
                 : new PipeReply.Result<OpenControlSessionResult>(new() { SessionId = Guid.NewGuid() });
-            return ReplyAsync(request, reply, token);
+            return ReplyAsync(request, reply, token, version);
         }
 
-        internal ValueTask ReplyAsync(IpcRequest request, PipeReply reply, CancellationToken token) =>
-            IpcFrames.WriteAsync(Pipe, reply.Encode(_endpoint, request, Guid.NewGuid()), token);
+        internal ValueTask ReplyAsync(IpcRequest request, PipeReply reply, CancellationToken token, IpcProtocolVersion? version = null) =>
+            IpcFrames.WriteAsync(Pipe, reply.Encode(_endpoint, request, Guid.NewGuid(),
+                version ?? IpcProtocolVersion.Current, version.HasValue ? new(version.Value) : IpcVersionPolicy.Default), token);
 
         public void Dispose() => Pipe.Dispose();
     }

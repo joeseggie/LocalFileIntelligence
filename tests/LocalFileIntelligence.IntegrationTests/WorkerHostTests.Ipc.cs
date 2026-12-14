@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Globalization;
 using System.IO.Pipes;
 using System.Security.AccessControl;
@@ -548,8 +549,10 @@ public sealed partial class WorkerHostTests
         await AssertNoPipePairAsync(names);
     }
 
-    [WindowsFact]
-    public async Task IpcStopDisconnectsActiveAndIdleClientsWhileTheHandlerDrains()
+    [WindowsTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task IpcStopDisconnectsActiveAndIdleClientsWhileTheHandlerDrains(bool indexingFailure)
     {
         using (SqliteConnectionFactory seed = await CreateMigratedAsync(Data))
         {
@@ -562,11 +565,13 @@ public sealed partial class WorkerHostTests
         TaskCompletionSource entered = new(TaskCreationOptions.RunContinuationsAsynchronously);
         TaskCompletionSource cancelled = new(TaskCreationOptions.RunContinuationsAsynchronously);
         TaskCompletionSource release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        using ManualResetEventSlim failIndexing = new();
         using CancellationTokenSource stop = new(TestTimeout);
         using StartupOutput output = new();
         using StringWriter error = new(CultureInfo.InvariantCulture);
         int exit;
         Task<int> host = RunForegroundAsync(Data, output, error, stop.Token, new(DrainTimeout: TestTimeout,
+            IndexingClock: indexingFailure ? new FailedStartupClock(failIndexing) : null,
             Ipc: new(NameSuffix: suffix, Dispatch: new(Query: WaitForDrainAsync))));
         try
         {
@@ -576,12 +581,28 @@ public sealed partial class WorkerHostTests
             using NamedPipeClientStream client = NewClient(names, IpcEndpoint.Query);
             await client.ConnectAsync(stop.Token);
             await OpenAsync(client, IpcEndpoint.Query, stop.Token);
-            await SendAsync(client, QueryOperations.ListIndexRoots, new ListIndexRootsRequest(), stop.Token);
+            Guid request = await SendAsync(client, QueryOperations.ListIndexRoots, new ListIndexRootsRequest(), stop.Token);
+            using NamedPipeClientStream partial = NewClient(names, IpcEndpoint.Query);
+            await partial.ConnectAsync(stop.Token);
+            await partial.WriteAsync(new byte[] { 16 }, stop.Token);
             await entered.Task.WaitAsync(stop.Token);
-            stop.Cancel();
-            await cancelled.Task.WaitAsync(TestTimeout);
+            if (indexingFailure)
+            {
+                failIndexing.Set();
+            }
+            else
+            {
+                stop.Cancel();
+            }
+
             using CancellationTokenSource disconnect = new(TimeSpan.FromSeconds(5));
-            await Task.WhenAll(AssertClosedAsync(client, disconnect.Token), AssertClosedAsync(idle, disconnect.Token));
+            IpcError stopping = await ErrorAsync(client, IpcEndpoint.Query, request, disconnect.Token);
+            Assert.Equal(IpcErrorCodes.ServiceUnavailable, stopping.Code);
+            Assert.True(stopping.Retryable);
+            Assert.NotEqual(request, stopping.CorrelationId);
+            await cancelled.Task.WaitAsync(disconnect.Token);
+            await Task.WhenAll(AssertClosedAsync(client, disconnect.Token), AssertClosedAsync(idle, disconnect.Token),
+                AssertClosedAsync(partial, disconnect.Token));
             Assert.False(host.IsCompleted);
             Assert.Throws<IOException>(() =>
             {
@@ -592,14 +613,29 @@ public sealed partial class WorkerHostTests
         }
         finally
         {
-            stop.Cancel();
+            failIndexing.Set();
             release.TrySetResult();
-            exit = await host.WaitAsync(TimeSpan.FromSeconds(5));
+            if (!indexingFailure)
+            {
+                stop.Cancel();
+            }
+
+            exit = await host.WaitAsync(TestTimeout);
         }
 
-        Assert.Equal(0, exit);
-        Assert.Empty(error.ToString());
-        Assert.DoesNotContain(ReadDiagnostics(Data), record => Code(record) is "HOST_WORKER_FAILED" or "HOST_STOP_TIMEOUT");
+        Assert.Equal(indexingFailure ? 8 : 0, exit);
+        if (indexingFailure)
+        {
+            Assert.Contains("HOST_WORKER_FAILED", error.ToString());
+            Assert.DoesNotContain("private-synthetic-startup-fault", error.ToString());
+        }
+        else
+        {
+            Assert.Empty(error.ToString());
+            Assert.DoesNotContain(ReadDiagnostics(Data), record => Code(record) == "HOST_WORKER_FAILED");
+        }
+
+        Assert.DoesNotContain(ReadDiagnostics(Data), record => Code(record) == "HOST_STOP_TIMEOUT");
         using WorkerStorageOwner next = await SqliteConnectionFactory.CreateForWorkerAsync(Data);
         await AssertNoPipePairAsync(names);
 
@@ -609,6 +645,143 @@ public sealed partial class WorkerHostTests
             entered.TrySetResult();
             await release.Task;
             return QueryResult();
+        }
+    }
+
+    [WindowsFact]
+    public async Task IpcStopLeavesOnlyAnIssuedMutationWithUnknownOutcome()
+    {
+        using (SqliteConnectionFactory seed = await CreateMigratedAsync(Data))
+        {
+            await SeedCredentialAsync(seed, IpcEndpoint.Control);
+        }
+
+        using Process self = Process.GetCurrentProcess();
+        Guid instance = Guid.NewGuid();
+        SecurityIdentifier owner = new(WindowsServiceTokenFactsReader.ReadPrimaryUserSid());
+        TaskCompletionSource readEntered = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource writeEntered = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        using CancellationTokenSource test = new(TestTimeout);
+        using CancellationTokenSource stop = CancellationTokenSource.CreateLinkedTokenSource(test.Token);
+        using StartupOutput output = new();
+        using StringWriter error = new(CultureInfo.InvariantCulture);
+        Task<int> host = RunForegroundAsync(Data, output, error, stop.Token, new(
+            Ipc: new(NameSuffix: instance, Dispatch: new(Control: WaitForStopAsync))));
+        try
+        {
+            await using NamedPipeClient read = new(owner, IpcEndpoint.Control, instance, self.SafeHandle, GetControlCapability);
+            await using NamedPipeClient write = new(owner, IpcEndpoint.Control, instance, self.SafeHandle, GetControlCapability);
+            await Task.WhenAll(read.ConnectAsync(test.Token), write.ConnectAsync(test.Token));
+            Assert.NotNull((await read.OpenControlSessionAsync(test.Token)).Result);
+            Assert.NotNull((await write.OpenControlSessionAsync(test.Token)).Result);
+            var listing = read.SendAsync<ListManagedRootsRequest, ListManagedRootsResult>(
+                ControlOperations.ListManagedRoots, new(), test.Token);
+            var mutation = write.SendAsync<RootIdRequest, RemoveRootResult>(ControlOperations.RemoveRoot, new() { RootId = 1 }, test.Token);
+            await Task.WhenAll(readEntered.Task, writeEntered.Task).WaitAsync(test.Token);
+            await stop.CancelAsync();
+            IpcClientException readFailure = await Assert.ThrowsAsync<IpcClientException>(() => listing);
+            IpcClientException writeFailure = await Assert.ThrowsAsync<IpcClientException>(() => mutation);
+            Assert.Equal(IpcClientFailureKind.Disconnected, readFailure.Kind);
+            Assert.Equal(IpcClientFailureKind.Disconnected, writeFailure.Kind);
+            Assert.False(readFailure.OutcomeUnknown);
+            Assert.True(writeFailure.OutcomeUnknown);
+        }
+        finally
+        {
+            await stop.CancelAsync();
+            Assert.Equal(0, await host.WaitAsync(TestTimeout));
+        }
+
+        Assert.Empty(error.ToString());
+
+        static ValueTask<OpenSessionRequest> GetControlCapability(IpcEndpoint endpoint, CancellationToken _) =>
+            ValueTask.FromResult(Handshake(endpoint));
+
+        async ValueTask<PipeReply> WaitForStopAsync(PipeRequestContext _, IpcRequest request, CancellationToken token)
+        {
+            (request.Operation == ControlOperations.ListManagedRoots ? readEntered : writeEntered).TrySetResult();
+            await Task.Delay(Timeout.InfiniteTimeSpan, token);
+            throw new InvalidOperationException("The synthetic handler did not observe stop.");
+        }
+    }
+
+    [WindowsFact]
+    public async Task ForegroundWorkerServesTwoIndependentAuthenticatedClientsConcurrently()
+    {
+        OpenSessionRequest independent = new()
+        {
+            ProfileId = "synthetic-second-query",
+            Capability = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        };
+        long firstId, secondId;
+        using (SqliteConnectionFactory seed = await CreateMigratedAsync(Data))
+        {
+            await SeedCredentialAsync(seed, IpcEndpoint.Query);
+            await InsertCredentialAsync(seed, independent, "query", default);
+            SqliteIpcAuthorizationReader reader = new(seed);
+            firstId = Assert.IsType<IpcCredential>(await reader.FindCredentialAsync(QueryProfile, default)).Id;
+            secondId = Assert.IsType<IpcCredential>(await reader.FindCredentialAsync(independent.ProfileId, default)).Id;
+        }
+
+        using Process self = Process.GetCurrentProcess();
+        Guid instance = Guid.NewGuid();
+        SecurityIdentifier owner = new(WindowsServiceTokenFactsReader.ReadPrimaryUserSid());
+        TaskCompletionSource entered = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        using CancellationTokenSource stop = new(TestTimeout);
+        using StartupOutput output = new();
+        using StringWriter error = new(CultureInfo.InvariantCulture);
+        Task<int> host = RunForegroundAsync(Data, output, error, stop.Token, new(
+            Ipc: new(NameSuffix: instance, Dispatch: new(Query: QueryAsync))));
+        try
+        {
+            await using NamedPipeClient first = new(owner, IpcEndpoint.Query, instance, self.SafeHandle,
+                static (endpoint, _) => ValueTask.FromResult(Handshake(endpoint)));
+            await using NamedPipeClient second = new(owner, IpcEndpoint.Query, instance, self.SafeHandle,
+                (_, _) => ValueTask.FromResult(independent));
+            await Task.WhenAll(first.ConnectAsync(stop.Token), second.ConnectAsync(stop.Token));
+            var sessions = await Task.WhenAll(first.OpenQuerySessionAsync(stop.Token), second.OpenQuerySessionAsync(stop.Token));
+            Assert.NotEqual(Assert.IsType<OpenSessionResult>(sessions[0].Result).SessionId,
+                Assert.IsType<OpenSessionResult>(sessions[1].Result).SessionId);
+
+            var held = SearchAsync(first);
+            await entered.Task.WaitAsync(stop.Token);
+            var other = await SearchAsync(second);
+            Assert.Equal(secondId, Assert.IsType<SearchFilesResult>(other.Result).IndexRevision);
+            Assert.False(held.IsCompleted);
+            release.TrySetResult();
+            var completed = await held;
+            Assert.Equal(firstId, Assert.IsType<SearchFilesResult>(completed.Result).IndexRevision);
+            Assert.NotEqual(other.RequestId, completed.RequestId);
+        }
+        finally
+        {
+            release.TrySetResult();
+            await stop.CancelAsync();
+            Assert.Equal(0, await host.WaitAsync(TestTimeout));
+        }
+
+        Assert.Empty(error.ToString());
+
+        Task<IpcResponse<SearchFilesResult>> SearchAsync(NamedPipeClient client) =>
+            client.SendAsync<SearchFilesRequest, SearchFilesResult>(QueryOperations.SearchFiles, new() { Query = "synthetic" }, stop.Token);
+
+        async ValueTask<PipeReply> QueryAsync(PipeRequestContext context, IpcRequest _, CancellationToken token)
+        {
+            if (context.ClientId == firstId)
+            {
+                entered.TrySetResult();
+                await release.Task.WaitAsync(token);
+            }
+
+            return new PipeReply.Result<SearchFilesResult>(new()
+            {
+                Entries = [],
+                IndexRevision = context.ClientId,
+                NextOffset = null,
+                Partial = false,
+            })
+            { Scope = new(PipeScopeKind.Aggregate, []) };
         }
     }
 
@@ -649,8 +822,16 @@ public sealed partial class WorkerHostTests
         await AssertPipeNotBoundAsync(names, IpcEndpoint.Control, check.Token);
     }
 
-    private sealed class FailedStartupClock : TimeProvider
+    private sealed class FailedStartupClock(ManualResetEventSlim? release = null) : TimeProvider
     {
-        public override DateTimeOffset GetUtcNow() => throw new InvalidOperationException("private-synthetic-startup-fault");
+        public override DateTimeOffset GetUtcNow()
+        {
+            if (release is not null && !release.Wait(TestTimeout))
+            {
+                throw new TimeoutException("The synthetic indexing failure was not released.");
+            }
+
+            throw new InvalidOperationException("private-synthetic-startup-fault");
+        }
     }
 }

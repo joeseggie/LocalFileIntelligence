@@ -2,6 +2,7 @@ using System.ComponentModel;
 using System.Diagnostics;
 using System.IO.Pipes;
 using System.Runtime.Versioning;
+using System.Threading.Channels;
 using LocalFileIntelligence.Application.Persistence;
 using LocalFileIntelligence.Contracts.V1;
 using LocalFileIntelligence.Infrastructure.Ipc;
@@ -250,14 +251,14 @@ public sealed class NamedPipeAuthorizationTests
         PipeReply reply = state == "encode-failure" ? new UnencodableReply { Committed = true }
             : new PipeReply.Result<RemoveRootResult>(new() { RootId = 1 }) { Committed = true };
         await using Fixture fixture = new(new(Control: (_, _, _) => ValueTask.FromResult(reply)), timing, clock, reader: store,
-            codec: new(ReadRequest: (body, endpoint, hasSession, correlationId) =>
+            codec: new(ReadRequest: (body, endpoint, pinned, correlationId, policy) =>
             {
-                if (endpoint == IpcEndpoint.Control && hasSession)
+                if (endpoint == IpcEndpoint.Control && pinned.HasValue)
                 {
                     requestCorrelation.TrySetResult(correlationId);
                 }
 
-                return IpcJson.ReadRequest(body, endpoint, hasSession, correlationId);
+                return IpcJson.ReadRequest(body, endpoint, pinned, correlationId, policy);
             }));
         await using NamedPipeClient client = new(new(fixture.OwnerSid), IpcEndpoint.Control, fixture.Instance, self.SafeHandle,
             static (endpoint, _) => ValueTask.FromResult(Handshake(endpoint)));
@@ -274,6 +275,7 @@ public sealed class NamedPipeAuthorizationTests
             Assert.False(error.Retryable);
             Assert.Contains("outcome is unknown", error.Message);
             Assert.Equal(await requestCorrelation.Task.WaitAsync(timeout.Token), error.CorrelationId);
+            clock.Advance(timing.TerminalWrite);
         }
         else
         {
@@ -299,23 +301,28 @@ public sealed class NamedPipeAuthorizationTests
         Assert.Equal(state == "encode-failure" ? 1 : 2, store.Reads);
     }
 
-    [WindowsFact]
-    public async Task ReleaseReadTimeoutDrainsBeforeTheSlotCanAcceptAgain()
+    [WindowsTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ReleaseReadCancellationDrainsBeforeTheSlotCanAcceptAgain(bool peerCloses)
     {
         TaskCompletionSource entered = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource cancelled = new(TaskCreationOptions.RunContinuationsAsynchronously);
         TaskCompletionSource release = new(TaskCreationOptions.RunContinuationsAsynchronously);
         int checks = 0;
-        FixturePipeAuthorizationReader store = new(read: async (_, _) =>
+        FixturePipeAuthorizationReader store = new(read: async (_, token) =>
         {
             if (Interlocked.Increment(ref checks) == 2)
             {
+                using CancellationTokenRegistration registration = token.Register(() => cancelled.TrySetResult());
                 entered.TrySetResult();
                 await release.Task;
             }
 
             return [];
         });
-        TestClock clock = new();
+        Channel<TimeSpan> timers = Channel.CreateUnbounded<TimeSpan>();
+        TestClock clock = new() { TimerCreated = due => timers.Writer.TryWrite(due) };
         PipeServerTiming timing = PipeServerTiming.Default with
         {
             Query = TimeSpan.FromSeconds(2),
@@ -333,14 +340,33 @@ public sealed class NamedPipeAuthorizationTests
 
             using NamedPipeClientStream pipe = await fixture.ConnectAsync(IpcEndpoint.Query, timeout.Token);
             await OpenAsync(pipe, IpcEndpoint.Query, timeout.Token);
+            while (timers.Reader.TryRead(out _))
+            {
+            }
+
             Guid id = await SendAsync(pipe, QueryOperations.ListIndexRoots, new ListIndexRootsRequest(), timeout.Token);
             await entered.Task.WaitAsync(timeout.Token);
-            clock.Advance(timing.Query);
-            IpcError error = await ErrorAsync(pipe, IpcEndpoint.Query, id, timeout.Token);
-            Assert.Equal(IpcErrorCodes.IndexBusy, error.Code);
-            Assert.True(error.Retryable);
-            clock.Advance(timing.TerminalWrite);
-            await AssertClosedAsync(pipe, timeout.Token);
+            if (peerCloses)
+            {
+                while (await timers.Reader.ReadAsync(timeout.Token) != timing.PeerProbe)
+                {
+                }
+
+                pipe.Dispose();
+                clock.Advance(timing.PeerProbe);
+                Assert.Equal(PipeReason.ConnectionFailed, (await fixture.NextAsync(timeout.Token)).Reason);
+            }
+            else
+            {
+                clock.Advance(timing.Query);
+                IpcError error = await ErrorAsync(pipe, IpcEndpoint.Query, id, timeout.Token);
+                Assert.Equal(IpcErrorCodes.IndexBusy, error.Code);
+                Assert.True(error.Retryable);
+                clock.Advance(timing.TerminalWrite);
+                await AssertClosedAsync(pipe, timeout.Token);
+            }
+
+            await cancelled.Task.WaitAsync(timeout.Token);
             using NamedPipeClientStream waiting = NewClient(fixture.Names, IpcEndpoint.Query);
             await Assert.ThrowsAsync<TimeoutException>(() => waiting.ConnectAsync(100, timeout.Token));
             release.TrySetResult();

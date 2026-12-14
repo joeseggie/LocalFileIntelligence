@@ -35,6 +35,7 @@ internal sealed record IpcOperation(
     IpcEndpoint Endpoint,
     Type RequestType,
     Type ResultType,
+    int MinimumMinor,
     Func<IpcProtocolVersion, Guid, string, JsonElement, IpcRequest> Bind)
 {
     private static readonly FrozenDictionary<string, IpcOperation> Operations =
@@ -63,8 +64,8 @@ internal sealed record IpcOperation(
     internal static IpcOperation? Find(string? operation) =>
         operation is not null ? Operations.GetValueOrDefault(operation) : null;
 
-    private static IpcOperation Define<TRequest, TResult>(IpcEndpoint endpoint = IpcEndpoint.Query)
+    private static IpcOperation Define<TRequest, TResult>(IpcEndpoint endpoint = IpcEndpoint.Query, int minimumMinor = 0)
         where TRequest : class where TResult : class =>
-        new(endpoint, typeof(TRequest), typeof(TResult), static (version, id, operation, payload) =>
+        new(endpoint, typeof(TRequest), typeof(TResult), minimumMinor, static (version, id, operation, payload) =>
             new IpcRequest<TRequest>(version, id, operation, IpcJson.BindRequest<TRequest>(payload)));
 }

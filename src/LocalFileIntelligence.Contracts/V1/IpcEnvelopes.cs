@@ -39,6 +39,8 @@ public abstract record IpcRequestReadResult
     public sealed record Rejected(Guid? RequestId, IpcError Error) : IpcRequestReadResult;
 }
 
+internal readonly record struct IpcDecodedRequest(IpcRequestReadResult Outcome, IpcProtocolVersion? OfferedVersion);
+
 public sealed class IpcResponse<TResult> where TResult : class
 {
     private IpcResponse(IpcProtocolVersion protocolVersion, Guid requestId, TResult? result, IpcError? error)

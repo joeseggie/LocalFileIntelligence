@@ -20,12 +20,22 @@ public static class IpcJson
     };
 
     public static IpcRequestReadResult ReadRequest(
-        ReadOnlyMemory<byte> body, IpcEndpoint endpoint, bool hasSession, Guid correlationId)
+        ReadOnlyMemory<byte> body, IpcEndpoint endpoint, bool hasSession, Guid correlationId) =>
+        ReadRequestCore(body, endpoint, hasSession, correlationId, policy: null, pinned: null).Outcome;
+
+    internal static IpcDecodedRequest ReadRequest(ReadOnlyMemory<byte> body, IpcEndpoint endpoint,
+        IpcProtocolVersion? pinned, Guid correlationId, IpcVersionPolicy policy) =>
+        ReadRequestCore(body, endpoint, pinned.HasValue, correlationId, policy, pinned);
+
+    private static IpcDecodedRequest ReadRequestCore(ReadOnlyMemory<byte> body, IpcEndpoint endpoint,
+        bool hasSession, Guid correlationId, IpcVersionPolicy? policy, IpcProtocolVersion? pinned)
     {
         ValidateEndpoint(endpoint);
         RequireCorrelationId(correlationId);
         Guid? requestId = null;
-        IpcRequestReadResult.Rejected Reject(string code) => new(requestId, IpcError.Create(code, correlationId));
+        IpcProtocolVersion? offered = null;
+        IpcDecodedRequest Reject(string code) =>
+            new(new IpcRequestReadResult.Rejected(requestId, IpcError.Create(code, correlationId)), offered);
 
         if (body.Length > IpcLimits.MaxBodyBytes)
         {
@@ -47,7 +57,9 @@ public static class IpcJson
                 return Reject(IpcErrorCodes.InvalidRequest);
             }
 
-            if (version.Major != IpcProtocolVersion.Current.Major)
+            offered = version;
+            if (version.Major != (policy?.Maximum.Major ?? IpcProtocolVersion.Current.Major)
+                || (pinned.HasValue && version != pinned.Value))
             {
                 return Reject(IpcErrorCodes.ProtocolVersionMismatch);
             }
@@ -79,13 +91,14 @@ public static class IpcJson
             }
 
             IpcOperation? definition = IpcOperation.Find(operation);
-            if (definition is null || definition.Endpoint != endpoint)
+            if (definition is null || definition.Endpoint != endpoint
+                || (policy is not null && !policy.SupportsOperation(operation, definition, pinned ?? policy.SelectReplyVersion(version))))
             {
                 return Reject(IpcErrorCodes.UnknownOperation);
             }
 
             ValidateStrings(payload);
-            return new IpcRequestReadResult.Accepted(definition.Bind(version, id, operation, payload));
+            return new(new IpcRequestReadResult.Accepted(definition.Bind(version, id, operation, payload)), version);
         }
         catch (JsonException)
         {
@@ -93,10 +106,13 @@ public static class IpcJson
         }
     }
 
-    public static byte[] WriteRequest<TPayload>(IpcRequest<TPayload> request) where TPayload : class
+    public static byte[] WriteRequest<TPayload>(IpcRequest<TPayload> request) where TPayload : class =>
+        WriteRequest(request, policy: null);
+
+    internal static byte[] WriteRequest<TPayload>(IpcRequest<TPayload> request, IpcVersionPolicy? policy) where TPayload : class
     {
         ArgumentNullException.ThrowIfNull(request);
-        ValidateWriteHeader(request.ProtocolVersion, request.RequestId);
+        ValidateWriteHeader(request.ProtocolVersion, request.RequestId, policy);
         if (IpcOperation.Find(request.Operation)?.RequestType != typeof(TPayload))
         {
             throw new IpcProtocolException(IpcErrorCodes.UnknownOperation);
@@ -127,7 +143,11 @@ public static class IpcJson
     }
 
     public static IpcResponse<TResult> ReadResponse<TResult>(
-        ReadOnlyMemory<byte> body, IpcEndpoint endpoint, string expectedOperation, Guid expectedRequestId) where TResult : class
+        ReadOnlyMemory<byte> body, IpcEndpoint endpoint, string expectedOperation, Guid expectedRequestId) where TResult : class =>
+        ReadResponse<TResult>(body, endpoint, expectedOperation, expectedRequestId, policy: null, pinned: null);
+
+    internal static IpcResponse<TResult> ReadResponse<TResult>(ReadOnlyMemory<byte> body, IpcEndpoint endpoint,
+        string expectedOperation, Guid expectedRequestId, IpcVersionPolicy? policy, IpcProtocolVersion? pinned) where TResult : class
     {
         ValidateEndpoint(endpoint);
         ValidateResponseOperation<TResult>(endpoint, expectedOperation);
@@ -152,12 +172,22 @@ public static class IpcJson
                 throw new JsonException();
             }
 
-            versionMismatch = version.Major != IpcProtocolVersion.Current.Major;
+            versionMismatch = version.Major != (policy?.Maximum.Major ?? IpcProtocolVersion.Current.Major);
+            if (pinned is { } expected && version != expected)
+            {
+                throw new IpcProtocolException(IpcErrorCodes.ProtocolVersionMismatch);
+            }
+
             bool hasResult = root.TryGetProperty("result", out JsonElement result);
             bool hasError = root.TryGetProperty("error", out JsonElement error);
             if (hasResult == hasError || (versionMismatch && (!hasError || !IsVersionMismatchError(error))))
             {
                 throw new JsonException();
+            }
+
+            if (hasResult && policy is not null && !policy.Supports(version))
+            {
+                throw new IpcProtocolException(IpcErrorCodes.ProtocolVersionMismatch);
             }
 
             ValidateStrings(versionMismatch ? error : root);
@@ -197,17 +227,21 @@ public static class IpcJson
     }
 
     public static byte[] WriteResponse<TResult>(
-        IpcResponse<TResult> response, IpcEndpoint endpoint, string operation, Guid correlationId) where TResult : class
+        IpcResponse<TResult> response, IpcEndpoint endpoint, string operation, Guid correlationId) where TResult : class =>
+        WriteResponse(response, endpoint, operation, correlationId, policy: null);
+
+    internal static byte[] WriteResponse<TResult>(IpcResponse<TResult> response, IpcEndpoint endpoint, string operation,
+        Guid correlationId, IpcVersionPolicy? policy, bool allowSizeFallback = true) where TResult : class
     {
         ArgumentNullException.ThrowIfNull(response);
         ValidateEndpoint(endpoint);
         ValidateResponseOperation<TResult>(endpoint, operation);
         RequireCorrelationId(correlationId);
-        ValidateWriteHeader(response.ProtocolVersion, response.RequestId);
+        ValidateWriteHeader(response.ProtocolVersion, response.RequestId, policy);
 
         if (response.Error is { } error)
         {
-            return EncodeError(response.RequestId, error, endpoint, correlationId);
+            return EncodeError(response.ProtocolVersion, response.RequestId, error, endpoint, correlationId);
         }
 
         if (!IpcPayloadValidation.IsResult(response.Result, writing: true))
@@ -226,24 +260,29 @@ public static class IpcJson
                 writer.WriteEndObject();
             }, IpcLimits.MaxBodyBytes);
         }
-        catch (IpcProtocolException failure) when (failure.Code == IpcErrorCodes.SizeLimitExceeded)
+        catch (IpcProtocolException failure) when (allowSizeFallback && failure.Code == IpcErrorCodes.SizeLimitExceeded)
         {
-            return EncodeError(response.RequestId, IpcError.Create(IpcErrorCodes.SizeLimitExceeded, correlationId),
+            return EncodeError(response.ProtocolVersion, response.RequestId, IpcError.Create(IpcErrorCodes.SizeLimitExceeded, correlationId),
                 endpoint, correlationId);
         }
     }
 
-    public static byte[] WriteRejection(IpcRequestReadResult.Rejected rejection, IpcEndpoint endpoint, Guid correlationId)
+    public static byte[] WriteRejection(IpcRequestReadResult.Rejected rejection, IpcEndpoint endpoint, Guid correlationId) =>
+        WriteRejection(rejection, endpoint, correlationId, IpcProtocolVersion.Current, policy: null);
+
+    internal static byte[] WriteRejection(IpcRequestReadResult.Rejected rejection, IpcEndpoint endpoint, Guid correlationId,
+        IpcProtocolVersion version, IpcVersionPolicy? policy)
     {
         ArgumentNullException.ThrowIfNull(rejection);
         ValidateEndpoint(endpoint);
         RequireCorrelationId(correlationId);
-        if (rejection.RequestId is not { } id || id == Guid.Empty)
+        if (rejection.RequestId is not { } id)
         {
             throw new IpcProtocolException(IpcErrorCodes.InvalidRequest);
         }
 
-        return EncodeError(id, rejection.Error, endpoint, correlationId);
+        ValidateWriteHeader(version, id, policy);
+        return EncodeError(version, id, rejection.Error, endpoint, correlationId);
     }
 
     internal static T BindRequest<T>(JsonElement payload) where T : class
@@ -368,7 +407,7 @@ public static class IpcJson
         writer.WriteString("requestId", id);
     }
 
-    private static byte[] EncodeError(Guid id, IpcError error, IpcEndpoint endpoint, Guid correlationId)
+    private static byte[] EncodeError(IpcProtocolVersion version, Guid id, IpcError error, IpcEndpoint endpoint, Guid correlationId)
     {
         ArgumentNullException.ThrowIfNull(error);
         if (error.CorrelationId != correlationId || IpcErrorCodes.KnownMessage(error.Code) is null
@@ -380,7 +419,7 @@ public static class IpcJson
 
         return Encode(writer =>
         {
-            StartEnvelope(writer, IpcProtocolVersion.Current, id);
+            StartEnvelope(writer, version, id);
             writer.WritePropertyName("error");
             JsonSerializer.Serialize(writer, error, ResponseOptions);
             writer.WriteEndObject();
@@ -416,9 +455,9 @@ public static class IpcJson
         return options;
     }
 
-    private static void ValidateWriteHeader(IpcProtocolVersion version, Guid id)
+    private static void ValidateWriteHeader(IpcProtocolVersion version, Guid id, IpcVersionPolicy? policy)
     {
-        if (version != IpcProtocolVersion.Current || id == Guid.Empty)
+        if (id == Guid.Empty || !(policy?.Supports(version) ?? version == IpcProtocolVersion.Current))
         {
             throw new IpcProtocolException(IpcErrorCodes.InvalidRequest);
         }
