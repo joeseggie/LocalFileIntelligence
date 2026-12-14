@@ -6,6 +6,7 @@ using System.Security.Cryptography;
 using System.Security.Principal;
 using System.Text.Json;
 using LocalFileIntelligence.Contracts.V1;
+using Microsoft.Win32.SafeHandles;
 
 namespace LocalFileIntelligence.Infrastructure.Ipc;
 
@@ -15,7 +16,7 @@ internal sealed record PipeClientHooks(
     TimeSpan? ConnectBudget = null,
     TimeSpan? HandshakeBudget = null,
     TimeSpan? RequestBudget = null,
-    Func<NamedPipeClientStream, SecurityIdentifier, CancellationToken, ValueTask<bool>>? VerifyServer = null,
+    Func<NamedPipeClientStream, SecurityIdentifier, CancellationToken, ValueTask<PipeServerVerification>>? VerifyServer = null,
     Func<IpcEndpoint, CancellationToken, ValueTask<OpenSessionRequest>>? ReadCapability = null,
     Action? ReplyDecoded = null,
     Func<NamedPipeClientStream, CancellationToken, Task>? ConnectPipe = null);
@@ -32,6 +33,9 @@ public sealed class NamedPipeClient : IAsyncDisposable
     private readonly TimeSpan _handshakeBudget;
     private readonly TimeSpan _requestBudget;
     private readonly PipeClientHooks? _hooks;
+    private readonly bool _foreground;
+    private readonly Func<IpcEndpoint, CancellationToken, ValueTask<OpenSessionRequest>>? _readCapability;
+    private readonly SafeProcessHandle? _trustedProcess;
     private Connection? _connection;
     private IpcClientFailureKind _retiredReason = IpcClientFailureKind.NotConnected;
     private bool _disposed;
@@ -42,6 +46,25 @@ public sealed class NamedPipeClient : IAsyncDisposable
     }
 
     internal NamedPipeClient(SecurityIdentifier expectedOwner, IpcEndpoint endpoint, Guid? foregroundInstance, PipeClientHooks? hooks)
+        : this(expectedOwner, endpoint, foregroundInstance, hooks, null, null)
+    {
+    }
+
+    internal NamedPipeClient(SecurityIdentifier expectedOwner, IpcEndpoint endpoint,
+        Func<IpcEndpoint, CancellationToken, ValueTask<OpenSessionRequest>> readCapability)
+        : this(expectedOwner, endpoint, null, null, readCapability, null)
+    {
+    }
+
+    // The launcher owns this handle and must keep it open until the client is disposed.
+    internal NamedPipeClient(SecurityIdentifier expectedOwner, IpcEndpoint endpoint, Guid foregroundInstance,
+        SafeProcessHandle trustedProcess, Func<IpcEndpoint, CancellationToken, ValueTask<OpenSessionRequest>> readCapability)
+        : this(expectedOwner, endpoint, foregroundInstance, null, readCapability, trustedProcess)
+    {
+    }
+
+    private NamedPipeClient(SecurityIdentifier expectedOwner, IpcEndpoint endpoint, Guid? foregroundInstance, PipeClientHooks? hooks,
+        Func<IpcEndpoint, CancellationToken, ValueTask<OpenSessionRequest>>? readCapability, SafeProcessHandle? trustedProcess)
     {
         ArgumentNullException.ThrowIfNull(expectedOwner);
         if (endpoint is not (IpcEndpoint.Query or IpcEndpoint.Control))
@@ -57,6 +80,9 @@ public sealed class NamedPipeClient : IAsyncDisposable
         PipeNames names = PipeNames.For(expectedOwner.Value, foregroundInstance);
         _expectedOwner = expectedOwner;
         _endpoint = endpoint;
+        _foreground = foregroundInstance.HasValue;
+        _readCapability = hooks?.ReadCapability ?? readCapability;
+        _trustedProcess = trustedProcess;
         _name = endpoint == IpcEndpoint.Query ? names.Query : names.Control;
         _clock = hooks?.Clock ?? TimeProvider.System;
         _connectBudget = hooks?.ConnectBudget ?? TimeSpan.FromSeconds(10);
@@ -304,15 +330,12 @@ public sealed class NamedPipeClient : IAsyncDisposable
 
     private async ValueTask<OpenSessionRequest> ReadHandshakeAsync(Connection connection, CancellationToken token)
     {
-        if (_hooks?.VerifyServer is not { } verify || _hooks.ReadCapability is not { } read)
-        {
-            throw new IpcClientException(IpcClientFailureKind.ServerVerificationUnavailable);
-        }
-
-        bool verified;
+        PipeServerVerification verification;
         try
         {
-            verified = await verify(connection.Pipe, _expectedOwner, token).ConfigureAwait(false);
+            verification = _hooks?.VerifyServer is { } verify
+                ? await verify(connection.Pipe, _expectedOwner, token).ConfigureAwait(false)
+                : WindowsPipeIdentity.VerifyServer(connection.Pipe, _expectedOwner, _foreground, _trustedProcess, token);
         }
         catch (Exception error) when (IsHandshakeDependencyFailure(error))
         {
@@ -320,9 +343,15 @@ public sealed class NamedPipeClient : IAsyncDisposable
         }
 
         token.ThrowIfCancellationRequested();
-        if (!verified)
+        if (verification != PipeServerVerification.Verified)
         {
-            throw new IpcClientException(IpcClientFailureKind.ServerVerificationFailed);
+            throw new IpcClientException(verification == PipeServerVerification.Unavailable
+                ? IpcClientFailureKind.ServerVerificationUnavailable : IpcClientFailureKind.ServerVerificationFailed);
+        }
+
+        if (_readCapability is not { } read)
+        {
+            throw new IpcClientException(IpcClientFailureKind.CapabilityUnavailable);
         }
 
         try

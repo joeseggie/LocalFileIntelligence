@@ -29,6 +29,7 @@ requirements have been implemented or verified.
 | [ADR-021](021-root-reconciliation-dispatch.md) | Dispatch authoritative root reconciliation without long-lived root job leases |
 | [ADR-022](022-stale-record-retirement.md) | Retire proved-absent paths and remove stale cache data |
 | [ADR-023](023-versioned-ipc-contract.md) | Define the internal v1 IPC contract and compatibility policy |
+| [ADR-024](024-ipc-identity-and-authorization.md) | Verify named-pipe peers, separate capabilities, and recheck authorization before replies |
 
 New decisions should describe context, alternatives, consequences, compatibility,
 and required validation. Never overwrite a shipped migration or silently widen a

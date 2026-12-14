@@ -46,13 +46,19 @@ public sealed class WorkerDiagnosticsTests
         PipeObservation query = new(PipeEvent.RequestFailed, PipeReason.AuthenticationUnavailable, IpcEndpoint.Query, Guid.NewGuid());
         PipeObservation control = query with { Endpoint = IpcEndpoint.Control, CorrelationId = Guid.NewGuid() };
         PipeObservation denied = query with { Reason = PipeReason.AuthenticationFailed, CorrelationId = Guid.NewGuid() };
+        PipeObservation peer = query with { Reason = PipeReason.PeerRejected, CorrelationId = Guid.NewGuid() };
+        PipeObservation store = query with { Reason = PipeReason.AuthorizationStoreFailed, CorrelationId = Guid.NewGuid() };
+        PipeObservation grant = query with { Reason = PipeReason.GrantRevoked, CorrelationId = Guid.NewGuid() };
 
         reporter.Observe(query);
         fixture.Clock.Advance(repeat - TimeSpan.FromSeconds(1));
         reporter.Observe(query with { CorrelationId = Guid.NewGuid() });
         reporter.Observe(control);
         reporter.Observe(denied);
-        Assert.Equal(3, Records().Count());
+        reporter.Observe(peer);
+        reporter.Observe(store);
+        reporter.Observe(grant);
+        Assert.Equal(6, Records().Count());
 
         fixture.Clock.Advance(TimeSpan.FromSeconds(1));
         Guid summaryId = Guid.NewGuid();
@@ -62,7 +68,10 @@ public sealed class WorkerDiagnosticsTests
         {
             ("query", "authentication_unavailable", "info", query.CorrelationId, null),
             ("control", "authentication_unavailable", "info", control.CorrelationId, null),
-            ("query", "authentication_failed", "warning", denied.CorrelationId, null),
+            ("query", "authentication_failed", "info", denied.CorrelationId, null),
+            ("query", "peer_rejected", "warning", peer.CorrelationId, null),
+            ("query", "authorization_store_failed", "warning", store.CorrelationId, null),
+            ("query", "grant_revoked", "info", grant.CorrelationId, null),
             ("query", "authentication_unavailable", "info", summaryId, 1),
         }, Records().Select(record =>
             (record.GetProperty("endpoint").GetString(), record.GetProperty("ipc_reason").GetString(),

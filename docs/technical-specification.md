@@ -23,8 +23,10 @@ WindowsService, Desktop, and McpServer. Their responsibilities/dependencies and 
 pipeline are defined in `architecture.md`. Desktop/McpServer use authenticated Named
 Pipes, never SQLite directly. Each agent launches a separate stdio process.
 LFI-050 defines the [internal v1 IPC wire contract](ipc-contracts.md) and codec;
-LFI-051 hosts bounded local query/control pipes but denies session admission.
-The worker health queries remain in-process only.
+LFI-051 hosts bounded local query/control pipes. LFI-053 verifies both pipe
+identities, enforces endpoint-specific credentials and rechecks reply authorization.
+Normal deployments cannot provision credentials yet. The worker health queries remain
+in-process only; no index or owner-control handlers are exposed.
 
 The architecture decisions are indexed in `decisions/README.md`. They cover native
 UI, runtime, service identity, SQLite/FTS5, IPC, MCP stdio/process isolation, selected
@@ -456,7 +458,7 @@ including across worker starts.
 | `warning` | `INDEX_MAINTENANCE_BUSY`, `INDEX_MAINTENANCE_UNAVAILABLE`, `INDEX_MAINTENANCE_DEADLINE` | JSONL |
 | `info` / `warning` | `ROOT_RECONCILE_RESULT`, `ROOT_RECONCILE_PROBE_FAILED`, `ROOT_RECONCILE_UNCOMMITTED` with fixed reasons and dispositions | JSONL |
 | `warning` / `info` | `IPC_ENDPOINT_UNAVAILABLE` / `IPC_ENDPOINT_AVAILABLE` with fixed bind, retry or recovery reasons | JSONL |
-| `warning` / `info` | `IPC_REQUEST_FAILED` with a fixed transport, protocol or dispatch reason; `authentication_unavailable` is informational | JSONL |
+| `warning` / `info` | `IPC_REQUEST_FAILED` with a fixed transport, protocol, authorization or dispatch reason (see below) | JSONL |
 | `info` / `warning` / `error` | Lowercase [scan reasons](database-design.md#transaction-invariants): cancelled / incomplete / failed, excluding `legacy` | JSONL and existing stdout |
 | `error` | `MIGRATION_FAILED`, `HOST_WORKER_FAILED` | JSONL if recorded under the lease; existing stderr for the selected failure; SCM ETW if not recorded |
 | `error` | `HOST_IDENTITY_UNSUPPORTED`, `DATA_DIRECTORY_INVALID`, `DATA_DIRECTORY_WORKING_DIRECTORY`, `DATA_DIRECTORY_UNAVAILABLE`, `HOST_LEASE_BUSY`, `HOST_LEASE_UNAVAILABLE`, `HOST_STOP_TIMEOUT` | Existing stderr and SCM ETW; not JSONL |
@@ -504,11 +506,14 @@ entries were swept.
 IPC diagnostics carry an allowlisted `ipc_reason`, `endpoint` (`query` or
 `control`) when applicable, and a numeric Win32 code when available. A request
 failure uses the same service correlation ID as its wire error, or its frame
-attempt ID if no reply is possible. Names, SIDs and request bodies are not
-logged. `authentication_unavailable` means no verifier is configured;
-`authentication_failed` warns that a configured verifier rejected a handshake.
-Both return the same `ACCESS_DENIED`. `codec_failed` marks an unexpected decode
-failure. Repeats of each code, reason and endpoint are limited to once per five
+attempt ID if no reply is possible. Names, SIDs, credentials and request bodies
+are not logged. `authentication_unavailable` (missing authorizer),
+`authentication_failed` (credential denial, including absent provisioning), and
+`grant_revoked` (scope invalidated at reply time) are informational. `peer_rejected`
+and `authorization_store_failed` are warnings. A peer or credential denial uses
+the same `ACCESS_DENIED` as a missing authorizer; a live store failure uses
+`SERVICE_UNAVAILABLE` unless a control reply is withheld after commit. `codec_failed`
+marks an unexpected decode failure. Repeats of each code, reason and endpoint are limited to once per five
 minutes with `suppressed_count`; outage, fast-retry exhaustion and recovery
 transitions are reported immediately. `first_instance_denied` can mean an
 occupied name or an access failure. These records use the existing guarded

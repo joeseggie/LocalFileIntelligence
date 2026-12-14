@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text.Json;
+using LocalFileIntelligence.Infrastructure.Ipc;
 using LocalFileIntelligence.ServiceAdmin;
 using LocalFileIntelligence.WindowsService;
 
@@ -44,7 +45,8 @@ public sealed class ScmRunbookTests
         Assert.Empty(result.Error);
         using JsonDocument document = JsonDocument.Parse(result.Output);
         JsonElement layout = document.RootElement;
-        Assert.Equal("LocalFileIntelligence", layout.GetProperty("PersistentName").GetString());
+        Assert.Equal(InstallPolicy.WorkerName, layout.GetProperty("PersistentName").GetString());
+        Assert.Equal(InstallPolicy.WorkerName, WindowsPipeIdentity.ServiceName);
         Assert.Equal("LocalFileIntelligence-Validate-" + Attempt, layout.GetProperty("ValidationName").GetString());
 
         string runbook = File.ReadAllText(Fixture("windows-service.md"));

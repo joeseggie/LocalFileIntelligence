@@ -1,5 +1,6 @@
 using System.Buffers.Binary;
 using System.ComponentModel;
+using System.Diagnostics;
 using System.IO.Pipes;
 using System.Runtime.Versioning;
 using System.Security.AccessControl;
@@ -7,11 +8,14 @@ using System.Security.Cryptography;
 using System.Security.Principal;
 using System.Text;
 using System.Threading.Channels;
+using LocalFileIntelligence.Application.Persistence;
 using LocalFileIntelligence.Contracts.V1;
 using LocalFileIntelligence.Infrastructure.Identity;
 using LocalFileIntelligence.Infrastructure.Ipc;
 using LocalFileIntelligence.WindowsService.Ipc;
+using Microsoft.Win32.SafeHandles;
 using static LocalFileIntelligence.IntegrationTests.NamedPipeEndpointTests;
+using static LocalFileIntelligence.IntegrationTests.PipeAuthorizationFixture;
 using static LocalFileIntelligence.IntegrationTests.RootTreeEnumeratorTests;
 using static LocalFileIntelligence.IntegrationTests.SqliteConnectionFactoryTests;
 
@@ -20,19 +24,19 @@ namespace LocalFileIntelligence.IntegrationTests;
 [SupportedOSPlatform("windows")]
 public sealed class NamedPipeClientTests
 {
-    private const string Profile = "synthetic-client";
-    private const string Capability = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    private const string Profile = QueryProfile;
+    private const string Capability = QueryCapability;
     private static readonly TimeSpan Limit = TimeSpan.FromSeconds(15);
     private static readonly TimeSpan Budget = TimeSpan.FromSeconds(2);
     private static readonly PipeClientHooks Verified = new(
-        VerifyServer: static (_, _, _) => ValueTask.FromResult(true),
-        ReadCapability: static (_, _) => ValueTask.FromResult(new OpenSessionRequest { ProfileId = Profile, Capability = Capability }));
+        VerifyServer: static (_, _, _) => ValueTask.FromResult(PipeServerVerification.Verified),
+        ReadCapability: static (endpoint, _) => ValueTask.FromResult(Handshake(endpoint)));
 
     [WindowsFact]
     public async Task SeparateEndpointsSupportConcurrentRequestsAndFreshSessionsAfterReconnect()
     {
-        await using Fixture fixture = new(new(Authenticate: VerifyFixtureAsync,
-            Query: static (_, _, _) => ValueTask.FromResult<PipeReply>(new PipeReply.Result<ListIndexRootsResult>(new() { Roots = [] })),
+        await using Fixture fixture = new(new(
+            Query: static (_, _, _) => ValueTask.FromResult(QueryResult()),
             Control: static (_, _, _) => ValueTask.FromResult<PipeReply>(
                 new PipeReply.Result<ListManagedRootsResult>(new() { Roots = [], NextAfterRootId = null }))));
         using CancellationTokenSource test = new(Limit);
@@ -104,15 +108,18 @@ public sealed class NamedPipeClientTests
     }
 
     [WindowsTheory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task UnverifiedConnectionsCloseWithoutLoadingOrSendingACapability(bool verifierRejects)
+    [InlineData(false, false, IpcClientFailureKind.ServerVerificationUnavailable)]
+    [InlineData(true, false, IpcClientFailureKind.ServerVerificationUnavailable)]
+    [InlineData(true, true, IpcClientFailureKind.ServerVerificationFailed)]
+    public async Task UnverifiedConnectionsCloseWithoutLoadingOrSendingACapability(
+        bool hasVerifier, bool verifierRejects, IpcClientFailureKind kind)
     {
         using CancellationTokenSource test = new(Limit);
         using Peer peer = new(IpcEndpoint.Query);
-        PipeClientHooks? hooks = verifierRejects ? Verified with
+        PipeClientHooks? hooks = hasVerifier ? Verified with
         {
-            VerifyServer = static (_, _, _) => ValueTask.FromResult(false),
+            VerifyServer = (_, _, _) => ValueTask.FromResult(
+                verifierRejects ? PipeServerVerification.Failed : PipeServerVerification.Unavailable),
             ReadCapability = static (_, _) => throw new InvalidOperationException("The capability must not be requested."),
         } : null;
         await using NamedPipeClient client = peer.CreateClient(hooks);
@@ -120,8 +127,7 @@ public sealed class NamedPipeClientTests
         await client.ConnectAsync(test.Token);
         await accept;
 
-        IpcClientException failure = await FailsAsync(verifierRejects ? IpcClientFailureKind.ServerVerificationFailed
-            : IpcClientFailureKind.ServerVerificationUnavailable, () => client.OpenQuerySessionAsync(test.Token));
+        IpcClientException failure = await FailsAsync(kind, () => client.OpenQuerySessionAsync(test.Token));
         Assert.Null(failure.ProtocolCode);
         Assert.DoesNotContain(peer.Owner.Value, failure.Message);
         await AssertClosedAsync(peer.Pipe, test.Token);
@@ -164,11 +170,10 @@ public sealed class NamedPipeClientTests
     [WindowsFact]
     public async Task CapabilityIsLoadedOnlyAfterVerificationAndWireDenialRetainsCorrelation()
     {
-        await using Fixture fixture = new(new(Authenticate: static (_, _, request, _) =>
+        await using Fixture fixture = new(new(), reader: new FixturePipeAuthorizationReader(find: static (profileId, _) =>
         {
-            Assert.Equal(Profile, request.ProfileId);
-            Assert.Equal(Capability, request.Capability);
-            return ValueTask.FromResult<VerifiedPipeClient?>(null);
+            Assert.Equal(Profile, profileId);
+            return Task.FromResult<IpcCredential?>(null);
         }));
         using CancellationTokenSource test = new(Limit);
         bool verified = false;
@@ -179,7 +184,7 @@ public sealed class NamedPipeClientTests
                 Assert.True(pipe.IsConnected);
                 Assert.Equal(fixture.OwnerSid, owner.Value);
                 verified = true;
-                return ValueTask.FromResult(true);
+                return ValueTask.FromResult(PipeServerVerification.Verified);
             },
             ReadCapability = (endpoint, _) =>
             {
@@ -195,6 +200,127 @@ public sealed class NamedPipeClientTests
         Assert.False(error.Retryable);
         Assert.Equal((await fixture.NextAsync(test.Token)).CorrelationId, error.CorrelationId);
         await FailsAsync(IpcClientFailureKind.NotConnected, () => client.OpenQuerySessionAsync(test.Token));
+    }
+
+    [WindowsFact]
+    public async Task ForegroundPinRequiresTheExactDescriptorOnTheConnectedHandle()
+    {
+        using CancellationTokenSource test = new(Limit);
+        using Process self = Process.GetCurrentProcess();
+        await using Fixture trusted = new(new());
+        using Peer differentDescriptor = new(IpcEndpoint.Query);
+        int reads = 0;
+        await using NamedPipeClient accepted = new(new(trusted.OwnerSid), IpcEndpoint.Query, trusted.Instance, self.SafeHandle, Read);
+        await accepted.ConnectAsync(test.Token);
+        Assert.Equal(DeclaredLocality.Local,
+            Assert.IsType<OpenSessionResult>((await accepted.OpenQuerySessionAsync(test.Token)).Result).Locality);
+        await accepted.DisconnectAsync();
+        await accepted.ConnectAsync(test.Token);
+        Assert.NotNull((await accepted.OpenQuerySessionAsync(test.Token)).Result);
+        Assert.Equal(2, reads);
+
+        Task listening = differentDescriptor.Pipe.WaitForConnectionAsync(test.Token);
+        await using NamedPipeClient refused = new(differentDescriptor.Owner, IpcEndpoint.Query, differentDescriptor.Instance,
+            self.SafeHandle, Read);
+        await refused.ConnectAsync(test.Token);
+        await listening;
+        await FailsAsync(IpcClientFailureKind.ServerVerificationFailed, () => refused.OpenQuerySessionAsync(test.Token));
+        Assert.Equal(2, reads);
+        await AssertClosedAsync(differentDescriptor.Pipe, test.Token);
+
+        ValueTask<OpenSessionRequest> Read(IpcEndpoint endpoint, CancellationToken _)
+        {
+            Interlocked.Increment(ref reads);
+            return ValueTask.FromResult(Handshake(endpoint));
+        }
+    }
+
+    [WindowsTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ForegroundPinRejectsADifferentProcessEvenWithTheExpectedDescriptor(bool exited)
+    {
+        using CancellationTokenSource test = new(Limit);
+        ProcessStartInfo start = new(Path.Combine(Environment.SystemDirectory, "cmd.exe"), "/d /c set /p lfiFixture=")
+        {
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardInput = true,
+        };
+        using Process child = Process.Start(start) ?? throw new InvalidOperationException("Could not launch the process fixture.");
+        try
+        {
+            SafeProcessHandle pin = child.SafeHandle;
+            if (exited)
+            {
+                child.StandardInput.Close();
+                await child.WaitForExitAsync(test.Token);
+            }
+
+            int reads = 0;
+            using Peer peer = new(IpcEndpoint.Query, expectedDescriptor: true);
+            Task listening = peer.Pipe.WaitForConnectionAsync(test.Token);
+            await using NamedPipeClient client = new(peer.Owner, IpcEndpoint.Query, peer.Instance, pin, (endpoint, _) =>
+            {
+                Interlocked.Increment(ref reads);
+                return ValueTask.FromResult(Handshake(endpoint));
+            });
+            await client.ConnectAsync(test.Token);
+            await listening;
+            Assert.Equal(exited, child.HasExited);
+            await FailsAsync(IpcClientFailureKind.ServerVerificationFailed, () => client.OpenQuerySessionAsync(test.Token));
+            Assert.Equal(0, reads);
+            await AssertClosedAsync(peer.Pipe, test.Token);
+        }
+        finally
+        {
+            if (!child.HasExited)
+            {
+                child.Kill();
+                await child.WaitForExitAsync().WaitAsync(Limit);
+            }
+        }
+    }
+
+    [WindowsTheory]
+    [InlineData("running", "Verified", 2)]
+    [InlineData("access-denied-process", "Verified", 2)]
+    [InlineData("unavailable-process", "Unavailable", 2)]
+    [InlineData("unavailable-service", "Unavailable", 1)]
+    [InlineData("pending-service", "Unavailable", 1)]
+    [InlineData("shared-process", "Unavailable", 1)]
+    [InlineData("wrong-pid", "Failed", 1)]
+    [InlineData("exited-process", "Failed", 2)]
+    [InlineData("changed-pid", "Failed", 2)]
+    [InlineData("stopped-service", "Failed", 2)]
+    public void InstalledServerRequiresStableRunningScmEvidence(string scenario, string expected, int observations)
+    {
+        PipeServiceStatus running = new(0x10, 4, 101);
+        int calls = 0;
+        PipeServerVerification result = WindowsPipeIdentity.VerifyServiceEvidence(running.Pid, Status, () => scenario switch
+        {
+            "access-denied-process" => PipeProcessLiveness.AccessDenied,
+            "unavailable-process" => PipeProcessLiveness.Unavailable,
+            "exited-process" => PipeProcessLiveness.Exited,
+            _ => PipeProcessLiveness.Live,
+        }, default);
+        Assert.Equal(expected, result.ToString());
+        Assert.Equal(observations, calls);
+
+        PipeServiceStatus? Status()
+        {
+            calls++;
+            return scenario switch
+            {
+                "unavailable-service" => null,
+                "pending-service" => running with { State = 2 },
+                "shared-process" => running with { Type = 0x20 },
+                "wrong-pid" => running with { Pid = 102 },
+                "changed-pid" when calls == 2 => running with { Pid = 102 },
+                "stopped-service" when calls == 2 => running with { State = 1 },
+                _ => running,
+            };
+        }
     }
 
     [WindowsFact]
@@ -377,7 +503,7 @@ public sealed class NamedPipeClientTests
             {
                 verifying.TrySetResult();
                 await Task.Delay(Timeout.InfiniteTimeSpan, token);
-                return true;
+                return PipeServerVerification.Verified;
             },
         });
         Task accept = peer.Pipe.WaitForConnectionAsync(test.Token);
@@ -404,7 +530,7 @@ public sealed class NamedPipeClientTests
             VerifyServer = static (_, _, _) =>
             {
                 Assert.Null(SynchronizationContext.Current);
-                return ValueTask.FromResult(true);
+                return ValueTask.FromResult(PipeServerVerification.Verified);
             },
         });
         CallerContext context = new();
@@ -442,7 +568,7 @@ public sealed class NamedPipeClientTests
         using CancellationTokenSource test = new(Limit);
         TaskCompletionSource entered = new(TaskCreationOptions.RunContinuationsAsynchronously);
         TestClock clientClock = new(), serverClock = new();
-        await using Fixture fixture = new(new(Authenticate: VerifyFixtureAsync, Query: async (_, _, token) =>
+        await using Fixture fixture = new(new(Query: async (_, _, token) =>
         {
             entered.TrySetResult();
             await Task.Delay(Timeout.InfiniteTimeSpan, token);
@@ -673,15 +799,19 @@ public sealed class NamedPipeClientTests
         private readonly Guid _instance = Guid.NewGuid();
         private readonly IpcEndpoint _endpoint;
 
-        internal Peer(IpcEndpoint endpoint)
+        internal Peer(IpcEndpoint endpoint, bool expectedDescriptor = false)
         {
             _endpoint = endpoint;
             PipeNames names = PipeNames.For(Owner.Value, _instance);
-            Pipe = new(endpoint == IpcEndpoint.Query ? names.Query : names.Control, PipeDirection.InOut,
-                1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
+            string name = endpoint == IpcEndpoint.Query ? names.Query : names.Control;
+            Pipe = expectedDescriptor
+                ? WindowsPipeHandles.Create(@"\\.\pipe\" + name, PipeCreateArguments.For(1, first: true),
+                    WindowsPipeHandles.SecurityDescriptor(Owner.Value))
+                : new(name, PipeDirection.InOut, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
         }
 
         internal SecurityIdentifier Owner { get; } = CurrentOwner();
+        internal Guid Instance => _instance;
         internal NamedPipeServerStream Pipe { get; }
 
         internal NamedPipeClient CreateClient(PipeClientHooks? hooks) => new(Owner, _endpoint, _instance, hooks);
