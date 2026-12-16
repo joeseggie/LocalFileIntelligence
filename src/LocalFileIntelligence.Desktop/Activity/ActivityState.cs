@@ -64,7 +64,7 @@ internal static class ActivityCopy
         OwnerJobState.Reserved => "Pacing reservation (no pending work)",
         OwnerJobState.RunningLease => "Unexpired job lease",
         OwnerJobState.ExpiredLease => "Expired job lease",
-        OwnerJobState.Completed when job.Kind == OwnerJobKind.Reconcile => "Reconciliation job closed. See Scans for scan outcomes.",
+        OwnerJobState.Completed when job.Kind == OwnerJobKind.Reconcile => "Reconciliation job closed.",
         OwnerJobState.Completed => "Completion recorded",
         OwnerJobState.LimitedCoverage => "Completed with limited coverage",
         OwnerJobState.Superseded => "Superseded work",

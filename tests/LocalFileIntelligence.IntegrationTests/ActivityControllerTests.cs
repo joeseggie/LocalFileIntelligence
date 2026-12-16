@@ -270,7 +270,7 @@ public sealed class ActivityControllerTests
         Assert.Contains("Reconnect", ActivityCopy.Guidance(OwnerActivityReason.VolumeUnavailable), StringComparison.Ordinal);
 
         Assert.Contains("not confirmed running", ActivityCopy.Describe(Job(OwnerJobState.RetryDue)), StringComparison.Ordinal);
-        Assert.Contains("See Scans", ActivityCopy.Describe(Job(OwnerJobState.Completed)), StringComparison.Ordinal);
+        Assert.Equal("Reconciliation job closed.", ActivityCopy.Describe(Job(OwnerJobState.Completed)));
 
         static OwnerJobActivity Job(OwnerJobState state) => new()
         {

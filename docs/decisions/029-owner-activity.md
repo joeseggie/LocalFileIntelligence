@@ -61,8 +61,8 @@ IDs, cursors, or raw exception data.
 - A queued job with previous attempts shows the committed retry lower bound
   (waiting or due), not a promise of execution. A pacing-only reservation is
   not pending work. A completed reconciliation job can mean dispatch, a
-  stopped attempt, or a retry with a separate successor. Its label points to
-  Scans rather than asserting scan success; coverage-only and superseded
+  stopped attempt, or a retry with a separate successor. Its label is neutral
+  because path rechecks need not create scan history; coverage-only and superseded
   outcomes stay distinct. Cancelled or terminal jobs never have a retry time.
 - Failed jobs remain history except that Recorded failures omits older-policy
   outcomes, expected/superseded root-marker outcomes, and canonical same-policy
