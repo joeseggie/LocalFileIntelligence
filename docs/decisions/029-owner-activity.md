@@ -39,7 +39,8 @@ diagnostic slots or project paths, filenames, file IDs, names, credentials,
 contents, job dedupe/lease details, raw failures, or `file_entries.last_error`.
 Only a 1-64-byte, NUL-free candidate from the legacy job error column may be
 compared to the exact writer vocabulary inside Storage. Unknown candidates are
-not shown or treated as recognized resolution markers.
+not shown or treated as recognized resolution markers. A job stamped with a
+policy revision newer than its root makes the page unreadable.
 
 ## Recorded history and recovery
 
@@ -56,8 +57,9 @@ not shown or treated as recognized resolution markers.
   outcomes, expected/superseded root-marker outcomes, and canonical same-policy
   markers retired by a later verified scan. A failed `coverage_gaps` marker is
   not proof of expected coverage. Other unknown failures stay visible. A
-  failed `extract` job identifies the work type; separate reason evidence can
-  still say permission, offline, contention, or another cause.
+  failed `extract` job identifies the work type even when superseded; more
+  specific reason evidence can still say permission, offline, contention, or
+  another cause.
 
 Use the dashboard for current health. The headless Desktop controller offers
 Scans/Jobs, All/Recorded failures, Older/Newest, Refresh/Retry connection, and
@@ -72,8 +74,11 @@ waiter has priority over a new poll and waits at most two seconds, cancellably.
 Do not preempt a poll already connecting; it may hold the slot while a stopped
 worker's ten-second connect budget runs down. Keep the mutation reservation
 separate: it suppresses opportunistic polling without holding a connection across
-confirmation/picker or blocking a manual read. A skipped poll does not touch
-dashboard attempts, retry/backoff state, or snapshot.
+confirmation/picker or blocking a user read. Dashboard first load and Refresh
+use the bounded user-read admission, not the poll path. If admission times out,
+show that the read is busy and allow another Refresh immediately, without
+recording a service attempt or changing the snapshot. A skipped timer poll does
+not touch dashboard attempts, retry/backoff state, or snapshot.
 
 Migrations finish before pipes bind. Only an **installed** connect-unavailable
 result allows a read-only query of the fixed service's startup status. A stopped

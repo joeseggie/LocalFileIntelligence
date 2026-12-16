@@ -36,33 +36,40 @@ internal sealed class OwnerControlAdmission
 
     internal async Task<IDisposable?> WaitForReadAsync(TimeProvider clock, CancellationToken token)
     {
-        token.ThrowIfCancellationRequested();
-        using CancellationTokenSource deadline = new(ReadWait, clock);
-        using CancellationTokenSource waiting = CancellationTokenSource.CreateLinkedTokenSource(token, deadline.Token);
         lock (_gate)
         {
+            token.ThrowIfCancellationRequested();
+            if (_manualWaiters == 0 && _read.Wait(0))
+            {
+                return ReadReservation();
+            }
+
             _manualWaiters++;
         }
 
         bool acquired = false;
         try
         {
-            await _read.WaitAsync(waiting.Token).ConfigureAwait(false);
-            acquired = true;
-            token.ThrowIfCancellationRequested();
-            if (deadline.IsCancellationRequested)
+            using CancellationTokenSource deadline = new(ReadWait, clock);
+            using CancellationTokenSource waiting = CancellationTokenSource.CreateLinkedTokenSource(token, deadline.Token);
+            try
             {
+                await _read.WaitAsync(waiting.Token).ConfigureAwait(false);
+                acquired = true;
+                token.ThrowIfCancellationRequested();
+                if (deadline.IsCancellationRequested)
+                {
+                    return null;
+                }
+
+                acquired = false;
+                return ReadReservation();
+            }
+            catch (OperationCanceledException) when (waiting.IsCancellationRequested)
+            {
+                token.ThrowIfCancellationRequested();
                 return null;
             }
-
-            IDisposable lease = ReadReservation();
-            acquired = false;
-            return lease;
-        }
-        catch (OperationCanceledException) when (waiting.IsCancellationRequested)
-        {
-            token.ThrowIfCancellationRequested();
-            return null;
         }
         finally
         {

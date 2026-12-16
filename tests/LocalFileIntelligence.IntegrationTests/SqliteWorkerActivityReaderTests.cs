@@ -87,7 +87,8 @@ public sealed class SqliteWorkerActivityReaderTests
                 (19, 1, 'hash', 'long', 'failed', 1, $now, 'path_access_denied' || printf('%064d', 1), 2, 9173551),
                 (20, 1, 'reconcile', 'root-reconcile', 'failed', 1, $now, 'prior:reconcile_failed:probe_access_deniedx', 2, NULL),
                 (21, 1, 'hash', 'lease-lost', 'failed', 1, $now, 'lease_expired', 2, 9173551),
-                (22, 1, 'reconcile', 'root-reconcile', 'failed', 1, $now, 'reconcile_failed:policy_changed', 2, NULL)
+                (22, 1, 'reconcile', 'root-reconcile', 'failed', 1, $now, 'reconcile_failed:policy_changed', 2, NULL),
+                (23, 1, 'extract', 'old-extract', 'failed', 1, $now, 'private-synthetic-job-error', 1, 9173551)
             )
             INSERT INTO index_jobs (id, root_id, job_type, dedupe_key, status, attempts, created_at, started_at, completed_at,
                 next_attempt_at, lease_owner, lease_until, error_message, expected_policy_revision, file_id, expected_file_revision)
@@ -137,7 +138,8 @@ public sealed class SqliteWorkerActivityReaderTests
             row => AssertJob(row, ActivityJobState.Failed, ActivityReason.Unknown),
             row => AssertJob(row, ActivityJobState.Failed, ActivityReason.Unknown),
             row => AssertJob(row, ActivityJobState.Failed, ActivityReason.ServiceOrStorage),
-            row => AssertJob(row, ActivityJobState.Superseded, ActivityReason.ExpectedCoverage));
+            row => AssertJob(row, ActivityJobState.Superseded, ActivityReason.ExpectedCoverage),
+            row => AssertJob(row, ActivityJobState.Superseded, ActivityReason.Extraction));
 
         ActivityPage failures = await reader.ReadAsync(new(ActivityView.Jobs, ActivityFilter.RecordedFailures, 0, 50), Now, default);
         Assert.Equal(new long[] { 21, 20, 19, 18, 17, 16, 14, 11, 10 }, failures.Entries.Select(row => row.Id));
@@ -147,6 +149,20 @@ public sealed class SqliteWorkerActivityReaderTests
         {
             Assert.Equal((state, reason, retry), (row.State, row.Reason, row.NextRetryAt));
         }
+    }
+
+    [Fact]
+    public async Task JobStampedWithAFuturePolicyRevisionMakesThePageUnreadable()
+    {
+        await using DatabaseFixture database = await DatabaseFixture.CreateAsync();
+        await ExecuteActivitySqlAsync(database.Factory, """
+            INSERT INTO index_jobs (root_id, job_type, dedupe_key, status, created_at, next_attempt_at, expected_policy_revision)
+            SELECT id, 'scan', 'synthetic', 'failed', $now, $now, policy_revision + 1 FROM index_roots WHERE id = 1;
+            """, ("$now", UtcTimestamp.Format(Now)));
+
+        SqliteWorkerActivityReader reader = new(database.Factory);
+        await Assert.ThrowsAsync<InvalidDataException>(() =>
+            reader.ReadAsync(new(ActivityView.Jobs, ActivityFilter.RecordedFailures, 0, 25), Now, default));
     }
 
     [Fact]

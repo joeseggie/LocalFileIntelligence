@@ -48,7 +48,7 @@ public sealed partial class WorkerHostTests
     }
 
     [WindowsFact]
-    public async Task BuiltInOwnerActivityRedactsHistoryAndFailsClosedOnMalformedScanFields()
+    public async Task BuiltInOwnerActivityRedactsHistoryAndFailsClosedOnInconsistentRows()
     {
         const string operation = ControlOperations.GetOwnerActivity;
         const string correlation = "d90f0a2b-2974-496f-8692-a785f8d360ca";
@@ -122,11 +122,13 @@ public sealed partial class WorkerHostTests
 
             SqliteConnectionFactory factory = await opened.Task.WaitAsync(stop.Token);
             await ExecuteActivitySqlAsync(factory, "UPDATE scan_runs SET correlation_id = $id WHERE id = 1;", ("$id", badCorrelation));
-            await AssertUnreadableAsync();
+            await AssertUnreadableAsync(OwnerActivityView.Scans);
             await ExecuteActivitySqlAsync(factory, """
                 UPDATE scan_runs SET correlation_id = $correlation, started_at = $bad, completed_at = $bad WHERE id = 1;
                 """, ("$correlation", correlation), ("$bad", badTime));
-            await AssertUnreadableAsync();
+            await AssertUnreadableAsync(OwnerActivityView.Scans);
+            await ExecuteActivitySqlAsync(factory, "UPDATE index_jobs SET expected_policy_revision = 2 WHERE id = 1;");
+            await AssertUnreadableAsync(OwnerActivityView.Jobs);
             Assert.False(host.IsCompleted);
 
             async Task<GetOwnerActivityResult> ReadAsync(OwnerActivityView view, long beforeId = 0, int limit = 25)
@@ -151,9 +153,9 @@ public sealed partial class WorkerHostTests
                 return Assert.IsType<GetOwnerActivityResult>(response.Result);
             }
 
-            async Task AssertUnreadableAsync()
+            async Task AssertUnreadableAsync(OwnerActivityView view)
             {
-                GetOwnerActivityResult response = await ReadAsync(OwnerActivityView.Scans);
+                GetOwnerActivityResult response = await ReadAsync(view);
                 Assert.Equal(OwnerActivityIssue.Unreadable, response.Unavailable);
                 Assert.Null(response.Page);
             }

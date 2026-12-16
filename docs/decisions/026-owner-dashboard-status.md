@@ -65,9 +65,11 @@ check the current state when dequeued and invoke subscribers outside the
 controller lock. If the dispatcher rejects work, the client-state error is
 available in controller state, but it cannot be delivered through that dispatcher.
 
-[ADR-029](029-owner-activity.md) adds a separate user-read slot and mutation
-reservation. A poll skips either contention without publishing an attempt or
-modifying its retry state, and never holds the slot between polls.
+[ADR-029](029-owner-activity.md) adds a shared read slot and separate mutation
+reservation. A timer poll skips contention without publishing an attempt or
+modifying its retry state, and never holds the slot between polls. First load and
+Refresh instead wait up to two seconds for the slot, cancellably. If it stays
+busy, show a local retry notice without recording a service attempt.
 
 ## Evidence and limits
 

@@ -174,7 +174,7 @@ public sealed class SqliteWorkerActivityReader(
         bool rootMarker = ReadFlag(reader, 12);
         string? code = reader.IsDBNull(13) ? null : reader.GetString(13);
         if (attempts < 0 || (status == "running") != leaseUntil.HasValue || (reserved && status != "queued")
-            || (status is "queued" or "running" && completed.HasValue) || revision <= 0 || currentRevision <= 0)
+            || (status is "queued" or "running" && completed.HasValue) || revision <= 0 || revision > currentRevision)
         {
             throw new InvalidDataException("Invalid activity job state.");
         }
@@ -216,7 +216,7 @@ public sealed class SqliteWorkerActivityReader(
                 {
                     state = ActivityJobState.Superseded;
                 }
-                else if (revision == currentRevision && prior is not null && reason is not (ActivityReason.Unknown or ActivityReason.None))
+                else if (prior is not null && reason is not (ActivityReason.Unknown or ActivityReason.None))
                 {
                     state = ActivityJobState.Resolved;
                 }
@@ -224,7 +224,8 @@ public sealed class SqliteWorkerActivityReader(
                 {
                     state = ActivityJobState.Superseded;
                 }
-                else if (reason is ActivityReason.None or ActivityReason.Unknown)
+
+                if (reason is ActivityReason.None or ActivityReason.Unknown)
                 {
                     reason = type == IndexJobType.Extract ? ActivityReason.Extraction : ActivityReason.Unknown;
                 }

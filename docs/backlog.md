@@ -66,7 +66,11 @@ bounded committed scan/job pages, recorded failures, retry state and read-only
 recovery guidance. Finish rendered paging/retry and verify keyboard/focus,
 screen readers, high contrast, DPI and actual window close after #37. Live SCM
 startup hints and installed identity require the approved disposable VM; the
-current tests use synthetic exit/status observations. Once #37 and #116 are
+current tests use synthetic exit/status observations. When integrating #116,
+hold `OwnerControlAdmission.Shared.BeginMutation()` across picker, confirmation
+and mutation, and use `WaitForReadAsync` at `ListAsync` in
+`RootManagementController.RefreshCoreAsync` for all managed-root lists, including
+refresh after an uncertain mutation. Once #37 and #116 are
 available, consider offering the existing confirmed `reindex_root` action for
 eligible failed-root rows under the shared admission policy, not a job-retry
 endpoint. LFI-070/071 own real extraction failure settlement and must keep its

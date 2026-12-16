@@ -1,4 +1,5 @@
 using System.IO.Pipes;
+using System.Security.Principal;
 using System.Text;
 using System.Threading.Channels;
 using LocalFileIntelligence.Application.Health;
@@ -277,6 +278,40 @@ public sealed partial class NamedPipeClientTests
                 VerifyServer: static (_, _, _) => ValueTask.FromResult(PipeServerVerification.Unavailable))),
         }, UnexpectedStartupProbe);
         Assert.Equal(expected, (await reader.ReadAsync(ScanActivityRequest(), test.Token)).State);
+    }
+
+    [WindowsTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task OwnerActivityDoesNotProbeScmForHandshakeOrRequestDeadlines(bool requestDeadline)
+    {
+        using CancellationTokenSource test = new(Limit);
+        SecurityIdentifier syntheticOwner = new(FormattableString.Invariant(
+            $"S-1-0-{Random.Shared.Next()}-{Random.Shared.Next()}-{Random.Shared.Next()}"));
+        using Peer peer = new(IpcEndpoint.Control, syntheticInstalledOwner: syntheticOwner);
+        TestClock clock = new();
+        OwnerActivityReader reader = new(() => peer.CreateClient(Verified with
+        {
+            Clock = clock,
+            HandshakeBudget = Budget,
+            RequestBudget = Budget,
+        }), UnexpectedStartupProbe);
+        Task accepting = peer.Pipe.WaitForConnectionAsync(test.Token);
+        Task<OwnerActivityReadOutcome> pending = reader.ReadAsync(ScanActivityRequest(), test.Token);
+        await accepting;
+        IpcRequest handshake = await peer.ReadAsync(hasSession: false, test.Token);
+        Assert.Equal(ControlOperations.OpenSession, handshake.Operation);
+        if (requestDeadline)
+        {
+            await peer.ReplyToHandshakeAsync(handshake, test.Token);
+            Assert.Equal(ControlOperations.GetOwnerActivity, (await peer.ReadAsync(hasSession: true, test.Token)).Operation);
+        }
+
+        Assert.False(pending.IsCompleted);
+        clock.Advance(Budget);
+        OwnerActivityReadOutcome outcome = await pending.WaitAsync(test.Token);
+        Assert.Equal(OwnerActivityReadState.TimedOut, outcome.State);
+        Assert.Null(outcome.Page);
     }
 
     [WindowsFact]
