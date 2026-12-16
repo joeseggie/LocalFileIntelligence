@@ -55,6 +55,23 @@ public sealed class DirectoryBrowseQueriesTests
         Assert.Equal(1, store.PageRowsMaterialized);
     }
 
+    [Theory]
+    [InlineData(0, new int[] { 128 })]
+    [InlineData(300, new int[] { 128, 256, 512 })]
+    public async Task PageSummaryExpandsOnlyUntilItsLookaheadIsAvailable(int nonmatching, int[] expectedWindows)
+    {
+        Snapshot store = new([.. Enumerable.Range(1, 1_000).Select(index =>
+            Entry(index, $"{index:D5}" + (index <= nonmatching ? ".log" : ".txt")))]);
+
+        var page = Assert.IsType<BrowseResult<BrowsePage>.Found>(
+            await Create(store).ListAsync(Grants, new(1, "", null, [".txt"], 25, 0, null), PageSize, default)).Value;
+
+        Assert.Equal(25, page.Entries.Count);
+        Assert.Equal(25, page.NextOffset);
+        Assert.Equal(expectedWindows, store.SummaryWindows);
+        Assert.Equal(26, store.PageRowsMaterialized);
+    }
+
     [Fact]
     public async Task OversizedBaseChainFailsBeforeBrowsingOrProbing()
     {
@@ -481,6 +498,7 @@ public sealed class DirectoryBrowseQueriesTests
         internal int Reads { get; private set; }
         internal int ChildRowsRead { get; private set; }
         internal int PageRowsMaterialized { get; private set; }
+        internal List<int> SummaryWindows { get; } = [];
 
         public Task<T> ReadAsync<T>(Func<IDirectoryBrowseSnapshot, CancellationToken, Task<T>> read, CancellationToken token)
         {
@@ -515,6 +533,7 @@ public sealed class DirectoryBrowseQueriesTests
         public Task<BrowsePageCandidateSummary> ReadPageCandidateSummaryAsync(BrowsePageCandidateQuery query,
             int rawLimit, CancellationToken token)
         {
+            SummaryWindows.Add(rawLimit);
             BrowseEntry[] raw = Rows.Where(entry => entry.RootId == query.RootId && entry.ParentKey == query.ParentKey
                 && !entry.Deleted).OrderBy(static entry => entry.Key, StringComparer.Ordinal).Take(rawLimit).ToArray();
             bool sawBelowFloor = raw.Any(entry => entry.Generation < query.VisibleGenerationFloor

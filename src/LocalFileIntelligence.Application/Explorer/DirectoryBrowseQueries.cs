@@ -700,15 +700,25 @@ public sealed class DirectoryBrowseQueries(
         public async IAsyncEnumerable<BrowseEntry> PageChildrenAsync(IDirectoryBrowseSnapshot snapshot,
             BrowsePageCandidateQuery query, [EnumeratorCancellation] CancellationToken token)
         {
-            int take = _remaining;
-            BrowsePageCandidateSummary summary = await snapshot.ReadPageCandidateSummaryAsync(query, take, token)
-                .ConfigureAwait(false);
-            _remaining -= summary.RawCount;
-            if (summary.RawCount == take && summary.MatchingCount < query.Offset + query.Limit)
+            int take = Math.Min(_remaining, Math.Max(128, query.Offset + query.Limit));
+            BrowsePageCandidateSummary summary;
+            while (true)
+            {
+                summary = await snapshot.ReadPageCandidateSummaryAsync(query, take, token).ConfigureAwait(false);
+                if (summary.MatchingCount >= query.Offset + query.Limit || summary.RawCount < take || take == _remaining)
+                {
+                    break;
+                }
+
+                take = Math.Min(_remaining, take * 2);
+            }
+
+            if (take == _remaining && summary.RawCount == take && summary.MatchingCount < query.Offset + query.Limit)
             {
                 throw new CandidateLimitException(summary.SawBelowFloor);
             }
 
+            _remaining -= summary.RawCount;
             await foreach (BrowseEntry entry in snapshot.ReadPageCandidatesAsync(query, token).ConfigureAwait(false))
             {
                 token.ThrowIfCancellationRequested();

@@ -1,12 +1,70 @@
 using LocalFileIntelligence.Application.Explorer;
 using LocalFileIntelligence.Application.Persistence;
+using LocalFileIntelligence.Contracts.V1;
 using LocalFileIntelligence.Storage;
+using LocalFileIntelligence.WindowsService.Ipc;
 using static LocalFileIntelligence.IntegrationTests.DirectoryBrowseQueriesTests;
 
 namespace LocalFileIntelligence.IntegrationTests;
 
 public sealed partial class SqliteFileEntryRepositoryTests
 {
+    [Fact]
+    public async Task HandlerPagesMixedEntriesBySqliteFiltersAndDirectoryWithExtensionsIsCompleteEmpty()
+    {
+        using TemporaryDirectory directory = new();
+        using SqliteConnectionFactory factory = await CreateMigratedFactoryAsync(directory.Path);
+        long id = await AddReadyRootAsync(factory);
+        await ExecuteBrowseSqlAsync(factory, id, """
+            WITH records(path, name, kind, extension, identity) AS (VALUES
+              ('00-folder', '00-folder', 'directory', '', 'id-folder'),
+              ('01-notes.md', '01-notes.md', 'file', '.md', 'id-md'),
+              ('02-report.txt', '02-report.txt', 'file', '.txt', 'id-report'),
+              ('03-folder.txt', '03-folder.txt', 'directory', '', 'id-folder-txt'),
+              ('04-summary.txt', '04-summary.txt', 'file', '.txt', 'id-summary'))
+            INSERT INTO file_entries (root_id, relative_path, path_key, parent_path_key, name, entry_type, extension,
+                volume_file_identity, indexing_status, extraction_status, created_at_fs, modified_at_fs, last_seen_at)
+            SELECT $id, path, upper(path), '', name, kind, extension, identity, 'indexed', 'pending', $now, $now, $now
+            FROM records;
+            """);
+
+        DirectoryBrowseHandler handler = new(Create(new SqliteDirectoryBrowseReader(factory)));
+        PipeRequestContext context = new(Guid.NewGuid(), 1, IpcEndpoint.Query, [new(id, false, true)]);
+
+        ListDirectoryResult first = await ReadPageAsync(EntryTypeFilter.File, [".txt"], offset: 0, limit: 1);
+        Assert.Equal(["02-report.txt"], first.Entries.Select(static entry => entry.Name));
+        Assert.All(first.Entries, static entry => Assert.Equal(EntryType.File, entry.EntryType));
+        Assert.Equal(1, first.NextOffset);
+        Assert.False(first.Partial);
+
+        ListDirectoryResult second = await ReadPageAsync(EntryTypeFilter.File, [".txt"], offset: 1, limit: 1);
+        Assert.Equal(["04-summary.txt"], second.Entries.Select(static entry => entry.Name));
+        Assert.All(second.Entries, static entry => Assert.Equal(EntryType.File, entry.EntryType));
+        Assert.Null(second.NextOffset);
+        Assert.False(second.Partial);
+
+        ListDirectoryResult directories = await ReadPageAsync(EntryTypeFilter.Directory, null, offset: 0, limit: 10);
+        Assert.Equal(["00-folder", "03-folder.txt"], directories.Entries.Select(static entry => entry.Name));
+        Assert.All(directories.Entries, static entry => Assert.Equal(EntryType.Directory, entry.EntryType));
+        Assert.Null(directories.NextOffset);
+        Assert.False(directories.Partial);
+
+        ListDirectoryResult directoriesWithExtensions = await ReadPageAsync(
+            EntryTypeFilter.Directory, [".txt"], offset: 0, limit: 10);
+        Assert.Empty(directoriesWithExtensions.Entries);
+        Assert.Null(directoriesWithExtensions.NextOffset);
+        Assert.False(directoriesWithExtensions.Partial);
+
+        async Task<ListDirectoryResult> ReadPageAsync(EntryTypeFilter entryType, IReadOnlyList<string>? extensions,
+            int offset, int limit)
+        {
+            PipeReply reply = await handler.ReadAsync(context, new IpcRequest<ListDirectoryRequest>(
+                IpcProtocolVersion.Current, Guid.NewGuid(), QueryOperations.ListDirectory,
+                new() { RootId = id, EntryType = entryType, Extensions = extensions, Offset = offset, Limit = limit }), default);
+            return Assert.IsType<PipeReply.Result<ListDirectoryResult>>(reply).Value;
+        }
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
