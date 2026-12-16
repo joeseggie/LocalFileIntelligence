@@ -19,6 +19,7 @@ public sealed class ActivityControllerTests
         Assert.Equal(0, scans.Request.BeforeId);
 
         controller.Select(OwnerActivityView.Jobs, OwnerActivityFilter.RecordedFailures);
+        (await harness.NextPostAsync())();
         Assert.True(scans.Token.IsCancellationRequested);
         Assert.Null(controller.State.Page);
         scans.Reply.SetResult(new(OwnerActivityReadState.AccessDenied));
@@ -65,10 +66,58 @@ public sealed class ActivityControllerTests
         Assert.False(controller.State.HasOlder);
 
         controller.Select(OwnerActivityView.Jobs, OwnerActivityFilter.All);
+        (await harness.NextPostAsync())();
         Assert.Null(controller.State.Page);
         Attempt filterChange = await harness.StartAsync();
         Assert.Equal((OwnerActivityFilter.All, 0L), (filterChange.Request.Filter, filterChange.Request.BeforeId));
         await harness.CompleteAsync(filterChange, new(OwnerActivityReadState.IdentityUnverified));
+    }
+
+    [Theory]
+    [InlineData(OwnerActivityView.Jobs, OwnerActivityFilter.All)]
+    [InlineData(OwnerActivityView.Scans, OwnerActivityFilter.RecordedFailures)]
+    public async Task SelectionPublishesClearedLoadingStateWhileCancellationIsDelayed(
+        OwnerActivityView view, OwnerActivityFilter filter)
+    {
+        await using Harness harness = new();
+        ActivityController controller = harness.Controller;
+        ActivityState? notified = null;
+        controller.StateChanged += state => notified = state;
+        controller.SetVisible(true);
+        OwnerActivityPage page = new() { EvaluatedAt = harness.Clock.GetUtcNow(), Scans = [], Jobs = null, NextBeforeId = null };
+        await harness.CompleteAsync(await harness.StartAsync(), new(OwnerActivityReadState.Ready, page));
+
+        controller.Refresh();
+        Attempt previous = await harness.StartAsync();
+        using ManualResetEventSlim releaseCancellation = new();
+        TaskCompletionSource callbackStarted = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        using CancellationTokenRegistration registration = previous.Token.Register(() =>
+        {
+            callbackStarted.SetResult();
+            releaseCancellation.Wait();
+        });
+
+        try
+        {
+            controller.Select(view, filter);
+            await callbackStarted.Task.WaitAsync(harness.Timeout);
+            (await harness.NextPostAsync())();
+            Assert.NotNull(notified);
+            Assert.Equal(view, notified.View);
+            Assert.Equal(filter, notified.Filter);
+            Assert.True(notified.IsLoading);
+            Assert.Null(notified.Page);
+            Assert.False(previous.Reply.Task.IsCompleted);
+        }
+        finally
+        {
+            releaseCancellation.Set();
+        }
+
+        previous.Reply.SetResult(new(OwnerActivityReadState.AccessDenied));
+        Attempt selected = await harness.StartAsync();
+        Assert.Equal((view, filter, 0L), (selected.Request.View, selected.Request.Filter, selected.Request.BeforeId));
+        await harness.CompleteAsync(selected, new(OwnerActivityReadState.AccessDenied));
     }
 
     [Fact]

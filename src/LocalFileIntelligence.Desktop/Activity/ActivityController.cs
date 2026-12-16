@@ -80,10 +80,8 @@ internal sealed class ActivityController(
             {
                 QueuePage(0);
             }
-            else
-            {
-                changed = _state;
-            }
+
+            changed = _state;
         }
 
         if (changed is not null)
