@@ -19,6 +19,12 @@ one durable queued successor. Do not hold a long job lease across a walk: a quic
 restart can recover the interrupted scan immediately and never waits for a root
 lease to expire. Path leases and their recovery are unchanged.
 
+Track each active scan by root and policy revision. A committed root policy change
+cancels scans using an older revision; removal cancels all scans for that root.
+Startup and reconciliation use the same cancellation source, while service shutdown
+remains an independent cancellation. Let the scan runner settle cancellation before
+the serial dispatcher proceeds to another root.
+
 Check current eligibility and storage overlap, probe the verified enrollment before
 dispatch, and independently verify it and its policy while walking. Enabled `error`
 roots admit only root work. Ordinary failed preflights do not change committed root

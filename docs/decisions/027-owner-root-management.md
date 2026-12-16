@@ -62,7 +62,8 @@ changes. Unchanged enablement is a no-op. Enable to pending queues a reconciliat
 marker atomically. Reindex queues or coalesces one marker, including one successor
 during an active scan; it does not expedite the current policy's retry pacing or
 report a start/completion time. Disable fences publication and read eligibility at
-commit, retains metadata, and cancels jobs and clears hashes, text and FTS. Remove
+commit, retains metadata, cancels scans using the prior policy revision and cancels
+jobs, and clears hashes, text and FTS. Remove cancels active scans for the root and
 atomically cascades registrations, cached index records, jobs, runs, exclusions
 and grants. Signal watch and dispatcher refresh after commit; in-flight native
 work may take longer to drain. Keep health observations only for registered IDs.

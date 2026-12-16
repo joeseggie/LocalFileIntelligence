@@ -489,6 +489,7 @@ public sealed partial class WorkerHostTests
         const string kept = "untouched-source";
         await File.WriteAllTextAsync(Path.Combine(stopped, "untouched.txt"), kept);
         TaskCompletionSource grantCheck = NewRootSignal(), reply = NewRootSignal(), walking = NewRootSignal();
+        TaskCompletionSource scanCancelled = NewRootSignal();
         using ManualResetEventSlim walk = new();
         await SeedRootControlsAsync(async store =>
         {
@@ -504,7 +505,15 @@ public sealed partial class WorkerHostTests
                 if (id == 1)
                 {
                     walking.TrySetResult();
-                    walk.Wait(token);
+                    try
+                    {
+                        walk.Wait(token);
+                    }
+                    catch (OperationCanceledException) when (token.IsCancellationRequested)
+                    {
+                        scanCancelled.TrySetResult();
+                        throw;
+                    }
                 }
             }),
             Ipc: new(Dispatch: new(Query: (_, _, _) => ValueTask.FromResult(SyntheticReply(scope, 1))),
@@ -530,9 +539,9 @@ public sealed partial class WorkerHostTests
             Guid id = await SendAsync(query, QueryOperations.ListIndexRoots, new ListIndexRootsRequest(), host.Token);
             await grantCheck.Task.WaitAsync(host.Token);
             Assert.Equal(RootControlState.Succeeded, (await CleanupAsync(host, remove)).State);
+            await scanCancelled.Task.WaitAsync(host.Token);
             reply.SetResult();
             await AssertRejectionAsync(query, IpcEndpoint.Query, id, rejection, false, host.Token);
-            walk.Set();
             await host.ReadyAsync();
 
             Assert.Equal(0, await SyntheticFtsCountAsync(store));
@@ -545,7 +554,7 @@ public sealed partial class WorkerHostTests
             }
             else
             {
-                Assert.Equal(ScanTerminalReason.PolicyChanged, (await scans.GetLatestAsync(1))?.Reason);
+                Assert.Equal(ScanTerminalReason.Cancelled, (await scans.GetLatestAsync(1))?.Reason);
                 Assert.Equal("cached.txt:0", await ScalarAsync<string>(store,
                     "SELECT group_concat(relative_path || ':' || is_deleted) FROM file_entries WHERE root_id = 1;"));
                 IndexRoot disabled = Assert.IsType<IndexRoot>(await new SqliteIndexRootRepository(store).GetByIdAsync(1, host.Token));

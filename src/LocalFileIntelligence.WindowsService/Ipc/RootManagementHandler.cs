@@ -3,6 +3,7 @@ using LocalFileIntelligence.Application.Enrollment;
 using LocalFileIntelligence.Application.Health;
 using LocalFileIntelligence.Application.Persistence;
 using LocalFileIntelligence.Contracts.V1;
+using LocalFileIntelligence.Indexer;
 using LocalFileIntelligence.Infrastructure.Enrollment;
 using LocalFileIntelligence.Storage;
 
@@ -10,7 +11,8 @@ namespace LocalFileIntelligence.WindowsService.Ipc;
 
 [SupportedOSPlatform("windows")]
 internal sealed class RootManagementHandler(WorkerStorageOwner storage, WorkerHealthQueries health,
-    RootManagementWake wake, TimeProvider clock, TimeProvider indexingClock, WorkerRootControlHooks? hooks) : IDisposable
+    RootManagementWake wake, TimeProvider clock, TimeProvider indexingClock, WorkerRootControlHooks? hooks,
+    RootScanCancellation scanCancellation) : IDisposable
 {
     private readonly RootSettlementGate _settle = new(clock);
     private readonly SqliteIndexRootRepository _roots = new(storage.Factory);
@@ -126,7 +128,12 @@ internal sealed class RootManagementHandler(WorkerStorageOwner storage, WorkerHe
         }
         else if (mutation is RootMutation.Remove remove)
         {
+            scanCancellation.CancelStale(remove.Id, currentPolicyRevision: null);
             health.RootRemoved(remove.Id);
+        }
+        else if (mutation is RootMutation.SetEnabled set)
+        {
+            scanCancellation.CancelStale(set.Id, result.Root?.PolicyRevision);
         }
 
         wake.Signal();
