@@ -161,7 +161,17 @@ internal sealed class TrayLifecycle(
     private void RegisterIcon()
     {
         string status = ProjectStatus(dashboard.State);
-        if (tray.TryRegister(status))
+        bool registered;
+        try
+        {
+            registered = tray.TryRegister(status);
+        }
+        catch (Exception failure) when (failure is InvalidOperationException or ExternalException or UnauthorizedAccessException)
+        {
+            registered = false;
+        }
+
+        if (registered)
         {
             _trayText = status;
             Process(TrayInput.IconRegistered);

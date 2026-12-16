@@ -146,6 +146,53 @@ public sealed class TrayLifecycleTests
     }
 
     [Theory]
+    [InlineData(false, "invalid")]
+    [InlineData(false, "external")]
+    [InlineData(false, "unauthorized")]
+    [InlineData(true, "invalid")]
+    [InlineData(true, "external")]
+    [InlineData(true, "unauthorized")]
+    public async Task ThrowingIconRegistrationLeavesWindowReachable(bool afterExplorerRestart, string failureKind)
+    {
+        await using Harness harness = new();
+        if (afterExplorerRestart)
+        {
+            harness.Lifecycle.Start();
+            await harness.NextReadAsync();
+            Assert.True(harness.Lifecycle.Process(TrayInput.CloseRequested));
+        }
+
+        harness.Shell.BeforeEffect = effect =>
+        {
+            if (effect == "register")
+            {
+                throw failureKind switch
+                {
+                    "invalid" => new InvalidOperationException(),
+                    "external" => new COMException(),
+                    _ => new UnauthorizedAccessException(),
+                };
+            }
+        };
+
+        if (afterExplorerRestart)
+        {
+            harness.Lifecycle.Process(TrayInput.ShellRecreated);
+        }
+        else
+        {
+            harness.Lifecycle.Start();
+        }
+
+        Assert.False(harness.Shell.Registered);
+        Assert.Equal(afterExplorerRestart ? 2 : 1, harness.Shell.Calls.Count(call => call == "show"));
+        Assert.Equal("DESKTOP_TRAY_UNAVAILABLE", Assert.Single(harness.Errors));
+        Assert.True(harness.Lifecycle.Process(TrayInput.CloseRequested));
+        Assert.Equal(DesktopOperationOutcome.Completed, (await harness.CompleteExitAsync()).Outcome);
+        Assert.Single(harness.Shell.Calls, call => call == "close");
+    }
+
+    [Theory]
     [InlineData("none")]
     [InlineData("invalid")]
     [InlineData("external")]
