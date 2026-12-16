@@ -286,6 +286,11 @@ an unknown outcome without a trustworthy reply. The dashboard reader treats
 `CONTROL_TIMEOUT` as a transient read failure without changing the wire error.
 Refresh every `list_managed_roots` page from cursor zero before acting again;
 do not replay an uncertain write.
+The service registers decoded root-control requests before authorization work
+and holds that settlement barrier through handler completion. This orders only
+requests already consumed and decoded by the service; a list cannot establish
+the outcome of a mutation frame on another connection that has not yet been
+observed.
 There is no cancel message or cancellation reply in v1. The control response
 reader treats `SERVICE_UNAVAILABLE` as non-retryable even if the peer marks it
 retryable.

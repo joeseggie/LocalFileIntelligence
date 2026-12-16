@@ -13,7 +13,8 @@ internal sealed record PipeDispatch(
     Func<PipeRequestContext, IpcRequest, CancellationToken, ValueTask<PipeReply>>? Query = null,
     Func<PipeRequestContext, IpcRequest, CancellationToken, ValueTask<PipeReply>>? Control = null,
     Func<PipeRequestContext, IpcRequest, CancellationToken, ValueTask<PipeReply>>? Dashboard = null,
-    Func<PipeRequestContext, IpcRequest, CancellationToken, ValueTask<PipeReply>>? Roots = null);
+    Func<PipeRequestContext, IpcRequest, CancellationToken, ValueTask<PipeReply>>? Roots = null,
+    Func<Func<TimeSpan>, CancellationToken, Task<IDisposable?>>? EnterRootSettlement = null);
 
 internal sealed record PipeCodecHooks(
     Func<ReadOnlyMemory<byte>, IpcEndpoint, IpcProtocolVersion?, Guid, IpcVersionPolicy, IpcDecodedRequest>? ReadRequest = null,
@@ -412,8 +413,19 @@ internal sealed class PipeSessionDispatcher(
     {
         byte[]? body = null;
         bool committed = false;
+        IDisposable? rootSettlement = null;
         try
         {
+            bool rootSettlementBusy = false;
+            if (session is not null && endpoint == IpcEndpoint.Control
+                && IsRootManagementRequest(request.Operation)
+                && dispatch?.EnterRootSettlement is { } enterRootSettlement)
+            {
+                // Register before the forced yield below so later root requests cannot overtake this one.
+                rootSettlement = await enterRootSettlement(AdmissionBudget, token).ConfigureAwait(false);
+                rootSettlementBusy = rootSettlement is null;
+            }
+
             // SQLite can complete its async calls synchronously; keep the deadline waiter independent.
             await Task.CompletedTask.ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
             token.ThrowIfCancellationRequested();
@@ -452,6 +464,11 @@ internal sealed class PipeSessionDispatcher(
                 if (admitted is null)
                 {
                     return Rejected(PipeRejection.Denied(PipeReason.AuthenticationFailed));
+                }
+
+                if (rootSettlementBusy)
+                {
+                    return Rejected(new(PipeReason.RootSettlementBusy, IpcErrorCodes.IndexBusy, Retryable: true));
                 }
 
                 var handler = endpoint == IpcEndpoint.Query ? dispatch?.Query : request.Operation switch
@@ -535,6 +552,7 @@ internal sealed class PipeSessionDispatcher(
         }
         finally
         {
+            rootSettlement?.Dispose();
             if (body is not null)
             {
                 CryptographicOperations.ZeroMemory(body);
@@ -545,6 +563,10 @@ internal sealed class PipeSessionDispatcher(
 
         TimeSpan AdmissionBudget() => TimeSpan.FromTicks(Math.Max(0, (timing.Control - clock.GetElapsedTime(frameStarted)).Ticks / 2));
     }
+
+    private static bool IsRootManagementRequest(string operation) =>
+        operation is ControlOperations.ListManagedRoots or ControlOperations.EnrollRoot or ControlOperations.SetRootEnabled
+            or ControlOperations.RemoveRoot or ControlOperations.ReindexRoot;
 
     private static bool HasRequiredQueryFailureScope(string code, PipeReplyScope scope) => code switch
     {

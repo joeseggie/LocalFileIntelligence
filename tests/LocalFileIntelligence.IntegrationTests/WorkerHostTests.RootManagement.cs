@@ -286,6 +286,64 @@ public sealed partial class WorkerHostTests
         Assert.False(Success(await host.Client.EnrollAsync(selection, host.Token)).Enabled);
     }
 
+    [WindowsFact]
+    public async Task RootSettlementAdmissionPrecedesAuthorizationAndDrainsCancelledWaiters()
+    {
+        await SeedRootControlsAsync();
+        TaskCompletionSource authorizationEntered = NewRootSignal();
+        TaskCompletionSource requestCancelled = NewRootSignal();
+        TaskCompletionSource releaseAuthorization = NewRootSignal();
+        int reads = 0;
+        await using RootControlHost host = new(Data, new(Ipc: new(
+            Timing: PipeServerTiming.Default with { Control = TimeSpan.FromSeconds(2) },
+            DecorateAuthorization: reader => new FixturePipeAuthorizationReader(reader.FindCredentialAsync,
+                async (credential, token) =>
+                {
+                    if (Interlocked.Increment(ref reads) == 1)
+                    {
+                        using CancellationTokenRegistration registration = token.Register(() => requestCancelled.TrySetResult());
+                        authorizationEntered.TrySetResult();
+                        await releaseAuthorization.Task;
+                        return await reader.ReadCurrentGrantsAsync(credential, CancellationToken.None);
+                    }
+
+                    return await reader.ReadCurrentGrantsAsync(credential, token);
+                }))));
+        await host.ReadyAsync();
+
+        try
+        {
+            using (NamedPipeClientStream abandoned = NewClient(host.Names, IpcEndpoint.Control))
+            {
+                await abandoned.ConnectAsync(host.Token);
+                await OpenAsync(abandoned, IpcEndpoint.Control, host.Token);
+                await SendAsync(abandoned, ControlOperations.EnrollRoot, new EnrollRootRequest
+                {
+                    SelectedPath = CreateDirectory("cancelled-before-authorization"),
+                }, host.Token);
+                await authorizationEntered.Task.WaitAsync(host.Token);
+            }
+
+            await requestCancelled.Task.WaitAsync(host.Token);
+            Stopwatch admission = Stopwatch.StartNew();
+            RootControlOutcome<ListManagedRootsResult> busy = await host.Client.ListAsync(new(), host.Token);
+            Assert.Equal(RootControlState.Busy, busy.State);
+            Assert.True(admission.Elapsed < TimeSpan.FromSeconds(2));
+        }
+        finally
+        {
+            releaseAuthorization.TrySetResult();
+        }
+
+        RootControlOutcome<ListManagedRootsResult> settled = await host.Client.ListAsync(new(), host.Token);
+        if (settled.State == RootControlState.Busy)
+        {
+            settled = await host.Client.ListAsync(new(), host.Token);
+        }
+
+        Assert.Empty(Success(settled).Roots);
+    }
+
     [WindowsTheory]
     [InlineData(false, false)]
     [InlineData(false, true)]

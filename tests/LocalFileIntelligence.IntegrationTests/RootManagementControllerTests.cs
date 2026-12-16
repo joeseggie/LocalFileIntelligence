@@ -47,6 +47,7 @@ public sealed class RootManagementControllerTests
         Assert.Equal(registered.CanonicalPath, consent.Path);
         Assert.Contains("files and subfolders within " + registered.CanonicalPath, consent.Message, StringComparison.Ordinal);
         Assert.Contains("Saved exclusions", consent.Message, StringComparison.Ordinal);
+        Assert.Contains("Existing client grants may restore agent access", consent.Message, StringComparison.Ordinal);
         Assert.Empty(client.Changes);
         Assert.False(controller.State.Roots[1].Enabled);
 
@@ -169,13 +170,60 @@ public sealed class RootManagementControllerTests
     }
 
     [Fact]
+    public async Task OwnerInteractionDoesNotReserveDashboardAdmission()
+    {
+        using CancellationTokenSource test = new(TimeSpan.FromSeconds(10));
+        OwnerControlAdmission admission = new();
+        TaskCompletionSource pickerEntered = NewSignal(), allowPicker = NewSignal();
+        TaskCompletionSource confirmationEntered = NewSignal(), allowConfirmation = NewSignal();
+        Picker picker = new()
+        {
+            Select = async token =>
+            {
+                pickerEntered.SetResult();
+                await allowPicker.Task.WaitAsync(token);
+                return @"C:\Synthetic";
+            },
+        };
+        Confirmations confirmation = new()
+        {
+            Decide = async token =>
+            {
+                confirmationEntered.SetResult();
+                await allowConfirmation.Task.WaitAsync(token);
+                return false;
+            },
+        };
+        FakeClient client = new();
+        await using RootManagementController roots = new(client, picker, confirmation, PostInline, admission);
+        Task<bool> write = roots.RegisterAsync();
+        try
+        {
+            await pickerEntered.Task.WaitAsync(test.Token);
+            Assert.True(admission.TryAdmitDashboardPoll());
+            allowPicker.SetResult();
+            await confirmationEntered.Task.WaitAsync(test.Token);
+            Assert.True(admission.TryAdmitDashboardPoll());
+        }
+        finally
+        {
+            allowPicker.TrySetResult();
+            allowConfirmation.TrySetResult();
+        }
+
+        Assert.True(await write);
+        Assert.True(admission.TryAdmitDashboardPoll());
+        Assert.Empty(client.Enrollments);
+    }
+
+    [Fact]
     public async Task ActiveMutationSkipsTheNextDashboardPollWithoutInterruptingTheCurrentPoll()
     {
         using CancellationTokenSource test = new(TimeSpan.FromSeconds(10));
         OwnerControlAdmission admission = new();
         Channel<TimeSpan> timers = Channel.CreateUnbounded<TimeSpan>();
         TestClock clock = new() { TimerCreated = due => timers.Writer.TryWrite(due) };
-        TaskCompletionSource readEntered = NewSignal(), dashboardDone = NewSignal(), allowWrite = NewSignal(), pickerEntered = NewSignal();
+        TaskCompletionSource readEntered = NewSignal(), dashboardDone = NewSignal(), allowWrite = NewSignal(), writeEntered = NewSignal();
         TaskCompletionSource<DashboardReadOutcome> finishRead = new(TaskCreationOptions.RunContinuationsAsynchronously);
         int reads = 0;
         await using DashboardRefreshController dashboard = new(async token =>
@@ -185,22 +233,22 @@ public sealed class RootManagementControllerTests
             return await finishRead.Task.WaitAsync(token);
         }, clock, PostInline, admission);
         dashboard.StateChanged += state => { if (!state.IsRefreshing) { dashboardDone.TrySetResult(); } };
-        Picker picker = new()
+        FakeClient client = new()
         {
-            Select = async token =>
+            Enroll = async token =>
             {
-                pickerEntered.SetResult();
+                writeEntered.SetResult();
                 await allowWrite.Task.WaitAsync(token);
-                return null;
+                return Ok(Root(1, @"C:\Synthetic"));
             },
         };
-        await using RootManagementController roots = new(new FakeClient(), picker, new Confirmations(), PostInline, admission);
+        await using RootManagementController roots = new(client, new Picker { Path = @"C:\Synthetic" }, new Confirmations(), PostInline, admission);
         dashboard.SetVisible(true);
         await readEntered.Task.WaitAsync(test.Token);
         Task<bool> write = roots.RegisterAsync();
         try
         {
-            await pickerEntered.Task.WaitAsync(test.Token);
+            await writeEntered.Task.WaitAsync(test.Token);
             finishRead.SetResult(new(DashboardReadState.Ready));
             await dashboardDone.Task.WaitAsync(test.Token);
             Assert.Equal(DashboardReadState.Ready, dashboard.State.Outcome.State);
@@ -250,11 +298,12 @@ public sealed class RootManagementControllerTests
     private sealed class Confirmations : IRootConfirmation
     {
         internal bool Allow { get; set; } = true;
+        internal Func<CancellationToken, Task<bool>>? Decide { get; init; }
         internal List<RootConfirmation> Requests { get; } = [];
         public Task<bool> ConfirmAsync(RootConfirmation request, CancellationToken token)
         {
             Requests.Add(request);
-            return Task.FromResult(Allow);
+            return Decide?.Invoke(token) ?? Task.FromResult(Allow);
         }
     }
 
@@ -265,6 +314,7 @@ public sealed class RootManagementControllerTests
         internal List<long> Cursors { get; } = [];
         internal Queue<RootControlOutcome<ListManagedRootsResult>> Pages { get; } = new();
         internal RootControlOutcome<ManagedRoot>? Enrollment { get; set; }
+        internal Func<CancellationToken, Task<RootControlOutcome<ManagedRoot>>>? Enroll { get; init; }
         internal RootControlOutcome<ManagedRoot>? EnableReply { get; set; }
         internal RootControlOutcome<RemoveRootResult>? RemoveReply { get; init; }
         internal RootControlOutcome<ReindexRootResult>? ReindexReply { get; set; }
@@ -279,7 +329,7 @@ public sealed class RootManagementControllerTests
         public Task<RootControlOutcome<ManagedRoot>> EnrollAsync(EnrollRootRequest request, CancellationToken token)
         {
             Enrollments.Add(request.SelectedPath);
-            return Task.FromResult(Assert.IsType<RootControlOutcome<ManagedRoot>>(Enrollment));
+            return Enroll?.Invoke(token) ?? Task.FromResult(Assert.IsType<RootControlOutcome<ManagedRoot>>(Enrollment));
         }
 
         public Task<RootControlOutcome<ManagedRoot>> SetEnabledAsync(SetRootEnabledRequest request, CancellationToken token)

@@ -23,42 +23,38 @@ internal sealed class RootManagementHandler(WorkerStorageOwner storage, WorkerHe
             return unavailable;
         }
 
-        using (CancellationTokenSource wait = new(context.AdmissionBudget(), clock))
-        using (CancellationTokenSource linked = CancellationTokenSource.CreateLinkedTokenSource(wait.Token, token))
+        token.ThrowIfCancellationRequested();
+        if (NotReady() is { } noLongerReady)
         {
-            try
-            {
-                await _settle.WaitAsync(linked.Token).ConfigureAwait(false);
-            }
-            catch (OperationCanceledException) when (wait.IsCancellationRequested && !token.IsCancellationRequested)
-            {
-                return Busy();
-            }
+            return noLongerReady;
         }
 
+        if (request is IpcRequest<ListManagedRootsRequest> list && request.Operation == ControlOperations.ListManagedRoots)
+        {
+            IReadOnlyList<IndexRoot> snapshot = await _roots.ListAsync(token).ConfigureAwait(false);
+            health.RootsRead(snapshot);
+            ManagedRoot[] page = snapshot.Where(root => root.Id > list.Payload.AfterRootId)
+                .Take(list.Payload.Limit + 1).Select(ProjectRoot).ToArray();
+            return new ManagedPage(page, list.Payload.Limit);
+        }
+
+        return await MutateAsync(context, request, token).ConfigureAwait(false);
+    }
+
+    internal async Task<IDisposable?> EnterSettlementAsync(Func<TimeSpan> admissionBudget, CancellationToken token)
+    {
+        using CancellationTokenSource wait = new(admissionBudget(), clock);
+        using CancellationTokenSource linked = CancellationTokenSource.CreateLinkedTokenSource(wait.Token, token);
         try
         {
-            token.ThrowIfCancellationRequested();
-            if (NotReady() is { } noLongerReady)
-            {
-                return noLongerReady;
-            }
-
-            if (request is IpcRequest<ListManagedRootsRequest> list && request.Operation == ControlOperations.ListManagedRoots)
-            {
-                IReadOnlyList<IndexRoot> snapshot = await _roots.ListAsync(token).ConfigureAwait(false);
-                health.RootsRead(snapshot);
-                ManagedRoot[] page = snapshot.Where(root => root.Id > list.Payload.AfterRootId)
-                    .Take(list.Payload.Limit + 1).Select(ProjectRoot).ToArray();
-                return new ManagedPage(page, list.Payload.Limit);
-            }
-
-            return await MutateAsync(context, request, token).ConfigureAwait(false);
+            await _settle.WaitAsync(linked.Token).ConfigureAwait(false);
         }
-        finally
+        catch (OperationCanceledException) when (wait.IsCancellationRequested && !token.IsCancellationRequested)
         {
-            _settle.Release();
+            return null;
         }
+
+        return new SettlementLease(_settle);
     }
 
     private async Task<PipeReply> MutateAsync(PipeRequestContext context, IpcRequest request, CancellationToken token)
@@ -125,6 +121,13 @@ internal sealed class RootManagementHandler(WorkerStorageOwner storage, WorkerHe
     }
 
     public void Dispose() => _settle.Dispose();
+
+    private sealed class SettlementLease(SemaphoreSlim semaphore) : IDisposable
+    {
+        private SemaphoreSlim? _semaphore = semaphore;
+
+        public void Dispose() => Interlocked.Exchange(ref _semaphore, null)?.Release();
+    }
 
     private IVerifiedRootDirectory Verify(string path, IndexRoot? registered, CancellationToken token) =>
         (hooks?.Verify ?? WindowsRootDirectoryVerifier.OpenForControl)(path, registered, token);

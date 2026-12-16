@@ -48,6 +48,7 @@ internal sealed class RootManagementController(IRootManagementClient client, IRo
             return;
         }
 
+        using IDisposable reservation = admission.BeginMutation();
         var outcome = await client.EnrollAsync(new() { SelectedPath = path }, token).ConfigureAwait(false);
         if (outcome is { State: RootControlState.Succeeded, Result: { } registered })
         {
@@ -67,6 +68,7 @@ internal sealed class RootManagementController(IRootManagementClient client, IRo
             return;
         }
 
+        using IDisposable reservation = admission.BeginMutation();
         var outcome = await client.SetEnabledAsync(new() { RootId = root.RootId, Enabled = enabled }, token).ConfigureAwait(false);
         if (outcome is { State: RootControlState.Succeeded, Result: { } managed }
             && managed.RootId == root.RootId && managed.Enabled == enabled)
@@ -86,6 +88,7 @@ internal sealed class RootManagementController(IRootManagementClient client, IRo
             return;
         }
 
+        using IDisposable reservation = admission.BeginMutation();
         var outcome = await client.RemoveAsync(new() { RootId = root.RootId }, token).ConfigureAwait(false);
         if (outcome is { State: RootControlState.Succeeded, Result: { } removed } && removed.RootId == root.RootId)
         {
@@ -104,6 +107,7 @@ internal sealed class RootManagementController(IRootManagementClient client, IRo
 
     internal Task<bool> ReindexAsync() => WithSelectionAsync(async (root, token) =>
     {
+        using IDisposable reservation = admission.BeginMutation();
         var outcome = await client.ReindexAsync(new() { RootId = root.RootId }, token).ConfigureAwait(false);
         if (outcome is { State: RootControlState.Succeeded, Result: { } queued } && queued.RootId == root.RootId)
         {
@@ -250,12 +254,12 @@ internal sealed class RootManagementController(IRootManagementClient client, IRo
             }
 
             _state = _state with { IsWorking = true, RefreshIssue = null };
-            return _active = RunAsync(run, root, mutation ? admission.BeginMutation() : null, _state, _lifetime.Token);
+            return _active = RunAsync(run, root, _state, _lifetime.Token);
         }
     }
 
     private async Task<bool> RunAsync(Func<ManagedRoot?, CancellationToken, Task> run, ManagedRoot? root,
-        IDisposable? reservation, RootManagementState started, CancellationToken token)
+        RootManagementState started, CancellationToken token)
     {
         await Task.CompletedTask.ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
         try
@@ -278,7 +282,6 @@ internal sealed class RootManagementController(IRootManagementClient client, IRo
         }
         finally
         {
-            reservation?.Dispose();
             RootManagementState finished;
             lock (_gate)
             {

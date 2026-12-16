@@ -42,7 +42,7 @@ internal static class RootManagementCopy
     internal static RootConfirmation Confirm(RootAction action, string path) => new(action, path, action switch
     {
         RootAction.Register => "A new registration verifies and saves this folder. Registration alone doesn't index it or grant agents access. An existing registration keeps its current state.",
-        RootAction.Enable => $"Index files and subfolders within {path}. Saved exclusions still apply; unsupported entries are skipped. This doesn't grant agents access.",
+        RootAction.Enable => $"Index files and subfolders within {path}. Saved exclusions still apply; unsupported entries are skipped. Existing client grants may restore agent access when this root is enabled.",
         RootAction.Disable => "Stop indexing this folder and block indexed access. Keep the registration and file metadata; remove cached hashes, text, and search entries." + NotSecureErase,
         RootAction.Remove => "Stop indexing and unregister this folder. Remove its index records, including cached data, exclusions, and access grants." + NotSecureErase,
         _ => throw new ArgumentOutOfRangeException(nameof(action)),
