@@ -16,8 +16,12 @@ reports stored status even for offline roots. It does not open directories.
 The six other query operations and `includeDisabled=true` stay unwired.
 
 Application resolves grants, eligible roots and indexed paths or IDs, applies
-exclusions and the generation floor to the full ancestor chain, and owns
-paging, tree traversal, and freshness. A browsable registration is enabled,
+exclusions and the generation floor to visible entries, and owns paging, tree
+traversal, and freshness. A directory matched by an exact exclusion may appear
+in a verified path only as a traversal-only component; it is never returned as
+entry metadata or a tree node. This also applies when that directory has no
+stored row. Recursive exclusions and other missing ancestors cannot be traversed.
+A browsable registration is enabled,
 outside storage, not cache-fenced, and pending, scanning, ready or paused.
 `""` means the root; other paths are validated and matched by the index's
 normalized key. Reject invalid syntax after the admission grant and disabled
@@ -26,8 +30,14 @@ root-relative paths. Do not disclose a stored digest even with content consent.
 
 The service proves the stored binding and walks fresh parent-relative handles
 under its own identity. Each lookup uses a single exact name filter on a fresh
-parent handle; the reported long name, type, volume and file ID must match.
-Directories require list/traverse access and files require read-attributes.
+parent handle; the reported long name and type must match. Visible entries and
+stored traversal-only components must also match their stored file ID. A
+traversal-only component with no usable row identity is permitted only for an
+exactly excluded directory: its normalized long-name match must be unique, its
+opened handle must retain the queried identity, and it must pass the same
+directory, volume, reparse, and case-sensitivity checks. The visible descendant
+still requires its stored identity. Directories require list/traverse access
+and files require read-attributes.
 Reject reparse, offline or recall attributes, delete-pending objects,
 case-sensitive directories, alias-only matches, and missing identities. A
 literal long name containing `~` is valid. Do not list the live children as a
@@ -38,12 +48,14 @@ that claims a missing component outside that chain.
 
 No SQLite snapshot spans native work or pipe I/O. After native handles close,
 read the root binding, eligibility, policy and generation floor again. Recheck
-the bounded set of base/ancestor/projected IDs for the same visible path, type
-and non-null identity; require the same entry revision for metadata. If a
-descendant is no longer visible, omit it and mark the reply incomplete. Withhold
-on a lost base, an invalidated root, or an unreadable fence. Keep the existing
-credential and reply-scope check after encoding. These are point-in-time checks,
-not an atomic SQLite/filesystem snapshot or a way to recall a released reply.
+the bounded set of visible base/descendant IDs for the same path, type and
+non-null identity; require the same entry revision for metadata. Exact-excluded
+traversal components must still match the exact rule; a stored component must
+retain its row and identity, and a component that had no row must remain absent.
+If a descendant is no longer visible, omit it and mark the reply incomplete.
+Withhold on a lost base, an invalidated root, or an unreadable fence. Keep the
+existing credential and reply-scope check after encoding. These are point-in-time
+checks, not an atomic SQLite/filesystem snapshot or a way to recall a released reply.
 
 ## Limits and failure scopes
 

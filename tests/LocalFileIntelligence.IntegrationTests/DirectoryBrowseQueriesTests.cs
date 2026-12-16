@@ -146,6 +146,88 @@ public sealed class DirectoryBrowseQueriesTests
     }
 
     [Fact]
+    public async Task ExactExcludedDirectoryWithoutAnEntryAllowsOnlyItsEligibleChildren()
+    {
+        Snapshot store = new(Entry(2, @"Hidden\note.txt"));
+        store.Rules = new([new("Hidden", Recursive: false)]);
+        DirectoryBrowseQueries queries = Create(store, new Probe((chain, _) =>
+        {
+            if (chain.Count > 0)
+            {
+                Assert.Contains(chain, component => component.Key == "HIDDEN" && component.TraversalOnly
+                    && component.Entry is null && component.Identity is null);
+            }
+
+            return Verified(chain);
+        }));
+
+        var page = Assert.IsType<BrowseResult<BrowsePage>.Found>(
+            await queries.ListAsync(Grants, new(1, "Hidden", null, null, 25, 0, null), PageSize, default)).Value;
+        Assert.Equal(@"Hidden\note.txt", Assert.Single(page.Entries).Path);
+        Assert.Equal("Hidden", page.Path);
+
+        var metadata = Assert.IsType<BrowseResult<BrowseEntry>.Found>(
+            await queries.MetadataAsync(Grants, 2, default)).Value;
+        Assert.Equal(@"Hidden\note.txt", metadata.Path);
+
+        var tree = Tree(await queries.TreeAsync(Grants, new(1, "", 2, 25), TreeSize, default));
+        var child = Assert.Single(tree.Entries);
+        Assert.Equal(@"Hidden\note.txt", child.Entry.Path);
+        Assert.Equal(2, child.Depth);
+        Assert.False(tree.Truncated);
+    }
+
+    [Fact]
+    public async Task MissingExactExcludedDirectoryWithoutEligibleChildrenDoesNotTruncateTree()
+    {
+        Snapshot store = new();
+        store.Rules = new([new("Missing", Recursive: false)]);
+        DirectoryBrowseQueries queries = Create(store, new Probe((chain, _) =>
+        {
+            Assert.Empty(chain);
+            return Verified(chain);
+        }));
+
+        var tree = Tree(await queries.TreeAsync(Grants, new(1, "", 1, 25), TreeSize, default));
+        Assert.Empty(tree.Entries);
+        Assert.False(tree.Truncated);
+    }
+
+    [Fact]
+    public async Task MissingExactExcludedAncestorWithEligibleChildMarksTreeTruncated()
+    {
+        Snapshot store = new(Entry(2, @"Missing\note.txt"));
+        store.Rules = new([new("Missing", Recursive: false)]);
+        DirectoryBrowseQueries queries = Create(store, new Probe((chain, _) => chain.Count == 0
+            ? Verified(chain)
+            : Task.FromResult(new BrowseProbeResult(BrowseProbeState.EntryUnavailable, 0))));
+
+        var tree = Tree(await queries.TreeAsync(Grants, new(1, "", 2, 25), TreeSize, default));
+        Assert.Empty(tree.Entries);
+        Assert.True(tree.Truncated);
+    }
+
+    [Fact]
+    public async Task FreshnessRejectsAnExactExcludedAncestorThatAppearsDuringProbe()
+    {
+        Snapshot store = new(Entry(2, @"Hidden\note.txt"));
+        store.Rules = new([new("Hidden", Recursive: false)]);
+        DirectoryBrowseQueries queries = Create(store, new Probe((chain, _) =>
+        {
+            if (chain[^1].Entry?.Id == 2)
+            {
+                store.Rows[0] = Entry(1, "Hidden", IndexEntryType.Directory)
+                    with { IndexingStatus = FileEntryIndexingStatus.Excluded };
+            }
+
+            return Verified(chain);
+        }));
+
+        Assert.Equal(new BrowseResult<BrowsePage>.Failed(BrowseIssue.EntryNotFound, 1),
+            await queries.ListAsync(Grants, new(1, "Hidden", null, null, 25, 0, null), PageSize, default));
+    }
+
+    [Fact]
     public async Task FreshVisibilityPrunesDescendantsWithoutRejectingAnUnrelatedRevisionBump()
     {
         Snapshot store = new(
@@ -206,7 +288,7 @@ public sealed class DirectoryBrowseQueriesTests
         TaskCompletionSource waiting = new(TaskCreationOptions.RunContinuationsAsynchronously);
         DirectoryBrowseQueries queries = Create(store, new Probe(async (chain, token) =>
         {
-            if (chain is [{ Id: 2 }])
+            if (chain is [{ Entry.Id: 2 }])
             {
                 waiting.SetResult();
                 await Task.Delay(Timeout.InfiniteTimeSpan, token);
@@ -306,7 +388,7 @@ public sealed class DirectoryBrowseQueriesTests
         DirectoryBrowseHandler handler = new(Create(new Snapshot(chain)));
         PipeReply reply = await handler.ReadAsync(new(Guid.NewGuid(), 1, IpcEndpoint.Query, Grants),
             new IpcRequest<GetFileMetadataRequest>(IpcProtocolVersion.Current, Guid.NewGuid(), QueryOperations.GetFileMetadata,
-                new() { FileId = chain[^1].Id }), default);
+            new() { FileId = chain[^1].Id }), default);
         Assert.Equal(IpcErrorCodes.SizeLimitExceeded, Assert.IsType<PipeReply.Failure>(reply).Code);
         Assert.Equal(PipeScopeKind.File, reply.Scope?.Kind);
     }
@@ -360,12 +442,12 @@ public sealed class DirectoryBrowseQueriesTests
     internal static DirectoryBrowseQueries Create(IDirectoryBrowseStore store, IBrowsePathVerifier? probe = null, TimeProvider? clock = null) =>
         new(store, probe ?? new Probe((chain, _) => Verified(chain)), _ => false, clock ?? TimeProvider.System, Budget);
 
-    private static Task<BrowseProbeResult> Verified(IReadOnlyList<BrowseEntry> chain) =>
+    private static Task<BrowseProbeResult> Verified(IReadOnlyList<BrowsePathComponent> chain) =>
         Task.FromResult(new BrowseProbeResult(BrowseProbeState.Verified, chain.Count));
 
-    internal sealed class Probe(Func<IReadOnlyList<BrowseEntry>, CancellationToken, Task<BrowseProbeResult>> verify) : IBrowsePathVerifier
+    internal sealed class Probe(Func<IReadOnlyList<BrowsePathComponent>, CancellationToken, Task<BrowseProbeResult>> verify) : IBrowsePathVerifier
     {
-        public Task<BrowseProbeResult> VerifyAsync(IndexRoot root, IReadOnlyList<BrowseEntry> chain, CancellationToken token) =>
+        public Task<BrowseProbeResult> VerifyAsync(IndexRoot root, IReadOnlyList<BrowsePathComponent> chain, CancellationToken token) =>
             verify(chain, token);
     }
 

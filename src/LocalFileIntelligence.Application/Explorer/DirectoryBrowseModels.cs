@@ -24,6 +24,10 @@ public sealed record BrowseEntry(
     long Generation, long Revision, DateTimeOffset Created, DateTimeOffset Modified, DateTimeOffset? Indexed,
     FileEntryExtractionStatus ExtractionStatus);
 
+public sealed record BrowsePathComponent(
+    long RootId, string Path, string Key, string ParentKey, string Name, IndexEntryType Type, string? Identity,
+    BrowseEntry? Entry, bool TraversalOnly);
+
 public sealed record BrowseRootLabel(long Id, string Name, IndexRootStatus Status, bool AllowsContent);
 public sealed record BrowseRootList(IReadOnlyList<BrowseRootLabel> Roots);
 public sealed record BrowsePageRequest(long RootId, string Path, IndexEntryType? Type, IReadOnlyList<string>? Extensions,
@@ -59,7 +63,7 @@ public readonly record struct BrowseProbeResult(BrowseProbeState State, int Veri
 
 public interface IBrowsePathVerifier
 {
-    Task<BrowseProbeResult> VerifyAsync(IndexRoot root, IReadOnlyList<BrowseEntry> chain, CancellationToken token);
+    Task<BrowseProbeResult> VerifyAsync(IndexRoot root, IReadOnlyList<BrowsePathComponent> chain, CancellationToken token);
 }
 
 public interface IBrowseSizeBudget

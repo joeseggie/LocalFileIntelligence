@@ -39,13 +39,15 @@ public sealed class DirectoryBrowseQueries(
                     .ToHashSet(StringComparer.Ordinal);
                 int limit = request.Offset < MaximumOffset ? Math.Min(request.Limit, MaximumOffset - request.Offset) : request.Limit;
                 int skip = request.Offset;
-                await foreach (BrowseEntry entry in candidates.ChildrenAsync(snapshot, folder.Key, ct, Matches).ConfigureAwait(false))
+                await foreach (BrowsePathComponent component in candidates.ChildrenAsync(snapshot, folder.Key, ct,
+                    matches: entry => Matches(entry)).ConfigureAwait(false))
                 {
+                    BrowseEntry entry = component.Entry!;
                     if (skip > 0)
                     {
                         skip--;
                     }
-                    else if (folder.Candidates.Count == limit || !folder.TryAdd(entry, 1))
+                    else if (folder.VisibleCandidateCount == limit || !folder.TryAdd(component, 1))
                     {
                         return true;
                     }
@@ -65,23 +67,43 @@ public sealed class DirectoryBrowseQueries(
             async (snapshot, folder, candidates, ct) =>
             {
                 List<string> parents = [folder.Key];
-                for (int depth = 1; parents.Count > 0 && depth <= request.Depth + 1; depth++)
+                for (int depth = 1; parents.Count > 0 && depth <= MaximumComponents; depth++)
                 {
                     List<string> next = [];
                     // Equal-depth parents have disjoint child ranges. Sort their prefixes using SQLite's UTF-8 order.
                     foreach (string parent in parents.OrderBy(static key => Encoding.UTF8.GetBytes(key + "\\"),
                         ByteOrder.Instance))
                     {
-                        await foreach (BrowseEntry entry in candidates.ChildrenAsync(snapshot, parent, ct).ConfigureAwait(false))
+                        await foreach (BrowsePathComponent component in candidates.ChildrenAsync(snapshot, parent, ct,
+                            includeTraversalOnly: true).ConfigureAwait(false))
                         {
-                            if (depth > request.Depth || folder.Candidates.Count == request.Limit || !folder.TryAdd(entry, depth))
+                            if (component.TraversalOnly)
                             {
+                                if (depth <= request.Depth && !folder.TryAdd(component, depth))
+                                {
+                                    folder.PruneUnusedTraversalComponents();
+                                    return true;
+                                }
+
+                                next.Add(component.Key);
+                                continue;
+                            }
+
+                            if (depth > request.Depth || folder.VisibleCandidateCount == request.Limit)
+                            {
+                                folder.PruneUnusedTraversalComponents();
                                 return true;
                             }
 
-                            if (entry.Type == IndexEntryType.Directory && CanProbe(entry))
+                            if (!folder.TryAdd(component, depth))
                             {
-                                next.Add(entry.Key);
+                                folder.PruneUnusedTraversalComponents();
+                                return true;
+                            }
+
+                            if (component.Type == IndexEntryType.Directory && CanProbe(component))
+                            {
+                                next.Add(component.Key);
                             }
                         }
                     }
@@ -89,7 +111,8 @@ public sealed class DirectoryBrowseQueries(
                     parents = next;
                 }
 
-                return false;
+                folder.PruneUnusedTraversalComponents();
+                return parents.Count > 0;
             },
             (folder, truncated, probes, ct) => VerifyTreeAsync(folder, truncated, probes, sizeBudget(folder.Path), ct),
             token, allowTreePrefix: true);
@@ -122,7 +145,8 @@ public sealed class DirectoryBrowseQueries(
                 }
 
                 var rules = await snapshot.ReadExclusionsAsync(root.Id, scan).ConfigureAwait(false);
-                var chain = await ReadChainAsync(snapshot, root, rules, entry, scan).ConfigureAwait(false);
+                var chain = await ReadChainAsync(snapshot, root, rules, entry.Path, entry, allowExcludedLeaf: false, scan)
+                    .ConfigureAwait(false);
                 return chain is null
                     ? new BrowseResult<Folder>.Failed(BrowseIssue.EntryNotFound, root.Id)
                     : new BrowseResult<Folder>.Found(new(root, chain));
@@ -144,7 +168,7 @@ public sealed class DirectoryBrowseQueries(
             Freshness fresh = await RecheckAsync(folder, [], checkRevision: true, ct).ConfigureAwait(false);
             return fresh.Issue is { } issue
                 ? new BrowseResult<BrowseEntry>.Failed(issue == BrowseIssue.Unavailable ? BrowseIssue.EntryNotFound : issue, rootId)
-                : new BrowseResult<BrowseEntry>.Found(folder.Chain[^1]);
+                : new BrowseResult<BrowseEntry>.Found(folder.Chain[^1].Entry!);
         }
     }
 
@@ -184,12 +208,14 @@ public sealed class DirectoryBrowseQueries(
                 }
 
                 var rules = await snapshot.ReadExclusionsAsync(rootId, read).ConfigureAwait(false);
-                IReadOnlyList<BrowseEntry> chain = [];
+                IReadOnlyList<BrowsePathComponent> chain = [];
                 if (key.Length != 0)
                 {
                     BrowseEntry? entry = await snapshot.ReadPathAsync(rootId, key, read).ConfigureAwait(false);
-                    if (entry is not { Type: IndexEntryType.Directory }
-                        || await ReadChainAsync(snapshot, root, rules, entry, read).ConfigureAwait(false) is not { } resolved)
+                    string? path = entry?.Path ?? ExactRulePath(rules, key);
+                    if (entry is { Type: not IndexEntryType.Directory } || path is null
+                        || await ReadChainAsync(snapshot, root, rules, path, entry, allowExcludedLeaf: true, read)
+                            .ConfigureAwait(false) is not { } resolved)
                     {
                         return new BrowseResult<ScanResult>.Failed(BrowseIssue.EntryNotFound, rootId);
                     }
@@ -210,6 +236,11 @@ public sealed class DirectoryBrowseQueries(
                 }
                 catch (CandidateLimitException error)
                 {
+                    if (allowTreePrefix)
+                    {
+                        folder.PruneUnusedTraversalComponents();
+                    }
+
                     return new BrowseResult<ScanResult>.Found(new(folder, More: true,
                         allowTreePrefix && folder.Candidates.Count > 0 ? null
                         : error.SawBelowFloor ? BrowseIssue.Busy : BrowseIssue.TooLarge));
@@ -250,12 +281,14 @@ public sealed class DirectoryBrowseQueries(
         List<BrowseEntry> entries = [];
         bool partial = false;
         int consumed = 0;
-        foreach (BrowseNode node in folder.Candidates)
+        foreach (BrowseCandidate candidate in folder.Candidates)
         {
+            BrowsePathComponent component = candidate.Component;
+            BrowseEntry entry = component.Entry!;
             bool safe = false;
-            if (CanProbe(node.Entry))
+            if (CanProbe(component))
             {
-                var probe = await probes.VerifyAsync([.. folder.Chain, node.Entry], token).ConfigureAwait(false);
+                var probe = await probes.VerifyAsync([.. folder.Chain, component], token).ConfigureAwait(false);
                 if (ProbeIssue(probe, folder.Chain.Count) is { } issue)
                 {
                     return new BrowseResult<BrowsePage>.Failed(issue, folder.Root.Id);
@@ -266,7 +299,7 @@ public sealed class DirectoryBrowseQueries(
 
             if (safe)
             {
-                if (!size.TryAdd(node))
+                if (!size.TryAdd(new(entry, candidate.Depth)))
                 {
                     if (entries.Count == 0)
                     {
@@ -277,7 +310,7 @@ public sealed class DirectoryBrowseQueries(
                     break;
                 }
 
-                entries.Add(node.Entry);
+                entries.Add(entry);
             }
             else
             {
@@ -292,7 +325,8 @@ public sealed class DirectoryBrowseQueries(
             return new BrowseResult<BrowsePage>.Failed(BrowseIssue.TooLarge, folder.Root.Id);
         }
 
-        Freshness fresh = await RecheckAsync(folder, entries, checkRevision: false, token).ConfigureAwait(false);
+        Freshness fresh = await RecheckAsync(folder, entries.Select(ToComponent).ToArray(),
+            checkRevision: false, token).ConfigureAwait(false);
         if (fresh.Issue is { } failure)
         {
             return new BrowseResult<BrowsePage>.Failed(failure, folder.Root.Id);
@@ -312,16 +346,18 @@ public sealed class DirectoryBrowseQueries(
         }
 
         List<BrowseNode> nodes = [];
-        var chains = new Dictionary<string, IReadOnlyList<BrowseEntry>>(StringComparer.Ordinal) { [folder.Key] = folder.Chain };
-        foreach (BrowseNode node in folder.Candidates)
+        var chains = new Dictionary<string, IReadOnlyList<BrowsePathComponent>>(StringComparer.Ordinal) { [folder.Key] = folder.Chain };
+        foreach (BrowseCandidate candidate in folder.Candidates)
         {
-            if (!CanProbe(node.Entry) || !chains.TryGetValue(node.Entry.ParentKey, out var parent))
+            BrowsePathComponent component = candidate.Component;
+            if ((!component.TraversalOnly && !CanProbe(component))
+                || !chains.TryGetValue(component.ParentKey, out var parent))
             {
                 truncated = true;
                 continue;
             }
 
-            BrowseEntry[] chain = [.. parent, node.Entry];
+            BrowsePathComponent[] chain = [.. parent, component];
             var probe = await probes.VerifyAsync(chain, token).ConfigureAwait(false);
             if (ProbeIssue(probe, folder.Chain.Count) is { } issue)
             {
@@ -348,6 +384,13 @@ public sealed class DirectoryBrowseQueries(
                 continue;
             }
 
+            if (component.TraversalOnly)
+            {
+                chains.Add(component.Key, chain);
+                continue;
+            }
+
+            BrowseNode node = new(component.Entry!, candidate.Depth);
             if (!size.TryAdd(node))
             {
                 if (nodes.Count == 0)
@@ -360,43 +403,39 @@ public sealed class DirectoryBrowseQueries(
             }
 
             nodes.Add(node);
-            if (node.Entry.Type == IndexEntryType.Directory)
+            if (component.Type == IndexEntryType.Directory)
             {
-                chains.Add(node.Entry.Key, chain);
+                chains.Add(component.Key, chain);
             }
         }
 
-        Freshness fresh = await RecheckAsync(folder, nodes.Select(static node => node.Entry).ToArray(),
+        Freshness fresh = await RecheckAsync(folder, folder.Candidates.Select(static candidate => candidate.Component).ToArray(),
             checkRevision: false, token).ConfigureAwait(false);
         if (fresh.Issue is { } failure)
         {
             return new BrowseResult<BrowseTree>.Failed(failure, folder.Root.Id);
         }
 
-        HashSet<string> directories = new(StringComparer.Ordinal) { folder.Key };
         List<BrowseNode> visible = [];
         foreach (BrowseNode node in nodes)
         {
-            if (fresh.Visible.Contains(node.Entry.Id) && directories.Contains(node.Entry.ParentKey))
+            if (fresh.Visible.Contains(node.Entry.Id) && fresh.ValidKeys.Contains(node.Entry.ParentKey))
             {
                 visible.Add(node);
-                if (node.Entry.Type == IndexEntryType.Directory)
-                {
-                    directories.Add(node.Entry.Key);
-                }
             }
         }
 
         return new BrowseResult<BrowseTree>.Found(new(folder.Root.Id, folder.Path, visible, truncated || visible.Count != nodes.Count));
     }
 
-    private Task<Freshness> RecheckAsync(Folder basis, IReadOnlyList<BrowseEntry> emitted, bool checkRevision, CancellationToken token) =>
+    private Task<Freshness> RecheckAsync(Folder basis, IReadOnlyList<BrowsePathComponent> emitted, bool checkRevision,
+        CancellationToken token) =>
         store.ReadAsync(async (snapshot, ct) =>
         {
             BrowseRoot? current = await snapshot.ReadRootAsync(basis.Root.Id, ct).ConfigureAwait(false);
             if (current is null || !Eligible(current))
             {
-                return new Freshness(BrowseIssue.Unavailable, []);
+                return new Freshness(BrowseIssue.Unavailable, [], []);
             }
 
             var previous = basis.Root.Registration;
@@ -405,65 +444,155 @@ public sealed class DirectoryBrowseQueries(
                 || previous.VolumeIdentity != root.VolumeIdentity || previous.PolicyRevision != root.PolicyRevision
                 || basis.Root.VisibleGenerationFloor != current.VisibleGenerationFloor)
             {
-                return new Freshness(BrowseIssue.Busy, []);
+                return new Freshness(BrowseIssue.Busy, [], []);
             }
 
-            BrowseEntry[] original = [.. basis.Chain, .. emitted];
             var rules = await snapshot.ReadExclusionsAsync(root.Id, ct).ConfigureAwait(false);
-            var byId = original.ToDictionary(static entry => entry.Id);
-            HashSet<long> visible = [];
-            bool revisionChanged = false;
+            BrowsePathComponent[] original = [.. basis.Chain, .. emitted];
+            var byId = original.Where(static component => !component.TraversalOnly && component.Entry is not null)
+                .Select(static component => component.Entry!).ToDictionary(static entry => entry.Id);
+            Dictionary<long, BrowseEntry> afterById = [];
             await foreach (BrowseEntry after in snapshot.ReadEntriesAsync(root.Id, byId.Keys.ToArray(), ct).ConfigureAwait(false))
             {
-                if (byId.TryGetValue(after.Id, out var before) && Visible(after, current, rules) && CanProbe(after)
-                    && before.Path == after.Path && before.Key == after.Key && before.Type == after.Type
-                    && before.Identity is not null && before.Identity == after.Identity)
+                afterById.Add(after.Id, after);
+            }
+
+            HashSet<long> visible = [];
+            HashSet<string> validKeys = new(StringComparer.Ordinal) { string.Empty };
+            bool revisionChanged = false;
+            foreach (BrowsePathComponent component in original)
+            {
+                if (!validKeys.Contains(component.ParentKey))
+                {
+                    continue;
+                }
+
+                BrowseEntry? before = component.Entry;
+                BrowseEntry? after;
+                if (component.TraversalOnly)
+                {
+                    after = await snapshot.ReadPathAsync(root.Id, component.Key, ct).ConfigureAwait(false);
+                    if (rules.MatchKey(component.Key) != ExclusionMatch.Exact
+                        || (before is null ? after is not null
+                            : after is null || after.Id != before.Id || after.Path != before.Path || after.Key != before.Key
+                                || after.Type != IndexEntryType.Directory || after.Identity != before.Identity))
+                    {
+                        continue;
+                    }
+                }
+                else if (before is null || !afterById.TryGetValue(before.Id, out after)
+                    || !Visible(after, current, rules) || !CanProbe(after)
+                    || before.Path != after.Path || before.Key != after.Key || before.Type != after.Type
+                    || before.Identity is null || before.Identity != after.Identity)
+                {
+                    continue;
+                }
+
+                validKeys.Add(component.Key);
+                if (!component.TraversalOnly && before is not null && after is not null)
                 {
                     visible.Add(before.Id);
-                    revisionChanged |= checkRevision && before.Id == basis.Chain[^1].Id && before.Revision != after.Revision;
+                    revisionChanged |= checkRevision && basis.Chain.Count > 0
+                        && component.Key == basis.Chain[^1].Key && before.Revision != after.Revision;
                 }
             }
 
-            if (basis.Chain.Any(entry => !visible.Contains(entry.Id)))
+            if (basis.Chain.Any(component => !validKeys.Contains(component.Key)))
             {
-                return new Freshness(BrowseIssue.EntryNotFound, []);
+                return new Freshness(BrowseIssue.EntryNotFound, [], []);
             }
 
             return revisionChanged
-                ? new Freshness(BrowseIssue.Busy, []) : new Freshness(null, visible);
+                ? new Freshness(BrowseIssue.Busy, [], []) : new Freshness(null, visible, validKeys);
         }, token);
 
-    private static async Task<IReadOnlyList<BrowseEntry>?> ReadChainAsync(IDirectoryBrowseSnapshot snapshot, BrowseRoot root,
-        RootExclusionRules rules, BrowseEntry leaf, CancellationToken token)
+    private static async Task<IReadOnlyList<BrowsePathComponent>?> ReadChainAsync(IDirectoryBrowseSnapshot snapshot,
+        BrowseRoot root, RootExclusionRules rules, string path, BrowseEntry? leaf, bool allowExcludedLeaf,
+        CancellationToken token)
     {
-        List<BrowseEntry> reverse = [];
-        BrowseEntry? entry = leaf;
-        int remaining = MaximumPathCharacters;
-        while (entry is not null && reverse.Count < RootEnumerationLimits.MaximumDepth && Visible(entry, root, rules)
-            && CanProbe(entry) && (reverse.Count == 0 || entry.Type == IndexEntryType.Directory))
+        if (path.Length == 0 || !IndexEntryPath.TryNormalizeKey(path, out _))
         {
-            if (entry.Path.Length > remaining)
-            {
-                throw new PathLimitException();
-            }
-
-            remaining -= entry.Path.Length;
-            reverse.Add(entry);
-            if (entry.ParentKey.Length == 0)
-            {
-                reverse.Reverse();
-                return reverse;
-            }
-
-            if (entry.ParentKey.Length > remaining)
-            {
-                throw new PathLimitException();
-            }
-
-            entry = await snapshot.ReadPathAsync(root.Id, entry.ParentKey, token).ConfigureAwait(false);
+            return null;
         }
 
-        return null;
+        string[] names = path.Split('\\');
+        if (names.Length > RootEnumerationLimits.MaximumDepth)
+        {
+            return null;
+        }
+
+        List<BrowsePathComponent> chain = [];
+        int remaining = MaximumPathCharacters;
+        string currentPath = string.Empty;
+        string currentKey = string.Empty;
+        string parentKey = string.Empty;
+        for (int index = 0; index < names.Length; index++)
+        {
+            string name = names[index];
+            currentPath = currentPath.Length == 0 ? name : string.Concat(currentPath, '\\', name);
+            currentKey = currentKey.Length == 0 ? name.ToUpperInvariant()
+                : string.Concat(currentKey, '\\', name.ToUpperInvariant());
+            BrowseEntry? entry = index == names.Length - 1 && leaf is not null
+                ? leaf : await snapshot.ReadPathAsync(root.Id, currentKey, token).ConfigureAwait(false);
+            ExclusionMatch exclusion = rules.MatchKey(currentKey);
+            bool traversalOnly = exclusion == ExclusionMatch.Exact;
+            bool last = index == names.Length - 1;
+            if (entry is null && !traversalOnly || last && traversalOnly && !allowExcludedLeaf)
+            {
+                return null;
+            }
+
+            if (entry is not null)
+            {
+                if (entry.Key != currentKey || entry.ParentKey != parentKey
+                    || entry.Type != IndexEntryType.Directory && !last)
+                {
+                    return null;
+                }
+
+                bool visible = Visible(entry, root, rules);
+                if (!visible && !traversalOnly || traversalOnly && entry.Type != IndexEntryType.Directory
+                    || visible && !CanProbe(entry))
+                {
+                    return null;
+                }
+
+                traversalOnly = !visible;
+                currentPath = entry.Path;
+                name = entry.Name;
+                parentKey = entry.Key;
+                chain.Add(new(entry.RootId, entry.Path, entry.Key, entry.ParentKey, entry.Name, entry.Type,
+                    traversalOnly && (entry.Generation < root.VisibleGenerationFloor || entry.Deleted
+                        || entry.IndexingStatus == FileEntryIndexingStatus.Inaccessible) ? null : entry.Identity,
+                    entry, traversalOnly));
+            }
+            else
+            {
+                chain.Add(new(root.Id, currentPath, currentKey, parentKey, name, IndexEntryType.Directory, null, null, true));
+                parentKey = currentKey;
+            }
+
+            BrowsePathComponent component = chain[^1];
+            if (component.Path.Length > remaining)
+            {
+                throw new PathLimitException();
+            }
+
+            remaining -= component.Path.Length;
+            if (component.ParentKey.Length > remaining)
+            {
+                throw new PathLimitException();
+            }
+
+            remaining -= component.ParentKey.Length;
+        }
+
+        if (chain.Count == 0 || chain[^1].TraversalOnly && !allowExcludedLeaf)
+        {
+            return null;
+        }
+
+        return chain;
     }
 
     private async Task<BrowseResult<T>> WithinBudgetAsync<T>(Func<CancellationToken, Task<BrowseResult<T>>> read,
@@ -508,35 +637,61 @@ public sealed class DirectoryBrowseQueries(
     private static bool CanProbe(BrowseEntry entry) => entry.Identity is not null
         && entry.IndexingStatus != FileEntryIndexingStatus.Inaccessible;
 
+    private static bool CanProbe(BrowsePathComponent component) => component.TraversalOnly
+        ? component.Type == IndexEntryType.Directory
+        : component.Identity is not null && component.Entry?.IndexingStatus != FileEntryIndexingStatus.Inaccessible;
+
+    private static string? ExactRulePath(RootExclusionRules rules, string key) =>
+        rules.Rules.FirstOrDefault(rule => !rule.Recursive && rule.PathKey == key)?.RelativePath;
+
+    private static BrowsePathComponent ToComponent(BrowseEntry entry) =>
+        new(entry.RootId, entry.Path, entry.Key, entry.ParentKey, entry.Name, entry.Type, entry.Identity, entry,
+            TraversalOnly: false);
+
     private static bool InBranch(string path, string key) =>
         path == key || (path.Length > key.Length && path[key.Length] == '\\' && path.StartsWith(key, StringComparison.Ordinal));
 
     private static BrowseIssue? ProbeIssue(ProbeOutcome probe, int baseComponents) =>
         probe.Issue ?? (probe.MissingComponent is { } missing && missing < baseComponents ? BrowseIssue.EntryNotFound : null);
 
-    private sealed record Folder(BrowseRoot Root, IReadOnlyList<BrowseEntry> Chain)
+    private sealed record Folder(BrowseRoot Root, IReadOnlyList<BrowsePathComponent> Chain)
     {
-        private int _remainingPathCharacters = MaximumPathCharacters - Chain.Sum(static entry => entry.Path.Length);
+        private int _remainingPathCharacters = MaximumPathCharacters - Chain.Sum(static component => component.Path.Length);
 
         public string Key => Chain.Count == 0 ? string.Empty : Chain[^1].Key;
         public string Path => Chain.Count == 0 ? string.Empty : Chain[^1].Path;
-        public List<BrowseNode> Candidates { get; } = [];
+        public List<BrowseCandidate> Candidates { get; } = [];
+        public int VisibleCandidateCount => Candidates.Count(static candidate => !candidate.Component.TraversalOnly);
 
-        public bool TryAdd(BrowseEntry entry, int depth)
+        public bool TryAdd(BrowsePathComponent component, int depth)
         {
-            if (entry.Path.Length > _remainingPathCharacters)
+            if (component.Path.Length > _remainingPathCharacters)
             {
                 return false;
             }
 
-            _remainingPathCharacters -= entry.Path.Length;
-            Candidates.Add(new(entry, depth));
+            _remainingPathCharacters -= component.Path.Length;
+            Candidates.Add(new(component, depth));
             return true;
+        }
+
+        public void PruneUnusedTraversalComponents()
+        {
+            int removed;
+            do
+            {
+                HashSet<string> parentKeys = Candidates.Select(static candidate => candidate.Component.ParentKey)
+                    .ToHashSet(StringComparer.Ordinal);
+                removed = Candidates.RemoveAll(candidate => candidate.Component.TraversalOnly
+                    && !parentKeys.Contains(candidate.Component.Key));
+            }
+            while (removed > 0);
         }
     }
 
+    private sealed record BrowseCandidate(BrowsePathComponent Component, int Depth);
     private sealed record ScanResult(Folder Folder, bool More, BrowseIssue? LimitIssue = null);
-    private sealed record Freshness(BrowseIssue? Issue, HashSet<long> Visible);
+    private sealed record Freshness(BrowseIssue? Issue, HashSet<long> Visible, HashSet<string> ValidKeys);
 
     private sealed class PathLimitException : Exception;
 
@@ -550,19 +705,35 @@ public sealed class DirectoryBrowseQueries(
         private int _remaining = 16_384;
         private bool _sawBelowFloor;
 
-        public async IAsyncEnumerable<BrowseEntry> ChildrenAsync(IDirectoryBrowseSnapshot snapshot, string parent,
-            [EnumeratorCancellation] CancellationToken token, Func<BrowseEntry, bool>? matches = null)
+        public async IAsyncEnumerable<BrowsePathComponent> ChildrenAsync(IDirectoryBrowseSnapshot snapshot, string parent,
+            [EnumeratorCancellation] CancellationToken token, bool includeTraversalOnly = false,
+            Func<BrowseEntry, bool>? matches = null)
         {
             int count = 0;
             int take = _remaining;
+            HashSet<string> exactRulesFound = [];
             await foreach (BrowseEntry entry in snapshot.ReadChildrenAsync(root.Id, parent, string.Empty, take, token)
                 .ConfigureAwait(false))
             {
                 count++;
                 _remaining--;
                 token.ThrowIfCancellationRequested();
+
+                ExclusionMatch exclusion = rules.MatchKey(entry.Key);
+                if (exclusion == ExclusionMatch.Exact)
+                {
+                    exactRulesFound.Add(entry.Key);
+                }
+
+                if (includeTraversalOnly && exclusion == ExclusionMatch.Exact && entry.Type == IndexEntryType.Directory
+                    && !entry.Deleted)
+                {
+                    yield return TraversalComponent(entry);
+                    continue;
+                }
+
                 if ((matches is not null && !matches(entry)) || entry.Deleted
-                    || entry.IndexingStatus == FileEntryIndexingStatus.Excluded || rules.MatchKey(entry.Key) != ExclusionMatch.None)
+                    || entry.IndexingStatus == FileEntryIndexingStatus.Excluded || exclusion != ExclusionMatch.None)
                 {
                     continue;
                 }
@@ -570,18 +741,63 @@ public sealed class DirectoryBrowseQueries(
                 if (entry.Generation < root.VisibleGenerationFloor)
                 {
                     _sawBelowFloor = true;
+                    continue;
                 }
-                else
-                {
-                    yield return entry;
-                }
+
+                yield return ToComponent(entry);
             }
 
             if (count == take)
             {
                 throw new CandidateLimitException(_sawBelowFloor);
             }
+
+            if (includeTraversalOnly)
+            {
+                foreach (RootExclusionRules.Rule rule in rules.Rules)
+                {
+                    if (rule.Recursive || exactRulesFound.Contains(rule.PathKey))
+                    {
+                        continue;
+                    }
+
+                    int separator = rule.PathKey.LastIndexOf('\\');
+                    string ruleParent = separator < 0 ? string.Empty : rule.PathKey[..separator];
+                    if (ruleParent != parent)
+                    {
+                        continue;
+                    }
+
+                    if (_remaining == 0)
+                    {
+                        throw new CandidateLimitException(_sawBelowFloor);
+                    }
+
+                    _remaining--;
+                    BrowseEntry? indexed = await snapshot.ReadPathAsync(root.Id, rule.PathKey, token).ConfigureAwait(false);
+                    if (indexed is not null)
+                    {
+                        if (indexed.Type == IndexEntryType.Directory && !indexed.Deleted)
+                        {
+                            yield return TraversalComponent(indexed);
+                        }
+
+                        continue;
+                    }
+
+                    string name = rule.RelativePath[(rule.RelativePath.LastIndexOf('\\') + 1)..];
+                    string parentKey = separator < 0 ? string.Empty : rule.PathKey[..separator];
+                    yield return new(root.Id, rule.RelativePath, rule.PathKey, parentKey, name, IndexEntryType.Directory,
+                        null, null, TraversalOnly: true);
+                }
+            }
         }
+
+        private BrowsePathComponent TraversalComponent(BrowseEntry entry) =>
+            new(entry.RootId, entry.Path, entry.Key, entry.ParentKey, entry.Name, entry.Type,
+                entry.Generation >= root.VisibleGenerationFloor && !entry.Deleted
+                    && entry.IndexingStatus != FileEntryIndexingStatus.Inaccessible ? entry.Identity : null,
+                entry, TraversalOnly: true);
     }
 
     private readonly record struct ProbeOutcome(BrowseIssue? Issue, int? MissingComponent = null);
@@ -591,7 +807,7 @@ public sealed class DirectoryBrowseQueries(
         private readonly int _rootComponents = root.Path.Count(static c => c == '\\') + 1;
         private int _remaining = MaximumComponents;
 
-        public async Task<ProbeOutcome> VerifyAsync(IReadOnlyList<BrowseEntry> chain, CancellationToken token)
+        public async Task<ProbeOutcome> VerifyAsync(IReadOnlyList<BrowsePathComponent> chain, CancellationToken token)
         {
             token.ThrowIfCancellationRequested();
             if (cutoff.IsCancellationRequested)

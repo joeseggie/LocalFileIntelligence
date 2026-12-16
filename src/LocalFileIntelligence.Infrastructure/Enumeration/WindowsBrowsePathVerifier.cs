@@ -8,7 +8,8 @@ using Microsoft.Win32.SafeHandles;
 
 namespace LocalFileIntelligence.Infrastructure.Enumeration;
 
-internal delegate BrowseProbeResult BrowseNativeProbe(IndexRoot root, IReadOnlyList<BrowseEntry> chain, CancellationToken token);
+internal delegate BrowseProbeResult BrowseNativeProbe(IndexRoot root, IReadOnlyList<BrowsePathComponent> chain,
+    CancellationToken token);
 
 [SupportedOSPlatform("windows")]
 internal sealed class WindowsBrowsePathVerifier(
@@ -16,7 +17,8 @@ internal sealed class WindowsBrowsePathVerifier(
 {
     private readonly SemaphoreSlim _slots = new(2, 2);
 
-    public async Task<BrowseProbeResult> VerifyAsync(IndexRoot root, IReadOnlyList<BrowseEntry> chain, CancellationToken token)
+    public async Task<BrowseProbeResult> VerifyAsync(IndexRoot root, IReadOnlyList<BrowsePathComponent> chain,
+        CancellationToken token)
     {
         token.ThrowIfCancellationRequested();
         stopping.ThrowIfCancellationRequested();
@@ -59,7 +61,7 @@ internal sealed class WindowsBrowsePathVerifier(
         }
     }
 
-    internal static BrowseProbeResult Verify(IndexRoot root, IReadOnlyList<BrowseEntry> chain, CancellationToken token)
+    internal static BrowseProbeResult Verify(IndexRoot root, IReadOnlyList<BrowsePathComponent> chain, CancellationToken token)
     {
         int verified = 0;
         bool rootVerified = false;
@@ -79,11 +81,12 @@ internal sealed class WindowsBrowsePathVerifier(
             while (verified < chain.Count)
             {
                 token.ThrowIfCancellationRequested();
-                BrowseEntry entry = chain[verified];
+                BrowsePathComponent entry = chain[verified];
                 bool directory = entry.Type == IndexEntryType.Directory;
                 if (entry.RootId != root.Id || entry.ParentKey != parentKey || entry.Name.AsSpan().ContainsAny('\\', '/')
                     || !IndexEntryPath.TryNormalizeKey(entry.Name, out string? nameKey)
-                    || (!directory && verified + 1 < chain.Count))
+                    || (!directory && verified + 1 < chain.Count)
+                    || (entry.Identity is null && (!entry.TraversalOnly || !directory)))
                 {
                     return new(BrowseProbeState.EntryUnavailable, verified);
                 }
@@ -91,10 +94,11 @@ internal sealed class WindowsBrowsePathVerifier(
                 SafeFileHandle parent = handles[^1];
                 if (WindowsNamedPath.FindUnique(WindowsDirectoryCursor.QueryNamedPage, parent, entry.Name, nameKey, token,
                         out WindowsDirectoryRecord found) != NamedMatch.Unique
-                    || !string.Equals(found.Name, entry.Name, StringComparison.Ordinal)
+                    || entry.Entry is not null && !string.Equals(found.Name, entry.Name, StringComparison.Ordinal)
                     || WindowsNamedPath.IsUnsafe(found.Attributes, found.ReparseTag)
                     || found.Attributes.HasFlag(FileAttributes.Directory) != directory
-                    || entry.Identity != FormattableString.Invariant($"{volume:x16}:{RootDirectoryHandles.FormatFileId(found.Id)}"))
+                    || entry.Identity is not null
+                        && entry.Identity != FormattableString.Invariant($"{volume:x16}:{RootDirectoryHandles.FormatFileId(found.Id)}"))
                 {
                     return new(BrowseProbeState.EntryUnavailable, verified);
                 }

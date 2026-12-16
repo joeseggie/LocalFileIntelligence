@@ -348,9 +348,16 @@ public sealed partial class WorkerHostTests
         using SqliteConnectionFactory factory = await SqliteConnectionFactory.CreateAsync(Data);
         BrowseEntry indexed = Assert.IsType<BrowseEntry>(await new SqliteDirectoryBrowseReader(factory).ReadAsync(
             (snapshot, ct) => snapshot.ReadPathAsync(root.Id, longName.ToUpperInvariant(), ct), default));
-        Assert.Equal(BrowseProbeState.Verified, WindowsBrowsePathVerifier.Verify(root, [indexed], default).State);
+        Assert.Equal(BrowseProbeState.Verified, WindowsBrowsePathVerifier.Verify(root, [Component(indexed)], default).State);
         Assert.Equal(BrowseProbeState.EntryUnavailable, WindowsBrowsePathVerifier.Verify(root,
-            [indexed with { Name = alias, Path = alias, Key = alias.ToUpperInvariant() }], default).State);
+            [Component(indexed with { Name = alias, Path = alias, Key = alias.ToUpperInvariant() })], default).State);
+        Assert.Equal(BrowseProbeState.Verified, WindowsBrowsePathVerifier.Verify(root,
+            [new(root.Id, longName, longName.ToUpperInvariant(), string.Empty, longName, IndexEntryType.Directory,
+                null, null, TraversalOnly: true)], default).State);
+
+        static BrowsePathComponent Component(BrowseEntry entry) =>
+            new(entry.RootId, entry.Path, entry.Key, entry.ParentKey, entry.Name, entry.Type, entry.Identity, entry,
+                TraversalOnly: false);
     }
 
     [WindowsFact]
