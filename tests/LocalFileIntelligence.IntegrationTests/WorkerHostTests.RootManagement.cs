@@ -578,7 +578,7 @@ public sealed partial class WorkerHostTests
     {
         await SeedRootControlsAsync(async store => await EnrollAsync(new(store), CreateDirectory("runtime-toggle")));
         TaskCompletionSource<ScanRun> walking = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        TaskCompletionSource release = NewRootSignal();
+        TaskCompletionSource release = NewRootSignal(), cancelled = NewRootSignal();
         Channel<RootReconciliationObservation> results = Channel.CreateUnbounded<RootReconciliationObservation>();
         TestClock clock = new(DateTimeOffset.UtcNow);
         await using RootControlHost host = new(Data, new(IndexingClock: clock, Reconciliation: new(
@@ -586,7 +586,16 @@ public sealed partial class WorkerHostTests
             {
                 if (walking.TrySetResult(run))
                 {
-                    await release.Task.WaitAsync(token);
+                    try
+                    {
+                        await release.Task.WaitAsync(token);
+                    }
+                    catch (OperationCanceledException) when (token.IsCancellationRequested)
+                    {
+                        cancelled.TrySetResult();
+                        await release.Task;
+                        throw;
+                    }
                 }
             },
             Observe: observation =>
@@ -606,6 +615,7 @@ public sealed partial class WorkerHostTests
             Assert.Equal(ReindexDisposition.Coalesced, Success(await host.Client.ReindexAsync(id, host.Token)).Disposition);
             ManagedRoot disabled = Success(await host.Client.SetEnabledAsync(new() { RootId = 1, Enabled = false }, host.Token));
             Assert.Equal(RootStatus.Pending, disabled.Status);
+            await cancelled.Task.WaitAsync(host.Token);
             ManagedRoot enabled = Success(await host.Client.SetEnabledAsync(new() { RootId = 1, Enabled = true }, host.Token));
             Assert.Equal(old.ExpectedPolicyRevision + 2, enabled.PolicyRevision);
             Assert.Equal(1, await ScalarAsync<long>(store,
@@ -615,7 +625,8 @@ public sealed partial class WorkerHostTests
             release.TrySetResult();
             RootReconciliationObservation retired = await results.Reader.ReadAsync(host.Token);
             Assert.Equal(old.ExpectedPolicyRevision, retired.PolicyRevision);
-            Assert.Equal(RootMarkerDisposition.Superseded, retired.Outcome?.Disposition);
+            Assert.Equal(ScanStatus.Cancelled, retired.Status);
+            Assert.Equal(RootMarkerDisposition.Stopped, retired.Outcome?.Disposition);
             RootReconciliationObservation current = await results.Reader.ReadAsync(host.Token);
             Assert.Equal(enabled.PolicyRevision, current.PolicyRevision);
             Assert.Equal(ScanStatus.Completed, current.Status);
