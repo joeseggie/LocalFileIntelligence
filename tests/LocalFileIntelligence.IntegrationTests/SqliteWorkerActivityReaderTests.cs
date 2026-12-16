@@ -31,7 +31,8 @@ public sealed class SqliteWorkerActivityReaderTests
                 (7, 1, 7, 'manual', 'incomplete', $now, $now, NULL, NULL, NULL, 0, NULL, NULL),
                 (8, 1, 8, 'manual', 'completed', $now, $now, NULL, 1, $correlation, 1, NULL, NULL),
                 (9, 1, 9, 'manual', 'running', $future, NULL, NULL, 1, NULL, 0, NULL, NULL),
-                (10, 1, 10, 'manual', 'cancelled', $now, $now, 'cancelled', 1, NULL, 0, NULL, NULL);
+                (10, 1, 10, 'manual', 'cancelled', $now, $now, 'cancelled', 1, NULL, 0, NULL, NULL),
+                (11, 1, 11, 'manual', 'incomplete', $now, $now, 'coverage_gaps', 1, NULL, 0, NULL, NULL);
             INSERT INTO scan_run_gaps VALUES (3, 'depth_limit', 1), (3, 'file_vanished', 1), (3, 'child_denied', 1),
                 (4, 'child_busy', 1), (5, 'placeholder_skipped', 1);
             """, ("$now", UtcTimestamp.Format(Now)), ("$future", UtcTimestamp.Format(Now.AddSeconds(1))),
@@ -44,7 +45,7 @@ public sealed class SqliteWorkerActivityReaderTests
         {
             ActivityReason.Permission, ActivityReason.VolumeUnavailable, ActivityReason.Permission,
             ActivityReason.ItemInUse, ActivityReason.ExpectedCoverage, ActivityReason.Unknown, ActivityReason.Unknown,
-            ActivityReason.None, ActivityReason.None, ActivityReason.None,
+            ActivityReason.None, ActivityReason.None, ActivityReason.None, ActivityReason.Unknown,
         }, rows.Select(row => row.Reason));
         Assert.Equal(ScanCorrelation, rows[0].CorrelationId);
         Assert.True(rows[7].VerifiedEnd);
@@ -88,7 +89,10 @@ public sealed class SqliteWorkerActivityReaderTests
                 (20, 1, 'reconcile', 'root-reconcile', 'failed', 1, $now, 'prior:reconcile_failed:probe_access_deniedx', 2, NULL),
                 (21, 1, 'hash', 'lease-lost', 'failed', 1, $now, 'lease_expired', 2, 9173551),
                 (22, 1, 'reconcile', 'root-reconcile', 'failed', 1, $now, 'reconcile_failed:policy_changed', 2, NULL),
-                (23, 1, 'extract', 'old-extract', 'failed', 1, $now, 'private-synthetic-job-error', 1, 9173551)
+                (23, 1, 'extract', 'old-extract', 'failed', 1, $now, 'private-synthetic-job-error', 1, 9173551),
+                (24, 1, 'reconcile', 'root-reconcile', 'queued', 1, $later, 'coverage_gaps', 2, NULL),
+                (25, 1, 'reconcile', 'root-reconcile', 'failed', 1, $now, 'prior:reconcile_failed:coverage_gaps', 2, NULL),
+                (26, 1, 'reconcile', 'root-reconcile', 'failed', 1, $now, 'policy_changed', 2, NULL)
             )
             INSERT INTO index_jobs (id, root_id, job_type, dedupe_key, status, attempts, created_at, started_at, completed_at,
                 next_attempt_at, lease_owner, lease_until, error_message, expected_policy_revision, file_id, expected_file_revision)
@@ -133,22 +137,74 @@ public sealed class SqliteWorkerActivityReaderTests
             row => AssertJob(row, ActivityJobState.Failed, ActivityReason.Unknown),
             row => AssertJob(row, ActivityJobState.Superseded, ActivityReason.IndexingFailure),
             row => AssertJob(row, ActivityJobState.Failed, ActivityReason.Unknown),
-            row => AssertJob(row, ActivityJobState.Failed, ActivityReason.IndexingFailure),
+            row => AssertJob(row, ActivityJobState.Failed, ActivityReason.Unknown),
             row => AssertJob(row, ActivityJobState.Failed, ActivityReason.Unknown),
             row => AssertJob(row, ActivityJobState.Failed, ActivityReason.Unknown),
             row => AssertJob(row, ActivityJobState.Failed, ActivityReason.Unknown),
             row => AssertJob(row, ActivityJobState.Failed, ActivityReason.ServiceOrStorage),
             row => AssertJob(row, ActivityJobState.Superseded, ActivityReason.ExpectedCoverage),
-            row => AssertJob(row, ActivityJobState.Superseded, ActivityReason.Extraction));
+            row => AssertJob(row, ActivityJobState.Superseded, ActivityReason.Extraction),
+            row => AssertJob(row, ActivityJobState.RetryWaiting, ActivityReason.Unknown, Now.AddMinutes(1)),
+            row => AssertJob(row, ActivityJobState.Resolved, ActivityReason.Unknown),
+            row => AssertJob(row, ActivityJobState.Failed, ActivityReason.Unknown));
 
         ActivityPage failures = await reader.ReadAsync(new(ActivityView.Jobs, ActivityFilter.RecordedFailures, 0, 50), Now, default);
-        Assert.Equal(new long[] { 21, 20, 19, 18, 17, 16, 14, 11, 10 }, failures.Entries.Select(row => row.Id));
+        Assert.Equal(new long[] { 26, 21, 20, 19, 18, 17, 16, 14, 11, 10 }, failures.Entries.Select(row => row.Id));
+
+        await ExecuteActivitySqlAsync(factory, """
+            UPDATE index_jobs SET error_message = 'reconcile_failed:root_access_denied' WHERE id = 24;
+            """);
+        ActivityPage queued = await reader.ReadAsync(new(ActivityView.Jobs, ActivityFilter.All, 25, 1), Now, default);
+        JobActivity malformedRetry = Assert.IsType<JobActivity>(Assert.Single(queued.Entries));
+        Assert.Equal(24, malformedRetry.Id);
+        AssertJob(malformedRetry, ActivityJobState.RetryWaiting, ActivityReason.Unknown, Now.AddMinutes(1));
 
         static void AssertJob(JobActivity row, ActivityJobState state, ActivityReason reason = ActivityReason.None,
             DateTimeOffset? retry = null)
         {
             Assert.Equal((state, reason, retry), (row.State, row.Reason, row.NextRetryAt));
         }
+    }
+
+    [Fact]
+    public async Task CompletedMarkersReflectJobHistoryWithoutExposingRetryOrFailureDetails()
+    {
+        await using DatabaseFixture database = await DatabaseFixture.CreateAsync();
+        await ExecuteActivitySqlAsync(database.Factory, """
+            WITH fixtures(id, dedupe, reason) AS (VALUES
+                (1, 'root-reconcile', NULL),
+                (2, 'root-reconcile', 'reconcile_completed'),
+                (3, 'root-reconcile', 'reconcile_coverage_only'),
+                (4, 'root-reconcile', 'cancelled'),
+                (5, 'root-reconcile', 'root_missing'),
+                (6, 'root-reconcile', 'root_ineligible'),
+                (7, 'root-reconcile', 'root_not_found'),
+                (8, 'root-reconcile', 'policy_changed'),
+                (9, 'root-reconcile', 'scan_context_stale'),
+                (10, 'not-a-root-marker', 'root_ineligible')
+            )
+            INSERT INTO index_jobs (id, root_id, job_type, dedupe_key, status, attempts, created_at, started_at,
+                completed_at, next_attempt_at, error_message, expected_policy_revision)
+            SELECT id, 1, 'reconcile', dedupe, 'completed', 1, $now, $now, $now, $later, reason, 1
+            FROM fixtures;
+            """, ("$now", UtcTimestamp.Format(Now)), ("$later", UtcTimestamp.Format(Now.AddMinutes(1))));
+
+        SqliteWorkerActivityReader reader = new(database.Factory);
+        ActivityQuery query = new(ActivityView.Jobs, ActivityFilter.All, 0, 25);
+        ActivityPage all = await reader.ReadAsync(query, Now, default);
+        JobActivity[] rows = all.Entries.Cast<JobActivity>().Reverse().ToArray();
+        Assert.Equal(new[]
+        {
+            ActivityJobState.Completed, ActivityJobState.Completed, ActivityJobState.LimitedCoverage,
+            ActivityJobState.Completed, ActivityJobState.Completed, ActivityJobState.Superseded,
+            ActivityJobState.Superseded, ActivityJobState.Superseded, ActivityJobState.Superseded, ActivityJobState.Completed,
+        }, rows.Select(row => row.State));
+        Assert.All(rows, row =>
+        {
+            Assert.Equal(ActivityReason.None, row.Reason);
+            Assert.Null(row.NextRetryAt);
+        });
+        Assert.Empty((await reader.ReadAsync(query with { Filter = ActivityFilter.RecordedFailures }, Now, default)).Entries);
     }
 
     [Fact]
@@ -272,7 +328,7 @@ public sealed class SqliteWorkerActivityReaderTests
         foreach (PathJobOutcome outcome in Enum.GetValues<PathJobOutcome>())
         {
             Assert.Equal(WorkerActivityClassifier.Path(outcome),
-                SqliteWorkerActivityReader.DecodeReason(PathJobDiagnostics.Code(outcome), rootMarker: false));
+                SqliteWorkerActivityReader.DecodeReason(PathJobDiagnostics.Code(outcome), rootMarker: false, failed: true).Reason);
         }
 
         foreach (RootEnumerationGap gap in Enum.GetValues<RootEnumerationGap>())
@@ -286,7 +342,7 @@ public sealed class SqliteWorkerActivityReaderTests
         Assert.Throws<InvalidDataException>(() => WorkerActivityClassifier.Gap((RootEnumerationGap)int.MaxValue));
 
         static ActivityReason RootMarkerReason(string reason) =>
-            SqliteWorkerActivityReader.DecodeReason("reconcile_failed:" + reason, rootMarker: true);
+            SqliteWorkerActivityReader.DecodeReason("reconcile_failed:" + reason, rootMarker: true, failed: true).Reason;
     }
 
     internal static Task AddActivityRootAsync(SqliteConnectionFactory factory, long id, bool enabled = true) =>

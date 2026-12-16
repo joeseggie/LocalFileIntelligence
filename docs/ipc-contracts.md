@@ -417,6 +417,12 @@ examines at most four times the limit plus a lookahead and continues from the
 last examined ID, which can be older than every displayed row. A short or empty
 page with a continuation is not the end of history.
 
+An `unreadable` result contains no page or continuation. If an examined row
+is malformed, repeating that page will not help while the row is still
+examined, and normal Older navigation cannot advance past it until storage
+is repaired. LFI-093 owns the diagnostic support workflow; this operation
+does not skip or repair rows.
+
 Each row has `id`, `rootId`, `kind`, and a typed `reason`. Scans include `status`,
 `startedAt`, nullable `completedAt`, three progress counts (`filesDiscovered`,
 `filesProcessed`, `filesFailed`), nullable `correlationId`, `verifiedEnd`, and

@@ -3,6 +3,7 @@ using System.Globalization;
 using System.IO.Pipes;
 using System.Security.Principal;
 using System.Text;
+using System.Text.Json;
 using LocalFileIntelligence.Application.Health;
 using LocalFileIntelligence.Contracts.V1;
 using LocalFileIntelligence.Infrastructure.Identity;
@@ -15,6 +16,7 @@ using static LocalFileIntelligence.IntegrationTests.PipeAuthorizationFixture;
 using static LocalFileIntelligence.IntegrationTests.RootTreeEnumeratorTests;
 using static LocalFileIntelligence.IntegrationTests.SqliteConnectionFactoryTests;
 using static LocalFileIntelligence.IntegrationTests.SqliteWorkerActivityReaderTests;
+using static LocalFileIntelligence.IntegrationTests.WorkerDiagnosticsTests;
 
 namespace LocalFileIntelligence.IntegrationTests;
 
@@ -32,10 +34,11 @@ public sealed partial class WorkerHostTests
             health.BeginStopping();
         }
 
-        OwnerActivityHandler handler = new(health, new UnavailableActivityStore(), clock);
+        OwnerActivityHandler handler = new(health, new UnavailableActivityStore(), clock,
+            static _ => throw new InvalidOperationException("The read did not fail."));
         IpcRequest<GetOwnerActivityRequest> request = new(IpcProtocolVersion.Current, Guid.NewGuid(), ControlOperations.GetOwnerActivity,
             new() { View = OwnerActivityView.Scans, Filter = OwnerActivityFilter.All });
-        PipeReply reply = await handler.ReadAsync(new(Guid.NewGuid(), 1, IpcEndpoint.Control, []), request, default);
+        PipeReply reply = await handler.ReadAsync(new(Guid.NewGuid(), 1, IpcEndpoint.Control, [], Guid.NewGuid()), request, default);
         GetOwnerActivityResult result = Assert.IsType<PipeReply.Result<GetOwnerActivityResult>>(reply).Value;
         Assert.Equal(issue, result.Unavailable);
         Assert.Null(result.Page);
@@ -122,11 +125,16 @@ public sealed partial class WorkerHostTests
 
             SqliteConnectionFactory factory = await opened.Task.WaitAsync(stop.Token);
             await ExecuteActivitySqlAsync(factory, "UPDATE scan_runs SET correlation_id = $id WHERE id = 1;", ("$id", badCorrelation));
-            await AssertUnreadableAsync(OwnerActivityView.Scans);
+            await AssertUnreadableAsync(OwnerActivityView.Scans, beforeId: 2);
+            await AssertUnreadableAsync(OwnerActivityView.Scans, beforeId: 2);
             await ExecuteActivitySqlAsync(factory, """
                 UPDATE scan_runs SET correlation_id = $correlation, started_at = $bad, completed_at = $bad WHERE id = 1;
                 """, ("$correlation", correlation), ("$bad", badTime));
-            await AssertUnreadableAsync(OwnerActivityView.Scans);
+            await AssertUnreadableAsync(OwnerActivityView.Scans, beforeId: 2);
+            await ExecuteActivitySqlAsync(factory, "UPDATE scan_runs SET started_at = $now, completed_at = $now WHERE id = 1;", ("$now", now));
+            OwnerActivityPage repaired = Assert.IsType<OwnerActivityPage>((await ReadAsync(OwnerActivityView.Scans, beforeId: 2)).Page);
+            OwnerScanActivity recovered = Assert.Single(Assert.IsAssignableFrom<IReadOnlyList<OwnerScanActivity>>(repaired.Scans));
+            Assert.Equal((permission.Id, permission.Reason, permission.CorrelationId), (recovered.Id, recovered.Reason, recovered.CorrelationId));
             await ExecuteActivitySqlAsync(factory, "UPDATE index_jobs SET expected_policy_revision = 2 WHERE id = 1;");
             await AssertUnreadableAsync(OwnerActivityView.Jobs);
             Assert.False(host.IsCompleted);
@@ -153,9 +161,9 @@ public sealed partial class WorkerHostTests
                 return Assert.IsType<GetOwnerActivityResult>(response.Result);
             }
 
-            async Task AssertUnreadableAsync(OwnerActivityView view)
+            async Task AssertUnreadableAsync(OwnerActivityView view, long beforeId = 0)
             {
-                GetOwnerActivityResult response = await ReadAsync(view);
+                GetOwnerActivityResult response = await ReadAsync(view, beforeId);
                 Assert.Equal(OwnerActivityIssue.Unreadable, response.Unavailable);
                 Assert.Null(response.Page);
             }
@@ -167,6 +175,16 @@ public sealed partial class WorkerHostTests
         }
 
         Assert.Empty(error.ToString());
+        JsonElement[] unreadable = ReadDiagnostics(Data).Where(record => Code(record) == "IPC_REQUEST_FAILED"
+            && record.GetProperty("ipc_reason").GetString() == "owner_activity_unreadable").ToArray();
+        Assert.NotEmpty(unreadable);
+        Assert.All(unreadable, record =>
+        {
+            Assert.Equal("control", record.GetProperty("endpoint").GetString());
+            Assert.NotEqual(Guid.Empty, record.GetProperty("correlation_id").GetGuid());
+            Assert.DoesNotContain("private-synthetic", record.GetRawText(), StringComparison.Ordinal);
+            Assert.DoesNotContain(badTime, record.GetRawText(), StringComparison.Ordinal);
+        });
     }
 
     [WindowsTheory]

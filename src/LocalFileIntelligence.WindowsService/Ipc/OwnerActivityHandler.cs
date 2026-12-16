@@ -1,16 +1,18 @@
 using LocalFileIntelligence.Application.Health;
 using LocalFileIntelligence.Application.Persistence;
 using LocalFileIntelligence.Contracts.V1;
+using LocalFileIntelligence.Infrastructure.Ipc;
 using Microsoft.Data.Sqlite;
 
 namespace LocalFileIntelligence.WindowsService.Ipc;
 
-internal sealed class OwnerActivityHandler(IServiceHealthQueries health, IWorkerActivityQueries activity, TimeProvider clock)
+internal sealed class OwnerActivityHandler(
+    IServiceHealthQueries health, IWorkerActivityQueries activity, TimeProvider clock, Action<PipeObservation> observe)
 {
     private static readonly TimeSpan ReadBudget = TimeSpan.FromSeconds(3);
     private int _reading;
 
-    internal async ValueTask<PipeReply> ReadAsync(PipeRequestContext _, IpcRequest request, CancellationToken token)
+    internal async ValueTask<PipeReply> ReadAsync(PipeRequestContext context, IpcRequest request, CancellationToken token)
     {
         if (request is not IpcRequest<GetOwnerActivityRequest> decoded)
         {
@@ -62,7 +64,10 @@ internal sealed class OwnerActivityHandler(IServiceHealthQueries health, IWorker
                 or IOException or UnauthorizedAccessException or OverflowException)
             {
                 token.ThrowIfCancellationRequested();
-                return Reply(selection, Expired() ? OwnerActivityIssue.Deadline : OwnerActivityIssue.Unreadable);
+                if (Expired())
+                {
+                    return Reply(selection, OwnerActivityIssue.Deadline);
+                }
             }
 
             bool Expired() => deadline.IsCancellationRequested || clock.GetElapsedTime(start) >= ReadBudget;
@@ -71,6 +76,9 @@ internal sealed class OwnerActivityHandler(IServiceHealthQueries health, IWorker
         {
             Volatile.Write(ref _reading, 0);
         }
+
+        observe(new(PipeEvent.RequestFailed, PipeReason.OwnerActivityUnreadable, context.Endpoint, context.CorrelationId));
+        return Reply(selection, OwnerActivityIssue.Unreadable);
     }
 
     private static PipeReply Unavailable(GetOwnerActivityRequest request, ServiceLifecycle lifecycle) => lifecycle switch

@@ -42,6 +42,15 @@ compared to the exact writer vocabulary inside Storage. Unknown candidates are
 not shown or treated as recognized resolution markers. A job stamped with a
 policy revision newer than its root makes the page unreadable.
 
+If an examined row is malformed, return `unreadable` without partial results
+or a continuation. Affected pages remain unreadable while the bad row is still
+examined; Older cannot advance past it until storage is repaired. Activity
+does not skip or repair rows. LFI-093 owns the owner-facing diagnostics and
+support workflow; LFI-092 owns backup and restore. The existing rate-limited
+local IPC diagnostics report `IPC_REQUEST_FAILED` with reason
+`owner_activity_unreadable` and a server-generated correlation ID, not row
+IDs, cursors, or raw exception data.
+
 ## Recorded history and recovery
 
 - Failed scans and degraded incomplete scans appear in Recorded failures, even
@@ -51,15 +60,21 @@ policy revision newer than its root makes the page unreadable.
   recorded as running; clock skew and leases are not evidence of live execution.
 - A queued job with previous attempts shows the committed retry lower bound
   (waiting or due), not a promise of execution. A pacing-only reservation is
-  not pending work. Completion can mean coverage-only or superseded work, not
-  successful scanning. Cancelled or terminal jobs never have a retry time.
+  not pending work. A completed reconciliation job can mean dispatch, a
+  stopped attempt, or a retry with a separate successor. Its label points to
+  Scans rather than asserting scan success; coverage-only and superseded
+  outcomes stay distinct. Cancelled or terminal jobs never have a retry time.
 - Failed jobs remain history except that Recorded failures omits older-policy
   outcomes, expected/superseded root-marker outcomes, and canonical same-policy
-  markers retired by a later verified scan. A failed `coverage_gaps` marker is
-  not proof of expected coverage. Other unknown failures stay visible. A
-  failed `extract` job identifies the work type even when superseded; more
-  specific reason evidence can still say permission, offline, contention, or
-  another cause.
+  markers retired by a later verified scan. On canonical root markers, only
+  failed rows use `reconcile_failed:` (optionally with `prior:`); queued retry
+  codes are bare. A `coverage_gaps` marker has no gap set, so its specific
+  cause remains unknown; see Scans for the gap category. It stays in Recorded
+  failures when failed and unresolved, and the exact
+  `prior:reconcile_failed:coverage_gaps` token still marks a failure resolved.
+  Other unknown failures stay visible. A failed `extract` job identifies the
+  work type even when superseded; more specific reason evidence can still say
+  permission, offline, contention, or another cause.
 
 Use the dashboard for current health. The headless Desktop controller offers
 Scans/Jobs, All/Recorded failures, Older/Newest, Refresh/Retry connection, and

@@ -220,19 +220,21 @@ public sealed class ActivityControllerTests
         Assert.Contains("access", ActivityCopy.Guidance(OwnerActivityReason.Permission), StringComparison.Ordinal);
         Assert.Contains("Reconnect", ActivityCopy.Guidance(OwnerActivityReason.VolumeUnavailable), StringComparison.Ordinal);
 
-        OwnerJobActivity retry = new()
+        Assert.Contains("not confirmed running", ActivityCopy.Describe(Job(OwnerJobState.RetryDue)), StringComparison.Ordinal);
+        Assert.Contains("See Scans", ActivityCopy.Describe(Job(OwnerJobState.Completed)), StringComparison.Ordinal);
+
+        static OwnerJobActivity Job(OwnerJobState state) => new()
         {
             Id = 2,
             RootId = 1,
             Kind = OwnerJobKind.Reconcile,
-            State = OwnerJobState.RetryDue,
+            State = state,
             Attempts = 2,
             CreatedAt = DateTimeOffset.UnixEpoch,
-            CompletedAt = null,
-            NextRetryAt = DateTimeOffset.UnixEpoch,
-            Reason = OwnerActivityReason.ServiceOrStorage,
+            CompletedAt = state == OwnerJobState.Completed ? DateTimeOffset.UnixEpoch : null,
+            NextRetryAt = state == OwnerJobState.RetryDue ? DateTimeOffset.UnixEpoch : null,
+            Reason = state == OwnerJobState.RetryDue ? OwnerActivityReason.ServiceOrStorage : OwnerActivityReason.None,
         };
-        Assert.Contains("not confirmed running", ActivityCopy.Describe(retry), StringComparison.Ordinal);
     }
 
     private sealed record Attempt(GetOwnerActivityRequest Request, CancellationToken Token)

@@ -463,7 +463,8 @@ internal sealed class PipeSessionDispatcher(
                     return Rejected(PipeRejection.Unavailable(PipeReason.HandlerFailed));
                 }
 
-                reply = await handler(new(session.Id, session.Client.Credential.Id, session.Endpoint, admitted), request, token).ConfigureAwait(false);
+                reply = await handler(new(session.Id, session.Client.Credential.Id, session.Endpoint, admitted, correlationId),
+                    request, token).ConfigureAwait(false);
             }
 
             token.ThrowIfCancellationRequested();

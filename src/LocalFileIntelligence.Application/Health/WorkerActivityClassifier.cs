@@ -55,11 +55,11 @@ public static class WorkerActivityClassifier
             or ScanTerminalReason.ScanContextReadFailed or ScanTerminalReason.WriteFailed => ActivityReason.ServiceOrStorage,
         ScanTerminalReason.RootIneligible or ScanTerminalReason.RootNotFound or ScanTerminalReason.PolicyChanged
             or ScanTerminalReason.ScanContextStale => ActivityReason.ExpectedCoverage,
-        ScanTerminalReason.CoverageGaps or ScanTerminalReason.ConsumerFailed or ScanTerminalReason.NativeProtocolError
+        ScanTerminalReason.ConsumerFailed or ScanTerminalReason.NativeProtocolError
             or ScanTerminalReason.NativeIoFailed or ScanTerminalReason.ExclusionPolicyMismatch
             or ScanTerminalReason.ProgressMismatch => ActivityReason.IndexingFailure,
         ScanTerminalReason.Cancelled => ActivityReason.None,
-        ScanTerminalReason.Legacy => ActivityReason.Unknown,
+        ScanTerminalReason.CoverageGaps or ScanTerminalReason.Legacy => ActivityReason.Unknown,
         _ => throw new InvalidDataException("Unclassified scan reason."),
     };
 

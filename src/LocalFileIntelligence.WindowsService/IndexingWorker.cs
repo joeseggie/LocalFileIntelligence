@@ -285,7 +285,7 @@ internal sealed class IndexingWorker(
         {
             Dashboard = new DashboardStatusHandler(health).ReadAsync,
             Activity = new OwnerActivityHandler(health, new SqliteWorkerActivityReader(storage.Factory, ipc?.ActivityReadCheckpoint),
-                clock).ReadAsync,
+                clock, Observe).ReadAsync,
         };
         PipeSessionDispatcher dispatcher = new(timing, clock, Observe, new(ownerSid, authorization), dispatch);
         NamedPipeEndpoint endpoint = new(ownerSid, PipeNames.For(ownerSid, instance), timing, clock, Observe, ipc?.Transport);

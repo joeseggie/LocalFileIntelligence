@@ -192,7 +192,7 @@ public sealed class SqliteWorkerActivityReader(
             case "queued":
                 retry = UtcTimestamp.Parse(reader.GetString(7));
                 state = retry > now ? ActivityJobState.RetryWaiting : ActivityJobState.RetryDue;
-                reason = DecodeReason(code, rootMarker);
+                (reason, _) = DecodeReason(code, rootMarker, failed: false);
                 break;
             case "running":
                 state = leaseUntil <= now ? ActivityJobState.ExpiredLease : ActivityJobState.RunningLease;
@@ -208,15 +208,13 @@ public sealed class SqliteWorkerActivityReader(
                 break;
             case "failed":
                 state = ActivityJobState.Failed;
-                string? prior = rootMarker && code is not null
-                    && code.StartsWith(Prior + SqliteIndexJobRepository.RootFailurePrefix, StringComparison.Ordinal)
-                    ? code[Prior.Length..] : null;
-                reason = DecodeReason(prior ?? code, rootMarker);
+                bool resolved;
+                (reason, resolved) = DecodeReason(code, rootMarker, failed: true);
                 if (revision < currentRevision)
                 {
                     state = ActivityJobState.Superseded;
                 }
-                else if (prior is not null && reason is not (ActivityReason.Unknown or ActivityReason.None))
+                else if (resolved)
                 {
                     state = ActivityJobState.Resolved;
                 }
@@ -241,41 +239,53 @@ public sealed class SqliteWorkerActivityReader(
         return (new(id, rootId, type, state, attempts, created, completed, retry, reason), state == ActivityJobState.Failed);
     }
 
-    internal static ActivityReason DecodeReason(string? code, bool rootMarker)
+    internal static (ActivityReason Reason, bool Resolved) DecodeReason(string? code, bool rootMarker, bool failed)
     {
         if (code is null)
         {
-            return ActivityReason.Unknown;
-        }
-
-        if (code == SqliteIndexJobRepository.LeaseExpiredError)
-        {
-            return ActivityReason.ServiceOrStorage;
+            return (ActivityReason.Unknown, false);
         }
 
         if (!rootMarker)
         {
-            return PathCodes.TryGetValue(code, out PathJobOutcome outcome) ? WorkerActivityClassifier.Path(outcome) : ActivityReason.Unknown;
+            return (code switch
+            {
+                SqliteIndexJobRepository.LeaseExpiredError => ActivityReason.ServiceOrStorage,
+                _ when PathCodes.TryGetValue(code, out PathJobOutcome outcome) => WorkerActivityClassifier.Path(outcome),
+                _ => ActivityReason.Unknown,
+            }, false);
         }
 
-        if (code.StartsWith(SqliteIndexJobRepository.RootFailurePrefix, StringComparison.Ordinal))
+        bool prior = false;
+        if (failed)
         {
-            code = code[SqliteIndexJobRepository.RootFailurePrefix.Length..];
+            const string prefix = SqliteIndexJobRepository.RootFailurePrefix;
+            prior = code.StartsWith(Prior + prefix, StringComparison.Ordinal);
+            if (!prior && !code.StartsWith(prefix, StringComparison.Ordinal))
+            {
+                return (ActivityReason.Unknown, false);
+            }
+
+            code = code[(prefix.Length + (prior ? Prior.Length : 0))..];
         }
 
-        return ScanDiagnostics.ParseTerminalCode(code) is { } scan ? WorkerActivityClassifier.ScanReason(scan) : code switch
-        {
-            "probe_unavailable" => WorkerActivityClassifier.Probe(RootProbeFailure.Unavailable),
-            "probe_access_denied" => WorkerActivityClassifier.Probe(RootProbeFailure.AccessDenied),
-            "probe_unverified" => WorkerActivityClassifier.Probe(RootProbeFailure.Unverified),
-            "clock_regression" => WorkerActivityClassifier.Reconciliation(RootReconciliationIssue.ClockRegression),
-            "finish_deadline" => WorkerActivityClassifier.Reconciliation(RootReconciliationIssue.FinishDeadline),
-            "storage_unavailable" => WorkerActivityClassifier.Reconciliation(RootReconciliationIssue.StorageUnavailable),
-            "storage_busy" => WorkerActivityClassifier.Reconciliation(RootReconciliationIssue.StorageBusy),
-            "settlement_rejected" => WorkerActivityClassifier.Reconciliation(RootReconciliationIssue.SettlementRejected),
-            "completed" => ActivityReason.None,
-            _ => ActivityReason.Unknown,
-        };
+        // A matched failure token can still have an unknown cause, e.g. coverage_gaps without the scan's gap set.
+        ActivityReason? category = ScanDiagnostics.ParseTerminalCode(code) is { } scan and not ScanTerminalReason.Legacy
+            ? WorkerActivityClassifier.ScanReason(scan)
+            : code switch
+            {
+                "probe_unavailable" => WorkerActivityClassifier.Probe(RootProbeFailure.Unavailable),
+                "probe_access_denied" => WorkerActivityClassifier.Probe(RootProbeFailure.AccessDenied),
+                "probe_unverified" => WorkerActivityClassifier.Probe(RootProbeFailure.Unverified),
+                "clock_regression" => WorkerActivityClassifier.Reconciliation(RootReconciliationIssue.ClockRegression),
+                "finish_deadline" => WorkerActivityClassifier.Reconciliation(RootReconciliationIssue.FinishDeadline),
+                "storage_unavailable" => WorkerActivityClassifier.Reconciliation(RootReconciliationIssue.StorageUnavailable),
+                "storage_busy" => WorkerActivityClassifier.Reconciliation(RootReconciliationIssue.StorageBusy),
+                "settlement_rejected" => WorkerActivityClassifier.Reconciliation(RootReconciliationIssue.SettlementRejected),
+                "completed" => ActivityReason.None,
+                _ => null,
+            };
+        return (category ?? ActivityReason.Unknown, prior && category is not (null or ActivityReason.None));
     }
 
     private static DateTimeOffset? ReadTime(SqliteDataReader reader, int column) =>
