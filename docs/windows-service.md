@@ -6,6 +6,12 @@ disposable Windows 11 VM, with synthetic accounts, files, and index data.** Live
 installation, the account matrix, full boot, and crash recovery are release gates, not
 results established by CI. Do not select real folders or use a shared development host.
 
+Installed IPC clients verify the expected descriptor and compare the pipe server
+PID against two running own-process observations of the fixed `LocalFileIntelligence`
+SCM entry. This requires read-only `SERVICE_QUERY_STATUS` under the owner; do not
+grant new SCM permissions or elevate a client if evidence is unavailable. Validate
+this separately from foreground identity checks in the [approved IPC VM matrix](development-guide.md#approved-ipc-identity-vm-checks).
+
 ## Prerequisites and staging
 
 - Use native x64 or Arm64 Windows 11, an initialized, unredirected local profile, and

@@ -61,7 +61,8 @@ system, service, and built-in non-owner accounts. That is a developer check, not
 installed-account verification. Installed mode verifies the primary token, Service
 logon session, unlinked local SAM account, and least-privilege policy against
 the independently enrolled owner before opening storage. No fallback account,
-impersonation, or enabling backup/restore privileges is permitted. The proposed
+impersonation for storage or other resource access, or enabling backup/restore
+privileges is permitted. The proposed
 account matrix in [ADR-016](decisions/016-service-owner-validation.md) remains gated
 on approval and live SCM evidence.
 
@@ -76,15 +77,25 @@ must be claimed as the first instance. If a name is occupied or otherwise
 unavailable, the worker does not join it or weaken permissions; it keeps
 indexing and retries the secured pair.
 
-LFI-051 denies all production session handshakes and does not expose health
-queries, database data or controls. The DACL or predictable name alone cannot
-authorize a session. The LFI-052 client sends no handshake or secret in production;
-it closes locally until server verification is available. The foreground instance
-UUID only routes a connection. LFI-053 must verify the peer token and an
-endpoint-specific capability and verify the OS server before a client sends a
-secret. Same-user tests of the live descriptor and native creation settings do not prove
-installed SCM behavior, cross-user or remote denial, or spoofed-server
-rejection. Those release checks require approved disposable Windows VM evidence.
+LFI-053 checks the accepted pipe's client SID using a temporary identification-level
+thread token, reverts on the same thread before any resource access, and checks a
+separate query or control capability. SYSTEM's DACL entry does not authorize a
+session. Clients check the connected pipe's owner, protected DACL, and OS server
+identity before loading a capability. The foreground instance UUID only routes a
+connection; trusted handle composition is test-only. Neither a SID nor a predictable
+name is a credential.
+
+Each request checks the bound credential at admission and before reply release.
+Query responses also need a still-authorized declared scope. The 1.1
+`get_dashboard_status` operation is wired only on owner control and is subject
+to both credential checks; query credentials cannot read its owner totals.
+Its redacted result includes root IDs and counts but no names, paths, stored
+errors, physical identifiers or scan correlations. Other handlers remain unwired,
+and normal deployments cannot provision credentials yet.
+See [ADR-024](decisions/024-ipc-identity-and-authorization.md) for trust limits and
+non-disclosing failures. Same-user tests do not prove installed SCM, cross-user,
+remote, or lookalike rejection; the [approved VM gate](development-guide.md#approved-ipc-identity-vm-checks)
+remains open.
 
 ## Root consent and revocation
 

@@ -64,3 +64,125 @@ public enum ReindexDisposition
     [JsonStringEnumMemberName("queued")] Queued,
     [JsonStringEnumMemberName("coalesced")] Coalesced,
 }
+
+public sealed class GetDashboardStatusRequest;
+
+public sealed class GetDashboardStatusResult
+{
+    public required DashboardServicePhase Phase { get; init; }
+    public required DashboardSnapshot? Snapshot { get; init; }
+    public required DashboardSnapshotIssue? SnapshotUnavailable { get; init; }
+}
+
+public sealed class DashboardSnapshot
+{
+    public required DateTimeOffset EvaluatedAt { get; init; }
+    public required DashboardHealth Health { get; init; }
+    public required DashboardTotals Totals { get; init; }
+    public required IReadOnlyList<DashboardRootSummary> Roots { get; init; }
+}
+
+public sealed class DashboardTotals
+{
+    public required long RegisteredRoots { get; init; }
+    public required long EnabledRoots { get; init; }
+    public required long CountedRoots { get; init; }
+    public required DashboardInventory Inventory { get; init; }
+    public required DashboardJobCounts Jobs { get; init; }
+}
+
+public sealed class DashboardRootSummary
+{
+    public required long RootId { get; init; }
+    public required bool Enabled { get; init; }
+    public required RootStatus Status { get; init; }
+    public required DashboardHealth Health { get; init; }
+    public required DashboardInventory? Inventory { get; init; }
+    public required DashboardInventoryOmission? InventoryOmission { get; init; }
+    public required DashboardJobCounts Jobs { get; init; }
+    public required DashboardScanSummary? LatestScan { get; init; }
+}
+
+public sealed class DashboardInventory
+{
+    public required long Files { get; init; }
+    public required long Directories { get; init; }
+}
+
+public sealed class DashboardJobCounts
+{
+    public required long Queued { get; init; }
+    public required long Running { get; init; }
+    public required long ExpiredRunning { get; init; }
+}
+
+public sealed class DashboardScanSummary
+{
+    public required long Generation { get; init; }
+    public required DashboardScanStatus Status { get; init; }
+    public required DashboardScanCoverage Coverage { get; init; }
+    public required DashboardRunningState? RunningState { get; init; }
+    public required long FilesDiscovered { get; init; }
+    public required long FilesProcessed { get; init; }
+    public required long FilesFailed { get; init; }
+}
+
+public enum DashboardServicePhase
+{
+    [JsonStringEnumMemberName("starting")] Starting,
+    [JsonStringEnumMemberName("migrating")] Migrating,
+    [JsonStringEnumMemberName("recovering")] Recovering,
+    [JsonStringEnumMemberName("indexing")] Indexing,
+    [JsonStringEnumMemberName("idle")] Idle,
+    [JsonStringEnumMemberName("stopping")] Stopping,
+}
+
+public enum DashboardSnapshotIssue
+{
+    [JsonStringEnumMemberName("not_ready")] NotReady,
+    [JsonStringEnumMemberName("stopping")] Stopping,
+    [JsonStringEnumMemberName("busy")] Busy,
+    [JsonStringEnumMemberName("deadline")] Deadline,
+    [JsonStringEnumMemberName("unreadable")] Unreadable,
+}
+
+public enum DashboardHealth
+{
+    [JsonStringEnumMemberName("healthy")] Healthy,
+    [JsonStringEnumMemberName("unknown")] Unknown,
+    [JsonStringEnumMemberName("degraded")] Degraded,
+}
+
+public enum DashboardInventoryOmission
+{
+    [JsonStringEnumMemberName("disabled")] Disabled,
+    [JsonStringEnumMemberName("offline")] Offline,
+    [JsonStringEnumMemberName("access_denied")] AccessDenied,
+    [JsonStringEnumMemberName("error")] Error,
+    [JsonStringEnumMemberName("cache_fenced")] CacheFenced,
+}
+
+public enum DashboardScanStatus
+{
+    [JsonStringEnumMemberName("completed")] Completed,
+    [JsonStringEnumMemberName("incomplete")] Incomplete,
+    [JsonStringEnumMemberName("cancelled")] Cancelled,
+    [JsonStringEnumMemberName("failed")] Failed,
+    [JsonStringEnumMemberName("running")] Running,
+}
+
+public enum DashboardScanCoverage
+{
+    [JsonStringEnumMemberName("unknown")] Unknown,
+    [JsonStringEnumMemberName("in_progress")] InProgress,
+    [JsonStringEnumMemberName("incomplete")] Incomplete,
+    [JsonStringEnumMemberName("verified")] Verified,
+}
+
+public enum DashboardRunningState
+{
+    [JsonStringEnumMemberName("observed")] Observed,
+    [JsonStringEnumMemberName("active")] Active,
+    [JsonStringEnumMemberName("clock_skew")] ClockSkew,
+    [JsonStringEnumMemberName("stranded")] Stranded,
+}

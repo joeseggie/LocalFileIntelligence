@@ -2,7 +2,7 @@ namespace LocalFileIntelligence.Contracts.V1;
 
 public readonly record struct IpcProtocolVersion(int Major, int Minor)
 {
-    public static IpcProtocolVersion Current => new(1, 0);
+    public static IpcProtocolVersion Current => new(1, 1);
 
     internal bool IsValid => Major > 0 && Minor >= 0;
 }
@@ -38,6 +38,8 @@ public abstract record IpcRequestReadResult
 
     public sealed record Rejected(Guid? RequestId, IpcError Error) : IpcRequestReadResult;
 }
+
+internal readonly record struct IpcDecodedRequest(IpcRequestReadResult Outcome, IpcProtocolVersion? OfferedVersion);
 
 public sealed class IpcResponse<TResult> where TResult : class
 {

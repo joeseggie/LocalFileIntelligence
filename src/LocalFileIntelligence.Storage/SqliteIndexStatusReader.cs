@@ -13,6 +13,12 @@ public sealed class SqliteIndexStatusReader(
     SqliteConnectionFactory connectionFactory, Func<CancellationToken, ValueTask>? checkpoint = null)
 {
     private const int BatchSize = 1024;
+    internal const string RunningScansSql =
+        "SELECT id, root_id FROM scan_runs WHERE status = 'running' LIMIT $limit;";
+    internal const string QueuedJobsSql =
+        "SELECT id, root_id, lease_until FROM index_jobs WHERE status = 'queued' LIMIT $limit;";
+    internal const string RunningJobsSql =
+        "SELECT id, root_id, lease_until FROM index_jobs WHERE status = 'running' LIMIT $limit;";
     private static readonly string EntryCountsSql =
         $"""
         WITH batch AS MATERIALIZED (
@@ -39,7 +45,14 @@ public sealed class SqliteIndexStatusReader(
         FROM classified;
         """;
 
-    public async Task<ImmutableArray<RootIndexStatus>> ReadAsync(DateTimeOffset now, CancellationToken cancellationToken)
+    public Task<ImmutableArray<RootIndexStatus>> ReadAsync(DateTimeOffset now, CancellationToken cancellationToken) =>
+        ReadAsync(now, activeOnly: false, cancellationToken);
+
+    public Task<ImmutableArray<RootIndexStatus>> ReadForDashboardAsync(DateTimeOffset now, CancellationToken cancellationToken) =>
+        ReadAsync(now, activeOnly: true, cancellationToken);
+
+    private async Task<ImmutableArray<RootIndexStatus>> ReadAsync(
+        DateTimeOffset now, bool activeOnly, CancellationToken cancellationToken)
     {
         await using SqliteConnectionLease lease = await connectionFactory.OpenHealthReaderAsync(cancellationToken)
             .ConfigureAwait(false);
@@ -56,9 +69,18 @@ public sealed class SqliteIndexStatusReader(
             ValidateLatest(root.Latest);
         }
 
-        await ValidateRunningScansAsync(connection, transaction, roots, cancellationToken).ConfigureAwait(false);
-        await ReadJobCountsAsync(connection, transaction, roots, UtcTimestamp.Format(now), cancellationToken)
-            .ConfigureAwait(false);
+        string cutoff = UtcTimestamp.Format(now);
+        if (activeOnly)
+        {
+            await ValidateActiveScansAsync(connection, transaction, roots, cancellationToken).ConfigureAwait(false);
+            await ReadActiveJobsAsync(connection, transaction, roots, cutoff, running: false, cancellationToken).ConfigureAwait(false);
+            await ReadActiveJobsAsync(connection, transaction, roots, cutoff, running: true, cancellationToken).ConfigureAwait(false);
+        }
+        else
+        {
+            await ValidateRunningScansAsync(connection, transaction, roots, cancellationToken).ConfigureAwait(false);
+            await ReadJobCountsAsync(connection, transaction, roots, cutoff, cancellationToken).ConfigureAwait(false);
+        }
 
         ImmutableArray<RootIndexStatus>.Builder result = ImmutableArray.CreateBuilder<RootIndexStatus>(roots.Count);
         foreach (RootProjection root in roots.Values.OrderBy(static root => root.Id))
@@ -154,6 +176,62 @@ public sealed class SqliteIndexStatusReader(
             await reader.DisposeAsync().ConfigureAwait(false);
             start.Value = lastId + 1;
             await CheckpointAsync(cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    private static async Task ValidateActiveScansAsync(SqliteConnection connection, SqliteTransaction transaction,
+        Dictionary<long, RootProjection> roots, CancellationToken cancellationToken)
+    {
+        await using SqliteCommand command = connection.CreateCommand();
+        command.Transaction = transaction;
+        command.CommandText = RunningScansSql;
+        command.Parameters.AddWithValue("$limit", IndexingConfiguration.MaximumSelectedFolders + 1);
+        await using SqliteDataReader reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        int rows = 0;
+        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        {
+            long id = reader.GetInt64(0);
+            if (++rows > IndexingConfiguration.MaximumSelectedFolders || id <= 0
+                || !roots.TryGetValue(reader.GetInt64(1), out RootProjection? root) || root.Latest?.Id != id)
+            {
+                throw new InvalidDataException("The scan history contains invalid running state.");
+            }
+        }
+    }
+
+    private static async Task ReadActiveJobsAsync(SqliteConnection connection, SqliteTransaction transaction,
+        Dictionary<long, RootProjection> roots, string now, bool running, CancellationToken cancellationToken)
+    {
+        await using SqliteCommand command = connection.CreateCommand();
+        command.Transaction = transaction;
+        command.CommandText = running ? RunningJobsSql : QueuedJobsSql;
+        command.Parameters.AddWithValue("$limit", PathRecheckLimits.MaximumActiveJobs + 1);
+        await using SqliteDataReader reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        int rows = 0;
+        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        {
+            if (++rows > PathRecheckLimits.MaximumActiveJobs || reader.GetInt64(0) <= 0
+                || !roots.TryGetValue(reader.GetInt64(1), out RootProjection? root)
+                || running == reader.IsDBNull(2))
+            {
+                throw new InvalidDataException("The active job queue contains invalid or excessive state.");
+            }
+
+            IndexJobCounts jobs = root.Jobs;
+            if (running)
+            {
+                string lease = reader.GetString(2);
+                _ = UtcTimestamp.Parse(lease);
+                root.Jobs = jobs with
+                {
+                    Running = jobs.Running + 1,
+                    ExpiredRunning = jobs.ExpiredRunning + (string.CompareOrdinal(lease, now) <= 0 ? 1 : 0),
+                };
+            }
+            else
+            {
+                root.Jobs = jobs with { Queued = jobs.Queued + 1 };
+            }
         }
     }
 

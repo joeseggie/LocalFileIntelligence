@@ -13,7 +13,7 @@ using static LocalFileIntelligence.IntegrationTests.FtsAssertions;
 
 namespace LocalFileIntelligence.IntegrationTests;
 
-public sealed class SqliteMigrationRunnerTests
+public sealed partial class SqliteMigrationRunnerTests
 {
     private const string ContentInsertValues =
         "INTO file_contents VALUES ($file_id, 1, $text, 'plain-text', '1', '2026-01-01T00:00:00.000Z', $length)";
@@ -33,10 +33,30 @@ public sealed class SqliteMigrationRunnerTests
         await ExecuteAsync(
             snapshot,
             File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "Fixtures", "schema.sql")));
-        Assert.Equal(11, await ScalarAsync<long>(lease.Connection, "SELECT count(*) FROM schema_migrations;"));
+        Assert.Equal(13, await ScalarAsync<long>(lease.Connection, "SELECT count(*) FROM schema_migrations;"));
         (string Type, string Name, string? Sql)[] migrated = await GetSchemaObjectsAsync(lease.Connection);
-        Assert.Equal(44, migrated.Length);
+        Assert.Equal(50, migrated.Length);
         Assert.Equal(await GetSchemaObjectsAsync(snapshot), migrated);
+    }
+
+    [Fact]
+    public async Task LegacyCredentialsRemainQueryOnlyAfterUpgrade()
+    {
+        using TemporaryDirectory directory = new();
+        using SqliteConnectionFactory factory = await SqliteConnectionFactory.CreateAsync(directory.Path);
+        await SqliteMigrationRunner.ApplyAsync(factory, await LoadPhaseOneMigrationsAsync());
+        await using (SqliteConnectionLease lease = await factory.OpenWriterAsync())
+        {
+            await ExecuteAsync(lease.Connection, """
+                INSERT INTO mcp_clients (profile_id, display_name, capability_sha256, enabled, locality, created_at)
+                VALUES ('synthetic-legacy', 'Synthetic', randomblob(32), 1, 'cloud', '2026-01-01T00:00:00.000Z');
+                """);
+        }
+
+        await SqliteMigrationRunner.ApplyAsync(factory);
+        await using SqliteConnectionLease reader = await factory.OpenReaderAsync();
+        Assert.Equal("query", await ScalarAsync<string>(reader.Connection, "SELECT ipc_endpoint FROM mcp_clients;"));
+        Assert.Equal("cloud", await ScalarAsync<string>(reader.Connection, "SELECT locality FROM mcp_clients;"));
     }
 
     [Fact]
@@ -66,7 +86,7 @@ public sealed class SqliteMigrationRunnerTests
         await SqliteMigrationRunner.ApplyAsync(factory);
 
         await using SqliteConnectionLease lease = await factory.OpenReaderAsync();
-        Assert.Equal(11, await ScalarAsync<long>(lease.Connection, "SELECT count(*) FROM schema_migrations;"));
+        Assert.Equal(13, await ScalarAsync<long>(lease.Connection, "SELECT count(*) FROM schema_migrations;"));
         Assert.Empty(await FtsRowIdsAsync(lease.Connection, "former"));
         Assert.Equal(new[] { 2L }, await FtsRowIdsAsync(lease.Connection, "current"));
         Assert.Equal("pending", await ScalarAsync<string>(lease.Connection, "SELECT extraction_status FROM file_entries WHERE id = 1;"));
@@ -107,7 +127,7 @@ public sealed class SqliteMigrationRunnerTests
         await SqliteMigrationRunner.ApplyAsync(factory);
         await using SqliteConnectionLease upgraded = await factory.OpenWriterAsync();
         SqliteConnection connection = upgraded.Connection;
-        Assert.Equal(11, await ScalarAsync<long>(connection, "SELECT count(*) FROM schema_migrations;"));
+        Assert.Equal(13, await ScalarAsync<long>(connection, "SELECT count(*) FROM schema_migrations;"));
         Assert.Equal(checksum, await ScalarAsync<string>(connection, prefixChecksums));
         Assert.Equal(2, await ScalarAsync<long>(connection,
             "SELECT count(*) FROM index_roots WHERE cache_state = 'current' AND visible_generation_floor = 0;"));

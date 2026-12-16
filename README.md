@@ -53,7 +53,7 @@ SCM exit status, stop ordering, and recovery remain unverified.
 
 LFI-032 adds service-internal queries for readiness and redacted per-root inventory,
 scan, and job status. Readiness is independent of index degradation. The queries
-do not change worker commands or stdout and are not exposed over IPC.
+do not change worker commands or stdout; the full history projection is in-process only.
 
 LFI-033 adds [bounded, redacted JSONL diagnostics](docs/technical-specification.md#worker-diagnostics)
 under the guarded worker data directory. Foreground stdout and exit codes are unchanged;
@@ -92,13 +92,22 @@ source files. Watch attachment at the 32-root limit can still take roughly five 
 LFI-050 defines the [internal v1 IPC contract](docs/ipc-contracts.md): JSON envelopes,
 session handshakes, query/control DTOs and stable errors. LFI-051 hosts separate,
 bounded local query and control pipes before the startup pass. If either pipe
-cannot bind safely, indexing continues while the worker retries. Both endpoints
-deny session handshakes; no index data or controls are exposed. LFI-052 adds
+cannot bind safely, indexing continues while the worker retries. LFI-052 adds
 the async v1 client and [explicit foreground routing](docs/ipc-contracts.md#client-transport-and-foreground-routing).
-The client sends no handshake until server verification is available. Neither
-Desktop nor MCP connects yet.
+LFI-053 verifies Windows pipe identities, separates query and control credentials,
+and rechecks credentials and reply grants before sending results. LFI-054 pins the
+negotiated version per connection and handles peer loss, deadlines and worker stop
+without replaying uncertain controls. Synthetic Windows pipe tests exercise concurrent
+authenticated clients. Credentials cannot yet be provisioned in normal deployments,
+and [approved VM evidence](docs/development-guide.md#approved-ipc-identity-vm-checks)
+is still pending. LFI-061 adds an authenticated, read-only
+[owner dashboard operation](docs/ipc-contracts.md#dashboard-status) at IPC 1.1.
+Synthetic foreground tests read live counts and committed progress. Other query
+and control handlers remain unwired. Desktop has a headless refresh controller,
+not a rendered page or window lifecycle integration. The installed reader fails
+closed without supported control credential provisioning.
 
-`McpServer` fails explicitly until Phase 8; Desktop is a boundary-only library until Phase 6.
+`McpServer` fails explicitly until Phase 8; Desktop is still a library.
 
 ## Build and run
 
@@ -139,7 +148,7 @@ failure codes `4`-`9` are listed in the [CLI specification](docs/technical-speci
 | --- | --- |
 | [Technical specification](docs/technical-specification.md) | User-supplied baseline, scope, limits, and working-index acceptance criteria |
 | [Architecture](docs/architecture.md) | Components, project references, identity, IPC, and pipeline |
-| [Architecture decisions](docs/decisions/README.md) | ADR-001 through ADR-023 |
+| [Architecture decisions](docs/decisions/README.md) | ADR-001 through ADR-026 |
 | [Database design](docs/database-design.md) | Initial tables, ISO 8601 timestamps, FTS5, and migration rules |
 | [IPC contracts](docs/ipc-contracts.md) | Internal v1 wire protocol, session handshakes, operations, and errors |
 | [MCP contracts](docs/mcp-contracts.md) | Nine read-only tools, three resources, three prompts, and privacy boundaries |

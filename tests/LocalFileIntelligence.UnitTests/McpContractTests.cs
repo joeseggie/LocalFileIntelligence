@@ -69,7 +69,8 @@ public sealed class McpContractTests
             if (structured.GetProperty("ok").GetBoolean())
             {
                 JsonElement expected = structured.GetProperty("data");
-                using JsonDocument encodedResponse = JsonDocument.Parse(RoundTripResponse(name, SuccessBody(name, expected.GetRawText())));
+                using JsonDocument encodedResponse = JsonDocument.Parse(
+                    RoundTripResponse(name, SuccessBody(name, expected.GetRawText(), minor: CurrentVersion.Minor)));
                 JsonElement actual = encodedResponse.RootElement.GetProperty("result");
                 Assert.True(JsonElement.DeepEquals(expected, actual), $"{name} changed its wire result.");
                 Assert.True(Evaluate(output, JsonSerializer.SerializeToElement(new { ok = true, data = actual })),
@@ -333,7 +334,7 @@ public sealed class McpContractTests
             tool => tool.GetProperty("name").GetString() == name);
 
     private static IpcRequestReadResult ReadRequest(string name, string json) =>
-        IpcJson.ReadRequest(RequestBody(name, json), IpcEndpoint.Query, hasSession: true, CorrelationId);
+        IpcJson.ReadRequest(RequestBody(name, json, minor: CurrentVersion.Minor), IpcEndpoint.Query, hasSession: true, CorrelationId);
 
     private static byte[] WriteRequest(IpcRequest request) => request switch
     {

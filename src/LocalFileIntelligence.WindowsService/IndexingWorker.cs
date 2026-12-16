@@ -279,12 +279,15 @@ internal sealed class IndexingWorker(
         PipeServerTiming timing = ipc?.Timing ?? PipeServerTiming.Default;
         TimeProvider clock = ipc?.Clock ?? TimeProvider.System;
         WorkerPipeDiagnostics pipeDiagnostics = new(diagnostics, clock, timing.DiagnosticRepeat);
-        PipeSessionDispatcher dispatcher = new(timing, clock, Observe, ipc?.Dispatch);
+        IIpcAuthorizationReader authorization = new SqliteIpcAuthorizationReader(storage.Factory);
+        authorization = ipc?.DecorateAuthorization?.Invoke(authorization) ?? authorization;
+        PipeDispatch dispatch = (ipc?.Dispatch ?? new()) with { Dashboard = new DashboardStatusHandler(health).ReadAsync };
+        PipeSessionDispatcher dispatcher = new(timing, clock, Observe, new(ownerSid, authorization), dispatch);
         NamedPipeEndpoint endpoint = new(ownerSid, PipeNames.For(ownerSid, instance), timing, clock, Observe, ipc?.Transport);
 
-        using CancellationTokenSource peers = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
-        Task transport = endpoint.RunAsync(dispatcher.RunAsync, peers.Token);
-        Task indexing = RunIndexingLoopsAsync(storage, diagnostics, peers.Token);
+        using CancellationTokenSource serviceStop = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
+        Task transport = endpoint.RunAsync(dispatcher.RunAsync, serviceStop.Token);
+        Task indexing = RunIndexingLoopsAsync(storage, diagnostics, serviceStop.Token);
         try
         {
             await Task.WhenAny(transport, indexing);
@@ -293,11 +296,11 @@ internal sealed class IndexingWorker(
         {
             try
             {
-                await peers.CancelAsync();
+                await serviceStop.CancelAsync();
             }
             finally
             {
-                await Task.WhenAll(DrainAsync(transport, peers.Token), DrainAsync(indexing, peers.Token));
+                await Task.WhenAll(DrainAsync(transport, serviceStop.Token), DrainAsync(indexing, serviceStop.Token));
             }
         }
 

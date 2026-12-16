@@ -12,7 +12,7 @@ internal static class IpcPayloadValidation
     internal static bool IsRequest(object? value) => value switch
     {
         OpenSessionRequest request => IsProfile(request.ProfileId) && IsCapability(request.Capability),
-        GetIndexStatusRequest or ListIndexRootsRequest or GetRecentActivityRequest => true,
+        GetIndexStatusRequest or ListIndexRootsRequest or GetRecentActivityRequest or GetDashboardStatusRequest => true,
         SearchFilesRequest request => Query(request.Query) && RootIds(request.RootIds) && Extensions(request.Extensions)
             && Page(request.Limit, request.Offset, request.ExpectedIndexRevision),
         SearchContentRequest request => Query(request.Query) && RootIds(request.RootIds)
@@ -67,6 +67,7 @@ internal static class IpcPayloadValidation
             && group.Files.Count >= 2 && group.TotalFiles >= group.Files.Count
             && group.Truncated == (group.TotalFiles > group.Files.Count)),
         GetRecentActivityResult result => List(result.Events, 100, item => Activity(item, writing)),
+        GetDashboardStatusResult result => Dashboard(result),
         ListManagedRootsResult result => List(result.Roots, MaxRoots, Managed)
             && OrderedRootIds(result.Roots, result.NextAfterRootId),
         ManagedRoot result => Managed(result),
@@ -178,6 +179,84 @@ internal static class IpcPayloadValidation
     private static bool Managed(ManagedRoot root) =>
         root.RootId > 0 && Path(root.CanonicalPath) && Text(root.DisplayName, 1, 256)
         && Enum.IsDefined(root.Status) && root.PolicyRevision > 0 && root.IndexRevision >= 0;
+
+    private static bool Dashboard(GetDashboardStatusResult result)
+    {
+        bool ready = result.Phase is DashboardServicePhase.Indexing or DashboardServicePhase.Idle;
+        if (result.Snapshot is not { } snapshot)
+        {
+            return result.SnapshotUnavailable switch
+            {
+                DashboardSnapshotIssue.NotReady => result.Phase is
+                    DashboardServicePhase.Starting or DashboardServicePhase.Migrating or DashboardServicePhase.Recovering,
+                DashboardSnapshotIssue.Stopping => result.Phase == DashboardServicePhase.Stopping,
+                DashboardSnapshotIssue.Busy or DashboardSnapshotIssue.Deadline or DashboardSnapshotIssue.Unreadable => ready,
+                _ => false,
+            };
+        }
+
+        if (!ready || result.SnapshotUnavailable is not null || !Enum.IsDefined(snapshot.Health)
+            || snapshot.Totals is not { Inventory: { Files: >= 0, Directories: >= 0 } inventory } totals
+            || !DashboardJobs(totals.Jobs) || !List(snapshot.Roots, MaxRoots, DashboardRoot)
+            || totals.RegisteredRoots != snapshot.Roots.Count)
+        {
+            return false;
+        }
+
+        long files = inventory.Files, directories = inventory.Directories;
+        long queued = totals.Jobs.Queued, running = totals.Jobs.Running, expired = totals.Jobs.ExpiredRunning;
+        long lastId = 0;
+        int counted = 0, enabled = 0;
+        foreach (DashboardRootSummary root in snapshot.Roots)
+        {
+            if (root.RootId <= lastId || !Subtract(ref queued, root.Jobs.Queued)
+                || !Subtract(ref running, root.Jobs.Running) || !Subtract(ref expired, root.Jobs.ExpiredRunning))
+            {
+                return false;
+            }
+
+            lastId = root.RootId;
+            enabled += root.Enabled ? 1 : 0;
+            if (root.Inventory is { } countedInventory)
+            {
+                if (!Subtract(ref files, countedInventory.Files) || !Subtract(ref directories, countedInventory.Directories))
+                {
+                    return false;
+                }
+
+                counted++;
+            }
+        }
+
+        return totals.EnabledRoots == enabled && totals.CountedRoots == counted
+            && files == 0 && directories == 0 && queued == 0 && running == 0 && expired == 0;
+    }
+
+    private static bool DashboardRoot(DashboardRootSummary root) =>
+        Enum.IsDefined(root.Status) && Enum.IsDefined(root.Health) && DashboardJobs(root.Jobs)
+        && (root.InventoryOmission is { } omission
+            ? root.Inventory is null && Enum.IsDefined(omission)
+                && root.Enabled == (omission != DashboardInventoryOmission.Disabled)
+            : root.Enabled && root.Inventory is { Files: >= 0, Directories: >= 0 })
+        && (root.LatestScan is not { } scan || (scan is { Generation: > 0, FilesDiscovered: >= 0, FilesProcessed: >= 0, FilesFailed: >= 0 }
+            && Enum.IsDefined(scan.Status) && Enum.IsDefined(scan.Coverage)
+            && (scan.Status == DashboardScanStatus.Running
+                ? scan.RunningState is { } state && Enum.IsDefined(state)
+                : scan.RunningState is null)));
+
+    private static bool DashboardJobs(DashboardJobCounts? jobs) =>
+        jobs is { Queued: >= 0, Running: >= 0, ExpiredRunning: >= 0 } && jobs.ExpiredRunning <= jobs.Running;
+
+    private static bool Subtract(ref long remaining, long value)
+    {
+        if (value > remaining)
+        {
+            return false;
+        }
+
+        remaining -= value;
+        return true;
+    }
 
     private static bool OrderedRootIds(IReadOnlyList<ManagedRoot> roots, long? nextId)
     {

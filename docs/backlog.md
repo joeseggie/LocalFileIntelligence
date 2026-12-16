@@ -46,16 +46,20 @@ scaffold or an AI demo.
 
 LFI-050 defines the [internal v1 IPC contract](ipc-contracts.md). LFI-051 hosts
 bounded local query and control pipes with frame checks, isolated dispatch and
-degraded retry. Both handshakes fail closed; the service exposes no index data
-or controls. LFI-052 adds the async client and explicit foreground routing, but
-production sessions remain locally denied. LFI-053/054 still own live mutual
-identity and capability checks, negotiation and full disconnect semantics. The
-Phase 5 gate for concurrent authorized clients remains open.
+degraded retry. LFI-052 adds the async client and explicit foreground routing.
+LFI-053 adds mutual Windows identity checks, endpoint-specific credentials and a
+pre-reply authorization fence. LFI-054 implements per-connection version pinning,
+peer-loss cancellation and bounded terminal replies. Production credential
+provisioning is not wired. The approved disposable-VM checks and Phase 5 gate for
+concurrent authorized Desktop/MCP clients remain open.
 
-Before adding an IPC or polling consumer for index status (including LFI-061),
-bound read costs as job and scan histories grow. Define bounded history retention
-or use indexed running-state lookups and bounded job aggregates. Add any indexes
-in a new migration; see [index status snapshots](database-design.md#index-status-snapshots).
+LFI-061's headless owner dashboard uses indexed active-row reads and does not
+traverse terminal history. The rendered dashboard and actual window-close
+acceptance checks remain open. Before wiring a query or polling consumer to
+the full history read, define bounded retention or a different projection.
+Inventory still scales with stored rows; follow up with cached per-root counts
+whose invalidation is verified across index/policy revisions and cache
+fence/floor transitions. See [index status snapshots](database-design.md#index-status-snapshots).
 LFI-084/086 should measure repeat observation writes and revision churn before
 relying on Phase 8 pagination stability during no-change reconciliation. LFI-094
 should measure no-change scan throughput and repeated-deadline duty cycle on

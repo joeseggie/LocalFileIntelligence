@@ -7,6 +7,108 @@ namespace LocalFileIntelligence.UnitTests;
 
 public sealed class IpcContractTests
 {
+    private const string DashboardOperation = ControlOperations.GetDashboardStatus;
+    private const string DashboardResultJson =
+        """
+        {"phase":"idle","snapshotUnavailable":null,"snapshot":{
+          "evaluatedAt":"2026-01-01T00:00:00.000Z","health":"degraded",
+          "totals":{"registeredRoots":2,"enabledRoots":1,"countedRoots":1,
+                    "inventory":{"files":5,"directories":2},"jobs":{"queued":0,"running":2,"expiredRunning":1}},
+          "roots":[{"rootId":1,"enabled":true,"status":"scanning","health":"degraded",
+                    "inventory":{"files":5,"directories":2},"inventoryOmission":null,
+                    "jobs":{"queued":0,"running":2,"expiredRunning":1},
+                    "latestScan":{"generation":4,"status":"running","coverage":"in_progress","runningState":"active",
+                                  "filesDiscovered":4,"filesProcessed":3,"filesFailed":1}},
+                   {"rootId":2,"enabled":false,"status":"paused","health":"unknown","inventory":null,
+                    "inventoryOmission":"disabled","jobs":{"queued":0,"running":0,"expiredRunning":0},"latestScan":null}]
+        }}
+        """;
+
+    [Fact]
+    public void DashboardRoundTripsOnlyTheRedactedProjection()
+    {
+        Assert.Equal(new IpcProtocolVersion(1, 1), CurrentVersion);
+        Assert.IsType<GetDashboardStatusRequest>(RoundTripRequest(DashboardOperation, new GetDashboardStatusRequest()));
+        byte[] body = SuccessBody(DashboardOperation, DashboardResultJson, minor: 1);
+        var parsed = IpcJson.ReadResponse<GetDashboardStatusResult>(body, IpcEndpoint.Control, DashboardOperation, RequestId);
+        Assert.Equal(CurrentVersion, parsed.ProtocolVersion);
+        Assert.Equal(DashboardHealth.Degraded, Assert.IsType<GetDashboardStatusResult>(parsed.Result).Snapshot?.Health);
+        using JsonDocument expected = JsonDocument.Parse(DashboardResultJson);
+        using JsonDocument encoded = JsonDocument.Parse(IpcJson.WriteResponse(parsed, IpcEndpoint.Control, DashboardOperation, CorrelationId));
+        Assert.True(JsonElement.DeepEquals(expected.RootElement, encoded.RootElement.GetProperty("result")));
+    }
+
+    [Theory]
+    [InlineData(0, "{}", IpcErrorCodes.UnknownOperation)]
+    [InlineData(1, """{"rootId":1}""", IpcErrorCodes.InvalidRequest)]
+    public void DashboardRequiresMinorOneAndRejectsSelectionFields(int minor, string payload, string code)
+    {
+        var decoded = IpcJson.ReadRequest(RequestBody(DashboardOperation, payload, minor: minor),
+            IpcEndpoint.Control, new IpcProtocolVersion(1, minor), CorrelationId, IpcVersionPolicy.Default);
+        Assert.Equal(code, Assert.IsType<IpcRequestReadResult.Rejected>(decoded.Outcome).Error.Code);
+    }
+
+    [Theory]
+    [InlineData("""{"phase":"recovering","snapshot":null,"snapshotUnavailable":"not_ready"}""", true)]
+    [InlineData("""{"phase":"stopping","snapshot":null,"snapshotUnavailable":"stopping"}""", true)]
+    [InlineData("""{"phase":"indexing","snapshot":null,"snapshotUnavailable":"deadline"}""", true)]
+    [InlineData("""{"phase":"stopping","snapshot":null,"snapshotUnavailable":"busy"}""", false)]
+    [InlineData("""{"phase":"idle","snapshot":null,"snapshotUnavailable":"not_ready"}""", false)]
+    [InlineData("""{"phase":"starting","snapshot":null,"snapshotUnavailable":null}""", false)]
+    [InlineData("""{"phase":"starting","snapshotUnavailable":"not_ready"}""", false)]
+    public void DashboardRequiresAnExplicitPhaseAppropriateBranch(string json, bool valid)
+    {
+        byte[] body = SuccessBody(DashboardOperation, json, minor: 1);
+        if (valid)
+        {
+            var result = Assert.IsType<GetDashboardStatusResult>(IpcJson.ReadResponse<GetDashboardStatusResult>(
+                body, IpcEndpoint.Control, DashboardOperation, RequestId).Result);
+            Assert.NotNull(result.SnapshotUnavailable);
+            Assert.Null(result.Snapshot);
+        }
+        else
+        {
+            AssertReadError<GetDashboardStatusResult>(body, IpcErrorCodes.InvalidRequest, DashboardOperation, IpcEndpoint.Control);
+        }
+    }
+
+    [Theory]
+    [InlineData("\"snapshotUnavailable\":null", "\"snapshotUnavailable\":\"busy\"")]
+    [InlineData("\"phase\":\"idle\"", "\"phase\":\"starting\"")]
+    [InlineData("\"countedRoots\":1", "\"countedRoots\":2")]
+    [InlineData("\"registeredRoots\":2", "\"registeredRoots\":1")]
+    [InlineData("\"enabledRoots\":1", "\"enabledRoots\":0")]
+    [InlineData("\"inventory\":null", "\"inventory\":{\"files\":1,\"directories\":0}")]
+    [InlineData("\"running\":2", "\"running\":0")]
+    [InlineData("\"rootId\":2", "\"rootId\":1")]
+    [InlineData("\"runningState\":\"active\"", "\"runningState\":null")]
+    [InlineData("2026-01-01T00:00:00.000Z", "2026-01-01T01:00:00.000+01:00")]
+    public void DashboardRejectsInconsistentSnapshots(string from, string to)
+    {
+        string json = DashboardResultJson.Replace(from, to, StringComparison.Ordinal);
+        AssertReadError<GetDashboardStatusResult>(SuccessBody(DashboardOperation, json, minor: 1),
+            IpcErrorCodes.InvalidRequest, DashboardOperation, IpcEndpoint.Control);
+    }
+
+    [Fact]
+    public void DashboardRejectsOverflowingRootSumsWithoutThrowingAnOverflowException()
+    {
+        string json = DashboardResultJson.Replace("\"running\":2", "\"running\":9223372036854775807", StringComparison.Ordinal)
+            .Replace("\"running\":0", "\"running\":1", StringComparison.Ordinal);
+        AssertReadError<GetDashboardStatusResult>(SuccessBody(DashboardOperation, json, minor: 1),
+            IpcErrorCodes.InvalidRequest, DashboardOperation, IpcEndpoint.Control);
+    }
+
+    [Fact]
+    public void OnlyTheDashboardAndManagedRootListOptIntoReadOnlyControlSemantics()
+    {
+        string[] readOnly = typeof(ControlOperations).GetFields()
+            .Select(field => Assert.IsType<string>(field.GetRawConstantValue()))
+            .Where(name => Assert.IsType<IpcOperation>(IpcOperation.Find(name)).IsReadOnly)
+            .Order(StringComparer.Ordinal).ToArray();
+        Assert.Equal(new[] { DashboardOperation, ControlOperations.ListManagedRoots }, readOnly);
+    }
+
     [Theory]
     [InlineData(IpcEndpoint.Query, QueryOperations.OpenSession)]
     [InlineData(IpcEndpoint.Control, ControlOperations.OpenSession)]
@@ -83,6 +185,7 @@ public sealed class IpcContractTests
 
     [Theory]
     [InlineData(IpcEndpoint.Query, ControlOperations.ListManagedRoots)]
+    [InlineData(IpcEndpoint.Query, ControlOperations.GetDashboardStatus)]
     [InlineData(IpcEndpoint.Query, ControlOperations.OpenSession)]
     [InlineData(IpcEndpoint.Control, QueryOperations.GetIndexStatus)]
     [InlineData(IpcEndpoint.Control, QueryOperations.OpenSession)]
@@ -311,7 +414,7 @@ public sealed class IpcContractTests
     }
 
     [Theory]
-    [InlineData(1, 1)]
+    [InlineData(1, 0)]
     [InlineData(2, 0)]
     public void RequestWriterRequiresTheClientsCurrentVersion(int major, int minor)
     {
@@ -320,7 +423,7 @@ public sealed class IpcContractTests
     }
 
     [Theory]
-    [InlineData(1, 1)]
+    [InlineData(1, 0)]
     [InlineData(2, 0)]
     public void ResponseWriterRequiresTheServersCurrentVersion(int major, int minor)
     {
@@ -420,7 +523,7 @@ public sealed class IpcContractTests
     [Fact]
     public void UnknownErrorIsReadAsAGenericNonRetryableFailureButCannotBeSent()
     {
-        byte[] body = ErrorBody("FUTURE_FAILURE", retryable: true);
+        byte[] body = ErrorBody("FUTURE_FAILURE", retryable: true, minor: CurrentVersion.Minor);
         IpcResponse<ReadFileResult> reply = IpcJson.ReadResponse<ReadFileResult>(body, IpcEndpoint.Query, QueryOperations.ReadFile, RequestId);
         IpcError error = Assert.IsType<IpcError>(reply.Error);
         Assert.Equal("FUTURE_FAILURE", error.Code);
@@ -542,9 +645,13 @@ public sealed class IpcContractTests
         Assert.Equal(RequestId, Reject(overLimit, IpcErrorCodes.SizeLimitExceeded).RequestId);
     }
 
-    [Fact]
-    public void OversizeEncodedResponseIsReplacedBeforeItCanBeSent()
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    public void OversizeEncodedResponseIsReplacedOnlyWhenFallbackIsAllowed(int minor)
     {
+        IpcProtocolVersion version = new(1, minor);
+        IpcVersionPolicy policy = new(new(1, 2));
         const int rowCount = 32;
         static ListManagedRootsResult Page(int pathCharacters) => new()
         {
@@ -553,21 +660,55 @@ public sealed class IpcContractTests
                 .ToArray(),
             NextAfterRootId = null,
         };
-        byte[] Build(int characters) =>
-            IpcJson.WriteResponse(Success(Page(characters)), IpcEndpoint.Control, ControlOperations.ListManagedRoots, CorrelationId);
+        IpcResponse<ListManagedRootsResult> Response(int characters) =>
+            IpcResponse<ListManagedRootsResult>.Success(version, RequestId, Page(characters));
+        byte[] Build(IpcResponse<ListManagedRootsResult> response) => version == CurrentVersion
+            ? IpcJson.WriteResponse(response, IpcEndpoint.Control, ControlOperations.ListManagedRoots, CorrelationId)
+            : IpcJson.WriteResponse(response, IpcEndpoint.Control, ControlOperations.ListManagedRoots, CorrelationId, policy);
 
-        int remaining = IpcLimits.MaxBodyBytes - Build(0).Length;
-        byte[] atLimit = Build(remaining);
+        int remaining = IpcLimits.MaxBodyBytes - Build(Response(0)).Length;
+        byte[] atLimit = Build(Response(remaining));
         Assert.Equal(IpcLimits.MaxFrameBytes, atLimit.Length + IpcLimits.FramePrefixBytes);
         Assert.Null(IpcJson.ReadResponse<ListManagedRootsResult>(
             atLimit, IpcEndpoint.Control, ControlOperations.ListManagedRoots, RequestId).Error);
+        IpcResponse<ListManagedRootsResult> oversized = Response(remaining + 1);
         IpcResponse<ListManagedRootsResult> replacement =
-            IpcJson.ReadResponse<ListManagedRootsResult>(Build(remaining + 1), IpcEndpoint.Control, ControlOperations.ListManagedRoots, RequestId);
+            IpcJson.ReadResponse<ListManagedRootsResult>(Build(oversized), IpcEndpoint.Control, ControlOperations.ListManagedRoots, RequestId);
+        Assert.Equal(version, replacement.ProtocolVersion);
         Assert.Null(replacement.Result);
         IpcError error = Assert.IsType<IpcError>(replacement.Error);
         Assert.Equal(IpcErrorCodes.SizeLimitExceeded, error.Code);
         Assert.Equal(CorrelationId, error.CorrelationId);
         Assert.False(error.Retryable);
+        IpcProtocolException withoutFallback = Assert.Throws<IpcProtocolException>(() => IpcJson.WriteResponse(
+            oversized, IpcEndpoint.Control, ControlOperations.ListManagedRoots, CorrelationId, policy, allowSizeFallback: false));
+        Assert.Equal(IpcErrorCodes.SizeLimitExceeded, withoutFallback.Code);
+    }
+
+    [Fact]
+    public void PinnedRequestRejectsVersionDriftBeforeBindingAnUnknownPayloadField()
+    {
+        var decoded = IpcJson.ReadRequest(RequestBody(QueryOperations.SearchFiles, """{"query":"synthetic","future":true}""", minor: 2),
+            IpcEndpoint.Query, CurrentVersion, CorrelationId, new(new(1, 2)));
+        Assert.Equal(new IpcProtocolVersion(1, 2), decoded.OfferedVersion);
+        var rejected = Assert.IsType<IpcRequestReadResult.Rejected>(decoded.Outcome);
+        Assert.Equal(RequestId, rejected.RequestId);
+        Assert.Equal(IpcErrorCodes.ProtocolVersionMismatch, rejected.Error.Code);
+    }
+
+    [Theory]
+    [InlineData(IpcEndpoint.Query, QueryOperations.OpenSession, false)]
+    [InlineData(IpcEndpoint.Control, ControlOperations.OpenSession, false)]
+    [InlineData(IpcEndpoint.Query, QueryOperations.OpenSession, true)]
+    [InlineData(IpcEndpoint.Control, ControlOperations.OpenSession, true)]
+    public void NegotiationDoesNotPermitExtraHandshakeMembers(IpcEndpoint endpoint, string operation, bool envelope)
+    {
+        string capability = Convert.ToBase64String(new byte[32]).TrimEnd('=');
+        string body = Encoding.UTF8.GetString(RequestBody(operation,
+            $$"""{"profileId":"synthetic","capability":"{{capability}}"}""", minor: 2));
+        body = body.Insert(body.Length - (envelope ? 1 : 2), ""","future":true""");
+        var decoded = IpcJson.ReadRequest(Encoding.UTF8.GetBytes(body), endpoint, pinned: null, CorrelationId, new(new(1, 2)));
+        Assert.Equal(IpcErrorCodes.InvalidRequest, Assert.IsType<IpcRequestReadResult.Rejected>(decoded.Outcome).Error.Code);
     }
 
     private static ManagedRoot Root(long id, string path,
@@ -596,7 +737,7 @@ public sealed class IpcContractTests
 
     private static byte[] ActivityBody(string operation) => SuccessBody(QueryOperations.GetRecentActivity,
         $$"""{"events":[{"occurredAt":"2026-01-01T00:00:00.000Z","operation":{{JsonSerializer.Serialize(operation)}},"outcome":"allowed","errorCode":null,"correlationId":"{{CorrelationId:D}}"}]}""",
-        minor: 1);
+        minor: CurrentVersion.Minor + 1);
 
     private static IpcRequestReadResult.Rejected Reject(byte[] body, string code,
         IpcEndpoint endpoint = IpcEndpoint.Query, bool hasSession = true)
@@ -629,6 +770,6 @@ internal static class IpcWireFixtures
     internal static byte[] SuccessBody(string operation, string result, int major = 1, int minor = 0, string addition = "") =>
         Encoding.UTF8.GetBytes($$"""{"protocolVersion":{"major":{{major}},"minor":{{minor}}},"requestId":"{{RequestId:D}}","operation":"{{operation}}","result":{{result}}{{addition}}}""");
 
-    internal static byte[] ErrorBody(string code, int major = 1, bool retryable = false) =>
-        Encoding.UTF8.GetBytes($$$"""{"protocolVersion":{"major":{{{major}}},"minor":0},"requestId":"{{{RequestId:D}}}","error":{"code":"{{{code}}}","message":"Untrusted peer detail.","retryable":{{{(retryable ? "true" : "false")}}},"correlationId":"{{{CorrelationId:D}}}"}}""");
+    internal static byte[] ErrorBody(string code, int major = 1, bool retryable = false, int minor = 0) =>
+        Encoding.UTF8.GetBytes($$$"""{"protocolVersion":{"major":{{{major}}},"minor":{{{minor}}}},"requestId":"{{{RequestId:D}}}","error":{"code":"{{{code}}}","message":"Untrusted peer detail.","retryable":{{{(retryable ? "true" : "false")}}},"correlationId":"{{{CorrelationId:D}}}"}}""");
 }

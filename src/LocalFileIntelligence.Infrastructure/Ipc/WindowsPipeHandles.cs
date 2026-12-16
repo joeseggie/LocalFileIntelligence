@@ -3,6 +3,7 @@ using System.IO.Pipes;
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
 using System.Security.AccessControl;
+using System.Security.Principal;
 using Microsoft.Win32.SafeHandles;
 
 namespace LocalFileIntelligence.Infrastructure.Ipc;
@@ -20,14 +21,35 @@ internal readonly record struct PipeCreateArguments(uint OpenMode, uint PipeMode
 internal static class WindowsPipeHandles
 {
     internal const int AccessDenied = 5, BrokenPipe = 109, NoData = 232, NotConnected = 233;
+    private const int SystemRights = (int)(PipeAccessRights.ReadWrite | PipeAccessRights.Synchronize);
+    private const int OwnerRights = SystemRights | (int)PipeAccessRights.CreateNewInstance;
     private const uint BufferBytes = 4096;
 
     internal static byte[] SecurityDescriptor(string ownerSid)
     {
-        RawSecurityDescriptor descriptor = new($"O:{ownerSid}D:P(A;;0x12019F;;;{ownerSid})(A;;0x12019B;;;SY)");
+        RawSecurityDescriptor descriptor = new($"O:{ownerSid}D:P(A;;0x{OwnerRights:X};;;{ownerSid})(A;;0x{SystemRights:X};;;SY)");
         byte[] bytes = new byte[descriptor.BinaryLength];
         descriptor.GetBinaryForm(bytes, 0);
         return bytes;
+    }
+
+    internal static bool HasExpectedSecurity(NamedPipeClientStream pipe, SecurityIdentifier owner)
+    {
+        RawSecurityDescriptor descriptor = new(pipe.GetAccessControl().GetSecurityDescriptorBinaryForm(), 0);
+        const ControlFlags required = ControlFlags.DiscretionaryAclPresent | ControlFlags.DiscretionaryAclProtected;
+        if (descriptor.Owner != owner || (descriptor.ControlFlags & required) != required
+            || descriptor.DiscretionaryAcl is not { Count: 2 } acl)
+        {
+            return false;
+        }
+
+        SecurityIdentifier system = new(WellKnownSidType.LocalSystemSid, null);
+        return Matches(acl[0], owner, OwnerRights) && Matches(acl[1], system, SystemRights)
+            || Matches(acl[0], system, SystemRights) && Matches(acl[1], owner, OwnerRights);
+
+        static bool Matches(GenericAce ace, SecurityIdentifier sid, int mask) =>
+            ace is CommonAce { AceFlags: AceFlags.None, AceQualifier: AceQualifier.AccessAllowed, IsCallback: false } rule
+            && rule.SecurityIdentifier == sid && rule.AccessMask == mask;
     }
 
     internal static unsafe NamedPipeServerStream Create(string name, PipeCreateArguments arguments, byte[] descriptor)
@@ -74,6 +96,9 @@ internal static class WindowsPipeHandles
 
     internal static bool IsDisconnected(int? error) => error is BrokenPipe or NoData or NotConnected;
 
+    internal static int? PeekFailure(SafePipeHandle handle) =>
+        PeekNamedPipe(handle, 0, 0, 0, 0, 0) ? null : Marshal.GetLastPInvokeError();
+
     internal static int? ErrorCode(Exception error) => error switch
     {
         Win32Exception native => native.NativeErrorCode,
@@ -97,4 +122,9 @@ internal static class WindowsPipeHandles
     [DllImport("kernel32.dll", ExactSpelling = true, SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool DisconnectNamedPipe(SafePipeHandle pipe);
+
+    [DllImport("kernel32.dll", ExactSpelling = true, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool PeekNamedPipe(SafePipeHandle pipe, nint buffer, uint bufferSize,
+        nint bytesRead, nint bytesAvailable, nint bytesLeftInMessage);
 }

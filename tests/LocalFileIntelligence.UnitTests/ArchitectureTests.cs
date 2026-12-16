@@ -32,6 +32,7 @@ public sealed class ArchitectureTests
             "System.Text.Encoding.Extensions", "System.Text.Encodings.Web", "System.Text.Json",
         ];
         Assert.All(contracts.GetReferencedAssemblies(), reference => Assert.Contains(reference.Name, bcl));
+        Assert.DoesNotContain(typeof(IpcVersionPolicy), contracts.GetExportedTypes());
         const BindingFlags publicDeclared = BindingFlags.Public | BindingFlags.Instance | BindingFlags.Static | BindingFlags.DeclaredOnly;
         foreach (Type type in contracts.GetExportedTypes())
         {
@@ -44,6 +45,7 @@ public sealed class ArchitectureTests
                     && !method.IsDefined(typeof(CompilerGeneratedAttribute), inherit: false))
                     .SelectMany(method => method.GetParameters().Select(parameter => parameter.ParameterType).Append(method.ReturnType))))
             {
+                Assert.NotEqual(typeof(IpcVersionPolicy), memberType);
                 Assert.True(IsWireType(memberType, contracts)
                     || (type == typeof(IpcJson) && (memberType == typeof(ReadOnlyMemory<byte>) || memberType == typeof(byte[]))),
                     $"{type.Name} exposes {memberType}, which is not an allowed IPC type.");
@@ -113,6 +115,27 @@ public sealed class ArchitectureTests
                 string normalizedPath = path.Replace('\\', Path.DirectorySeparatorChar);
                 pending.Enqueue(Path.GetFileNameWithoutExtension(normalizedPath));
             }
+        }
+    }
+
+    [Fact]
+    public void DesktopSourcesUseOnlyTheIpcNamespaceFromInfrastructure()
+    {
+        const string nonIpcReference = @"\bInfrastructure\b\s*(?:;|\.\s*(?!\s*Ipc\b)\w)";
+        const string nonIpcImport = @"(?:\A|;)\s*(?:global::)?LocalFileIntelligence\.Infrastructure\s*(?:;|\z|\.\s*(?!\s*Ipc\b)\w)";
+        string fixtures = Path.Combine(AppContext.BaseDirectory, "Fixtures");
+        string[] sources = Directory.GetFiles(Path.Combine(fixtures, "Desktop"), "*.cs", SearchOption.AllDirectories);
+        Assert.NotEmpty(sources);
+        foreach (string source in sources)
+        {
+            Assert.DoesNotMatch(nonIpcReference, File.ReadAllText(source));
+        }
+
+        foreach (string project in new[] { "LocalFileIntelligence.Desktop.csproj", "Directory.Build.props" })
+        {
+            XDocument configuration = XDocument.Load(Path.Combine(fixtures, "Projects", project));
+            Assert.All(configuration.Descendants("Using").Attributes("Include"),
+                import => Assert.DoesNotMatch(nonIpcImport, import.Value));
         }
     }
 

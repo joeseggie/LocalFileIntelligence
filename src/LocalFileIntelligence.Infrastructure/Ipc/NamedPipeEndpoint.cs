@@ -11,7 +11,8 @@ internal enum PipeReason
 {
     FirstInstanceDenied, BindFailed, InstanceLost, FastRetriesExhausted, Recovered,
     InvalidLength, TruncatedFrame, ConnectionFailed, InvalidRequest, PayloadTooLarge, UnknownOperation,
-    VersionMismatch, AccessDenied, AuthenticationUnavailable, AuthenticationFailed, CodecFailed, HandlerFailed, InvalidReply,
+    VersionMismatch, AccessDenied, AuthenticationUnavailable, AuthenticationFailed, PeerRejected, AuthorizationStoreFailed,
+    GrantRevoked, CodecFailed, HandlerFailed, InvalidReply,
     HandshakeTimeout, IdleTimeout, RequestDeadline,
 }
 
@@ -35,7 +36,8 @@ internal sealed record PipeTransportHooks(
     Func<IpcEndpoint, CancellationToken, ValueTask>? BeforeAccept = null);
 
 internal delegate Task PipeSessionHandler(
-    NamedPipeServerStream stream, IpcEndpoint endpoint, Action disconnect, CancellationToken stoppingToken);
+    NamedPipeServerStream stream, IpcEndpoint endpoint, Action disconnect,
+    CancellationToken stoppingToken, CancellationToken retiringToken);
 
 [SupportedOSPlatform("windows")]
 internal sealed class NamedPipeEndpoint(
@@ -111,9 +113,10 @@ internal sealed class NamedPipeEndpoint(
 
             stoppingToken.ThrowIfCancellationRequested();
             hooks?.Bound?.Invoke(names);
-            using CancellationTokenSource pool = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
+            using CancellationTokenSource retirement = new();
+            using CancellationTokenSource pool = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken, retirement.Token);
             Task<PipeObservation?>[] loops = instances.ConvertAll(slot => RunInstanceAsync(
-                slot.Pipe, slot.Endpoint, handle, pool.Token)).ToArray();
+                slot.Pipe, slot.Endpoint, handle, pool.Token, stoppingToken, retirement.Token)).ToArray();
             PipeObservation?[] outcomes;
             try
             {
@@ -129,7 +132,10 @@ internal sealed class NamedPipeEndpoint(
             {
                 try
                 {
-                    await pool.CancelAsync().ConfigureAwait(false);
+                    if (!stoppingToken.IsCancellationRequested)
+                    {
+                        await retirement.CancelAsync().ConfigureAwait(false);
+                    }
                 }
                 finally
                 {
@@ -164,7 +170,7 @@ internal sealed class NamedPipeEndpoint(
     }
 
     private async Task<PipeObservation?> RunInstanceAsync(NamedPipeServerStream pipe, IpcEndpoint endpoint,
-        PipeSessionHandler handle, CancellationToken token)
+        PipeSessionHandler handle, CancellationToken token, CancellationToken stoppingToken, CancellationToken retiringToken)
     {
         try
         {
@@ -218,7 +224,7 @@ internal sealed class NamedPipeEndpoint(
                 {
                     if (!token.IsCancellationRequested)
                     {
-                        await handle(pipe, endpoint, Disconnect, token).ConfigureAwait(false);
+                        await handle(pipe, endpoint, Disconnect, stoppingToken, retiringToken).ConfigureAwait(false);
                     }
                 }
                 finally

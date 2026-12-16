@@ -9,8 +9,9 @@ database for recovery, transaction rollback, and FTS invalidation. LFI-015 adds
 external-content FTS5 consistency guards and migration-backed tests. LFI-023 adds
 guarded digest writes and invalidation on root disable or loss of access. LFI-024
 adds revision-bound exclusion snapshots and edit-time invalidation. LFI-030 wires
-these repositories into the worker. Lexical configuration validation does not
-authorize or verify filesystem access.
+these repositories into the worker. LFI-053 adds endpoint credentials and guarded
+authorization reads for the IPC dispatcher. Lexical configuration validation does
+not authorize or verify filesystem access.
 
 ## Data dictionary
 
@@ -25,9 +26,9 @@ authorize or verify filesystem access.
 | `path_recheck_jobs` | Active-only normalized relative key, root/job FK, successor, automatic follow-up and pacing state; private to the worker |
 | `excluded_paths` | Per-root normalized relative exclusions and recursive flag |
 | `settings` | Local JSON-valued configuration and update time; never plaintext credentials |
-| `mcp_clients` | Registered profile, capability hash, enabled state, declared locality and activity times |
-| `client_root_grants` | Explicit per-client/root metadata/content authorization |
-| `agent_sessions` | Individual UUID session, client, owner identity, start/last-seen/end |
+| `mcp_clients` | Registered profile, unique capability digest, immutable IPC endpoint, credential generation, enabled state, declared locality and activity times |
+| `client_root_grants` | Explicit per-query-client/root metadata/content authorization; control rows cannot have grants |
+| `agent_sessions` | Reserved persisted UUID session lifecycle; LFI-053 binds sessions only in memory |
 | `audit_events` | Redacted operation/outcome/error/correlation, scoped client/session/root references |
 | `pending_operations` | Reserved future request/approval state; no initial executor or mutation API |
 | `schema_migrations` | Applied version/name/checksum/time; snapshot inserts no ledger rows |
@@ -44,8 +45,19 @@ schema.** Phase 10 introduces them through separate reviewed migrations.
 
 Use SQLite STRICT tables. Stable root/file integer IDs use AUTOINCREMENT to avoid
 reusing an old client-visible ID after deletion. IDs are references, not capabilities;
-every lookup is authorized. Session/profile/correlation IDs are UUIDs validated by the
-application.
+every lookup is authorized. Session and correlation IDs are UUIDs. IPC profile IDs
+are bounded strings validated by the v1 codec.
+
+Migration 0012 keeps existing clients on `query`; new `control` rows must have
+`unknown` locality and separate digests and cannot receive grants. An actual digest
+or enabled-state change advances `credential_generation`; an explicit generation
+write must increase it. Grant and locality updates do not advance it. Declared query
+locality is informational and captured at handshake; edits take effect on reconnect.
+The dispatcher checks the bound row ID, endpoint, digest, generation and enabled state
+in the same read snapshot as up to 32 metadata/content grants and their root enabled
+flags. Deletion, rotation, or an enabled-state change invalidates the old session.
+Grant rows cascade with client/root deletion. No provisioning or session persistence
+is implemented by this migration.
 
 Times are UTC ISO 8601 text with a uniform millisecond form:
 `2026-01-01T00:00:00.000Z`. The application validates real calendar values and converts
@@ -149,7 +161,7 @@ version gaps, checksum mismatch, unknown schema objects, corruption, and unsuppo
 newer versions fail without resetting the database. Backups are retained; cleanup and
 retention policy are not implemented.
 
-The design snapshot matches the cumulative schema from embedded migrations 0001-0011
+The design snapshot matches the cumulative schema from embedded migrations 0001-0013
 plus the runner-created ledger table. Integration tests compare normalized SQL for
 each object and exercise fresh/repeat/upgrade/rollback/reopen/concurrent-lock cases
 on actual temporary files. In-memory design tests do not prove WAL or production
@@ -495,8 +507,6 @@ and `hash_read_failed` increment `FailedOther` even if verified metadata was
 published. Runtime scan dispatch and coverage-only rows count as `completed`;
 terminal root failures count as `FailedOther`. Use the scan and verified-end flag
 for coverage, not job counts. History can grow without retaining active payloads.
-Before LFI-061 adds a polling consumer, bound retention or aggregate costs to
-avoid `INDEX_STATUS_DEADLINE` as history grows.
 Root `index_revision` is for later scoped metadata aggregation, not job or
 lease-time freshness.
 
@@ -509,12 +519,23 @@ stopping indexing. The read has a 3-second cooperative budget, including time
 waiting for a reader slot, and a health-only 1-second SQLite busy and command timeout.
 A native step may overrun; an expired read cannot publish success.
 
+The owner dashboard read uses the same inventory and health rules but reads
+only each root's latest scan, running scans via the partial `scan_runs_running`
+index (migration 0013), and queued/running jobs via `jobs_ready`. It admits at
+most 32 running scans and 1,024 rows of each active job status, checking one extra
+row for overflow before returning exact counts. A cap violation, non-latest
+running scan or invalid active lease fails closed as unreadable. Revisit the
+active-job bound for new producers. The dashboard does not validate old terminal
+history; the full in-process projection still does, and query `get_index_status`
+remains unwired. Inventory work still scales with stored entries and shares the
+same cooperative budget and reader pool.
+
 On Windows x64, fixed NTFS, and .NET SDK 10.0.404, the opt-in
 `MeasureIndexStatusOnSyntheticStore` fixture returned exact counts in warm reads:
 568 ms for 100,000 synthetic files alone and 946 ms with 100,000 completed jobs
 and 100,000 completed scans added to the same root. Each read traverses both
 histories, so growth can exhaust the deadline despite bounded batches. These are
-single-run timings, not latency or polling CPU guarantees.
+single-run timings from the full read, not latency or polling CPU guarantees.
 
 ## Root cache fencing
 

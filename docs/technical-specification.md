@@ -23,8 +23,11 @@ WindowsService, Desktop, and McpServer. Their responsibilities/dependencies and 
 pipeline are defined in `architecture.md`. Desktop/McpServer use authenticated Named
 Pipes, never SQLite directly. Each agent launches a separate stdio process.
 LFI-050 defines the [internal v1 IPC wire contract](ipc-contracts.md) and codec;
-LFI-051 hosts bounded local query/control pipes but denies session admission.
-The worker health queries remain in-process only.
+LFI-051 hosts bounded local query/control pipes. LFI-053 verifies both pipe
+identities, enforces endpoint-specific credentials and rechecks reply authorization.
+Normal deployments cannot provision credentials yet. LFI-061 wires a compact
+owner-only dashboard status operation at IPC 1.1. Index queries, the full health
+history projection, and other owner controls are not exposed.
 
 The architecture decisions are indexed in `decisions/README.md`. They cover native
 UI, runtime, service identity, SQLite/FTS5, IPC, MCP stdio/process isolation, selected
@@ -208,8 +211,8 @@ Watch attachment follows the entire serial startup pass. Earlier roots can have
 roughly five hours between scan completion and attachment at the 32-root limit,
 and the scan does not prove coverage of that window. The first verified arm
 queues catch-up. Live watch suspension is visible in diagnostics,
-not the health query or IPC. Future status consumers such as LFI-061 must not
-infer watch coverage from worker readiness.
+not the health query or IPC. The dashboard must not infer watch coverage from
+worker readiness.
 
 The leaf shares delete; NTFS can still block an ancestor rename and an open handle
 can veto orderly device removal. Surprise disconnect or path loss is detected on
@@ -456,7 +459,7 @@ including across worker starts.
 | `warning` | `INDEX_MAINTENANCE_BUSY`, `INDEX_MAINTENANCE_UNAVAILABLE`, `INDEX_MAINTENANCE_DEADLINE` | JSONL |
 | `info` / `warning` | `ROOT_RECONCILE_RESULT`, `ROOT_RECONCILE_PROBE_FAILED`, `ROOT_RECONCILE_UNCOMMITTED` with fixed reasons and dispositions | JSONL |
 | `warning` / `info` | `IPC_ENDPOINT_UNAVAILABLE` / `IPC_ENDPOINT_AVAILABLE` with fixed bind, retry or recovery reasons | JSONL |
-| `warning` / `info` | `IPC_REQUEST_FAILED` with a fixed transport, protocol or dispatch reason; `authentication_unavailable` is informational | JSONL |
+| `warning` / `info` | `IPC_REQUEST_FAILED` with a fixed transport, protocol, authorization or dispatch reason (see below) | JSONL |
 | `info` / `warning` / `error` | Lowercase [scan reasons](database-design.md#transaction-invariants): cancelled / incomplete / failed, excluding `legacy` | JSONL and existing stdout |
 | `error` | `MIGRATION_FAILED`, `HOST_WORKER_FAILED` | JSONL if recorded under the lease; existing stderr for the selected failure; SCM ETW if not recorded |
 | `error` | `HOST_IDENTITY_UNSUPPORTED`, `DATA_DIRECTORY_INVALID`, `DATA_DIRECTORY_WORKING_DIRECTORY`, `DATA_DIRECTORY_UNAVAILABLE`, `HOST_LEASE_BUSY`, `HOST_LEASE_UNAVAILABLE`, `HOST_STOP_TIMEOUT` | Existing stderr and SCM ETW; not JSONL |
@@ -504,11 +507,14 @@ entries were swept.
 IPC diagnostics carry an allowlisted `ipc_reason`, `endpoint` (`query` or
 `control`) when applicable, and a numeric Win32 code when available. A request
 failure uses the same service correlation ID as its wire error, or its frame
-attempt ID if no reply is possible. Names, SIDs and request bodies are not
-logged. `authentication_unavailable` means no verifier is configured;
-`authentication_failed` warns that a configured verifier rejected a handshake.
-Both return the same `ACCESS_DENIED`. `codec_failed` marks an unexpected decode
-failure. Repeats of each code, reason and endpoint are limited to once per five
+attempt ID if no reply is possible. Names, SIDs, credentials and request bodies
+are not logged. `authentication_unavailable` (missing authorizer),
+`authentication_failed` (credential denial, including absent provisioning), and
+`grant_revoked` (scope invalidated at reply time) are informational. `peer_rejected`
+and `authorization_store_failed` are warnings. A peer or credential denial uses
+the same `ACCESS_DENIED` as a missing authorizer; a live store failure uses
+`SERVICE_UNAVAILABLE` unless a control reply is withheld after commit. `codec_failed`
+marks an unexpected decode failure. Repeats of each code, reason and endpoint are limited to once per five
 minutes with `suppressed_count`; outage, fast-retry exhaustion and recovery
 transitions are reported immediately. `first_instance_denied` can mean an
 occupied name or an access failure. These records use the existing guarded
@@ -553,8 +559,8 @@ stop. Neither a `HostFailure` nor a process exit number substitutes for it.
 
 ## Worker health queries
 
-`IServiceHealthQueries` is in-process only; there is no new CLI command, stdout
-line, IPC operation, or UI consumer. `GetLifecycle()` does not read storage.
+`IServiceHealthQueries` is an in-process service port; it does not add a CLI
+command or stdout line. `GetLifecycle()` does not read storage.
 `GetIndexStatusAsync()` reports lifecycle separately from index health
 (`Healthy`, `Unknown`, or `Degraded`), so a degraded index can still be ready.
 
@@ -565,7 +571,7 @@ line, IPC operation, or UI consumer. `GetLifecycle()` does not read storage.
 | `Recovering` | No | Recovering interrupted scans and expired job leases |
 | `Indexing` | Yes | Running the startup scan; some roots may not have been evaluated |
 | `Idle` | Yes | Startup pass finished; root scans and file rechecks can run without changing readiness |
-| `Stopping` | No | Admission closed; active work and the shared read are unwinding |
+| `Stopping` | No | Admission closed; active work and shared reads are unwinding |
 | `Stopped` | No | Worker unwound and storage was released (or was never opened) |
 
 Lifecycle retains the first fatal host code and phase of failure; the CLI may
@@ -581,13 +587,21 @@ A stop timeout takes precedence and leaves the worker in `Stopping` with
 | `INDEX_STATUS_READ_FAILED` | Storage settings or snapshot data are invalid, a storage read failed, or startup observations exceeded the root cap |
 
 Failures carry lifecycle, a code, and a correlation ID, not partial counts or
-an inferred health grade. Concurrent callers share one off-thread read without a
-cache or pending-read queue. Cancelling one caller cancels only its wait. See
+an inferred health grade. Concurrent callers share one off-thread read per
+projection without a cache or pending-read queue. Cancelling one caller cancels
+only its wait. See
 [index status snapshots](database-design.md#index-status-snapshots) for count
 semantics, health classification, and limits. The queued count includes
 nonclaimable path reservations with no demand. A terminal path failure counts
 even if verified metadata was published; the failure count does not change
 lifecycle readiness.
+
+`GetDashboardStatusAsync()` reuses health classification and reports exact
+counted inventory, latest committed scan counts and active jobs, without terminal
+job totals. [Authenticated owner IPC](ipc-contracts.md#dashboard-status) returns
+the redacted projection or an explicit phase-only failure. The headless Desktop
+controller schedules reads off-thread and cancels and drains local work on
+close. This is not a rendered or provisioned dashboard.
 
 ## Initial engineering limits
 

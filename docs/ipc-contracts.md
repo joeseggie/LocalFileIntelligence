@@ -1,10 +1,15 @@
-# Internal IPC v1.0
+# Internal IPC v1.1
 
 LFI-050 supplies the transport-only DTOs and UTF-8 JSON codec in
-`LocalFileIntelligence.Contracts.V1`. LFI-051 hosts the deny-only transport;
-LFI-052 supplies the Windows client. The operations below are wire contracts,
-not authorized service capabilities. See
-[ADR-023](decisions/023-versioned-ipc-contract.md) and
+`LocalFileIntelligence.Contracts.V1`. LFI-051 hosts the transport, LFI-052
+supplies the Windows client, LFI-053 enforces identity and authorization, and
+LFI-054 completes version negotiation and request lifecycle handling.
+LFI-061 wires the read-only owner dashboard; the other query and control
+operations below are wire contracts, not wired service capabilities. See
+[ADR-026](decisions/026-owner-dashboard-status.md),
+[ADR-025](decisions/025-ipc-negotiation-and-request-lifecycle.md),
+[ADR-024](decisions/024-ipc-identity-and-authorization.md),
+[ADR-023](decisions/023-versioned-ipc-contract.md), and
 [ADR-006](decisions/006-named-pipes.md). This is not an MCP transport.
 
 ## Hosted transport
@@ -36,25 +41,18 @@ frame may wait up to 30 seconds for its first byte. Both endpoints use a
 10-second budget from the first byte through the normal response, no later than
 the handshake deadline before a session exists. Partial reads never renew a
 budget. A rejected frame closes the connection without reading another frame.
-Correlated terminal errors get a separate, stop-cancellable 250 ms budget to
-write and give the peer time to read before disconnect. An unexpected request
-decode failure or a failure to encode a rejection closes only that connection
-without a reply. Missing or unencodable handler replies become correlated,
-non-retryable `SERVICE_UNAVAILABLE` errors before any original reply bytes are
-sent. A handshake timeout closes without a reply; `INDEX_BUSY` and
-`CONTROL_TIMEOUT` apply to requests after a session is established. A timed-out
-handler must settle before its slot accepts again. On shutdown, the worker
-disconnects accepted clients without waiting for handlers to finish, then
-drains outstanding handlers before releasing storage. Broken I/O is handled
-when observed; LFI-054 owns best-effort shutdown replies and full live
-disconnect behavior.
+While authentication, authorization or dispatch is pending, the dispatcher
+probes the connected pipe every 50 ms without consuming bytes. Detected peer
+loss cancels that work without a reply. Unread pipelined bytes can mask a close;
+the original deadline still bounds the connection. See
+[request outcomes](#request-outcomes) for deadlines, retirement and shutdown.
 
-Production denies both handshakes with non-retryable `ACCESS_DENIED` until
-LFI-053 implements identity and capability verification. No storage or controls
-are wired to dispatch. Same-user fixtures can inspect the live owner, DACL,
-mode and pool sizes and verify native create arguments; actual installed SCM,
-cross-user, remote and spoofed-server checks need an approved disposable
-Windows VM.
+The server verifies the accepted pipe's client SID before reading the credential
+store. SYSTEM may connect under the DACL but cannot open a session. Normal
+deployments cannot provision query or control credentials yet, so the dashboard
+reader fails closed. Same-user fixtures inspect the live descriptor and pool
+and exercise guarded authorization and the live dashboard. Installed SCM, cross-user, remote
+and lookalike checks still need [approved Windows VM evidence](development-guide.md#approved-ipc-identity-vm-checks).
 
 ### Client transport and foreground routing
 
@@ -65,7 +63,9 @@ For foreground use, launch the worker with
 the same GUID and expected owner SID to the client. The flag takes a nonempty,
 canonical lowercase `D` UUID and defaults to the worker UUID when omitted.
 Generate a fresh GUID per run. It is a non-secret routing value, not a credential,
-an identity check, or a readiness signal. The client does not probe other names
+an identity check, or a readiness signal. Foreground credential exchange additionally
+needs a trusted live process handle; only the internal test composition supplies one.
+The client does not probe other names
 or fall back to the installed endpoint. A name collision leaves the secured bind
 retry and indexing behavior unchanged.
 
@@ -76,12 +76,14 @@ connect proves only reachability. The client handshake budget begins on
 connect completion and includes any caller delay; it closes an unused,
 unverified connection after 10 seconds. An earlier server closure reports a
 disconnect, not an inferred server timeout. Before obtaining or encoding a
-capability, the client requires OS verification on that handle. There is no
-production verifier or capability source yet: the client returns a local
-verification-unavailable failure, closes, and writes nothing. Verification and
-capability-loading failures likewise close without sending a handshake and
-report redacted local errors. An invalid local credential is reported as
-`CapabilityUnavailable`, without a wire code. A decoded handshake success opens
+capability, the client requires the expected owner and protected DACL on that
+handle plus a matching OS process identity. Installed verification uses the fixed
+running own-process SCM entry; foreground verification uses the trusted handle.
+`ServerVerificationUnavailable` means required evidence could not be obtained;
+`ServerVerificationFailed` means verification contradicted the expected identity
+or otherwise failed. Both close without sending a handshake. There is no
+production capability source yet; missing or invalid local credentials give
+`CapabilityUnavailable` after verification, without a wire code. A decoded handshake success opens
 a session only if promoted before caller cancellation, disconnect, or handshake
 expiry. If one of these wins, the client returns a local failure rather than a
 success for a closed session. Correlated handshake denials are preserved.
@@ -89,11 +91,11 @@ success for a closed session. Correlated handshake denials are preserved.
 An open session permits one async request at a time, with no client queue.
 The 10-second local budget covers admission through reply decoding, even if it
 expires before the server's correlated timeout or terminal-write grace. The
-client uses the existing v1 operation registry for pre-I/O endpoint and DTO
-validation; during review, check that Infrastructure's use of Contracts friend
-access stays confined to that helper. A request payload rejected by the encoder
-fails locally as `InvalidRequest` with the codec's code, sends no bytes, and
-preserves the open session. EOF, even mid-frame, is a disconnect. Invalid
+client uses the v1 operation registry for pre-I/O endpoint, DTO and negotiated
+minor checks. An operation unavailable at the pin fails locally as
+`InvalidOperation`. A request payload rejected by the encoder fails locally as
+`InvalidRequest` with the codec's code. Neither sends bytes or retires the
+open session. EOF, even mid-frame, is a disconnect. Invalid
 lengths or invalid replies are protocol errors. Disconnect, cancellation,
 deadline, protocol failure, or any correlated error reply retires the connection.
 Disconnect/disposal cancels and drains local I/O without waiting for the peer.
@@ -133,8 +135,8 @@ other envelope fields. Count UTF-8 bytes after escaping, not characters.
 ```
 
 - Request, session, and correlation IDs are non-empty UUIDs in `D` form. A
-  response carries the server's current version, echoes `requestId`, and has
-  exactly one object `result` or `error`. The error's correlation ID must
+  response carries the [effective version](#version-negotiation), echoes
+  `requestId`, and has exactly one object `result` or `error`. The error's correlation ID must
   match the separate UUID the service generated for that request. Use
   `WriteRejection` for a rejected request with a known ID. If the frame cannot
   be parsed and correlated safely, close without replying. With an
@@ -145,14 +147,6 @@ other envelope fields. Count UTF-8 bytes after escaping, not characters.
   endpoint and result type against that operation and the reader verifies the
   echo. A missing or mismatched echo in a success is `INVALID_REQUEST`. Error
   replies do not require an operation, so rejected requests can still be answered.
-- Verify IDs and major version before interpreting typed data. Once a matching ID
-  and a foreign major are established, accept only a correlated
-  `PROTOCOL_VERSION_MISMATCH` error with `code`, `message`, `retryable` and
-  `correlationId` in the v1 shape. Report `PROTOCOL_VERSION_MISMATCH` locally for
-  any other foreign-major reply, including an incomplete error. Writers advertise
-  their current version until negotiation exists. Same-major readers accept a
-  newer minor using the known subset. A new operation or optional request field
-  requires confirmed peer support (LFI-054).
 - Use strict, case-sensitive camel-case JSON, with no unknown request fields,
   duplicate keys, invalid Unicode or integer enum tokens. Maximum JSON depth is
   16. Responses can add fields but cannot omit established fields or introduce
@@ -162,13 +156,45 @@ other envelope fields. Count UTF-8 bytes after escaping, not characters.
   `yyyy-MM-dd'T'HH:mm:ss.fff'Z'`, with exactly three fractional digits and a
   literal uppercase `Z`. Writers convert to UTC and truncate sub-millisecond ticks.
 - If an encoded response cannot fit, replace it with a correlated non-retryable
-  `SIZE_LIMIT_EXCEEDED` before sending any bytes. Never truncate a frame or JSON
+  `SIZE_LIMIT_EXCEEDED` before sending any bytes, except that a control result
+  marked committed closes without a substitute. Never truncate a frame or JSON
   value. For MCP-facing results budget at most 248 KiB for the combined
   serialized `{ok:true,data:...}` and that same JSON encoded as a text string,
   including escaping. Reserve 8 KiB for wrapper/framing overhead and verify the
   actual full 256 KiB limit in the MCP adapter. Reduce pages/groups when honest
   continuations or truncation flags remain possible. Return `SIZE_LIMIT_EXCEEDED`
   when an atomic value cannot fit; never truncate `read_file` text.
+
+## Version negotiation
+
+The client offers its maximum `{major,minor}` in the first handshake envelope.
+For the same major, the server selects the lesser of the offered and supported
+minor and uses it on every pre-session reply, including denials. For a foreign
+major or an invalid/missing version with a safely parsed request ID, a rejection
+uses the server maximum. A foreign major is rejected before binding the payload
+or reading credentials. Across majors the client accepts only a correlated
+`PROTOCOL_VERSION_MISMATCH` error containing the v1 `code`, `message`, `retryable`
+and `correlationId` fields; other foreign-major replies fail locally.
+
+The client promotes only a live, correlated handshake success with the correct
+operation, matching major and a minor at or below its offer. The offer's upper
+bound is a success check, not a reason to discard a correlated handshake denial.
+Once open, both peers use the exact selected version for every request and
+reply, including rejections and size fallbacks. A valid but different version
+fails with `PROTOCOL_VERSION_MISMATCH` before strict envelope and payload
+binding, authentication or dispatch. There is no renegotiation.
+
+Both production peers advertise 1.1. The major-1 envelope and both handshake
+shapes are fixed. Existing operations still work at a 1.0 pin; `get_dashboard_status`
+requires minor 1. Add operations or optional request fields after handshake only
+with explicit minimum-minor support; the server rejects operations below their
+minimum with `UNKNOWN_OPERATION` before binding. Emit only semantics, enum
+values and error codes supported at the pin. Additional response fields are safe
+only if an older reader can ignore them without a change in meaning. Breaking
+changes need a new major. Public `IpcJson` readers do not negotiate or pin a session
+and can read the known subset of a newer same-major frame. Public request/response
+writers now require `Current` (1.1); public rejection writing emits 1.1.
+Negotiated internal writers still emit their selected version, including 1.0.
 
 ## Sessions and deadlines
 
@@ -177,9 +203,10 @@ control. Both take `OpenSessionRequest`: a `profileId` of 1-64 ASCII letters,
 digits, `.`, `_` or `-` and a `capability` of 43 canonical unpadded base64url
 characters (32 random bytes). Query returns `OpenSessionResult` with a
 server-assigned `sessionId` and saved, client-declared `locality` (`local`,
-`cloud` or `unknown`). Control returns `OpenControlSessionResult` with only
-the server-assigned `sessionId`. Bind at most one principal per connection;
-the ID is not a bearer credential. Reconnect starts a new session.
+`cloud` or `unknown`). Locality is informational and fixed at handshake for that
+session; edits apply on reconnect. Control returns `OpenControlSessionResult`
+with only the server-assigned `sessionId`. Bind at most one principal per
+connection; the ID is not a bearer credential. Reconnect starts a new session.
 
 Before sending the secret, verify the identity of the OS pipe server on the
 connected handle. The server verifies the Windows peer and rejects remote peers.
@@ -189,31 +216,75 @@ owner-approved control capability; Desktop browse uses a query registration with
 explicit owner-approved scope. A query capability never admits control. Unknown
 profile, incorrect secret, disabled client, wrong capability scope, pre-session
 operations and attempts to reopen a bound session get the same non-retryable
-`ACCESS_DENIED`. After authentication, other operations outside the endpoint
-allowlist get `UNKNOWN_OPERATION`. The codec gates the wire shape using
-caller-supplied session state; only the service's independently authenticated
-state may supply that value. LFI-051 fails closed until those checks are
-available. LFI-083 owns agent provisioning, DPAPI,
+`ACCESS_DENIED` at a valid session version. After authentication, other operations
+outside the endpoint allowlist get `UNKNOWN_OPERATION`. The codec checks the
+wire shape against caller-supplied session state; that state must come from the
+service's independent authentication. LFI-083 owns agent provisioning, DPAPI,
 grant management and persisted session lifecycle.
 
-Use one in-flight request per connection. Query and control deadlines are each
-10 seconds from admission, including queue wait. A query disconnect cancels
-work on detection and abandons the response. A query deadline returns retryable
-`INDEX_BUSY`, and shutdown returns retryable `SERVICE_UNAVAILABLE`. Revocation
-returns `ACCESS_DENIED` or `ROOT_DISABLED` if disclosure is permitted, otherwise
-the indistinguishable `ROOT_NOT_FOUND`/`FILE_NOT_FOUND` error.
+For established requests, revalidate the active credential at admission and
+again after encoding the reply, before writing bytes. Query handlers declare
+which roots contributed metadata or content to the reply. Only these
+non-disclosing handler errors may omit scope: `INDEX_BUSY`, `SERVICE_UNAVAILABLE`,
+`ROOT_NOT_FOUND`, `FILE_NOT_FOUND`, and `PATH_OUTSIDE_ROOT`. `ROOT_DISABLED`
+requires an explicit root scope; `CONTENT_NOT_AVAILABLE` and
+`UNSUPPORTED_FILE_TYPE` require a file scope. Other handler errors (including
+`ACCESS_DENIED` and `SIZE_LIMIT_EXCEEDED`) require a nonempty scope matching what
+they disclose: explicit root, file, or all contributing aggregate roots. Codec
+rejections of incoming requests are not handler errors. An empty aggregate scope
+must never carry a root-specific or file-specific result or error.
 
-A control deadline or disconnect cancels work before its commit region. Once
-a bounded commit starts, let it finish without sending a late success reply.
-A connected caller gets non-retryable `CONTROL_TIMEOUT` on deadline; after a
-lost reply, show unknown-outcome guidance locally. Refresh `list_managed_roots`
-before acting again; do not automatically replay an uncertain write. There is
-no cancel message or cancellation reply in v1. The control response reader
-treats `SERVICE_UNAVAILABLE` as non-retryable even if the peer marks it retryable.
+A scoped failure may reflect the denial in the admission snapshot, such as a
+still-granted disabled root. At release, preserve that failure only when the
+fresh scope check allows the reply or yields the same code. Otherwise use the
+fresh denial: missing grants get `ROOT_NOT_FOUND` for an explicit root or
+`FILE_NOT_FOUND` for a file, and invalidated aggregates get retryable `INDEX_BUSY`.
+A still-granted explicit root can report `ROOT_DISABLED`, or `ACCESS_DENIED` on
+content downgrade, only when that scope can be disclosed. Unrelated grant changes
+do not invalidate a reply. Deadline and shutdown win over authorization failures;
+otherwise a revoked binding gets `ACCESS_DENIED` before evaluating scope.
+Failed store reads or invalid scope declarations get non-retryable
+`SERVICE_UNAVAILABLE`. Fence rejections close the connection without sending
+the original reply. These snapshots do not replace later object-level and
+filesystem checks, and bytes already admitted to the write cannot be recalled.
 
 Never log or destructure DTOs, protocol JSON, paths, query strings, file text or
 credentials. Log allowlisted codes and correlation IDs. Do not put credentials
 in process arguments or committed examples.
+
+### Request outcomes
+
+| Observed cause before writing | Established query | Established control |
+| --- | --- | --- |
+| Host stop or unexpected indexing-loop exit | Best-effort correlated `SERVICE_UNAVAILABLE`, `retryable:true`; any retry needs a new connection | Close without a substitute; a possibly issued mutation has unknown outcome |
+| Request deadline | Correlated `INDEX_BUSY`, `retryable:true` | Correlated `CONTROL_TIMEOUT`, `retryable:false`; refresh state before acting |
+| Pipe-pair retirement/rebind or peer loss | Close without a new reply | Close without a new reply; a possibly issued mutation has unknown outcome |
+| Handshake or authenticated idle timeout | Close without a reply | Close without a reply |
+
+Latch one outcome: known peer loss first, service-wide stop (even if the pair is
+also retiring at selection), pair-only retirement, request deadline, then the
+prepared reply. A later stop does not convert an already selected retirement.
+Terminal errors require a live peer, an unambiguous request ID and no original
+reply write started. They share a single separate 250 ms write/read-grace budget
+that ends on expiry, detected peer loss or write failure. Stop does not extend
+that grace or append a second reply; pair-only retirement can interrupt it.
+Unexpected request decode or rejection-encoding failure closes without a reply.
+Missing or unencodable handler replies become correlated non-retryable
+`SERVICE_UNAVAILABLE`, except that an unencodable committed control reply closes
+without a substitute. Disconnect affected clients without waiting for pending
+work, but drain it before the slot accepts again or the worker releases storage.
+
+A control deadline or disconnect cancels work before its commit region. Once a
+bounded commit starts, let it finish without sending a late success reply. A
+committed reply withheld by the authorization fence also closes without a
+definitive reply. `list_managed_roots` and `get_dashboard_status` are read-only
+and have ordinary `Disconnected` on stop; only a possibly issued mutation has
+an unknown outcome without a trustworthy reply. The dashboard reader treats
+`CONTROL_TIMEOUT` as a transient read failure without changing the wire error.
+Refresh `list_managed_roots` before acting again; do not replay an uncertain write.
+There is no cancel message or cancellation reply in v1. The control response
+reader treats `SERVICE_UNAVAILABLE` as non-retryable even if the peer marks it
+retryable.
 
 ## Query operations
 
@@ -250,15 +321,15 @@ Never serialize the owner `IServiceHealthQueries` projection or disclose
 absolute paths/identities on this endpoint. Content matches, excerpts, raw text,
 digests and duplicate groups require content consent.
 
-No query or polling consumer should use `get_index_status` until job and scan
-history reads are bounded as required by the [backlog](backlog.md). Owner totals,
-Dashboard and redacted owner activity are later, additive control operations for
-LFI-061/LFI-064.
+`get_index_status` remains unwired. Any future query projection must be
+grant-scoped and bound its history reads as required by the [backlog](backlog.md).
+Redacted owner activity remains a later control operation for LFI-064.
 
 ## Owner controls
 
 | Operation | Request | Result |
 | --- | --- | --- |
+| `get_dashboard_status` (minor 1) | `GetDashboardStatusRequest`: `{}` | `GetDashboardStatusResult`: [phase and snapshot or typed reason](#dashboard-status) |
 | `list_managed_roots` | `ListManagedRootsRequest`: `afterRootId` (default 0), `limit` (1-32, default 8) | `ListManagedRootsResult`: `roots`, `nextAfterRootId` |
 | `enroll_root` | `EnrollRootRequest`: selected path | `ManagedRoot` after successful verification |
 | `set_root_enabled` | `SetRootEnabledRequest`: root ID, explicit `enabled` | Committed `ManagedRoot` |
@@ -278,7 +349,7 @@ Disabling gates work and access and clears cached digests/text. An enabled pause
 stops work without itself revoking read grants or dropping caches. Disable and
 removal provide logical cleanup, not physical erasure, and never delete source
 files or the database. Standalone purge, exclusion/display-name edits and client
-or grant administration are not v1.0 commands.
+or grant administration are not v1 commands.
 
 | Current state | Enable | Disable | Pause | Resume | Reindex |
 | --- | --- | --- | --- | --- | --- |
@@ -293,6 +364,37 @@ change that enables or resumes work or admits reindex. Unchanged state does not
 attest live access; disabling or removing does not require opening the folder.
 No control directly sets `scanning`. A reindex during a scan can queue one
 successor; `error` roots admit only guarded root reconciliation (ADR-021).
+
+### Dashboard status
+
+The request takes no root selector. The authenticated owner sees up to 32 roots
+in ascending ID order. The response requires `phase`, `snapshot`, and
+`snapshotUnavailable`; exactly one of the last two is null.
+
+| Phase | Snapshot or `snapshotUnavailable` |
+| --- | --- |
+| `starting`, `migrating`, `recovering` | `not_ready` |
+| `indexing`, `idle` | Committed `snapshot`, or `busy`, `deadline`, `unreadable` |
+| `stopping` | `stopping` if a benign stop reply can still be sent |
+
+If host stop wins transport selection, control closes without a substitute reply.
+Both benign stop outcomes are transient for this read. Fatal/stopped and existing
+service or authorization-store failures use redacted `SERVICE_UNAVAILABLE` when
+a reply is admissible. Missing counts are not zero counts.
+
+A snapshot contains `evaluatedAt` (UTC), `health` (`healthy`, `degraded` or `unknown`),
+`totals` and `roots`. Totals include `registeredRoots`, `enabledRoots`, `countedRoots`,
+`inventory` (`files`, `directories`) and `jobs` (`queued`, `running`, `expiredRunning`).
+Each root includes `rootId`, `enabled`, `status`, `health`, `jobs`, and nullable
+`inventory`, `inventoryOmission`, and `latestScan`. Inventory counts only eligible
+stored files and descendant directories; omitted roots contribute no inventory,
+not zero per-root counts. Omissions distinguish disabled, offline, access-denied,
+error and cache-fenced roots. Jobs include queued reservations/delays and persisted
+running leases, not just runnable or executing work. The latest scan provides
+`generation`, `status`, `coverage`, nullable `runningState`, and committed
+`filesDiscovered`, `filesProcessed`, and `filesFailed`; no percentage is implied.
+All counts are nonnegative 64-bit integers. Root IDs are not credentials. The
+reply omits paths, names, contents, stored errors, and internal correlations.
 
 ## Stable errors
 
@@ -314,8 +416,8 @@ failure to the reader; do not log the unknown token or peer message.
 | Ineligible enabled state | `ROOT_STATE_CONFLICT` | No |
 | Missing or rejected endpoint authorization | `ACCESS_DENIED` | No |
 | Confirmed admission pressure before a control write | `INDEX_BUSY` | Yes |
-| Service unavailable for a control request | `SERVICE_UNAVAILABLE` | No |
-| Deadline elapsed; control outcome unknown | `CONTROL_TIMEOUT` | No |
+| Classified service failure while serving a control request (not shutdown) | `SERVICE_UNAVAILABLE` | No |
+| Deadline elapsed; a possibly issued mutation's outcome is unknown | `CONTROL_TIMEOUT` | No |
 
 Handlers must classify failures without matching exception text. Owner-only
 codes (`ROOT_PATH_UNSUPPORTED`, `ROOT_STORAGE_OVERLAP`, `ROOT_OVERLAP`,
@@ -331,3 +433,9 @@ and the original correlation ID before returning the error to the query client.
 
 Invalid MCP arguments remain SDK protocol errors before an IPC call; this
 mapping is for completed IPC failures, not for schema validation.
+`PROTOCOL_VERSION_MISMATCH` in a correlated `IpcResponse.Error` is a returned
+wire error. A locally rejected selection or an established reply with a different
+version throws `IpcClientException` of kind `ProtocolError` with
+`ProtocolCode = PROTOCOL_VERSION_MISMATCH`.
+Local `Disconnected`, `HandshakeDeadline` and `RequestDeadline` failures are
+also distinct from returned errors and have no server correlation ID.
