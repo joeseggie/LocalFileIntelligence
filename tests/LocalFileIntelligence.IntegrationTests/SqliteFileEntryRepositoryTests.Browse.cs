@@ -7,6 +7,57 @@ namespace LocalFileIntelligence.IntegrationTests;
 
 public sealed partial class SqliteFileEntryRepositoryTests
 {
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task TreeTraversesExactExcludedDirectoryTombstoneOnlyWhileItsBindingIsStable(bool changeDuringProbe)
+    {
+        using TemporaryDirectory directory = new();
+        using SqliteConnectionFactory factory = await CreateMigratedFactoryAsync(directory.Path);
+        long id = await AddReadyRootAsync(factory);
+        SqliteIndexRootRepository roots = new(factory);
+        var root = Assert.IsType<IndexRoot>(await roots.GetByIdAsync(id));
+        await roots.ReplaceExclusionsAsync(id, root.PolicyRevision, [new("Hidden", false)], Timestamp);
+        await ExecuteBrowseSqlAsync(factory, id, """
+            INSERT INTO file_entries (root_id, relative_path, path_key, parent_path_key, name, entry_type, extension,
+                indexing_status, extraction_status, is_deleted, volume_file_identity, deleted_at, created_at_fs, modified_at_fs, last_seen_at)
+            VALUES ($id, 'Hidden', 'HIDDEN', '', 'Hidden', 'directory', '', 'indexed', 'pending', 1, 'old', $now, $now, $now, $now),
+                   ($id, 'Hidden\note.txt', 'HIDDEN\NOTE.TXT', 'HIDDEN', 'note.txt', 'file', '.txt', 'indexed',
+                    'pending', 0, 'child', NULL, $now, $now, $now);
+            """);
+
+        var probe = new Probe(async (chain, _) =>
+        {
+            if (chain.Count > 0)
+            {
+                BrowsePathComponent ancestor = chain[0];
+                Assert.True(ancestor.TraversalOnly);
+                Assert.True(ancestor.Entry?.Deleted);
+                Assert.Null(ancestor.Identity);
+                if (changeDuringProbe && chain.Count == 2)
+                {
+                    await ExecuteBrowseSqlAsync(factory, id,
+                        "UPDATE file_entries SET volume_file_identity = 'changed' WHERE root_id = $id AND path_key = 'HIDDEN';");
+                }
+            }
+
+            return new(BrowseProbeState.Verified, chain.Count);
+        });
+        var queries = Create(new SqliteDirectoryBrowseReader(factory), probe);
+        var tree = Assert.IsType<BrowseResult<BrowseTree>.Found>(
+            await queries.TreeAsync([new(id, false, true)], new(id, "", 2, 25), _ => PageSize("", 0), default)).Value;
+        if (changeDuringProbe)
+        {
+            Assert.Empty(tree.Entries);
+            Assert.True(tree.Truncated);
+        }
+        else
+        {
+            Assert.Equal(@"Hidden\note.txt", Assert.Single(tree.Entries).Entry.Path);
+            Assert.False(tree.Truncated);
+        }
+    }
+
     [Fact]
     public async Task BrowseSeeksByParentAndDistinguishesACompletePageFromUnavailableEntries()
     {

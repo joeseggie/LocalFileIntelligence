@@ -788,7 +788,7 @@ public sealed class DirectoryBrowseQueries(
                     BrowseEntry? indexed = await snapshot.ReadPathAsync(root.Id, rule.PathKey, token).ConfigureAwait(false);
                     if (indexed is not null)
                     {
-                        if (indexed.Type == IndexEntryType.Directory && !indexed.Deleted)
+                        if (indexed.Type == IndexEntryType.Directory)
                         {
                             yield return TraversalComponent(indexed);
                         }
