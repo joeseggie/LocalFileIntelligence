@@ -68,6 +68,10 @@ deletes missed during downtime on persistently gapped unfenced roots: old rows
 and raw FTS terms can remain until targeted verification, a complete scan or
 unregistration.
 
+LFI-065 implements headless Desktop tray and instance policy. The native icon,
+WinUI integration and interactive acceptance checks remain pending on LFI-060.
+This does not satisfy the LFI-065 dependency of LFI-086.
+
 | Phase | Deliverable | LFI issues | Done when |
 | --- | --- | --- | --- |
 | 0 | Engineering foundation | 001-006 | Clean Windows build, tests, boundaries/ADRs, Copilot instructions, working CI |
