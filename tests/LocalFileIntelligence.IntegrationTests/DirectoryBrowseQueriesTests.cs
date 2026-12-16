@@ -216,8 +216,10 @@ public sealed class DirectoryBrowseQueriesTests
         {
             if (chain[^1].Entry?.Id == 2)
             {
-                store.Rows[0] = Entry(1, "Hidden", IndexEntryType.Directory)
-                    with { IndexingStatus = FileEntryIndexingStatus.Excluded };
+                store.Rows[0] = Entry(1, "Hidden", IndexEntryType.Directory) with
+                {
+                    IndexingStatus = FileEntryIndexingStatus.Excluded,
+                };
             }
 
             return Verified(chain);

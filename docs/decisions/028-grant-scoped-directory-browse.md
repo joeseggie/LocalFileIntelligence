@@ -20,7 +20,10 @@ exclusions and the generation floor to visible entries, and owns paging, tree
 traversal, and freshness. A directory matched by an exact exclusion may appear
 in a verified path only as a traversal-only component; it is never returned as
 entry metadata or a tree node. This also applies when that directory has no
-stored row. Recursive exclusions and other missing ancestors cannot be traversed.
+stored row. An explicit browse base may name that exact rule path to reach its
+eligible children; a missing or unverifiable base is `FILE_NOT_FOUND`. This
+validates the caller-supplied path but does not return the excluded directory's
+metadata. Recursive exclusions and other missing ancestors cannot be traversed.
 A browsable registration is enabled,
 outside storage, not cache-fenced, and pending, scanning, ready or paused.
 `""` means the root; other paths are validated and matched by the index's
