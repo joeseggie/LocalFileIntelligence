@@ -3,7 +3,7 @@ using LocalFileIntelligence.Infrastructure.Ipc;
 
 namespace LocalFileIntelligence.Desktop.Explorer;
 
-internal enum ExplorerView { Hidden, Loading, PickRoot, NoRoots, Ready, Empty, EndOfListing, Indexing, Incomplete, Failed }
+internal enum ExplorerView { Hidden, Loading, PickRoot, NoRoots, Ready, Empty, EndOfListing, Indexing, Incomplete, InvalidFilter, Failed }
 
 internal sealed record DirectoryExplorerState
 {
@@ -84,8 +84,31 @@ internal sealed class DirectoryExplorerViewModel(IDirectoryExplorerReader reader
     internal void Navigate(string relativePath) => Schedule(state => state.RootId is { } id
         ? new(ActionKind.Page, NewFolder(state, id, relativePath)) : null);
 
-    internal void ApplyFilters(EntryTypeFilter type, IReadOnlyList<string>? extensions) => Schedule(state => state.RootId is { } id
-        ? new(ActionKind.Page, NewFolder(state, id, state.Path) with { TypeFilter = type, Extensions = extensions?.ToArray() }) : null);
+    internal void ApplyFilters(EntryTypeFilter type, IReadOnlyList<string>? extensions)
+    {
+        DirectoryExplorerState changed;
+        lock (_gate)
+        {
+            if (_closed || !_visible || _state.RootId is not { } id)
+            {
+                return;
+            }
+
+            if (Enum.IsDefined(type) && TryNormalizeExtensions(extensions, out var normalized))
+            {
+                EnqueueLocked(new(ActionKind.Page, NewFolder(_state, id, _state.Path) with { TypeFilter = type, Extensions = normalized }));
+            }
+            else
+            {
+                StopLocked();
+                _state = _state with { View = ExplorerView.InvalidFilter, Failure = null, CorrelationId = null };
+            }
+
+            changed = _state;
+        }
+
+        Publish(changed);
+    }
 
     internal void Refresh() => Schedule(state => new(state.RootId.HasValue ? ActionKind.Page : ActionKind.Roots, state));
 
@@ -129,7 +152,13 @@ internal sealed class DirectoryExplorerViewModel(IDirectoryExplorerReader reader
     private void EnqueueLocked(Work work)
     {
         StopLocked();
-        _state = work.State with { View = ExplorerView.Loading, Failure = null, CorrelationId = null };
+        DirectoryExplorerState state = work.Kind switch
+        {
+            ActionKind.Page when work.State.Tree is not null => work.State with { Tree = null, Details = null },
+            ActionKind.Tree => work.State with { Page = null, Details = null, RevisionChanged = false },
+            _ => work.State,
+        };
+        _state = state with { View = ExplorerView.Loading, Failure = null, CorrelationId = null };
         _pending = work with { Generation = _generation, State = _state };
         _loop ??= Task.Run(RunAsync);
     }
@@ -146,63 +175,80 @@ internal sealed class DirectoryExplorerViewModel(IDirectoryExplorerReader reader
 
     private async Task RunAsync()
     {
-        while (true)
+        try
         {
-            Work work;
-            using CancellationTokenSource attempt = new();
-            lock (_gate)
+            while (true)
             {
-                if (_pending is not { } pending)
+                Work work;
+                using CancellationTokenSource attempt = new();
+                lock (_gate)
                 {
-                    _loop = null;
-                    return;
+                    if (_pending is not { } pending)
+                    {
+                        return;
+                    }
+
+                    work = pending;
+                    _pending = null;
+                    _active = attempt;
                 }
 
-                work = pending;
-                _pending = null;
-                _active = attempt;
-            }
-
-            DirectoryExplorerState? result;
-            try
-            {
-                result = await ExecuteAsync(work, attempt.Token).ConfigureAwait(false);
-            }
-            catch (OperationCanceledException) when (attempt.IsCancellationRequested)
-            {
-                result = null;
-            }
-            catch (Exception error) when (error is InvalidOperationException or OperationCanceledException)
-            {
-                result = Failed(work.State, ExplorerReadState.ClientStateError);
-            }
-
-            Task? cancelling;
-            lock (_gate)
-            {
-                _active = null;
-                cancelling = _cancelling;
-                _cancelling = null;
-                if (result is not null && _visible && work.Generation == _generation && !attempt.IsCancellationRequested)
+                DirectoryExplorerState result;
+                try
                 {
+                    result = await ReadStateAsync(work, attempt.Token).ConfigureAwait(false);
+                }
+                finally
+                {
+                    Task? cancelling;
+                    lock (_gate)
+                    {
+                        _active = null;
+                        cancelling = _cancelling;
+                        _cancelling = null;
+                    }
+
+                    if (cancelling is not null)
+                    {
+                        await cancelling.ConfigureAwait(false);
+                    }
+                }
+
+                lock (_gate)
+                {
+                    if (!_visible || work.Generation != _generation || attempt.IsCancellationRequested)
+                    {
+                        continue;
+                    }
+
                     _state = result;
                 }
-                else
-                {
-                    result = null;
-                }
-            }
 
-            if (cancelling is not null)
-            {
-                await cancelling.ConfigureAwait(false);
-            }
-
-            if (result is not null)
-            {
                 Publish(result);
             }
         }
+        finally
+        {
+            lock (_gate)
+            {
+                // A request can arrive after this loop sees an empty queue, but before it releases ownership.
+                _loop = _pending is not null ? Task.Run(RunAsync) : null;
+            }
+        }
+    }
+
+    private async Task<DirectoryExplorerState> ReadStateAsync(Work work, CancellationToken token)
+    {
+        Task<DirectoryExplorerState> read = ExecuteAsync(work, token);
+        Task completion = read;
+        await completion.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        if (read.Exception?.Flatten().InnerExceptions.Any(static error =>
+            error is OutOfMemoryException or StackOverflowException or AccessViolationException) == true)
+        {
+            return await read.ConfigureAwait(false);
+        }
+
+        return read.IsCompletedSuccessfully ? read.Result : Failed(work.State, ExplorerReadState.ClientStateError);
     }
 
     private async Task<DirectoryExplorerState> ExecuteAsync(Work work, CancellationToken token)
@@ -309,6 +355,39 @@ internal sealed class DirectoryExplorerViewModel(IDirectoryExplorerReader reader
             RootStatus.Error => Failed(state, ExplorerReadState.Unavailable),
             _ => state,
         };
+    }
+
+    private static bool TryNormalizeExtensions(IReadOnlyList<string>? extensions, out IReadOnlyList<string>? normalized)
+    {
+        normalized = null;
+        if (extensions is not { Count: > 0 })
+        {
+            return true;
+        }
+
+        List<string> literals = [];
+        foreach (string extension in extensions)
+        {
+            string? trimmed = extension?.Trim();
+            if (trimmed is not { Length: >= 2 and <= 17 } || trimmed[0] != '.' || !trimmed.Skip(1).All(char.IsAsciiLetterOrDigit))
+            {
+                return false;
+            }
+
+            string literal = trimmed.ToLowerInvariant();
+            if (!literals.Contains(literal, StringComparer.Ordinal))
+            {
+                if (literals.Count == 32)
+                {
+                    return false;
+                }
+
+                literals.Add(literal);
+            }
+        }
+
+        normalized = literals.AsReadOnly();
+        return true;
     }
 
     private static DirectoryExplorerState NewFolder(DirectoryExplorerState state, long id, string path) =>

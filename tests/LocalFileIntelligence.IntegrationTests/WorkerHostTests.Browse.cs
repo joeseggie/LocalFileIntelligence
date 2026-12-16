@@ -17,6 +17,7 @@ using static LocalFileIntelligence.IntegrationTests.NamedPipeEndpointTests;
 using static LocalFileIntelligence.IntegrationTests.PipeAuthorizationFixture;
 using static LocalFileIntelligence.IntegrationTests.RootTreeEnumeratorTests;
 using static LocalFileIntelligence.IntegrationTests.SqliteConnectionFactoryTests;
+using static LocalFileIntelligence.IntegrationTests.WorkerDiagnosticsTests;
 
 namespace LocalFileIntelligence.IntegrationTests;
 
@@ -273,6 +274,61 @@ public sealed partial class WorkerHostTests
             await stop.CancelAsync();
             Assert.Equal(0, await host.WaitAsync(TestTimeout));
         }
+    }
+
+    [WindowsFact]
+    public async Task UndecodableBrowseRowReturnsARedactedNonRetryableFailure()
+    {
+        const string name = "synthetic-unreadable-browse.txt";
+        long rootId;
+        using (var seed = await CreateMigratedAsync(Data))
+        {
+            SqliteIndexRootRepository roots = new(seed);
+            rootId = (await EnrollAsync(roots, CreateDirectory("synthetic-paused-browse"))).Id;
+            await roots.UpdateStateAsync(rootId, true, IndexRootStatus.Paused, DateTimeOffset.UtcNow);
+            await SeedBrowseGrantsAsync(seed, (rootId, false));
+            await ExecuteAsync(seed, """
+                INSERT INTO file_entries (root_id, relative_path, path_key, parent_path_key, name, entry_type, extension,
+                    volume_file_identity, indexing_status, extraction_status, created_at_fs, modified_at_fs, last_seen_at)
+                VALUES ($root, $name, 'SYNTHETIC-MISMATCH.TXT', '', $name, 'file', '.txt', 'identity', 'indexed', 'pending',
+                    $time, $time, $time);
+                """, ("$root", rootId), ("$name", name), ("$time", "2026-01-01T00:00:00.000Z"));
+        }
+
+        TaskCompletionSource<PipeNames> bound = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        using CancellationTokenSource stop = new(TestTimeout);
+        using StartupOutput output = new();
+        using StringWriter error = new(CultureInfo.InvariantCulture);
+        Task<int> host = RunForegroundAsync(Data, output, error, stop.Token, new(
+            Reconciliation: new(Disabled: true),
+            Ipc: new(NameSuffix: Guid.NewGuid(), Transport: new(Bound: bound.SetResult))));
+        Guid correlation;
+        try
+        {
+            using var client = NewClient(await bound.Task.WaitAsync(stop.Token), IpcEndpoint.Query);
+            await client.ConnectAsync(stop.Token);
+            await OpenAsync(client, IpcEndpoint.Query, stop.Token);
+            Guid request = await SendAsync(client, QueryOperations.ListDirectory, new ListDirectoryRequest { RootId = rootId }, stop.Token);
+            var reply = await ReplyAsync<ListDirectoryResult>(client, IpcEndpoint.Query, QueryOperations.ListDirectory, request, stop.Token);
+            Assert.Null(reply.Result);
+            IpcError failure = Assert.IsType<IpcError>(reply.Error);
+            Assert.Equal(IpcErrorCodes.ServiceUnavailable, failure.Code);
+            Assert.False(failure.Retryable);
+            AssertRedacted(failure.Message, name);
+            correlation = failure.CorrelationId;
+        }
+        finally
+        {
+            await stop.CancelAsync();
+            Assert.Equal(0, await host.WaitAsync(TestTimeout));
+        }
+
+        var records = ReadDiagnostics(Data);
+        var diagnostic = Assert.Single(records, record =>
+            Code(record) == "IPC_REQUEST_FAILED" && record.GetProperty("correlation_id").GetGuid() == correlation);
+        Assert.Equal("handler_failed", diagnostic.GetProperty("ipc_reason").GetString());
+        Assert.All(records, record => AssertRedacted(record.GetRawText(), name));
+        AssertRedacted(output.ToString() + error.ToString(), name);
     }
 
     [ShortNameFact]

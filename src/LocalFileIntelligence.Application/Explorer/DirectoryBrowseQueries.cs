@@ -134,10 +134,10 @@ public sealed class DirectoryBrowseQueries(
             Folder folder = ((BrowseResult<Folder>.Found)read).Value;
             long rootId = folder.Root.Id;
             var probe = await new ProbeBudget(verifier, folder.Root.Registration).VerifyAsync(folder.Chain, ct).ConfigureAwait(false);
-            if (probe.State != BrowseProbeState.Verified)
+            if (ProbeIssue(probe, folder.Chain.Count) is { } probeIssue)
             {
-                return new BrowseResult<BrowseEntry>.Failed(probe.State == BrowseProbeState.Busy
-                    ? BrowseIssue.Busy : BrowseIssue.EntryNotFound, rootId);
+                return new BrowseResult<BrowseEntry>.Failed(
+                    probeIssue == BrowseIssue.Unavailable ? BrowseIssue.EntryNotFound : probeIssue, rootId);
             }
 
             Freshness fresh = await RecheckAsync(folder, [], checkRevision: true, ct).ConfigureAwait(false);
@@ -165,6 +165,12 @@ public sealed class DirectoryBrowseQueries(
             return Task.FromResult<BrowseResult<T>>(new BrowseResult<T>.Failed(BrowseIssue.RootDisabled, rootId));
         }
 
+        string? key = string.Empty;
+        if (path.Length != 0 && !IndexEntryPath.TryNormalizeKey(path, out key))
+        {
+            return Task.FromResult<BrowseResult<T>>(new BrowseResult<T>.Failed(BrowseIssue.InvalidPath));
+        }
+
         return WithinBudgetAsync<T>(async ct =>
         {
             using CancellationTokenSource? cutoff = allowTreePrefix ? new(readBudget - readBudget / 5, clock) : null;
@@ -174,12 +180,6 @@ public sealed class DirectoryBrowseQueries(
                 if (root is null || !Eligible(root))
                 {
                     return new BrowseResult<ScanResult>.Failed(BrowseIssue.Unavailable, rootId);
-                }
-
-                string? key = string.Empty;
-                if (path.Length != 0 && !IndexEntryPath.TryNormalizeKey(path, out key))
-                {
-                    return new BrowseResult<ScanResult>.Failed(BrowseIssue.InvalidPath);
                 }
 
                 var rules = await snapshot.ReadExclusionsAsync(rootId, read).ConfigureAwait(false);
@@ -260,7 +260,7 @@ public sealed class DirectoryBrowseQueries(
                     return new BrowseResult<BrowsePage>.Failed(issue, folder.Root.Id);
                 }
 
-                safe = probe.State == BrowseProbeState.Verified;
+                safe = probe.MissingComponent is null;
             }
 
             if (safe)
@@ -324,7 +324,7 @@ public sealed class DirectoryBrowseQueries(
             var probe = await probes.VerifyAsync(chain, token).ConfigureAwait(false);
             if (ProbeIssue(probe, folder.Chain.Count) is { } issue)
             {
-                if (issue != BrowseIssue.Busy || nodes.Count == 0)
+                if (issue is not (BrowseIssue.Busy or BrowseIssue.TooLarge) || nodes.Count == 0)
                 {
                     return new BrowseResult<BrowseTree>.Failed(issue, folder.Root.Id);
                 }
@@ -333,10 +333,10 @@ public sealed class DirectoryBrowseQueries(
                 break;
             }
 
-            if (probe.State != BrowseProbeState.Verified)
+            if (probe.MissingComponent is { } missing)
             {
                 // A failed ancestor must also be removed if it was verified earlier in this walk.
-                string key = chain[probe.VerifiedComponents].Key;
+                string key = chain[missing].Key;
                 nodes.RemoveAll(candidate => InBranch(candidate.Entry.Key, key));
                 foreach (string branch in chains.Keys.Where(candidate => InBranch(candidate, key)).ToArray())
                 {
@@ -493,15 +493,8 @@ public sealed class DirectoryBrowseQueries(
     private static bool InBranch(string path, string key) =>
         path == key || (path.Length > key.Length && path[key.Length] == '\\' && path.StartsWith(key, StringComparison.Ordinal));
 
-    private static BrowseIssue? ProbeIssue(BrowseProbeResult result, int baseComponents) => result.State switch
-    {
-        BrowseProbeState.Verified => null,
-        BrowseProbeState.Busy => BrowseIssue.Busy,
-        BrowseProbeState.RootUnavailable => BrowseIssue.Unavailable,
-        BrowseProbeState.EntryUnavailable when result.VerifiedComponents < baseComponents => BrowseIssue.EntryNotFound,
-        BrowseProbeState.EntryUnavailable => null,
-        _ => throw new InvalidOperationException("The browse probe returned an invalid state."),
-    };
+    private static BrowseIssue? ProbeIssue(ProbeOutcome probe, int baseComponents) =>
+        probe.Issue ?? (probe.MissingComponent is { } missing && missing < baseComponents ? BrowseIssue.EntryNotFound : null);
 
     private sealed record Folder(BrowseRoot Root, IReadOnlyList<BrowseEntry> Chain)
     {
@@ -578,18 +571,25 @@ public sealed class DirectoryBrowseQueries(
         }
     }
 
+    private readonly record struct ProbeOutcome(BrowseIssue? Issue, int? MissingComponent = null);
+
     private sealed class ProbeBudget(IBrowsePathVerifier verifier, IndexRoot root, CancellationToken cutoff = default)
     {
         private readonly int _rootComponents = root.Path.Count(static c => c == '\\') + 1;
         private int _remaining = MaximumComponents;
 
-        public async Task<BrowseProbeResult> VerifyAsync(IReadOnlyList<BrowseEntry> chain, CancellationToken token)
+        public async Task<ProbeOutcome> VerifyAsync(IReadOnlyList<BrowseEntry> chain, CancellationToken token)
         {
             token.ThrowIfCancellationRequested();
-            int cost = _rootComponents + chain.Count;
-            if (cost > _remaining || cutoff.IsCancellationRequested)
+            if (cutoff.IsCancellationRequested)
             {
-                return new(BrowseProbeState.Busy);
+                return new(BrowseIssue.Busy);
+            }
+
+            int cost = _rootComponents + chain.Count;
+            if (cost > _remaining)
+            {
+                return new(BrowseIssue.TooLarge);
             }
 
             _remaining -= cost;
@@ -598,11 +598,19 @@ public sealed class DirectoryBrowseQueries(
             {
                 BrowseProbeResult result = await verifier.VerifyAsync(root, chain, linked.Token).ConfigureAwait(false);
                 linked.Token.ThrowIfCancellationRequested();
-                return result;
+                return result.State switch
+                {
+                    BrowseProbeState.Verified when result.VerifiedComponents == chain.Count => new(Issue: null),
+                    BrowseProbeState.EntryUnavailable when result.VerifiedComponents >= 0
+                        && result.VerifiedComponents < chain.Count => new(Issue: null, MissingComponent: result.VerifiedComponents),
+                    BrowseProbeState.RootUnavailable => new(BrowseIssue.Unavailable),
+                    BrowseProbeState.Busy => new(BrowseIssue.Busy),
+                    _ => throw new InvalidOperationException("The browse probe returned an invalid verification result."),
+                };
             }
             catch (OperationCanceledException) when (!token.IsCancellationRequested && cutoff.IsCancellationRequested)
             {
-                return new(BrowseProbeState.Busy);
+                return new(BrowseIssue.Busy);
             }
         }
     }

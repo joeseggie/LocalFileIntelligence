@@ -55,6 +55,14 @@ public sealed partial class SqliteFileEntryRepositoryTests
         Assert.True(page.Partial);
         Assert.Null(page.NextOffset);
 
+        await ExecuteBrowseSqlAsync(factory, id, """
+            UPDATE file_entries SET indexing_status = 'indexed' WHERE root_id = $id AND path_key = 'PROJECT\B.TXT';
+            """);
+        var missingIdentity = Assert.IsType<BrowseResult<BrowsePage>.Found>(
+            await queries.ListAsync(grants, request, PageSize, default)).Value;
+        Assert.Equal(["a.TXT", "b.txt", "c.txt"], missingIdentity.Entries.Select(entry => entry.Name));
+        Assert.True(missingIdentity.Partial);
+
         var empty = Assert.IsType<BrowseResult<BrowsePage>.Found>(
             await queries.ListAsync(grants, request with { Path = @"project\dir.txt" }, PageSize, default)).Value;
         Assert.Empty(empty.Entries);

@@ -20,8 +20,9 @@ exclusions and the generation floor to the full ancestor chain, and owns
 paging, tree traversal, and freshness. A browsable registration is enabled,
 outside storage, not cache-fenced, and pending, scanning, ready or paused.
 `""` means the root; other paths are validated and matched by the index's
-normalized key. Replies use indexed canonical spelling and root-relative paths.
-Do not disclose a stored digest even with content consent.
+normalized key. Reject invalid syntax after the admission grant and disabled
+checks but before reading the index. Replies use indexed canonical spelling and
+root-relative paths. Do not disclose a stored digest even with content consent.
 
 The service proves the stored binding and walks fresh parent-relative handles
 under its own identity. Each lookup uses a single exact name filter on a fresh
@@ -32,6 +33,8 @@ case-sensitive directories, alias-only matches, and missing identities. A
 literal long name containing `~` is valid. Do not list the live children as a
 fallback, read file bytes, schedule reconciliation, or retire entries on a miss.
 A stale or inaccessible descendant is omitted, with its tree branch if any.
+Reject a probe result that claims success without verifying the full chain, or
+that claims a missing component outside that chain.
 
 No SQLite snapshot spans native work or pipe I/O. After native handles close,
 read the root binding, eligibility, policy and generation floor again. Recheck
@@ -73,6 +76,8 @@ adapter must also enforce its full wrapped-response limit.
 | Unknown, ungranted, disabled, hidden or unverified entry ID | `FILE_NOT_FOUND` | File if an admitted enabled root was resolved; otherwise none |
 | Strict revision mismatch, transient policy/floor change, store contention or work deadline | Retryable `INDEX_BUSY`; a tree can keep a verified prefix | Root or File when known; otherwise none |
 | Stable filter/exclusion scan hits the raw cap; no legal page continuation or atomic result fits | Non-retryable `SIZE_LIMIT_EXCEEDED` | Root or File |
+| Native path-component cap is exhausted | Non-retryable `SIZE_LIMIT_EXCEEDED`; a tree can keep a rechecked, truncated prefix | Root or File |
+| Non-contention store read or row decode fails | Non-retryable `SERVICE_UNAVAILABLE` with redacted `handler_failed` diagnostics | None |
 | Unwired operation or unsupported picker variant | Non-retryable `SERVICE_UNAVAILABLE` | None |
 
 If below-floor rows that would otherwise match contribute to raw-cap
@@ -107,7 +112,13 @@ without clearing a page merely because indexing continued. It cancels and drains
 each client before running the latest action, discards late results, and consults
 root status at most once after an empty or ambiguous reply. It distinguishes
 unprovisioned, offline, busy and disconnected states and does not fall back to
-local I/O or replay requests automatically.
+local I/O or replay requests automatically. The explorer normalizes extension
+selections to lowercase, distinct literals and sends no extension filter for an
+empty selection. Invalid or excess filters leave the current projection intact
+and report a local filter error without a request. Switching between page and
+tree discards the other projection, so Continue in a tree does nothing. An
+unexpected non-fatal read fault reports a local client error and does not stall
+later actions.
 
 ## Evidence and remaining work
 

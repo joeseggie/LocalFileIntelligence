@@ -15,25 +15,44 @@ public sealed class DirectoryBrowseQueriesTests
     private static readonly TimeSpan Budget = TimeSpan.FromSeconds(5);
 
     [Fact]
-    public async Task GrantAndPathChecksPrecedeNativeWorkAndStrictRevisionIsCheckedAtAdmission()
+    public async Task GrantAndPathChecksPrecedeTheIndexReadAndStrictRevisionIsCheckedAtAdmission()
     {
         Snapshot store = new();
         DirectoryBrowseQueries queries = Create(store, new Probe((_, _) => throw new InvalidOperationException()));
-        BrowsePageRequest request = new(1, "", null, null, 25, 0, null);
+        BrowsePageRequest request = new(1, @"..\x", null, null, 25, 0, null);
         Assert.Equal(new BrowseResult<BrowsePage>.Failed(BrowseIssue.RootNotFound),
             await queries.ListAsync([], request, PageSize, default));
         Assert.Equal(new BrowseResult<BrowsePage>.Failed(BrowseIssue.RootDisabled, 1),
             await queries.ListAsync([Grants[0] with { RootEnabled = false }], request, PageSize, default));
-        Assert.Equal(0, store.Reads);
 
+        BrowseRoot ready = store.Root;
+        store.Root = ready with { Registration = ready.Registration with { Status = IndexRootStatus.Offline } };
         foreach (string path in new[] { @"a\..\b", @"C:\outside", @"a:stream", @"\\?\C:\outside", "NUL.txt" })
         {
             Assert.Equal(new BrowseResult<BrowsePage>.Failed(BrowseIssue.InvalidPath),
                 await queries.ListAsync(Grants, request with { Path = path }, PageSize, default));
         }
 
+        Assert.Equal(0, store.Reads);
+        store.Root = ready;
         Assert.Equal(new BrowseResult<BrowsePage>.Failed(BrowseIssue.Busy, 1),
-            await queries.ListAsync(Grants, request with { ExpectedRevision = 19 }, PageSize, default));
+            await queries.ListAsync(Grants, request with { Path = "", ExpectedRevision = 19 }, PageSize, default));
+    }
+
+    [Theory]
+    [InlineData(BrowseProbeState.Verified, 0, false)]
+    [InlineData(BrowseProbeState.EntryUnavailable, 1, false)]
+    [InlineData(BrowseProbeState.Verified, 3, true)]
+    [InlineData(BrowseProbeState.EntryUnavailable, -1, true)]
+    public async Task ImpossibleProbeCountsFailClosed(BrowseProbeState state, int verified, bool child)
+    {
+        Snapshot store = new(Entry(1, "Folder", IndexEntryType.Directory), Entry(2, @"Folder\note.txt"));
+        DirectoryBrowseQueries queries = Create(store, new Probe((chain, _) => chain.Count == (child ? 2 : 1)
+            ? Task.FromResult(new BrowseProbeResult(state, verified))
+            : Verified(chain)));
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => queries.TreeAsync(Grants, new(1, "Folder", 1, 25), TreeSize, default));
+        Assert.Equal(1, store.Reads);
     }
 
     [Fact]
@@ -169,6 +188,36 @@ public sealed class DirectoryBrowseQueriesTests
     }
 
     [Fact]
+    public async Task ComponentCapWithholdsThePageWithoutRetryAndKeepsTheVerifiedTreePrefix()
+    {
+        string[] paths = Enumerable.Range(1, 127).Select(i => string.Join('\\', Enumerable.Repeat("d", i))).ToArray();
+        BrowseEntry[] children = Enumerable.Range(100, 100).Select(i => Entry(i + 100, $@"{paths[^1]}\{i}.txt")).ToArray();
+        Snapshot store = new([.. paths.Select((path, i) => Entry(i + 1, path, IndexEntryType.Directory)), .. children]);
+        store.Root = store.Root with
+        {
+            Registration = store.Root.Registration with { Path = @"C:\" + string.Join('\\', Enumerable.Repeat("r", 48)) },
+        };
+        DirectoryBrowseHandler handler = new(Create(store, clock: new TestClock()));
+        PipeRequestContext context = new(Guid.NewGuid(), 1, IpcEndpoint.Query, Grants);
+
+        var page = await handler.ReadAsync(context, new IpcRequest<ListDirectoryRequest>(IpcProtocolVersion.Current,
+            Guid.NewGuid(), QueryOperations.ListDirectory, new() { RootId = 1, RelativePath = paths[^1], Limit = 100 }), default);
+        var failure = Assert.IsType<PipeReply.Failure>(page);
+        Assert.Equal(IpcErrorCodes.SizeLimitExceeded, failure.Code);
+        Assert.False(failure.Retryable);
+        AssertScope(failure, PipeScopeKind.Root, 1);
+
+        var reply = await handler.ReadAsync(context, new IpcRequest<GetDirectoryTreeRequest>(IpcProtocolVersion.Current,
+            Guid.NewGuid(), QueryOperations.GetDirectoryTree, new() { RootId = 1, RelativePath = paths[^1], Depth = 1, EntryLimit = 100 }),
+            default);
+        var tree = Assert.IsType<PipeReply.Result<GetDirectoryTreeResult>>(reply).Value;
+        Assert.True(tree.Truncated);
+        Assert.InRange(tree.Entries.Count, 1, children.Length - 1);
+        Assert.Equal(children.Take(tree.Entries.Count).Select(entry => entry.Path), tree.Entries.Select(node => node.RelativePath));
+        Assert.Equal(3, store.Reads);
+    }
+
+    [Fact]
     public async Task ByteLimitedPageResumesAtTheFirstDeferredEscapedPath()
     {
         string component = new('\u2028', 200);
@@ -212,6 +261,38 @@ public sealed class DirectoryBrowseQueriesTests
                 new() { FileId = chain[^1].Id }), default);
         Assert.Equal(IpcErrorCodes.SizeLimitExceeded, Assert.IsType<PipeReply.Failure>(reply).Code);
         Assert.Equal(PipeScopeKind.File, reply.Scope?.Kind);
+    }
+
+    [Fact]
+    public async Task SuccessfulBrowseRepliesScopeOnlyTheResultRootWithoutContent()
+    {
+        const long rootId = 41;
+        Snapshot store = new(Entry(1, "synthetic.txt") with { RootId = rootId });
+        store.Root = store.Root with { Registration = store.Root.Registration with { Id = rootId } };
+        DirectoryBrowseHandler handler = new(Create(store));
+        PipeRequestContext context = new(Guid.NewGuid(), 1, IpcEndpoint.Query, [Grants[0], new(rootId, true, true)]);
+
+        await CheckAsync<ListDirectoryRequest, ListDirectoryResult>(QueryOperations.ListDirectory,
+            new() { RootId = rootId }, PipeScopeKind.Root);
+        await CheckAsync<GetDirectoryTreeRequest, GetDirectoryTreeResult>(QueryOperations.GetDirectoryTree,
+            new() { RootId = rootId }, PipeScopeKind.Root);
+        await CheckAsync<GetFileMetadataRequest, GetFileMetadataResult>(QueryOperations.GetFileMetadata,
+            new() { FileId = 1 }, PipeScopeKind.File);
+
+        async Task CheckAsync<TRequest, TResult>(string operation, TRequest payload, PipeScopeKind kind)
+            where TRequest : class where TResult : class
+        {
+            PipeReply reply = await handler.ReadAsync(context,
+                new IpcRequest<TRequest>(IpcProtocolVersion.Current, Guid.NewGuid(), operation, payload), default);
+            AssertScope(Assert.IsType<PipeReply.Result<TResult>>(reply), kind, rootId);
+        }
+    }
+
+    private static void AssertScope(PipeReply reply, PipeScopeKind kind, long rootId)
+    {
+        PipeReplyScope scope = Assert.IsType<PipeReplyScope>(reply.Scope);
+        Assert.Equal(kind, scope.Kind);
+        Assert.Equal(new PipeRootAccess(rootId, Content: false), Assert.Single(scope.Roots));
     }
 
     internal static BrowseEntry Entry(long id, string path, IndexEntryType type = IndexEntryType.File)

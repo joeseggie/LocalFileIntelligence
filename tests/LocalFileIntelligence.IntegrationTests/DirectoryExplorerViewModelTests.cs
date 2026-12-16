@@ -107,7 +107,113 @@ public sealed class DirectoryExplorerViewModelTests
         Assert.Equal([0, 1, 2, 0], offsets);
 
         model.LoadTree();
-        Assert.Equal(ExplorerView.Incomplete, (await NextAsync(updates, stop.Token)).View);
+        var tree = await NextAsync(updates, stop.Token);
+        Assert.Equal(ExplorerView.Incomplete, tree.View);
+        Assert.NotNull(tree.Tree);
+        Assert.Null(tree.Page);
+        model.Continue();
+        Assert.Same(tree, model.State);
+
+        model.Refresh();
+        var listed = await NextAsync(updates, stop.Token);
+        Assert.NotNull(listed.Page);
+        Assert.Null(listed.Tree);
+        Assert.Equal([0, 1, 2, 0, 0], offsets);
+    }
+
+    [Fact]
+    public async Task FilterSelectionNormalizesLiteralExtensionsAndClearsAnEmptySelection()
+    {
+        List<ListDirectoryRequest> requests = [];
+        StubReader reader = new()
+        {
+            ReadPage = (request, _) =>
+            {
+                requests.Add(request);
+                return Task.FromResult(Ready(Page(request, entries: [File(1)])));
+            },
+        };
+        using CancellationTokenSource stop = new(TimeSpan.FromSeconds(5));
+        await using DirectoryExplorerViewModel model = Create(reader, out var updates);
+        model.SetVisible(true);
+        await NextAsync(updates, stop.Token);
+        model.SelectRoot(1);
+        await NextAsync(updates, stop.Token);
+
+        model.ApplyFilters(EntryTypeFilter.File, [" .TXT ", ".txt", " .LoG"]);
+        await NextAsync(updates, stop.Token);
+        model.ApplyFilters(EntryTypeFilter.All, []);
+        await NextAsync(updates, stop.Token);
+
+        Assert.Equal(3, requests.Count);
+        Assert.Equal(EntryTypeFilter.File, requests[1].EntryType);
+        Assert.Equal([".txt", ".log"], requests[1].Extensions);
+        Assert.Equal(EntryTypeFilter.All, requests[2].EntryType);
+        Assert.Null(requests[2].Extensions);
+    }
+
+    [Fact]
+    public async Task InvalidOrExcessFiltersDoNotReadOrReplaceTheCurrentProjection()
+    {
+        int reads = 0;
+        StubReader reader = new()
+        {
+            ReadPage = (request, _) =>
+            {
+                Interlocked.Increment(ref reads);
+                return Task.FromResult(Ready(Page(request, entries: [File(1)])));
+            },
+        };
+        using CancellationTokenSource stop = new(TimeSpan.FromSeconds(5));
+        await using DirectoryExplorerViewModel model = Create(reader, out var updates);
+        model.SetVisible(true);
+        await NextAsync(updates, stop.Token);
+        model.SelectRoot(1);
+        await NextAsync(updates, stop.Token);
+        model.ApplyFilters(EntryTypeFilter.File, [".txt"]);
+        var current = await NextAsync(updates, stop.Token);
+        Assert.Equal(ExplorerView.Ready, current.View);
+
+        IReadOnlyList<string>[] invalidFilters = [["txt"], [".bad?"], Enumerable.Range(1, 33).Select(i => $".x{i}").ToArray()];
+        foreach (var filters in invalidFilters)
+        {
+            model.ApplyFilters(EntryTypeFilter.All, filters);
+            var invalid = await NextAsync(updates, stop.Token);
+            Assert.Equal(ExplorerView.InvalidFilter, invalid.View);
+            Assert.Same(current.Page, invalid.Page);
+            Assert.Equal(EntryTypeFilter.File, invalid.TypeFilter);
+            Assert.Equal([".txt"], invalid.Extensions);
+            Assert.Null(invalid.Failure);
+        }
+
+        Assert.Equal(2, Volatile.Read(ref reads));
+    }
+
+    [Fact]
+    public async Task UnexpectedReaderFaultSurfacesClientErrorAndAllowsTheNextRefresh()
+    {
+        int reads = 0;
+        StubReader reader = new()
+        {
+            ReadPage = (request, _) => Interlocked.Increment(ref reads) == 1
+                ? Task.FromException<ExplorerReadResult<ListDirectoryResult>>(new IOException("synthetic reader fault"))
+                : Task.FromResult(Ready(Page(request, entries: [File(1)]))),
+        };
+        using CancellationTokenSource stop = new(TimeSpan.FromSeconds(5));
+        await using DirectoryExplorerViewModel model = Create(reader, out var updates);
+        model.SetVisible(true);
+        await NextAsync(updates, stop.Token);
+        model.SelectRoot(1);
+        var failed = await NextAsync(updates, stop.Token);
+        Assert.Equal(ExplorerView.Failed, failed.View);
+        Assert.Equal(ExplorerReadState.ClientStateError, failed.Failure);
+        Assert.Null(failed.Page);
+
+        model.Refresh();
+        var recovered = await NextAsync(updates, stop.Token);
+        Assert.Equal(ExplorerView.Ready, recovered.View);
+        Assert.Null(recovered.Failure);
+        Assert.Equal(1, Assert.Single(Assert.IsType<ListDirectoryResult>(recovered.Page).Entries).FileId);
     }
 
     [Fact]
