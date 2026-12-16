@@ -57,10 +57,17 @@ or send a worker command on hide/close. Use the normal 10-second cadence after a
 valid snapshot or authenticated `not_ready`; retry other transient failures after
 10, 20 and 30 seconds, then pause. Label any retained snapshot stale at its
 original evaluation time. Clear counts for terminal failures and require manual
-Refresh or reopen. Visibility resume can restart transient polling. Once Desktop
-has another control consumer, share a process-wide gate: owner mutations go
-first; skip a poll if a mutation is active or waiting. Do not reserve a slot
-between polls.
+Refresh or reopen. Visibility resume can restart transient polling. A reader
+that throws `InvalidOperationException` or cancels without a canceled attempt
+reports a terminal client-state error without exception details. Bind lifecycle
+calls and notifications to the same serialized UI dispatcher. Notifications
+check the current state when dequeued and invoke subscribers outside the
+controller lock. If the dispatcher rejects work, the client-state error is
+available in controller state, but it cannot be delivered through that dispatcher.
+
+Once Desktop has another control consumer, share a process-wide gate: owner
+mutations go first; skip a poll if a mutation is active or waiting. Do not
+reserve a slot between polls.
 
 ## Evidence and limits
 
@@ -70,5 +77,6 @@ after a headless client cancels and disconnects. The production dashboard reader
 targets only the installed endpoint for the current Windows user. It fails
 closed until supported owner-control credentials are provisioned (LFI-083).
 The WinUI dashboard, labels from managed roots, and window/visibility wiring
-remain follow-up work on #37's shell. No installed-service, cross-user or actual
-window interaction is established by these tests.
+remain follow-up work on #37's shell. Extend the Desktop namespace guard to XAML
+namespace mappings when markup is added. No installed-service, cross-user or
+actual window interaction is established by these tests.

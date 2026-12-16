@@ -62,6 +62,95 @@ public sealed class DashboardRefreshControllerTests
         Assert.Same(recovered, (await harness.CompleteAsync(retry, new(DashboardReadState.Ready, Snapshot: recovered))).Snapshot);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ReaderFailurePausesPollingWithoutBlockingManualRefresh(bool unexpectedCancellation)
+    {
+        await using Harness harness = new();
+        DashboardRefreshController controller = harness.Controller;
+        controller.SetVisible(true);
+        Attempt attempt = await harness.StartAsync();
+        attempt.Reply.SetException(unexpectedCancellation
+            ? new OperationCanceledException()
+            : new InvalidOperationException("Synthetic client failure."));
+
+        DashboardState failed = await harness.DeliverAsync();
+        Assert.False(failed.IsRefreshing);
+        Assert.Equal(DashboardReadState.ClientStateError, failed.Outcome.State);
+        Assert.Equal(DashboardPauseReason.TerminalFailure, failed.PauseReason);
+        Assert.Null(failed.Snapshot);
+
+        controller.Refresh();
+        Attempt retry = await harness.StartAsync();
+        DashboardSnapshot recovered = Empty(harness.Clock.GetUtcNow());
+        Assert.Same(recovered, (await harness.CompleteAsync(retry, new(DashboardReadState.Ready, Snapshot: recovered))).Snapshot);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RejectedDispatcherPostLeavesAnExplicitClientError(bool throwsOnReject)
+    {
+        bool dispatcherAvailable = true;
+        await using Harness harness = new(() => dispatcherAvailable ||
+            (throwsOnReject ? throw new InvalidOperationException("Synthetic dispatcher failure.") : false));
+        DashboardRefreshController controller = harness.Controller;
+        controller.SetVisible(true);
+        Attempt attempt = await harness.StartAsync();
+        DashboardSnapshot snapshot = Empty(harness.Clock.GetUtcNow());
+        await harness.CompleteAsync(attempt, new(DashboardReadState.Ready, Snapshot: snapshot));
+
+        dispatcherAvailable = false;
+        controller.SetVisible(false);
+        Assert.False(controller.State.IsRefreshing);
+        Assert.Equal(DashboardReadState.ClientStateError, controller.State.Outcome.State);
+        Assert.Equal(DashboardPauseReason.TerminalFailure, controller.State.PauseReason);
+        Assert.Null(controller.State.Snapshot);
+        Assert.False(harness.HasWaitingPost);
+
+        dispatcherAvailable = true;
+        controller.SetVisible(true);
+        controller.Refresh();
+        Attempt retry = await harness.StartAsync();
+        Assert.Same(snapshot, (await harness.CompleteAsync(retry, new(DashboardReadState.Ready, Snapshot: snapshot))).Snapshot);
+    }
+
+    [Fact]
+    public async Task PollCanCompleteWhileTheDispatcherIsNotifyingASubscriber()
+    {
+        await using Harness harness = new();
+        using ManualResetEventSlim release = new();
+        TaskCompletionSource entered = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        harness.Controller.StateChanged += state =>
+        {
+            if (state.IsRefreshing)
+            {
+                entered.SetResult();
+                release.Wait(harness.TimeoutToken);
+            }
+        };
+        harness.Controller.SetVisible(true);
+        Attempt attempt = await harness.NextAttemptAsync();
+        Task notifying = Task.Run(await harness.NextPostAsync());
+        Action completed;
+        try
+        {
+            await entered.Task.WaitAsync(harness.TimeoutToken);
+            attempt.Reply.SetResult(new(DashboardReadState.Ready, Snapshot: Empty(harness.Clock.GetUtcNow())));
+            completed = await harness.NextPostAsync();
+            Assert.False(harness.Controller.State.IsRefreshing);
+        }
+        finally
+        {
+            release.Set();
+            await notifying;
+        }
+
+        completed();
+        Assert.Equal(2, harness.Notifications);
+    }
+
     [Fact]
     public async Task AuthenticatedStartupKeepsPollingAndDoesNotExhaustRetries()
     {
@@ -179,13 +268,13 @@ public sealed class DashboardRefreshControllerTests
         private readonly CancellationTokenSource _timeout = new(TimeSpan.FromSeconds(15));
         private DashboardState? _notified;
 
-        internal Harness()
+        internal Harness(Func<bool>? dispatcherAvailable = null)
         {
             Clock = new(new DateTimeOffset(2026, 1, 1, 0, 0, 0, TimeSpan.Zero))
             {
                 TimerCreated = due => _timers.Writer.TryWrite(due),
             };
-            Controller = new(ReadAsync, Clock, action => _posts.Writer.TryWrite(action));
+            Controller = new(ReadAsync, Clock, action => (dispatcherAvailable?.Invoke() ?? true) && _posts.Writer.TryWrite(action));
             Controller.StateChanged += state =>
             {
                 Notifications++;

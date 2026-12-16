@@ -3,7 +3,7 @@ using LocalFileIntelligence.Infrastructure.Ipc;
 namespace LocalFileIntelligence.Desktop.Dashboard;
 
 internal sealed class DashboardRefreshController(
-    Func<CancellationToken, Task<DashboardReadOutcome>> read, TimeProvider clock, Action<Action> post) : IAsyncDisposable
+    Func<CancellationToken, Task<DashboardReadOutcome>> read, TimeProvider clock, Func<Action, bool> tryPost) : IAsyncDisposable
 {
     private static readonly TimeSpan Interval = TimeSpan.FromSeconds(10);
     private const int RetryLimit = 3;
@@ -162,9 +162,13 @@ internal sealed class DashboardRefreshController(
         DashboardState? changed = null;
         try
         {
-            Publish(refreshing);
+            if (!Publish(refreshing))
+            {
+                return;
+            }
+
             attempt.Token.ThrowIfCancellationRequested();
-            DashboardReadOutcome outcome = await read(attempt.Token).ConfigureAwait(false);
+            DashboardReadOutcome outcome = await ReadOutcomeAsync(attempt.Token).ConfigureAwait(false);
             lock (_gate)
             {
                 if (!attempt.IsCancellationRequested)
@@ -202,6 +206,19 @@ internal sealed class DashboardRefreshController(
         }
     }
 
+    private async Task<DashboardReadOutcome> ReadOutcomeAsync(CancellationToken token)
+    {
+        try
+        {
+            return await read(token).ConfigureAwait(false);
+        }
+        catch (Exception failure) when (failure is InvalidOperationException
+            || (failure is OperationCanceledException && !token.IsCancellationRequested))
+        {
+            return new(DashboardReadState.ClientStateError);
+        }
+    }
+
     private DashboardState Complete(DashboardReadOutcome outcome)
     {
         DashboardPauseReason? pause = null;
@@ -232,16 +249,41 @@ internal sealed class DashboardRefreshController(
         };
     }
 
-    private void Publish(DashboardState state) => post(() =>
+    private bool Publish(DashboardState state)
     {
+        try
+        {
+            if (tryPost(() => NotifyCurrent(state)))
+            {
+                return true;
+            }
+        }
+        catch (InvalidOperationException)
+        {
+            // Treat a dispatcher that cannot accept work the same as a refused enqueue.
+        }
+
         lock (_gate)
         {
             if (!_closed && ReferenceEquals(state, _state))
             {
-                StateChanged?.Invoke(state);
+                Complete(new(DashboardReadState.ClientStateError));
             }
         }
-    });
+
+        return false;
+    }
+
+    private void NotifyCurrent(DashboardState state)
+    {
+        Action<DashboardState>? notify;
+        lock (_gate)
+        {
+            notify = !_closed && ReferenceEquals(state, _state) ? StateChanged : null;
+        }
+
+        notify?.Invoke(state);
+    }
 
     private void CancelAttempt()
     {
