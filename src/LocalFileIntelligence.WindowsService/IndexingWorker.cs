@@ -281,7 +281,8 @@ internal sealed class IndexingWorker(
         WorkerPipeDiagnostics pipeDiagnostics = new(diagnostics, clock, timing.DiagnosticRepeat);
         IIpcAuthorizationReader authorization = new SqliteIpcAuthorizationReader(storage.Factory);
         authorization = ipc?.DecorateAuthorization?.Invoke(authorization) ?? authorization;
-        PipeSessionDispatcher dispatcher = new(timing, clock, Observe, new(ownerSid, authorization), ipc?.Dispatch);
+        PipeDispatch dispatch = (ipc?.Dispatch ?? new()) with { Dashboard = new DashboardStatusHandler(health).ReadAsync };
+        PipeSessionDispatcher dispatcher = new(timing, clock, Observe, new(ownerSid, authorization), dispatch);
         NamedPipeEndpoint endpoint = new(ownerSid, PipeNames.For(ownerSid, instance), timing, clock, Observe, ipc?.Transport);
 
         using CancellationTokenSource serviceStop = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);

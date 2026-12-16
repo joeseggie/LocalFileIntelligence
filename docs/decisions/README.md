@@ -31,6 +31,7 @@ requirements have been implemented or verified.
 | [ADR-023](023-versioned-ipc-contract.md) | Define the internal v1 IPC contract and compatibility policy |
 | [ADR-024](024-ipc-identity-and-authorization.md) | Verify named-pipe peers, separate capabilities, and recheck authorization before replies |
 | [ADR-025](025-ipc-negotiation-and-request-lifecycle.md) | Pin the negotiated IPC version and bound request termination |
+| [ADR-026](026-owner-dashboard-status.md) | Serve bounded dashboard status only over authenticated owner control |
 
 New decisions should describe context, alternatives, consequences, compatibility,
 and required validation. Never overwrite a shipped migration or silently widen a

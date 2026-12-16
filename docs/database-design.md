@@ -161,7 +161,7 @@ version gaps, checksum mismatch, unknown schema objects, corruption, and unsuppo
 newer versions fail without resetting the database. Backups are retained; cleanup and
 retention policy are not implemented.
 
-The design snapshot matches the cumulative schema from embedded migrations 0001-0011
+The design snapshot matches the cumulative schema from embedded migrations 0001-0013
 plus the runner-created ledger table. Integration tests compare normalized SQL for
 each object and exercise fresh/repeat/upgrade/rollback/reopen/concurrent-lock cases
 on actual temporary files. In-memory design tests do not prove WAL or production
@@ -507,8 +507,6 @@ and `hash_read_failed` increment `FailedOther` even if verified metadata was
 published. Runtime scan dispatch and coverage-only rows count as `completed`;
 terminal root failures count as `FailedOther`. Use the scan and verified-end flag
 for coverage, not job counts. History can grow without retaining active payloads.
-Before LFI-061 adds a polling consumer, bound retention or aggregate costs to
-avoid `INDEX_STATUS_DEADLINE` as history grows.
 Root `index_revision` is for later scoped metadata aggregation, not job or
 lease-time freshness.
 
@@ -521,12 +519,23 @@ stopping indexing. The read has a 3-second cooperative budget, including time
 waiting for a reader slot, and a health-only 1-second SQLite busy and command timeout.
 A native step may overrun; an expired read cannot publish success.
 
+The owner dashboard read uses the same inventory and health rules but reads
+only each root's latest scan, running scans via the partial `scan_runs_running`
+index (migration 0013), and queued/running jobs via `jobs_ready`. It admits at
+most 32 running scans and 1,024 rows of each active job status, checking one extra
+row for overflow before returning exact counts. A cap violation, non-latest
+running scan or invalid active lease fails closed as unreadable. Revisit the
+active-job bound for new producers. The dashboard does not validate old terminal
+history; the full in-process projection still does, and query `get_index_status`
+remains unwired. Inventory work still scales with stored entries and shares the
+same cooperative budget and reader pool.
+
 On Windows x64, fixed NTFS, and .NET SDK 10.0.404, the opt-in
 `MeasureIndexStatusOnSyntheticStore` fixture returned exact counts in warm reads:
 568 ms for 100,000 synthetic files alone and 946 ms with 100,000 completed jobs
 and 100,000 completed scans added to the same root. Each read traverses both
 histories, so growth can exhaust the deadline despite bounded batches. These are
-single-run timings, not latency or polling CPU guarantees.
+single-run timings from the full read, not latency or polling CPU guarantees.
 
 ## Root cache fencing
 

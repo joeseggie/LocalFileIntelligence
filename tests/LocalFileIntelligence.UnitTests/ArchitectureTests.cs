@@ -118,6 +118,18 @@ public sealed class ArchitectureTests
         }
     }
 
+    [Fact]
+    public void DesktopSourcesUseOnlyTheIpcNamespaceFromInfrastructure()
+    {
+        string fixtures = Path.Combine(AppContext.BaseDirectory, "Fixtures", "Desktop");
+        string[] sources = Directory.GetFiles(fixtures, "*.cs", SearchOption.AllDirectories);
+        Assert.NotEmpty(sources);
+        foreach (string source in sources)
+        {
+            Assert.DoesNotMatch(@"\bInfrastructure\b\s*(?:;|\.\s*(?!\s*Ipc\b)\w)", File.ReadAllText(source));
+        }
+    }
+
     private static bool IsWireType(Type type, Assembly contracts)
     {
         if (type.IsByRef)

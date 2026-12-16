@@ -3,11 +3,14 @@ using System.Globalization;
 using System.IO.Pipes;
 using System.Security.AccessControl;
 using System.Security.Principal;
+using System.Text;
 using System.Text.Json;
 using System.Threading.Channels;
 using LocalFileIntelligence.Application.Health;
 using LocalFileIntelligence.Application.Persistence;
+using LocalFileIntelligence.Application.Watching;
 using LocalFileIntelligence.Contracts.V1;
+using LocalFileIntelligence.Desktop.Dashboard;
 using LocalFileIntelligence.Indexer;
 using LocalFileIntelligence.Infrastructure.Enumeration;
 using LocalFileIntelligence.Infrastructure.Identity;
@@ -26,6 +29,308 @@ namespace LocalFileIntelligence.IntegrationTests;
 
 public sealed partial class WorkerHostTests
 {
+    [WindowsFact]
+    public async Task DashboardReportsCommittedProgressAndTheWorkerIndexesAfterRefreshCloses()
+    {
+        const string operation = ControlOperations.GetDashboardStatus;
+        const string leaf = "private-synthetic-dashboard-file.txt";
+        const string contents = "private-synthetic-dashboard-contents";
+        string selected = CreateDirectory("private-synthetic-dashboard-root");
+        string initialFile = Path.Combine(selected, leaf);
+        await File.WriteAllTextAsync(initialFile, contents);
+        WindowsEnrolledTreeReaderTests.PrimeHashFixture(initialFile);
+        WindowsEnrolledTreeReaderTests.StableFileChangeTimes changeTimes = new(initialFile);
+        IndexRoot root;
+        using (SqliteConnectionFactory seed = await CreateMigratedAsync(Data))
+        {
+            root = await EnrollAsync(new(seed), selected);
+            await SeedCredentialAsync(seed, IpcEndpoint.Control);
+        }
+
+        using Process self = Process.GetCurrentProcess();
+        Guid instance = Guid.NewGuid();
+        SecurityIdentifier owner = new(WindowsServiceTokenFactsReader.ReadPrimaryUserSid());
+        TaskCompletionSource<SqliteConnectionFactory> opened = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource beforeDiscovery = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        using ManualResetEventSlim discover = new();
+        TaskCompletionSource metadataCommitted = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource finishHash = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource dashboardEntered = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource releaseDashboard = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource<ReconcileEnqueueOutcome> armed = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource fileVerified = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        WatchingProbe watchProbe = new();
+        TestClock clock = new(DateTimeOffset.UtcNow.AddHours(1));
+        int blockNextRead = 0;
+        using CancellationTokenSource stop = new(TestTimeout);
+        using StartupOutput output = new();
+        using StringWriter error = new(CultureInfo.InvariantCulture);
+        Task<int> host = RunForegroundAsync(Data, output, error, stop.Token, new(
+            BeforeMigration: (factory, _) => { opened.SetResult(factory); return Task.CompletedTask; },
+            DecorateReader: _ => new ObservedReader(
+                new WindowsEnrolledTreeReader(WindowsDirectoryCursor.QueryPage, readBasicInfo: changeTimes.Read),
+                (_, token) =>
+                {
+                    beforeDiscovery.TrySetResult();
+                    Assert.True(discover.Wait(TestTimeout, token));
+                },
+                decorateHash: hash => new WaitingHash(hash, async token =>
+                {
+                    metadataCommitted.TrySetResult();
+                    await finishHash.Task.WaitAsync(token);
+                    return await hash.HashAsync(token);
+                })),
+            IndexingClock: clock,
+            Reconciliation: new(Disabled: true),
+            Watching: new(DecorateFactory: watchProbe.Decorate, DecorateScheduler: inner => ObserveScheduling(inner, armed)),
+            PathJobs: new(DecorateReader: _ => new WindowsVerifiedPathReader(WindowsDirectoryCursor.QueryNamedPage, readBasic: changeTimes.Read),
+                Observe: observation =>
+                {
+                    if (observation is { Outcome: PathJobOutcome.HashVerified, Disposition: PathJobDisposition.Completed })
+                    {
+                        fileVerified.TrySetResult();
+                    }
+                }),
+            HealthReadCheckpoint: _ =>
+            {
+                if (Interlocked.Exchange(ref blockNextRead, 0) == 0)
+                {
+                    return ValueTask.CompletedTask;
+                }
+
+                dashboardEntered.TrySetResult();
+                return new(releaseDashboard.Task);
+            },
+            Ipc: new(NameSuffix: instance)));
+        DashboardStatusReader reader = new(() => new(owner, IpcEndpoint.Control, instance, self.SafeHandle, ReadFixtureCapability));
+        try
+        {
+            await beforeDiscovery.Task.WaitAsync(stop.Token);
+            DashboardReadOutcome starting = await reader.ReadAsync(stop.Token);
+            Assert.Equal(DashboardReadState.Ready, starting.State);
+            Assert.Equal(DashboardServicePhase.Indexing, starting.Phase);
+            var empty = Assert.IsType<DashboardSnapshot>(starting.Snapshot);
+            Assert.Equal(0, empty.Totals.Inventory.Files);
+            Assert.Equal(0, Assert.IsType<DashboardScanSummary>(Assert.Single(empty.Roots).LatestScan).FilesProcessed);
+            discover.Set();
+
+            await metadataCommitted.Task.WaitAsync(stop.Token);
+            var inProgress = Assert.IsType<DashboardSnapshot>((await reader.ReadAsync(stop.Token)).Snapshot);
+            Assert.Equal(DashboardScanCoverage.InProgress, Assert.Single(inProgress.Roots).LatestScan?.Coverage);
+            SqliteConnectionFactory factory = await opened.Task.WaitAsync(stop.Token);
+            var scan = Assert.IsType<ScanRunSnapshot>(await new SqliteScanRunRepository(factory).GetLatestAsync(root.Id, stop.Token));
+            const string lastPath = "private-synthetic-dashboard-scan-path";
+            const string lastError = "private-synthetic-dashboard-scan-error";
+            await ExecuteAsync(factory, "UPDATE scan_runs SET last_relative_path = $path, error_message = $error WHERE id = $id;",
+                ("$path", lastPath), ("$error", lastError), ("$id", scan.Id));
+            using (NamedPipeClientStream raw = NewClient(PipeNames.For(owner.Value, instance), IpcEndpoint.Control))
+            {
+                await raw.ConnectAsync(stop.Token);
+                await OpenAsync(raw, IpcEndpoint.Control, stop.Token);
+                Guid id = await SendAsync(raw, operation, new GetDashboardStatusRequest(), stop.Token);
+                byte[] frame = Assert.IsType<byte[]>(await IpcFrames.ReadAsync(raw, stop.Token, () => stop.Token));
+                string json = Encoding.UTF8.GetString(frame);
+                foreach (string marker in new[] { selected, Path.GetFileName(selected), leaf, contents, lastPath, lastError,
+                    Assert.IsType<Guid>(scan.CorrelationId).ToString("D"), Handshake(IpcEndpoint.Control).Capability })
+                {
+                    Assert.DoesNotContain(marker, json, StringComparison.OrdinalIgnoreCase);
+                }
+
+                var response = IpcJson.ReadResponse<GetDashboardStatusResult>(frame, IpcEndpoint.Control, operation, id);
+                var current = Assert.IsType<DashboardSnapshot>(Assert.IsType<GetDashboardStatusResult>(response.Result).Snapshot);
+                Assert.Equal(1, current.Totals.Inventory.Files);
+                DashboardRootSummary projected = Assert.Single(current.Roots);
+                Assert.Equal(root.Id, projected.RootId);
+                var committed = Assert.IsType<DashboardScanSummary>(projected.LatestScan);
+                Assert.Equal(DashboardScanStatus.Running, committed.Status);
+                Assert.Equal(DashboardRunningState.Active, committed.RunningState);
+                Assert.Equal(1, committed.FilesDiscovered);
+                Assert.Equal(1, committed.FilesProcessed);
+                Assert.Equal(0, committed.FilesFailed);
+            }
+
+            finishHash.SetResult();
+            ObservedWatch watch = await watchProbe.GetWatchAsync(root.Id);
+            Assert.Equal(ReconcileEnqueueOutcome.Queued, await armed.Task.WaitAsync(stop.Token));
+            DashboardReadOutcome ready = await reader.ReadAsync(stop.Token);
+            Assert.Equal(DashboardServicePhase.Idle, ready.Phase);
+            var settled = Assert.IsType<DashboardSnapshot>(ready.Snapshot);
+            Assert.Equal(DashboardScanStatus.Completed, Assert.Single(settled.Roots).LatestScan?.Status);
+
+            await using (DashboardRefreshController controller = new(reader.ReadAsync, new TestClock(), action => action()))
+            {
+                Volatile.Write(ref blockNextRead, 1);
+                controller.SetVisible(true);
+                await dashboardEntered.Task.WaitAsync(stop.Token);
+                await controller.DisposeAsync().AsTask().WaitAsync(stop.Token);
+                Assert.Null(controller.State.Snapshot);
+                Assert.False(controller.State.IsRefreshing);
+            }
+
+            releaseDashboard.SetResult();
+            Assert.False(host.IsCompleted);
+            const string added = "private-synthetic-dashboard-later.txt";
+            string newFile = Path.Combine(selected, added);
+            await File.WriteAllTextAsync(newFile, "synthetic addition", stop.Token);
+            changeTimes.Capture(newFile);
+            await watch.WaitForRecordAsync(RootWatchAction.Created, added);
+            await fileVerified.Task.WaitAsync(stop.Token);
+            clock.Advance(TimeSpan.FromMilliseconds(1));
+            DashboardReadOutcome later = await reader.ReadAsync(stop.Token);
+            var refreshed = Assert.IsType<DashboardSnapshot>(later.Snapshot);
+            Assert.Equal(2, refreshed.Totals.Inventory.Files);
+            Assert.Equal(0, refreshed.Totals.Inventory.Directories);
+            Assert.True(refreshed.EvaluatedAt > settled.EvaluatedAt);
+            Assert.Equal(Assert.Single(settled.Roots).LatestScan?.Generation, Assert.Single(refreshed.Roots).LatestScan?.Generation);
+            Assert.False(host.IsCompleted);
+        }
+        finally
+        {
+            await stop.CancelAsync();
+            discover.Set();
+            finishHash.TrySetResult();
+            releaseDashboard.TrySetResult();
+            Assert.Equal(0, await host.WaitAsync(TestTimeout));
+        }
+
+        Assert.Empty(error.ToString());
+    }
+
+    [WindowsFact]
+    public async Task DashboardChecksControlCredentialAgainAtReleaseAndDoesNotEnableOtherControls()
+    {
+        using (SqliteConnectionFactory seed = await CreateMigratedAsync(Data))
+        {
+            await SeedCredentialAsync(seed, IpcEndpoint.Control);
+        }
+
+        Guid instance = Guid.NewGuid();
+        PipeNames names = PipeNames.For(WindowsServiceTokenFactsReader.ReadPrimaryUserSid(), instance);
+        TaskCompletionSource<SqliteConnectionFactory> opened = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource releasing = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource revoked = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource idle = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        int checks = 0;
+        using CancellationTokenSource stop = new(TestTimeout);
+        using StartupOutput output = new(idle.SetResult);
+        using StringWriter error = new(CultureInfo.InvariantCulture);
+        Task<int> host = RunForegroundAsync(Data, output, error, stop.Token, new(
+            BeforeMigration: (factory, _) => { opened.SetResult(factory); return Task.CompletedTask; },
+            Ipc: new(NameSuffix: instance, DecorateAuthorization: inner => new FixturePipeAuthorizationReader(inner.FindCredentialAsync,
+                async (credential, token) =>
+                {
+                    if (Interlocked.Increment(ref checks) == 2)
+                    {
+                        releasing.SetResult();
+                        await revoked.Task.WaitAsync(token);
+                    }
+
+                    return await inner.ReadCurrentGrantsAsync(credential, token);
+                }))));
+        try
+        {
+            await idle.Task.WaitAsync(stop.Token);
+            SqliteConnectionFactory factory = await opened.Task.WaitAsync(stop.Token);
+            using (NamedPipeClientStream client = NewClient(names, IpcEndpoint.Control))
+            {
+                await client.ConnectAsync(stop.Token);
+                await OpenAsync(client, IpcEndpoint.Control, stop.Token);
+                const string operation = ControlOperations.GetDashboardStatus;
+                Guid id = await SendAsync(client, operation, new GetDashboardStatusRequest(), stop.Token);
+                await releasing.Task.WaitAsync(stop.Token);
+                await ExecuteAsync(factory, "UPDATE mcp_clients SET enabled = 0 WHERE profile_id = $id;", ("$id", ControlProfile));
+                revoked.SetResult();
+                var denied = await ReplyAsync<GetDashboardStatusResult>(client, IpcEndpoint.Control, operation, id, stop.Token);
+                Assert.Null(denied.Result);
+                Assert.Equal(IpcErrorCodes.AccessDenied, Assert.IsType<IpcError>(denied.Error).Code);
+            }
+
+            await ExecuteAsync(factory, "UPDATE mcp_clients SET enabled = 1 WHERE profile_id = $id;", ("$id", ControlProfile));
+            await AssertUnsupportedAsync(ControlOperations.ListManagedRoots, new ListManagedRootsRequest());
+            await AssertUnsupportedAsync(ControlOperations.RemoveRoot, new RootIdRequest { RootId = 1 });
+        }
+        finally
+        {
+            await stop.CancelAsync();
+            revoked.TrySetResult();
+            Assert.Equal(0, await host.WaitAsync(TestTimeout));
+        }
+
+        Assert.Empty(error.ToString());
+
+        async Task AssertUnsupportedAsync<T>(string operation, T request) where T : class
+        {
+            using NamedPipeClientStream client = NewClient(names, IpcEndpoint.Control);
+            await client.ConnectAsync(stop.Token);
+            await OpenAsync(client, IpcEndpoint.Control, stop.Token);
+            Guid id = await SendAsync(client, operation, request, stop.Token);
+            IpcError failure = await ErrorAsync(client, IpcEndpoint.Control, id, stop.Token);
+            Assert.Equal(IpcErrorCodes.ServiceUnavailable, failure.Code);
+            Assert.False(failure.Retryable);
+        }
+    }
+
+    [WindowsFact]
+    public async Task DashboardTreatsAHostStopDuringItsReadAsTransient()
+    {
+        using (SqliteConnectionFactory seed = await CreateMigratedAsync(Data))
+        {
+            await SeedCredentialAsync(seed, IpcEndpoint.Control);
+        }
+
+        using Process self = Process.GetCurrentProcess();
+        Guid instance = Guid.NewGuid();
+        SecurityIdentifier owner = new(WindowsServiceTokenFactsReader.ReadPrimaryUserSid());
+        TaskCompletionSource captured = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource idle = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource<DashboardState> observed = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        using CancellationTokenSource test = new(TestTimeout);
+        using CancellationTokenSource stop = CancellationTokenSource.CreateLinkedTokenSource(test.Token);
+        using StartupOutput output = new(idle.SetResult);
+        using StringWriter error = new(CultureInfo.InvariantCulture);
+        Task<int> host = RunForegroundAsync(Data, output, error, stop.Token, new(
+            Ipc: new(NameSuffix: instance),
+            HealthReadCheckpoint: _ =>
+            {
+                captured.TrySetResult();
+                return new(release.Task);
+            }));
+        DashboardStatusReader reader = new(() => new(owner, IpcEndpoint.Control, instance, self.SafeHandle, ReadFixtureCapability));
+        await using DashboardRefreshController controller = new(reader.ReadAsync, new TestClock(), action => action());
+        controller.StateChanged += state =>
+        {
+            if (!state.IsRefreshing)
+            {
+                observed.TrySetResult(state);
+            }
+        };
+        try
+        {
+            await idle.Task.WaitAsync(test.Token);
+            controller.SetVisible(true);
+            await captured.Task.WaitAsync(test.Token);
+            await stop.CancelAsync();
+            DashboardState state = await observed.Task.WaitAsync(test.Token);
+            Assert.Contains(state.Outcome.State, new[] { DashboardReadState.Stopping, DashboardReadState.ServiceNotReachable });
+            Assert.True(state.Outcome.IsTransient);
+            Assert.Null(state.Snapshot);
+            Assert.Null(state.PauseReason);
+        }
+        finally
+        {
+            release.TrySetResult();
+            await stop.CancelAsync();
+            Assert.Equal(0, await host.WaitAsync(TestTimeout));
+        }
+
+        Assert.Null(controller.State.Snapshot);
+        Assert.Empty(error.ToString());
+    }
+
+    private static ValueTask<OpenSessionRequest> ReadFixtureCapability(IpcEndpoint endpoint, CancellationToken _) =>
+        ValueTask.FromResult(Handshake(endpoint));
+
     [WindowsFact]
     public async Task ForegroundIpcUsesExplicitInstance()
     {

@@ -23,5 +23,7 @@
     <Compile Include="..\..\tools\LocalFileIntelligence.ServiceAdmin\OperatorPrivileges.cs" Link="ServiceAdmin\OperatorPrivileges.cs" />
     <Compile Include="..\..\tools\LocalFileIntelligence.ServiceAdmin\ProcessInstance.cs" Link="ServiceAdmin\ProcessInstance.cs" />
     <Compile Include="..\..\tools\LocalFileIntelligence.ServiceAdmin\ServiceLifecycle.cs" Link="ServiceAdmin\ServiceLifecycle.cs" />
+    <Compile Include="..\..\src\LocalFileIntelligence.Desktop\Dashboard\DashboardState.cs" Link="Dashboard\DashboardState.cs" />
+    <Compile Include="..\..\src\LocalFileIntelligence.Desktop\Dashboard\DashboardRefreshController.cs" Link="Dashboard\DashboardRefreshController.cs" />
   </ItemGroup>
 </Project>

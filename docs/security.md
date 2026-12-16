@@ -86,8 +86,12 @@ connection; trusted handle composition is test-only. Neither a SID nor a predict
 name is a credential.
 
 Each request checks the bound credential at admission and before reply release.
-Query responses also need a still-authorized declared scope. No credentials are
-provisioned and no health, query or control handlers are wired in normal deployments.
+Query responses also need a still-authorized declared scope. The 1.1
+`get_dashboard_status` operation is wired only on owner control and is subject
+to both credential checks; query credentials cannot read its owner totals.
+Its redacted result includes root IDs and counts but no names, paths, stored
+errors, physical identifiers or scan correlations. Other handlers remain unwired,
+and normal deployments cannot provision credentials yet.
 See [ADR-024](decisions/024-ipc-identity-and-authorization.md) for trust limits and
 non-disclosing failures. Same-user tests do not prove installed SCM, cross-user,
 remote, or lookalike rejection; the [approved VM gate](development-guide.md#approved-ipc-identity-vm-checks)

@@ -219,7 +219,7 @@ public sealed class NamedPipeClient : IAsyncDisposable
                 token.ThrowIfCancellationRequested();
                 Guid requestId = Guid.NewGuid();
                 Action? issuingBody = !opensSession && _endpoint == IpcEndpoint.Control
-                    && operation != ControlOperations.ListManagedRoots ? () => controlBodyIssued = true : null;
+                    && !definition.IsReadOnly ? () => controlBodyIssued = true : null;
                 byte[] request;
                 try
                 {

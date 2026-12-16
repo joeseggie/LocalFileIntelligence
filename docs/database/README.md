@@ -1,6 +1,6 @@
 # Database schema snapshot
 
-`schema.sql` is the executable snapshot of migrations 0001-0011 and the
+`schema.sql` is the executable snapshot of migrations 0001-0013 and the
 runner-created ledger table, without ledger rows. Integration tests compare
 normalized SQL for each object against the migrated database, including the ledger.
 See [database-design.md](../database-design.md) for the data dictionary, invariants,
@@ -28,4 +28,7 @@ pacing outcomes without rewriting job rows.
 `0011_root_cache_fence.sql` adds the cache fence, visible generation floor, and
 partial cache-drain index. It extends both content-write guards to enforce the
 fence and floor. Existing registrations remain current at floor zero.
+`0012_ipc_authorization.sql` binds saved capabilities to a query or control
+endpoint and adds credential generations. `0013_dashboard_status_indexes.sql`
+adds a partial index for running scans without rewriting history.
 None of the migrations starts indexing.

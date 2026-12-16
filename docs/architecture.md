@@ -14,7 +14,7 @@ the structure and executable design contracts; later phases implement runtime be
 | `Infrastructure` | Filesystem, hashing, extraction, and Named Pipe implementations | Application, Core, Contracts |
 | `Indexer` | Crawling orchestration, changes, reconciliation, scheduling | Application, Core |
 | `WindowsService` | Generic Host, composition root, pipe server, lifecycle | Application, Contracts, Storage, Infrastructure, Indexer |
-| `Desktop` | WinUI 3, CommunityToolkit.Mvvm, tray, owner workflows | Contracts; Infrastructure's IPC client when implemented |
+| `Desktop` | WinUI 3, CommunityToolkit.Mvvm, tray, owner workflows | Contracts, Infrastructure's IPC namespace |
 | `McpServer` | Official-SDK standalone stdio adapter | Contracts; Infrastructure's IPC client when implemented |
 
 All project names carry the `LocalFileIntelligence.` prefix. Current project references
@@ -44,10 +44,11 @@ listener in this slice. Installed service lifecycle and recovery remain unverifi
 LFI-032 adds the in-process Application port `IServiceHealthQueries`. The host
 tracks lifecycle and separate startup/runtime observations; Storage projects committed counts,
 scans, and jobs from one read-only SQLite snapshot. The port provides an owner
-view, not an authorization check. Future IPC/MCP queries must scope status,
-counts, and revisions to currently authorized roots rather than forwarding the
-owner view. Shutdown closes admission, cancels and drains the shared status read,
-then releases the database and ownership handle.
+view, not an authorization check. LFI-061 serves a separate compact, redacted
+projection on authenticated owner control only. Future query/MCP handlers must
+scope status, counts, and revisions to authorized roots, not forward either
+owner projection. Shutdown closes admission, cancels and drains both shared
+reads, then releases the database and ownership handle.
 
 LFI-033 writes typed, redacted operational events from the WindowsService host to
 bounded local JSONL slots. It opens only reserved names under the guarded data directory,
@@ -139,14 +140,16 @@ retires the pair and triggers bounded retries without stopping indexing.
 - [ADR-024](decisions/024-ipc-identity-and-authorization.md) verifies the connected
   Windows peer and server and adds separate query and control credentials. Only the
   service reads their digests and grants from SQLite; the client must verify the server
-  before loading a capability. Provisioning and DPAPI are deferred; no owner health,
-  index query or root control handler is exposed.
+  before loading a capability. Provisioning and DPAPI are deferred. Only the
+  read-only [owner dashboard](decisions/026-owner-dashboard-status.md) is wired;
+  index queries and root management remain unwired.
 - Frame: 4-byte little-endian length followed by UTF-8 JSON. Check length before
   allocation; maximum 1 MiB/frame and 64 KiB/request payload.
 - Request envelope: `protocolVersion`, `requestId` (UUID), `operation`, `payload`.
   Responses match the ID and echo the operation on success, or carry a stable
   error. [ADR-025](decisions/025-ipc-negotiation-and-request-lifecycle.md) pins the
   same-major handshake selection in both directions and rejects version drift.
+  IPC 1.1 adds `get_dashboard_status` without changing the existing 1.0 operations.
 - Four query slots and two control slots, one in-flight request per connection,
   no application accept queue. Both use a 10-second request deadline and reuse
   healthy handles across disconnects. See [runtime behavior](ipc-contracts.md#hosted-transport).
@@ -156,6 +159,10 @@ LFI-052 provides a Windows-only async Infrastructure client with a fixed endpoin
 bounded deadlines and explicit reconnect, plus opt-in foreground instance routing.
 Installed verification checks the handle's descriptor and read-only SCM identity;
 foreground verification also needs a trusted live process handle and is test-only.
+The Desktop dashboard reader uses the installed control endpoint. Its headless
+controller uses a short-lived connection per refresh and cancels local work on
+hide or close without sending a service command. Rendering and actual window
+integration depend on LFI-060; deployed access depends on LFI-083.
 LFI-054 cancels work on detected peer loss, bounds terminal replies and drains
 pending work before slot reuse or storage disposal. Phase 5 still needs
 [approved Windows VM evidence](development-guide.md#approved-ipc-identity-vm-checks)

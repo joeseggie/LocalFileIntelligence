@@ -132,7 +132,7 @@ public sealed partial class NamedPipeEndpointTests
         using NamedPipeClientStream client = await fixture.ConnectAsync(IpcEndpoint.Query, test.Token);
         Guid id = Guid.NewGuid();
         string version = variant == "other_major" ? "2" : "1";
-        string header = $"{{\"protocolVersion\":{{\"major\":{version},\"minor\":0}},";
+        string header = $"{{\"protocolVersion\":{{\"major\":{version},\"minor\":{IpcProtocolVersion.Current.Minor}}},";
         string operation = "\"operation\":\"open_session\",\"payload\":";
         string body = variant switch
         {

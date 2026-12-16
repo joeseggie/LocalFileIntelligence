@@ -23,6 +23,7 @@ public static class QueryOperations
 public static class ControlOperations
 {
     public const string OpenSession = "open_control_session";
+    public const string GetDashboardStatus = "get_dashboard_status";
     public const string ListManagedRoots = "list_managed_roots";
     public const string EnrollRoot = "enroll_root";
     public const string SetRootEnabled = "set_root_enabled";
@@ -36,6 +37,7 @@ internal sealed record IpcOperation(
     Type RequestType,
     Type ResultType,
     int MinimumMinor,
+    bool IsReadOnly,
     Func<IpcProtocolVersion, Guid, string, JsonElement, IpcRequest> Bind)
 {
     private static readonly FrozenDictionary<string, IpcOperation> Operations =
@@ -53,7 +55,9 @@ internal sealed record IpcOperation(
             [QueryOperations.FindDuplicates] = Define<FindDuplicatesRequest, FindDuplicatesResult>(),
             [QueryOperations.GetRecentActivity] = Define<GetRecentActivityRequest, GetRecentActivityResult>(),
             [ControlOperations.OpenSession] = Define<OpenSessionRequest, OpenControlSessionResult>(IpcEndpoint.Control),
-            [ControlOperations.ListManagedRoots] = Define<ListManagedRootsRequest, ListManagedRootsResult>(IpcEndpoint.Control),
+            [ControlOperations.GetDashboardStatus] = Define<GetDashboardStatusRequest, GetDashboardStatusResult>(
+                IpcEndpoint.Control, minimumMinor: 1, isReadOnly: true),
+            [ControlOperations.ListManagedRoots] = Define<ListManagedRootsRequest, ListManagedRootsResult>(IpcEndpoint.Control, isReadOnly: true),
             [ControlOperations.EnrollRoot] = Define<EnrollRootRequest, ManagedRoot>(IpcEndpoint.Control),
             [ControlOperations.SetRootEnabled] = Define<SetRootEnabledRequest, ManagedRoot>(IpcEndpoint.Control),
             [ControlOperations.SetRootPaused] = Define<SetRootPausedRequest, ManagedRoot>(IpcEndpoint.Control),
@@ -64,8 +68,9 @@ internal sealed record IpcOperation(
     internal static IpcOperation? Find(string? operation) =>
         operation is not null ? Operations.GetValueOrDefault(operation) : null;
 
-    private static IpcOperation Define<TRequest, TResult>(IpcEndpoint endpoint = IpcEndpoint.Query, int minimumMinor = 0)
+    private static IpcOperation Define<TRequest, TResult>(
+        IpcEndpoint endpoint = IpcEndpoint.Query, int minimumMinor = 0, bool isReadOnly = false)
         where TRequest : class where TResult : class =>
-        new(endpoint, typeof(TRequest), typeof(TResult), minimumMinor, static (version, id, operation, payload) =>
+        new(endpoint, typeof(TRequest), typeof(TResult), minimumMinor, isReadOnly, static (version, id, operation, payload) =>
             new IpcRequest<TRequest>(version, id, operation, IpcJson.BindRequest<TRequest>(payload)));
 }

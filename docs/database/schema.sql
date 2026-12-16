@@ -179,6 +179,8 @@ CREATE TABLE scan_runs (
     )
 ) STRICT;
 
+CREATE INDEX scan_runs_running ON scan_runs(root_id) WHERE status = 'running';
+
 CREATE TABLE scan_run_gaps (
     scan_run_id INTEGER NOT NULL REFERENCES scan_runs(id) ON DELETE CASCADE,
     reason_code TEXT NOT NULL CHECK (reason_code IN (
