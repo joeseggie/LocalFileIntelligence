@@ -34,7 +34,8 @@ session:
   tray overflow, themes, high contrast, and per-monitor DPI.
 - Close or minimize and restore the same window. Burst-launch before readiness
   and while hidden; check single-icon recovery after Explorer restart, activation
-  during Exit, redirect failure feedback, and refusal of elevated launches.
+  during Exit, redirect failure feedback, and refusal of elevated launches. Verify
+  that redirected arguments (including `--exit`) cannot do anything other than Open.
 - Verify that Exit removes the icon and process, a relaunch restores a fresh
   status read, and session shutdown does not hide to the tray. Test Explorer
   restart and sign-out only in the isolated session.

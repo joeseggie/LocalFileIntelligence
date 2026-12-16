@@ -119,7 +119,7 @@ internal static class TrayStatusText
                 || (outcome == DashboardReadState.Ready && state.Snapshot is not null));
         if (!visible)
         {
-            return routine
+            return routine && (outcome != DashboardReadState.Ready || state.Snapshot?.Health == DashboardHealth.Healthy)
                 ? "Background indexing is managed by the service. Open to check status."
                 : $"Last check: {status}. Open to retry.";
         }

@@ -3,7 +3,7 @@ namespace LocalFileIntelligence.Desktop.Tray;
 internal interface IDesktopActivation
 {
     bool IsElevated { get; }
-    event Action<object?>? Activated;
+    event Action? Activated;
 
     // The adapter scopes the key to the interactive user and session.
     bool TryRegisterPrimary(string key);
@@ -39,6 +39,7 @@ internal readonly record struct DesktopLaunchResult(DesktopLaunchOutcome Outcome
     };
 }
 
+// The activation error sink must be thread-safe and not touch UI: it can run when an off-thread post fails.
 internal sealed class DesktopInstanceCoordinator(
     IDesktopActivation activation, Func<Action, bool> tryPost, TimeProvider clock, Action<string> reportError)
 {
@@ -68,11 +69,11 @@ internal sealed class DesktopInstanceCoordinator(
             _accepting = true;
         }
 
-        activation.Activated += OnActivation;
         bool ownsKey = false;
         bool started = false;
         try
         {
+            activation.Activated += OnActivation;
             ownsKey = activation.TryRegisterPrimary(InstanceKey);
             if (ownsKey)
             {
@@ -94,9 +95,9 @@ internal sealed class DesktopInstanceCoordinator(
         }
         finally
         {
-            if (!started && StopAccepting() && ownsKey)
+            if (!started)
             {
-                activation.UnregisterKey();
+                StopAccepting(ownsKey);
             }
         }
 
@@ -114,7 +115,7 @@ internal sealed class DesktopInstanceCoordinator(
     private async Task RedirectAsync(CancellationToken cancellationToken) =>
         await activation.RedirectOpenAsync(cancellationToken).ConfigureAwait(false);
 
-    private void OnActivation(object? _)
+    private void OnActivation()
     {
         lock (_gate)
         {
@@ -157,21 +158,15 @@ internal sealed class DesktopInstanceCoordinator(
         primary?.Process(TrayInput.Open);
     }
 
-    private void ReleasePrimary()
-    {
-        if (StopAccepting())
-        {
-            activation.UnregisterKey();
-        }
-    }
+    private void ReleasePrimary() => StopAccepting(ownsKey: true);
 
-    private bool StopAccepting()
+    private void StopAccepting(bool ownsKey)
     {
         lock (_gate)
         {
             if (!_accepting)
             {
-                return false;
+                return;
             }
 
             _accepting = false;
@@ -179,7 +174,16 @@ internal sealed class DesktopInstanceCoordinator(
             _pendingOpen = false;
         }
 
-        activation.Activated -= OnActivation;
-        return true;
+        try
+        {
+            activation.Activated -= OnActivation;
+        }
+        finally
+        {
+            if (ownsKey)
+            {
+                activation.UnregisterKey();
+            }
+        }
     }
 }

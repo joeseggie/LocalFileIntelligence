@@ -69,26 +69,30 @@ internal sealed class TrayTestDispatcher
 internal sealed class TrayTestShell : ITrayWindow, ITrayEntry
 {
     internal List<string> Calls { get; } = [];
+    internal List<string> StatusHistory { get; } = [];
     internal bool CanRegister { get; set; } = true;
+    internal bool CanUpdate { get; set; } = true;
     internal bool Registered { get; private set; }
     internal string? Status { get; private set; }
+    internal Action<string>? BeforeEffect { get; set; }
     internal Action? Closing { get; set; }
 
-    public void ShowAndRestore() => Calls.Add("show");
+    public void ShowAndRestore() => Record("show");
 
-    public void Activate() => Calls.Add("activate");
+    public void Activate() => Record("activate");
 
-    public void Hide() => Calls.Add("hide");
+    public void Hide() => Record("hide");
 
     public void Close()
     {
-        Calls.Add("close");
+        Record("close");
         Closing?.Invoke();
     }
 
     public bool TryRegister(string status)
     {
-        Calls.Add("register");
+        Record("register");
+        StatusHistory.Add(status);
         Registered = CanRegister;
         Status = Registered ? status : null;
         return Registered;
@@ -97,14 +101,27 @@ internal sealed class TrayTestShell : ITrayWindow, ITrayEntry
     public bool TryUpdate(string status)
     {
         Assert.True(Registered);
+        StatusHistory.Add(status);
+        BeforeEffect?.Invoke("update");
+        if (!CanUpdate)
+        {
+            return false;
+        }
+
         Status = status;
         return true;
     }
 
     public void Remove()
     {
-        Calls.Add("remove");
+        Record("remove");
         Registered = false;
         Status = null;
+    }
+
+    private void Record(string effect)
+    {
+        Calls.Add(effect);
+        BeforeEffect?.Invoke(effect);
     }
 }

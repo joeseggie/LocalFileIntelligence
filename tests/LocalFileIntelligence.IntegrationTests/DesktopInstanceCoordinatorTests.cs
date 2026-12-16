@@ -1,3 +1,5 @@
+using System.Collections.Concurrent;
+using LocalFileIntelligence.Desktop.Dashboard;
 using LocalFileIntelligence.Desktop.Tray;
 using LocalFileIntelligence.Infrastructure.Ipc;
 using static LocalFileIntelligence.IntegrationTests.RootTreeEnumeratorTests;
@@ -26,7 +28,7 @@ public sealed class DesktopInstanceCoordinatorTests
         ActivationScope scope = new();
         await using PrimaryHost host = new(scope);
         Assert.Equal(DesktopLaunchOutcome.Primary, (await host.StartAsync(
-            () => Parallel.For(0, 12, _ => host.Activation.Deliver("--exit C:\\synthetic.txt")))).Outcome);
+            () => Parallel.For(0, 12, _ => host.Activation.Deliver()))).Outcome);
         using CancellationTokenSource timeout = new(TestTimeout);
         await host.ReadStarted.Task.WaitAsync(timeout.Token);
         host.Dispatcher.RunPending();
@@ -106,7 +108,7 @@ public sealed class DesktopInstanceCoordinatorTests
         await using PrimaryHost replacement = new(scope);
         Assert.Equal(DesktopLaunchOutcome.Primary, (await old.StartAsync()).Outcome);
         await old.ReadStarted.Task.WaitAsync(TestTimeout);
-        old.Activation.Deliver("--exit");
+        old.Activation.Deliver();
 
         Task<DesktopExitResult> exit = old.Lifecycle.ExitAsync();
         Assert.False(exit.IsCompleted);
@@ -123,16 +125,80 @@ public sealed class DesktopInstanceCoordinatorTests
     }
 
     [Fact]
+    public async Task FailedPrimaryFactoryUnsubscribesAndReleasesTheKey()
+    {
+        ActivationScope scope = new();
+        Activation activation = new(scope);
+        DesktopInstanceCoordinator coordinator = new(activation, _ => false, TimeProvider.System, UnexpectedError);
+        IOException expected = new("Synthetic factory failure.");
+
+        Assert.Same(expected, await Assert.ThrowsAsync<IOException>(() => coordinator.StartAsync(_ => throw expected)));
+        Assert.Equal(1, activation.Releases);
+        Assert.Equal(0, activation.SubscriberCount);
+
+        await using PrimaryHost replacement = new(scope);
+        Assert.Equal(DesktopLaunchOutcome.Primary, (await replacement.StartAsync()).Outcome);
+    }
+
+    [Fact]
+    public async Task FailedTrayStartupRemovesTheIconAndCancelsTheStartedRead()
+    {
+        ActivationScope scope = new();
+        Activation activation = new(scope);
+        TrayTestDispatcher dispatcher = new();
+        using ManualResetEventSlim readStarted = new();
+        using CancellationTokenSource timeout = new(TestTimeout);
+        TaskCompletionSource<DashboardReadOutcome> pending = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        CancellationToken readToken = default;
+        TestClock clock = new();
+        DashboardRefreshController dashboard = TrayTestDashboard.Create(token =>
+        {
+            readToken = token;
+            readStarted.Set();
+            return pending.Task.WaitAsync(TestTimeout, token);
+        }, clock, dispatcher);
+        InvalidOperationException expected = new("Synthetic initial tray update failure.");
+        TrayTestShell shell = new()
+        {
+            BeforeEffect = effect =>
+            {
+                if (effect == "update")
+                {
+                    Assert.True(readStarted.Wait(TestTimeout));
+                    throw expected;
+                }
+            },
+        };
+        DesktopInstanceCoordinator coordinator = new(activation, dispatcher.TryPost, clock, UnexpectedError);
+        TrayLifecycle? attempted = null;
+
+        Assert.Same(expected, await Assert.ThrowsAsync<InvalidOperationException>(() => coordinator.StartAsync(release =>
+            attempted = new(dashboard, shell, shell, dispatcher.TryPost, clock, release, UnexpectedError))));
+        Assert.True(readToken.IsCancellationRequested);
+        Assert.False(shell.Registered);
+        Assert.Equal(1, activation.Releases);
+        Assert.Equal(0, activation.SubscriberCount);
+
+        TrayLifecycle lifecycle = Assert.IsType<TrayLifecycle>(attempted);
+        await dispatcher.RunUntilAsync(() => lifecycle.Completion.IsCompleted, timeout.Token);
+        Assert.Equal(DesktopOperationOutcome.Completed, (await lifecycle.Completion).Outcome);
+        Assert.Single(shell.Calls, call => call == "close");
+
+        await using PrimaryHost replacement = new(scope);
+        Assert.Equal(DesktopLaunchOutcome.Primary, (await replacement.StartAsync()).Outcome);
+    }
+
+    [Fact]
     public async Task RefusedDispatchIsReportedAndDoesNotConsumeFutureOpens()
     {
         await using PrimaryHost host = new(new());
         await host.StartAsync();
         host.AcceptActivation = false;
-        host.Activation.Deliver(null);
+        host.Activation.Deliver();
         Assert.Equal("DESKTOP_ACTIVATION_DISPATCH_UNAVAILABLE", Assert.Single(host.Errors));
 
         host.AcceptActivation = true;
-        host.Activation.Deliver(null);
+        host.Activation.Deliver();
         host.Dispatcher.RunPending();
         Assert.Equal(2, host.Shell.Calls.Count(call => call == "activate"));
     }
@@ -150,11 +216,12 @@ public sealed class DesktopInstanceCoordinatorTests
     private sealed class Activation(ActivationScope scope) : IDesktopActivation
     {
         public bool IsElevated { get; init; }
-        public event Action<object?>? Activated;
+        public event Action? Activated;
 
         internal int Registrations { get; private set; }
         internal int Redirects { get; private set; }
         internal int Releases { get; private set; }
+        internal int SubscriberCount => Activated?.GetInvocationList().Length ?? 0;
         internal Func<CancellationToken, Task>? Redirect { get; init; }
 
         public bool TryRegisterPrimary(string key)
@@ -171,7 +238,7 @@ public sealed class DesktopInstanceCoordinatorTests
                 return redirect(cancellationToken);
             }
 
-            Assert.IsType<Activation>(Volatile.Read(ref scope.Owner)).Deliver(null);
+            Assert.IsType<Activation>(Volatile.Read(ref scope.Owner)).Deliver();
             return Task.CompletedTask;
         }
 
@@ -181,16 +248,17 @@ public sealed class DesktopInstanceCoordinatorTests
             Releases++;
         }
 
-        internal void Deliver(object? payload) => Activated?.Invoke(payload);
+        internal void Deliver() => Activated?.Invoke();
     }
 
     private sealed class PrimaryHost(ActivationScope scope, bool blockRead = false) : IAsyncDisposable
     {
         private readonly TaskCompletionSource<DashboardReadOutcome> _read = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TestClock _clock = new();
         private TrayLifecycle? _lifecycle;
 
         internal Activation Activation { get; } = new(scope);
-        internal List<string> Errors { get; } = [];
+        internal ConcurrentQueue<string> Errors { get; } = new();
         internal TrayTestDispatcher Dispatcher { get; } = new();
         internal TrayTestShell Shell { get; } = new();
         internal TaskCompletionSource ReadStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -200,13 +268,13 @@ public sealed class DesktopInstanceCoordinatorTests
         internal Task<DesktopLaunchResult> StartAsync(Action? beforeReady = null)
         {
             DesktopInstanceCoordinator coordinator = new(
-                Activation, action => AcceptActivation && Dispatcher.TryPost(action), TimeProvider.System, Errors.Add);
+                Activation, action => AcceptActivation && Dispatcher.TryPost(action), _clock, Errors.Enqueue);
             return coordinator.StartAsync(release =>
             {
                 Assert.Null(_lifecycle);
                 beforeReady?.Invoke();
-                _lifecycle = new(TrayTestDashboard.Create(ReadAsync, TimeProvider.System, Dispatcher),
-                    Shell, Shell, Dispatcher.TryPost, TimeProvider.System, release, UnexpectedError);
+                _lifecycle = new(TrayTestDashboard.Create(ReadAsync, _clock, Dispatcher),
+                    Shell, Shell, Dispatcher.TryPost, _clock, release, UnexpectedError);
                 return _lifecycle;
             });
         }

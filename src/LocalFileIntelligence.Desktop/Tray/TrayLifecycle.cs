@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using LocalFileIntelligence.Desktop.Dashboard;
 
 namespace LocalFileIntelligence.Desktop.Tray;
@@ -49,22 +50,41 @@ internal sealed class TrayLifecycle(
         }
 
         _started = true;
-        dashboard.StateChanged += OnDashboardStateChanged;
-        Process(TrayInput.ShellRecreated);
-        if (_state.Mode == TrayMode.Hidden)
+        bool ready = false;
+        try
         {
-            Process(TrayInput.Open);
+            dashboard.StateChanged += OnDashboardStateChanged;
+            Process(TrayInput.ShellRecreated);
+            if (_state.Mode == TrayMode.Hidden)
+            {
+                Process(TrayInput.Open);
+            }
+
+            ready = true;
+        }
+        finally
+        {
+            if (!ready)
+            {
+                _ = ExitAsync();
+            }
         }
     }
 
     // True means that the native Close request must be canceled.
     internal bool Process(TrayInput input)
     {
+        if (input == TrayInput.CloseRequested && Completion.IsCompleted)
+        {
+            return false;
+        }
+
         TrayMode previous = _state.Mode;
         (_state, TrayEffect effects) = _state.Apply(input);
         if (effects.HasFlag(TrayEffect.BeginExit))
         {
-            BeginExit(effects.HasFlag(TrayEffect.Hide));
+            dashboard.StateChanged -= OnDashboardStateChanged;
+            _ = FinishExitAsync(effects.HasFlag(TrayEffect.Hide));
         }
         else
         {
@@ -181,41 +201,84 @@ internal sealed class TrayLifecycle(
         reportError("DESKTOP_TRAY_UNAVAILABLE");
     }
 
-    private void BeginExit(bool hide)
+    private async Task<DesktopOperationOutcome> TearDownAsync(bool hide)
     {
-        dashboard.StateChanged -= OnDashboardStateChanged;
-        tray.Remove();
-        if (hide)
+        // A failed shell or window operation must not skip the read drain or key release.
+        DesktopOperationOutcome outcome;
+        try
         {
-            window.Hide();
+            try
+            {
+                tray.Remove();
+            }
+            finally
+            {
+                if (hide)
+                {
+                    window.Hide();
+                }
+            }
+        }
+        finally
+        {
+            Task drain = Task.CompletedTask;
+            try
+            {
+                drain = dashboard.DisposeAsync().AsTask();
+            }
+            finally
+            {
+                try
+                {
+                    releaseInstance();
+                }
+                finally
+                {
+                    outcome = await DesktopOperation.WaitAsync(drain, clock).ConfigureAwait(false);
+                }
+            }
         }
 
-        Task drain = dashboard.DisposeAsync().AsTask();
-        releaseInstance();
-        _ = FinishExitAsync(drain);
+        return outcome;
     }
 
-    private async Task FinishExitAsync(Task drain)
+    private async Task FinishExitAsync(bool hide)
     {
-        DesktopOperationOutcome outcome = await DesktopOperation.WaitAsync(drain, clock).ConfigureAwait(false);
-        if (!DesktopOperation.TryPost(tryPost, () => CloseWindow(outcome)))
+        Task<DesktopOperationOutcome> teardown = TearDownAsync(hide);
+        // Await the non-generic task so adapter faults become a redacted Exit result.
+        await ((Task)teardown).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        DesktopOperationOutcome outcome = teardown.IsCompletedSuccessfully
+            ? teardown.Result : DesktopOperationOutcome.Failed;
+        bool posted = false;
+        try
         {
-            _exit.TrySetResult(new(DesktopOperationOutcome.Failed));
+            posted = DesktopOperation.TryPost(tryPost, () => CloseWindow(outcome));
+        }
+        finally
+        {
+            if (!posted)
+            {
+                _exit.TrySetResult(new(DesktopOperationOutcome.Failed));
+            }
         }
     }
 
     private void CloseWindow(DesktopOperationOutcome outcome)
     {
         Process(TrayInput.ExitFinished);
+        bool closed = false;
         try
         {
             window.Close();
+            closed = true;
         }
-        catch (InvalidOperationException)
+        catch (Exception failure) when (failure is InvalidOperationException or ExternalException or UnauthorizedAccessException)
         {
-            outcome = DesktopOperationOutcome.Failed;
+            // Report the adapter failure through Completion, without native error text.
         }
-
-        _exit.TrySetResult(new(outcome));
+        finally
+        {
+            _exit.TrySetResult(new(closed ? outcome : DesktopOperationOutcome.Failed));
+        }
     }
 }

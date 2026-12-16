@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using System.Threading.Channels;
 using LocalFileIntelligence.Contracts.V1;
 using LocalFileIntelligence.Desktop.Dashboard;
@@ -10,27 +11,53 @@ namespace LocalFileIntelligence.IntegrationTests;
 public sealed class TrayLifecycleTests
 {
     [Fact]
-    public void CloseAndSessionEndSelectDistinctEffects()
+    public void InteractiveInputsSelectWindowAndTrayEffects()
     {
         TrayState visible = new(TrayMode.Visible, IconRegistered: true);
+        TrayState hidden = visible with { Mode = TrayMode.Hidden };
+        TrayState noIcon = visible with { IconRegistered = false };
         TrayState pending = visible with { SessionEnding = true };
         TrayState exiting = new(TrayMode.Exiting);
         (TrayState Start, TrayInput Input, TrayState End, TrayEffect Effects)[] cases =
         [
-            (visible, TrayInput.CloseRequested, visible with { Mode = TrayMode.Hidden }, TrayEffect.CancelClose | TrayEffect.Hide),
-            (visible with { IconRegistered = false }, TrayInput.CloseRequested, exiting,
-                TrayEffect.CancelClose | TrayEffect.Hide | TrayEffect.BeginExit),
+            (hidden, TrayInput.Open, visible, TrayEffect.Show | TrayEffect.Activate),
+            (visible, TrayInput.Open, visible, TrayEffect.Activate),
+            (visible, TrayInput.WindowHidden, hidden, TrayEffect.None),
+            (hidden, TrayInput.WindowVisible, visible, TrayEffect.None),
+            (hidden, TrayInput.ShellRecreated, hidden, TrayEffect.RegisterIcon),
+            (noIcon, TrayInput.IconRegistered, visible, TrayEffect.None),
+            (hidden, TrayInput.IconUnavailable, noIcon, TrayEffect.Show | TrayEffect.Activate),
+            (visible, TrayInput.IconUnavailable, noIcon, TrayEffect.None),
+            (visible, TrayInput.CloseRequested, hidden, TrayEffect.CancelClose | TrayEffect.Hide),
+            (noIcon, TrayInput.CloseRequested, exiting, TrayEffect.CancelClose | TrayEffect.Hide | TrayEffect.BeginExit),
+            (visible, TrayInput.SessionEndPending, pending, TrayEffect.None),
             (pending, TrayInput.CloseRequested, pending, TrayEffect.CancelClose),
             (pending, TrayInput.SessionEndCanceled, visible, TrayEffect.None),
             (pending, TrayInput.SessionEndConfirmed, exiting with { SessionEnding = true }, TrayEffect.BeginExit),
-            (exiting, TrayInput.CloseRequested, exiting, TrayEffect.CancelClose),
-            (exiting, TrayInput.Open, exiting, TrayEffect.None),
-            (exiting, TrayInput.ShellRecreated, exiting, TrayEffect.None),
-            (exiting, TrayInput.ExitFinished, new(TrayMode.Closed), TrayEffect.None),
+            (pending, TrayInput.ExitRequested, exiting with { SessionEnding = true }, TrayEffect.BeginExit),
+            (visible, TrayInput.ExitRequested, exiting, TrayEffect.Hide | TrayEffect.BeginExit),
         ];
         foreach (var (start, input, end, effects) in cases)
         {
             Assert.Equal((end, effects), start.Apply(input));
+        }
+    }
+
+    [Fact]
+    public void TeardownIgnoresEveryInputExceptThePendingAndFinalClose()
+    {
+        TrayState exiting = new(TrayMode.Exiting);
+        TrayState closed = new(TrayMode.Closed);
+        foreach (TrayInput input in Enum.GetValues<TrayInput>())
+        {
+            var expected = input switch
+            {
+                TrayInput.CloseRequested => (exiting, TrayEffect.CancelClose),
+                TrayInput.ExitFinished => (closed, TrayEffect.None),
+                _ => (exiting, TrayEffect.None),
+            };
+            Assert.Equal(expected, exiting.Apply(input));
+            Assert.Equal((closed, TrayEffect.None), closed.Apply(input));
         }
     }
 
@@ -99,6 +126,8 @@ public sealed class TrayLifecycleTests
             harness.Lifecycle.Process(TrayInput.ShellRecreated);
             Assert.True(harness.Shell.Registered);
             Assert.Single(harness.Shell.Calls, call => call == "show");
+            Assert.Equal(3, harness.Shell.Calls.Count(call => call == "register"));
+            Assert.DoesNotContain("remove", harness.Shell.Calls);
             harness.Shell.CanRegister = false;
             harness.Lifecycle.Process(TrayInput.ShellRecreated);
             Assert.Equal(2, harness.Shell.Calls.Count(call => call == "show"));
@@ -114,6 +143,71 @@ public sealed class TrayLifecycleTests
         DesktopExitResult result = await harness.CompleteExitAsync();
         Assert.Equal(DesktopOperationOutcome.Completed, result.Outcome);
         Assert.Single(harness.Shell.Calls, call => call == "close");
+    }
+
+    [Fact]
+    public async Task FailedHideStatusUpdateMakesTheWindowReachableAgain()
+    {
+        await using Harness harness = new();
+        harness.Lifecycle.Start();
+        (await harness.NextReadAsync()).Reply.SetResult(TrayTestDashboard.Ready());
+        await harness.WaitForStatusAsync("Service healthy");
+        harness.Shell.CanUpdate = false;
+
+        Assert.True(harness.Lifecycle.Process(TrayInput.CloseRequested));
+
+        Assert.Equal(new[] { "hide", "remove", "show", "activate" }, harness.Shell.Calls.TakeLast(4));
+        Assert.False(harness.Shell.Registered);
+        Assert.Equal("DESKTOP_TRAY_UNAVAILABLE", Assert.Single(harness.Errors));
+    }
+
+    [Theory]
+    [InlineData("remove")]
+    [InlineData("hide")]
+    [InlineData("release")]
+    [InlineData("close")]
+    public async Task AdapterFaultDoesNotPreventTheRestOfExit(string failingEffect)
+    {
+        await using Harness harness = new();
+        harness.Lifecycle.Start();
+        Attempt attempt = await harness.NextReadAsync();
+        harness.Shell.BeforeEffect = FailSelectedEffect;
+        harness.Releasing = () => FailSelectedEffect("release");
+
+        Task<DesktopExitResult> exit = harness.Lifecycle.ExitAsync();
+        Assert.Same(exit, harness.Lifecycle.ExitAsync());
+        Assert.True(attempt.Token.IsCancellationRequested);
+        Assert.Equal(new[] { "remove", "hide", "release" }, harness.Shell.Calls.TakeLast(3));
+
+        DesktopExitResult result = await harness.CompleteExitAsync();
+        Assert.Equal(DesktopOperationOutcome.Failed, result.Outcome);
+        Assert.Equal("DESKTOP_SHUTDOWN_FAILED", result.ErrorCode);
+        Assert.Single(harness.Shell.Calls, call => call == "close");
+        Assert.False(harness.Lifecycle.Process(TrayInput.CloseRequested));
+
+        void FailSelectedEffect(string effect)
+        {
+            if (effect == failingEffect)
+            {
+                throw new COMException("private synthetic exception");
+            }
+        }
+    }
+
+    [Fact]
+    public async Task RefusedFinalDispatchDoesNotKeepCancelingClose()
+    {
+        await using Harness harness = new();
+        harness.Lifecycle.Start();
+        await harness.NextReadAsync();
+        harness.AcceptExitDispatch = false;
+
+        DesktopExitResult result = await harness.Lifecycle.ExitAsync().WaitAsync(TestTimeout);
+
+        Assert.Equal("DESKTOP_SHUTDOWN_FAILED", result.ErrorCode);
+        Assert.False(harness.Shell.Registered);
+        Assert.False(harness.Lifecycle.Process(TrayInput.CloseRequested));
+        Assert.DoesNotContain("close", harness.Shell.Calls);
     }
 
     [Fact]
@@ -152,13 +246,15 @@ public sealed class TrayLifecycleTests
         await using Harness harness = new();
         harness.Lifecycle.Start();
         (await harness.NextReadAsync()).Reply.SetException(new TimeoutException("private synthetic exception"));
-        Assert.Contains("Checking status...", harness.Shell.Status);
 
         _ = harness.Lifecycle.ExitAsync();
         DesktopExitResult result = await harness.CompleteExitAsync();
+        harness.Dispatcher.RunPending();
         Assert.Equal(DesktopOperationOutcome.Failed, result.Outcome);
         Assert.Equal("DESKTOP_SHUTDOWN_FAILED", result.ErrorCode);
         Assert.Single(harness.Shell.Calls, call => call == "close");
+        Assert.DoesNotContain(harness.Shell.StatusHistory, text =>
+            text.Contains("healthy", StringComparison.OrdinalIgnoreCase) || text.Contains("private", StringComparison.Ordinal));
     }
 
     [Fact]
@@ -201,47 +297,75 @@ public sealed class TrayLifecycleTests
         await harness.WaitForStatusAsync("Service healthy");
     }
 
+    [Theory]
+    [InlineData(null, "Status unavailable")]
+    [InlineData(DashboardHealth.Degraded, "Service degraded")]
+    [InlineData(DashboardHealth.Unknown, "Service health unknown")]
+    public void HiddenTrayQualifiesHealthThatIsNotKnownToBeGood(DashboardHealth? health, string expected)
+    {
+        DashboardReadOutcome ready = TrayTestDashboard.Ready(health ?? DashboardHealth.Healthy);
+        DashboardState state = new() { Outcome = ready, Snapshot = health is null ? null : ready.Snapshot };
+
+        Assert.Equal($"Local File Intelligence: {expected}", TrayStatusText.For(state, visible: true, checkingAfterResume: false));
+        Assert.Equal($"Local File Intelligence: Last check: {expected}. Open to retry.",
+            TrayStatusText.For(state, visible: false, checkingAfterResume: false));
+    }
+
+    [Theory]
+    [InlineData(DashboardReadState.StatusBusy, "Service busy")]
+    [InlineData(DashboardReadState.ServiceNotReachable, "Service unavailable")]
+    [InlineData(DashboardReadState.TimedOut, "Status check timed out")]
+    [InlineData(DashboardReadState.AccessDenied, "Status access denied")]
+    [InlineData(DashboardReadState.CapabilityUnavailable, "Status access not configured")]
+    [InlineData(DashboardReadState.IdentityUnverified, "Service identity unverified")]
+    [InlineData(DashboardReadState.Incompatible, "Service version incompatible")]
+    public void VisibleTrayDistinguishesServiceAndAccessFailures(DashboardReadState outcome, string expected) =>
+        Assert.Equal($"Local File Intelligence: {expected}",
+            TrayStatusText.For(new() { Outcome = new(outcome) }, visible: true, checkingAfterResume: false));
+
     [Fact]
     public void StatusStaysBoundedAndRedactedAcrossEveryReadOutcome()
     {
         const string prefix = "Local File Intelligence: ";
-        DashboardReadOutcome ready = TrayTestDashboard.Ready();
-        foreach (DashboardReadState outcome in Enum.GetValues<DashboardReadState>().Append((DashboardReadState)int.MaxValue))
+        bool[] options = [false, true];
+        DashboardHealth?[] healthCases = [null, DashboardHealth.Healthy, DashboardHealth.Degraded, DashboardHealth.Unknown];
+        DashboardPauseReason?[] pauses = [null, DashboardPauseReason.RetryExhausted, DashboardPauseReason.TerminalFailure];
+        var cases = from outcome in Enum.GetValues<DashboardReadState>().Append((DashboardReadState)int.MaxValue)
+                    from health in healthCases
+                    from visible in options
+                    from stale in options
+                    from refreshing in options
+                    from checking in options
+                    from pause in pauses
+                    select (outcome, health, visible, stale, refreshing, checking, pause);
+        foreach (var (outcome, health, visible, stale, refreshing, checking, pause) in cases)
         {
-            foreach (bool visible in new[] { false, true })
+            DashboardReadOutcome ready = TrayTestDashboard.Ready(health ?? DashboardHealth.Healthy);
+            DashboardState state = new()
             {
-                foreach (bool stale in new[] { false, true })
-                {
-                    foreach (bool refreshing in new[] { false, true })
-                    {
-                        foreach (DashboardPauseReason? pause in new DashboardPauseReason?[]
-                        {
-                            null, DashboardPauseReason.RetryExhausted, DashboardPauseReason.TerminalFailure,
-                        })
-                        {
-                            DashboardState state = new()
-                            {
-                                Outcome = ready with { State = outcome },
-                                Snapshot = ready.Snapshot,
-                                LastAttemptAt = ready.Snapshot?.EvaluatedAt,
-                                IsStale = stale,
-                                IsRefreshing = refreshing,
-                                PauseReason = pause,
-                            };
-                            string text = TrayStatusText.For(state, visible, checkingAfterResume: false);
-                            Assert.StartsWith(prefix, text);
-                            Assert.InRange(text.Length, prefix.Length + 1, 127);
-                            Assert.DoesNotContain("867539", text);
-                            Assert.DoesNotContain("921486", text);
-                            Assert.DoesNotContain("2026", text);
-                            Assert.DoesNotContain("69f029e0", text);
-                            if (!visible || outcome != DashboardReadState.Ready || stale || refreshing || pause is not null)
-                            {
-                                Assert.DoesNotContain("healthy", text);
-                            }
-                        }
-                    }
-                }
+                Outcome = ready with { State = outcome },
+                Snapshot = health is null ? null : ready.Snapshot,
+                LastAttemptAt = ready.Snapshot?.EvaluatedAt,
+                IsStale = stale,
+                IsRefreshing = refreshing,
+                PauseReason = pause,
+            };
+            string text = TrayStatusText.For(state, visible, checking);
+            Assert.StartsWith(prefix, text);
+            Assert.InRange(text.Length, prefix.Length + 1, 127);
+            Assert.DoesNotContain("867539", text);
+            Assert.DoesNotContain("921486", text);
+            Assert.DoesNotContain("2026", text);
+            Assert.DoesNotContain("69f029e0", text);
+            if (visible && checking)
+            {
+                Assert.Equal(prefix + "Checking status...", text);
+            }
+
+            if (!visible || outcome != DashboardReadState.Ready || health != DashboardHealth.Healthy
+                || stale || refreshing || checking || pause is not null)
+            {
+                Assert.DoesNotContain("healthy", text);
             }
         }
     }
@@ -263,7 +387,11 @@ public sealed class TrayLifecycleTests
             _ignoreCancellation = ignoreCancellation;
             Clock = new() { TimerCreated = due => _timers.Writer.TryWrite(due) };
             Dashboard = TrayTestDashboard.Create(ReadAsync, Clock, Dispatcher);
-            Lifecycle = new(Dashboard, Shell, Shell, Dispatcher.TryPost, Clock, () => Shell.Calls.Add("release"), Errors.Add);
+            Lifecycle = new(Dashboard, Shell, Shell, action => AcceptExitDispatch && Dispatcher.TryPost(action), Clock, () =>
+            {
+                Shell.Calls.Add("release");
+                Releasing?.Invoke();
+            }, Errors.Add);
         }
 
         internal TrayTestDispatcher Dispatcher { get; } = new();
@@ -272,6 +400,8 @@ public sealed class TrayLifecycleTests
         internal DashboardRefreshController Dashboard { get; }
         internal TrayLifecycle Lifecycle { get; }
         internal TestClock Clock { get; }
+        internal Action? Releasing { get; set; }
+        internal bool AcceptExitDispatch { get; set; } = true;
         internal bool HasReadWaiting => _attempts.Reader.TryPeek(out _);
 
         internal ValueTask<Attempt> NextReadAsync() => _attempts.Reader.ReadAsync(_stop.Token);
