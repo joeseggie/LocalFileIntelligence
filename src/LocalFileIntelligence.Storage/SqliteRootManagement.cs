@@ -1,5 +1,6 @@
 using LocalFileIntelligence.Application.Persistence;
 using Microsoft.Data.Sqlite;
+using SQLitePCL;
 
 namespace LocalFileIntelligence.Storage;
 
@@ -21,6 +22,10 @@ internal enum RootWriteStage { BeforeWriter, WriterAcquired, BeforeDml, AfterDml
 internal sealed class SqliteRootManagement(SqliteConnectionFactory factory, TimeProvider clock, TimeProvider admissionClock,
     Func<RootWriteStage, CancellationToken, Task>? checkpoint = null)
 {
+    private const int BeginTimeoutSeconds = 1;
+    // Admission gets half the remaining request time; leave time for retry granularity and the reply.
+    private static readonly TimeSpan MinimumBeginBudget = TimeSpan.FromSeconds(BeginTimeoutSeconds + 0.5) / 2;
+
     internal async Task<T> ApplyAsync<T>(IpcCredential credential, RootMutation mutation, Func<TimeSpan> admissionBudget,
         Func<RootMutationResult, T> project, Action enteringCommit, Action<RootMutationResult> committed,
         CancellationToken token)
@@ -62,20 +67,32 @@ internal sealed class SqliteRootManagement(SqliteConnectionFactory factory, Time
             }
 
             token.ThrowIfCancellationRequested();
+            if (admissionBudget() < MinimumBeginBudget)
+            {
+                return project(new(Rejection: RootMutationRejection.Busy));
+            }
+
             SqliteTransaction transaction;
-            int defaultTimeout = writer.Connection.DefaultTimeout;
+            SqliteConnection connection = writer.Connection;
+            sqlite3 handle = connection.Handle ?? throw new InvalidOperationException("The writer is not open.");
+            int defaultTimeout = connection.DefaultTimeout;
+            // A native busy handler can block a call before the provider checks its managed timeout.
+            SqliteException.ThrowExceptionForRC(raw.sqlite3_busy_timeout(handle, 0), handle);
             try
             {
-                writer.Connection.DefaultTimeout = 1;
-                transaction = writer.Connection.BeginTransaction(deferred: false);
+                connection.DefaultTimeout = BeginTimeoutSeconds;
+                transaction = connection.BeginTransaction(deferred: false);
             }
             catch (SqliteException error) when (IsContended(error))
             {
+                token.ThrowIfCancellationRequested();
                 return project(new(Rejection: RootMutationRejection.Busy));
             }
             finally
             {
-                writer.Connection.DefaultTimeout = defaultTimeout;
+                connection.DefaultTimeout = defaultTimeout;
+                SqliteException.ThrowExceptionForRC(
+                    raw.sqlite3_busy_timeout(handle, SqliteConnectionFactory.BusyTimeoutMilliseconds), handle);
             }
 
             await using (transaction.ConfigureAwait(false))
@@ -224,5 +241,6 @@ internal sealed class SqliteRootManagement(SqliteConnectionFactory factory, Time
         && string.Equals(current.VolumeIdentity, verified.VolumeIdentity, StringComparison.OrdinalIgnoreCase)
         && current.DirectoryIdentity == verified.DirectoryIdentity;
 
-    private static bool IsContended(SqliteException error) => (error.SqliteErrorCode & 0xFF) is 5 or 6;
+    private static bool IsContended(SqliteException error) =>
+        (error.SqliteErrorCode & 0xFF) is raw.SQLITE_BUSY or raw.SQLITE_LOCKED;
 }

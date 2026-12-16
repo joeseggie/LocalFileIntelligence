@@ -51,7 +51,8 @@ internal sealed class RootManagementController(IRootManagementClient client, IRo
         var outcome = await client.EnrollAsync(new() { SelectedPath = path }, token).ConfigureAwait(false);
         if (outcome is { State: RootControlState.Succeeded, Result: { } registered })
         {
-            Upsert(registered);
+            bool alreadyRegistered = registered.Enabled || State.Roots.Any(root => root.RootId == registered.RootId);
+            Upsert(registered, RootManagementCopy.Registered(alreadyRegistered));
         }
         else
         {
@@ -70,7 +71,7 @@ internal sealed class RootManagementController(IRootManagementClient client, IRo
         if (outcome is { State: RootControlState.Succeeded, Result: { } managed }
             && managed.RootId == root.RootId && managed.Enabled == enabled)
         {
-            Upsert(managed);
+            Upsert(managed, RootManagementCopy.Enablement(enabled));
         }
         else
         {
@@ -142,11 +143,11 @@ internal sealed class RootManagementController(IRootManagementClient client, IRo
         return confirmed;
     }
 
-    private void Upsert(ManagedRoot root) => Update(state => state with
+    private void Upsert(ManagedRoot root, string message) => Update(state => state with
     {
         Roots = [.. state.Roots.Where(item => item.RootId != root.RootId).Append(root).OrderBy(static item => item.RootId)],
         SelectedRootId = root.RootId,
-        Notice = new(RootControlState.Succeeded, RootManagementState.RegistrationLabel(root) ?? "Root enabled."),
+        Notice = new(RootControlState.Succeeded, message),
     });
 
     private async Task FailedAsync<T>(RootControlOutcome<T> outcome, CancellationToken token) where T : class

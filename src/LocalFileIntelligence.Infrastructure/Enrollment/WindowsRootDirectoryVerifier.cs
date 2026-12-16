@@ -72,31 +72,30 @@ public sealed class WindowsRootDirectoryVerifier : IRootDirectoryVerifier
             directory = null;
             return verified;
         }
-        catch (OwnerContextException)
+        catch (Exception error) when (error is OwnerContextException or DirectoryVerificationException
+            or DirectoryNativeException or FormatException)
         {
-            throw new RootControlVerificationException(RootVerificationFailure.OwnerUnavailable);
-        }
-        catch (DirectoryVerificationException error)
-        {
-            throw new RootControlVerificationException(error.Issue is DirectoryVerificationIssue.Unsafe
-                or DirectoryVerificationIssue.UnsupportedVolume or DirectoryVerificationIssue.OfflinePlaceholder
-                || registered is null && error.Issue == DirectoryVerificationIssue.NotDirectory
-                ? RootVerificationFailure.Unsupported : RootVerificationFailure.Unverified);
-        }
-        catch (DirectoryNativeException error)
-        {
-            throw new RootControlVerificationException(WindowsDirectoryErrors.IsUnsupportedSelection(error, registered is null)
-                ? RootVerificationFailure.Unsupported : RootVerificationFailure.Unverified);
-        }
-        catch (FormatException)
-        {
-            throw new RootControlVerificationException(RootVerificationFailure.Unverified);
+            throw new RootControlVerificationException(ClassifyControlFailure(error, enrolling: registered is null));
         }
         finally
         {
             directory?.Dispose();
         }
     }
+
+    internal static RootVerificationFailure ClassifyControlFailure(Exception error, bool enrolling) => error switch
+    {
+        OwnerContextException => RootVerificationFailure.OwnerUnavailable,
+        DirectoryVerificationException
+        {
+            Issue: DirectoryVerificationIssue.Unsafe or DirectoryVerificationIssue.UnsupportedVolume
+            or DirectoryVerificationIssue.OfflinePlaceholder
+        } => RootVerificationFailure.Unsupported,
+        DirectoryVerificationException { Issue: DirectoryVerificationIssue.NotDirectory } when enrolling => RootVerificationFailure.Unsupported,
+        DirectoryNativeException native when WindowsDirectoryErrors.IsUnsupportedSelection(native, enrolling) => RootVerificationFailure.Unsupported,
+        DirectoryVerificationException or DirectoryNativeException or FormatException => RootVerificationFailure.Unverified,
+        _ => throw new ArgumentException("The exception is not a control verification failure.", nameof(error)),
+    };
 
     internal static SafeFileHandle OpenForScan(IndexRoot root, out ulong volumeSerial, CancellationToken cancellationToken)
     {
@@ -326,7 +325,7 @@ public sealed class WindowsRootDirectoryVerifier : IRootDirectoryVerifier
     private static DirectoryVerificationException UnavailableBindingVolume() =>
         new(DirectoryVerificationIssue.Unavailable, "The registered fixed volume is not currently bound to this drive.");
 
-    private sealed class OwnerContextException()
+    internal sealed class OwnerContextException()
         : UnauthorizedAccessException("Root enrollment requires a Windows owner account.");
 
     private sealed class BindingLossException(RootBindingLossKind kind) : IOException("The registered directory binding was lost.")

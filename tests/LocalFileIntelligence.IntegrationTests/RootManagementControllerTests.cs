@@ -36,7 +36,8 @@ public sealed class RootManagementControllerTests
         client.Enrollment = Ok(registered);
         Assert.True(await controller.RegisterAsync());
         Assert.Equal(picker.Path, Assert.Single(client.Enrollments));
-        Assert.Equal("Registered, not indexing", controller.State.Notice?.Message);
+        Assert.Equal("Folder registered. Registration alone doesn't index it.", controller.State.Notice?.Message);
+        Assert.Equal("Registered, not indexing", RootManagementState.RegistrationLabel(controller.State.Roots[1]));
         Assert.Equal(2, controller.State.SelectedRootId);
 
         confirmation.Allow = false;
@@ -54,6 +55,27 @@ public sealed class RootManagementControllerTests
         await controller.SetEnabledAsync(true);
         Assert.True(Assert.Single(client.Changes).Enabled);
         Assert.True(controller.State.Roots[1].Enabled);
+        Assert.Equal("Root enabled.", controller.State.Notice?.Message);
+    }
+
+    [Theory]
+    [InlineData(true, true)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    public async Task RegistrationReportsThatAnExistingRootsStateWasKept(bool alreadyListed, bool enabled)
+    {
+        ManagedRoot existing = Root(1, @"C:\Synthetic\Existing", enabled);
+        FakeClient client = new() { Enrollment = Ok(existing) };
+        client.Pages.Enqueue(alreadyListed ? Page([existing]) : Page([]));
+        await using RootManagementController controller = new(client, new Picker { Path = existing.CanonicalPath },
+            new Confirmations(), PostInline, new());
+        await controller.RefreshAsync();
+
+        Assert.True(await controller.RegisterAsync());
+
+        Assert.Equal(existing, Assert.Single(controller.State.Roots));
+        Assert.Equal("This folder is already registered; its current state was kept.", controller.State.Notice?.Message);
+        Assert.Empty(client.Changes);
     }
 
     [Fact]
@@ -131,6 +153,8 @@ public sealed class RootManagementControllerTests
         }
 
         await controller.SetEnabledAsync(false);
+        Assert.False(Assert.Single(controller.State.Roots).Enabled);
+        Assert.Equal("Root disabled. Its registration was kept.", controller.State.Notice?.Message);
         await controller.RemoveAsync();
         Assert.True(controller.State.IsEmpty);
         Assert.Equal(new[] { RootAction.Disable, RootAction.Remove }, confirmation.Requests.Select(static request => request.Action));

@@ -15,6 +15,7 @@ using LocalFileIntelligence.Infrastructure.Ipc;
 using LocalFileIntelligence.Storage;
 using LocalFileIntelligence.WindowsService;
 using LocalFileIntelligence.WindowsService.Ipc;
+using Microsoft.Data.Sqlite;
 using static LocalFileIntelligence.IntegrationTests.NamedPipeAuthorizationTests;
 using static LocalFileIntelligence.IntegrationTests.NamedPipeEndpointTests;
 using static LocalFileIntelligence.IntegrationTests.PipeAuthorizationFixture;
@@ -82,6 +83,10 @@ public sealed partial class WorkerHostTests
         }
 
         Directory.Move(selected, selected + "-old");
+        await File.WriteAllTextAsync(selected, "synthetic directory replacement", host.Token);
+        Assert.Equal(IpcErrorCodes.RootVerificationFailed,
+            (await client.SetEnabledAsync(new() { RootId = enrolled.RootId, Enabled = true }, host.Token)).Code);
+        File.Delete(selected);
         Directory.CreateDirectory(selected);
         Assert.Equal(IpcErrorCodes.RootOverlap, (await client.EnrollAsync(new() { SelectedPath = selected }, host.Token)).Code);
         Assert.Equal(IpcErrorCodes.RootVerificationFailed,
@@ -209,9 +214,82 @@ public sealed partial class WorkerHostTests
         Assert.False(Success(await host.Client.EnrollAsync(selection, host.Token)).Enabled);
     }
 
+    [WindowsFact]
+    public async Task SqliteWriterContentionReturnsKnownBusyBeforeTheControlDeadline()
+    {
+        await SeedRootControlsAsync();
+        TaskCompletionSource leaseAcquired = NewRootSignal(), enter = NewRootSignal();
+        await using RootControlHost host = new(Data, new(Ipc: new(
+            Timing: PipeServerTiming.Default with { Control = TimeSpan.FromSeconds(2) },
+            Roots: new(WriteCheckpoint: async (stage, token) =>
+            {
+                if (stage == RootWriteStage.WriterAcquired && leaseAcquired.TrySetResult())
+                {
+                    await enter.Task.WaitAsync(token);
+                }
+            }))));
+        SqliteConnectionFactory store = await host.ReadyAsync();
+        var selection = new EnrollRootRequest { SelectedPath = CreateDirectory("sqlite-writer-pressure") };
+        await using SqliteConnection external = new(new SqliteConnectionStringBuilder
+        {
+            DataSource = store.DatabasePath,
+            Mode = SqliteOpenMode.ReadWrite,
+            Pooling = false,
+        }.ToString());
+        await external.OpenAsync(host.Token);
+        Task<RootControlOutcome<ManagedRoot>> enrollment = host.Client.EnrollAsync(selection, host.Token);
+        try
+        {
+            await leaseAcquired.Task.WaitAsync(host.Token);
+            // Take the independent lock after factory setup so contention occurs at BEGIN IMMEDIATE.
+            await using SqliteTransaction held = external.BeginTransaction(deferred: false);
+            enter.SetResult();
+            RootControlOutcome<ManagedRoot> busy = await enrollment;
+            Assert.Equal(RootControlState.Busy, busy.State);
+            Assert.NotEqual(Guid.Empty, Assert.IsType<Guid>(busy.CorrelationId));
+            Assert.Empty(await new SqliteIndexRootRepository(store).ListAsync(host.Token));
+            Assert.Equal(0, await ScalarAsync<long>(store, "SELECT count(*) FROM index_jobs;"));
+        }
+        finally
+        {
+            enter.TrySetResult();
+        }
+
+        Assert.False(Success(await host.Client.EnrollAsync(selection, host.Token)).Enabled);
+    }
+
+    [WindowsFact]
+    public async Task WriterAdmissionReturnsKnownBusyWhenThereIsNotEnoughTimeToEnterTheTransaction()
+    {
+        await SeedRootControlsAsync();
+        TestClock clock = new();
+        int first = 1;
+        await using RootControlHost host = new(Data, new(Ipc: new(Clock: clock,
+            Timing: PipeServerTiming.Default with { Control = TimeSpan.FromSeconds(2) },
+            Roots: new(WriteCheckpoint: (stage, _) =>
+            {
+                if (stage == RootWriteStage.WriterAcquired && Interlocked.Exchange(ref first, 0) == 1)
+                {
+                    clock.Advance(TimeSpan.FromSeconds(1));
+                }
+
+                return Task.CompletedTask;
+            }))));
+        await host.ReadyAsync();
+        var selection = new EnrollRootRequest { SelectedPath = CreateDirectory("writer-without-headroom") };
+
+        RootControlOutcome<ManagedRoot> busy = await host.Client.EnrollAsync(selection, host.Token);
+
+        Assert.Equal(RootControlState.Busy, busy.State);
+        Assert.NotEqual(Guid.Empty, Assert.IsType<Guid>(busy.CorrelationId));
+        Assert.Empty(Success(await host.Client.ListAsync(new(), host.Token)).Roots);
+        Assert.False(Success(await host.Client.EnrollAsync(selection, host.Token)).Enabled);
+    }
+
     [WindowsTheory]
     [InlineData(false, false)]
     [InlineData(false, true)]
+    [InlineData(true, false)]
     [InlineData(true, true)]
     public async Task RootCleanupHonorsTheFirstDmlBoundary(bool remove, bool admitted)
     {
@@ -269,6 +347,8 @@ public sealed partial class WorkerHostTests
             Assert.Equal(admitted ? 0 : 1, await ScalarAsync<long>(store, "SELECT count(*) FROM file_entries WHERE sha256 IS NOT NULL;"));
             Assert.Equal(admitted ? "cancelled" : "queued",
                 await ScalarAsync<string>(store, "SELECT status FROM index_jobs WHERE dedupe_key = 'synthetic-future';"));
+            Assert.Equal(1, await ScalarAsync<long>(store, "SELECT count(*) FROM excluded_paths WHERE root_id = 1;"));
+            Assert.Equal(1, await ScalarAsync<long>(store, "SELECT count(*) FROM client_root_grants WHERE root_id = 1;"));
         }
 
         Assert.Equal(admitted ? 0 : 1, await SyntheticFtsCountAsync(store));
@@ -408,7 +488,15 @@ public sealed partial class WorkerHostTests
             else
             {
                 Assert.Equal(ScanTerminalReason.PolicyChanged, (await scans.GetLatestAsync(1))?.Reason);
-                Assert.Equal(1, await ScalarAsync<long>(store, "SELECT count(*) FROM file_entries WHERE root_id = 1 AND is_deleted = 0;"));
+                Assert.Equal("cached.txt:0", await ScalarAsync<string>(store,
+                    "SELECT group_concat(relative_path || ':' || is_deleted) FROM file_entries WHERE root_id = 1;"));
+                IndexRoot disabled = Assert.IsType<IndexRoot>(await new SqliteIndexRootRepository(store).GetByIdAsync(1, host.Token));
+                Assert.False(disabled.Enabled);
+                Assert.Equal(IndexRootStatus.Pending, disabled.Status);
+                Assert.Equal(0, await ScalarAsync<long>(store,
+                    "SELECT count(*) FROM index_jobs WHERE root_id = 1 AND status IN ('queued', 'running');"));
+                Assert.Equal("cancelled", await ScalarAsync<string>(store,
+                    "SELECT status FROM index_jobs WHERE root_id = 1 AND dedupe_key = 'synthetic-future';"));
             }
         }
         finally

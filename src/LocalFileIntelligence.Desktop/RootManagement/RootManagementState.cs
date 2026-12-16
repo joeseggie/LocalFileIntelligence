@@ -48,6 +48,12 @@ internal static class RootManagementCopy
         _ => throw new ArgumentOutOfRangeException(nameof(action)),
     });
 
+    internal static string Registered(bool alreadyRegistered) => alreadyRegistered
+        ? "This folder is already registered; its current state was kept."
+        : "Folder registered. Registration alone doesn't index it.";
+
+    internal static string Enablement(bool enabled) => enabled ? "Root enabled." : "Root disabled. Its registration was kept.";
+
     internal static string Reindex(ReindexDisposition disposition) =>
         (disposition == ReindexDisposition.Queued ? "Reindex queued." : "A reindex is already queued.") +
         " The existing retry interval can be 30 minutes, and other work can delay the start further. This does not report when indexing will finish.";

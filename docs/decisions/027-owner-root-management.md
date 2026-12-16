@@ -33,12 +33,18 @@ reindexing reopens the original binding. Disable and remove do not open it.
 Use the same bounded settle gate for owner mutations and list snapshots, acquired
 before verification or a writer lease. It does not gate queries, the dashboard,
 or indexing. Recheck the bound control credential and current root data in the
-same immediate writer transaction. The last request-cancellation check is before
-the first mutating DML. Once that statement is admitted, let DML, triggers,
-readback and transaction settlement drain without request cancellation. Separately
-latch commit entry so commit errors, post-commit faults and release denial cannot
-produce a definitive failure for a possibly committed write. The transport retains
-its timeout/stop/peer-loss precedence and leases the slot and storage through drain.
+same immediate writer transaction. Enter only if at least 1.5 seconds remain in
+the request. For `BEGIN IMMEDIATE`, disable SQLite's native busy wait and use
+the provider's one-second retry timeout. Restore both settings after entry;
+background writers are unchanged. This bounds contention retries, not the
+wall-clock time of synchronous I/O.
+
+The last request-cancellation check is before the first mutating DML. Once that
+statement is admitted, let DML, triggers, readback and transaction settlement
+drain without request cancellation. Separately latch commit entry so commit
+errors, post-commit faults and release denial cannot produce a definitive failure
+for a possibly committed write. The transport retains its timeout/stop/peer-loss
+precedence and leases the slot and storage through drain.
 
 Enable/disable preserves pause and otherwise returns to pending when enablement
 changes. Unchanged enablement is a no-op. Enable to pending queues a reconciliation
