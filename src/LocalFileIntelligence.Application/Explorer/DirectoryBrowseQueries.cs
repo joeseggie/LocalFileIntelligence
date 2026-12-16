@@ -12,6 +12,7 @@ public sealed class DirectoryBrowseQueries(
 {
     private const int MaximumOffset = 10_000;
     private const int MaximumComponents = 16_384;
+    private const int MaximumPathCharacters = 256 * 1024;
 
     public Task<BrowseResult<BrowseRootList>> ListRootsAsync(IReadOnlyList<IpcRootGrant> grants, CancellationToken token) =>
         WithinBudgetAsync<BrowseRootList>(ct => store.ReadAsync<BrowseResult<BrowseRootList>>(async (snapshot, read) =>
@@ -409,17 +410,17 @@ public sealed class DirectoryBrowseQueries(
 
             BrowseEntry[] original = [.. basis.Chain, .. emitted];
             var rules = await snapshot.ReadExclusionsAsync(root.Id, ct).ConfigureAwait(false);
-            var rows = await snapshot.ReadEntriesAsync(root.Id, original.Select(static entry => entry.Id).ToArray(), ct)
-                .ConfigureAwait(false);
-            var byId = rows.ToDictionary(static entry => entry.Id);
+            var byId = original.ToDictionary(static entry => entry.Id);
             HashSet<long> visible = [];
-            foreach (BrowseEntry before in original)
+            bool revisionChanged = false;
+            await foreach (BrowseEntry after in snapshot.ReadEntriesAsync(root.Id, byId.Keys.ToArray(), ct).ConfigureAwait(false))
             {
-                if (byId.TryGetValue(before.Id, out var after) && Visible(after, current, rules) && CanProbe(after)
+                if (byId.TryGetValue(after.Id, out var before) && Visible(after, current, rules) && CanProbe(after)
                     && before.Path == after.Path && before.Key == after.Key && before.Type == after.Type
                     && before.Identity is not null && before.Identity == after.Identity)
                 {
                     visible.Add(before.Id);
+                    revisionChanged |= checkRevision && before.Id == basis.Chain[^1].Id && before.Revision != after.Revision;
                 }
             }
 
@@ -428,7 +429,7 @@ public sealed class DirectoryBrowseQueries(
                 return new Freshness(BrowseIssue.EntryNotFound, []);
             }
 
-            return checkRevision && byId[basis.Chain[^1].Id].Revision != basis.Chain[^1].Revision
+            return revisionChanged
                 ? new Freshness(BrowseIssue.Busy, []) : new Freshness(null, visible);
         }, token);
 
@@ -437,14 +438,26 @@ public sealed class DirectoryBrowseQueries(
     {
         List<BrowseEntry> reverse = [];
         BrowseEntry? entry = leaf;
+        int remaining = MaximumPathCharacters;
         while (entry is not null && reverse.Count < RootEnumerationLimits.MaximumDepth && Visible(entry, root, rules)
             && CanProbe(entry) && (reverse.Count == 0 || entry.Type == IndexEntryType.Directory))
         {
+            if (entry.Path.Length > remaining)
+            {
+                throw new PathLimitException();
+            }
+
+            remaining -= entry.Path.Length;
             reverse.Add(entry);
             if (entry.ParentKey.Length == 0)
             {
                 reverse.Reverse();
                 return reverse;
+            }
+
+            if (entry.ParentKey.Length > remaining)
+            {
+                throw new PathLimitException();
             }
 
             entry = await snapshot.ReadPathAsync(root.Id, entry.ParentKey, token).ConfigureAwait(false);
@@ -473,6 +486,11 @@ public sealed class DirectoryBrowseQueries(
             request.ThrowIfCancellationRequested();
             return new BrowseResult<T>.Failed(BrowseIssue.Busy, admittedRoot?.Invoke());
         }
+        catch (PathLimitException)
+        {
+            request.ThrowIfCancellationRequested();
+            return new BrowseResult<T>.Failed(BrowseIssue.TooLarge, admittedRoot?.Invoke());
+        }
     }
 
     private bool Eligible(BrowseRoot root) =>
@@ -498,7 +516,7 @@ public sealed class DirectoryBrowseQueries(
 
     private sealed record Folder(BrowseRoot Root, IReadOnlyList<BrowseEntry> Chain)
     {
-        private int _remainingPathCharacters = 256 * 1024;
+        private int _remainingPathCharacters = MaximumPathCharacters - Chain.Sum(static entry => entry.Path.Length);
 
         public string Key => Chain.Count == 0 ? string.Empty : Chain[^1].Key;
         public string Path => Chain.Count == 0 ? string.Empty : Chain[^1].Path;
@@ -520,6 +538,8 @@ public sealed class DirectoryBrowseQueries(
     private sealed record ScanResult(Folder Folder, bool More, BrowseIssue? LimitIssue = null);
     private sealed record Freshness(BrowseIssue? Issue, HashSet<long> Visible);
 
+    private sealed class PathLimitException : Exception;
+
     private sealed class CandidateLimitException(bool sawBelowFloor) : Exception("The browse candidate limit was reached.")
     {
         public bool SawBelowFloor { get; } = sawBelowFloor;
@@ -527,47 +547,40 @@ public sealed class DirectoryBrowseQueries(
 
     private sealed class CandidateScan(BrowseRoot root, RootExclusionRules rules)
     {
-        private const int ChunkSize = 128;
         private int _remaining = 16_384;
         private bool _sawBelowFloor;
 
         public async IAsyncEnumerable<BrowseEntry> ChildrenAsync(IDirectoryBrowseSnapshot snapshot, string parent,
             [EnumeratorCancellation] CancellationToken token, Func<BrowseEntry, bool>? matches = null)
         {
-            string after = string.Empty;
-            while (_remaining > 0)
+            int count = 0;
+            int take = _remaining;
+            await foreach (BrowseEntry entry in snapshot.ReadChildrenAsync(root.Id, parent, string.Empty, take, token)
+                .ConfigureAwait(false))
             {
-                int take = Math.Min(ChunkSize, _remaining);
-                var rows = await snapshot.ReadChildrenAsync(root.Id, parent, after, take, token).ConfigureAwait(false);
-                _remaining -= rows.Count;
-                foreach (BrowseEntry entry in rows)
+                count++;
+                _remaining--;
+                token.ThrowIfCancellationRequested();
+                if ((matches is not null && !matches(entry)) || entry.Deleted
+                    || entry.IndexingStatus == FileEntryIndexingStatus.Excluded || rules.MatchKey(entry.Key) != ExclusionMatch.None)
                 {
-                    token.ThrowIfCancellationRequested();
-                    if ((matches is not null && !matches(entry)) || entry.Deleted
-                        || entry.IndexingStatus == FileEntryIndexingStatus.Excluded || rules.MatchKey(entry.Key) != ExclusionMatch.None)
-                    {
-                        continue;
-                    }
-
-                    if (entry.Generation < root.VisibleGenerationFloor)
-                    {
-                        _sawBelowFloor = true;
-                    }
-                    else
-                    {
-                        yield return entry;
-                    }
+                    continue;
                 }
 
-                if (rows.Count < take)
+                if (entry.Generation < root.VisibleGenerationFloor)
                 {
-                    yield break;
+                    _sawBelowFloor = true;
                 }
-
-                after = rows[^1].Key;
+                else
+                {
+                    yield return entry;
+                }
             }
 
-            throw new CandidateLimitException(_sawBelowFloor);
+            if (count == take)
+            {
+                throw new CandidateLimitException(_sawBelowFloor);
+            }
         }
     }
 

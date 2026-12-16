@@ -46,9 +46,9 @@ public interface IDirectoryBrowseSnapshot
     Task<RootExclusionRules> ReadExclusionsAsync(long rootId, CancellationToken token);
     Task<BrowseEntry?> ReadPathAsync(long rootId, string key, CancellationToken token);
     Task<BrowseEntry?> FindEntryAsync(long id, IReadOnlyList<long> enabledRoots, CancellationToken token);
-    Task<IReadOnlyList<BrowseEntry>> ReadChildrenAsync(long rootId, string parent, string after, int limit,
+    IAsyncEnumerable<BrowseEntry> ReadChildrenAsync(long rootId, string parent, string after, int limit,
         CancellationToken token);
-    Task<IReadOnlyList<BrowseEntry>> ReadEntriesAsync(long rootId, IReadOnlyList<long> ids, CancellationToken token);
+    IAsyncEnumerable<BrowseEntry> ReadEntriesAsync(long rootId, IReadOnlyList<long> ids, CancellationToken token);
 }
 
 public sealed class BrowseStoreBusyException(Exception cause) : Exception("The browse store is busy.", cause);

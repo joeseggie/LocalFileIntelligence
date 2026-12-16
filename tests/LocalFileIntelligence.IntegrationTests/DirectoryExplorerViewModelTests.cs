@@ -190,6 +190,115 @@ public sealed class DirectoryExplorerViewModelTests
     }
 
     [Fact]
+    public async Task InvalidFilterDuringLoadReportsErrorWithoutCancellingValidRead()
+    {
+        TaskCompletionSource entered = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        CancellationToken activeToken = default;
+        StubReader reader = new()
+        {
+            ReadPage = async (request, token) =>
+            {
+                activeToken = token;
+                entered.SetResult();
+                await release.Task.WaitAsync(token);
+                return Ready(Page(request, entries: [File(1)]));
+            },
+        };
+        using CancellationTokenSource stop = new(TimeSpan.FromSeconds(5));
+        await using DirectoryExplorerViewModel model = Create(reader, out var updates);
+        try
+        {
+            model.SetVisible(true);
+            await NextAsync(updates, stop.Token);
+            model.SelectRoot(1);
+            await entered.Task.WaitAsync(stop.Token);
+
+            model.ApplyFilters(EntryTypeFilter.File, ["invalid?"]);
+            var invalid = await NextAsync(updates, stop.Token);
+            Assert.Equal(ExplorerView.InvalidFilter, invalid.View);
+            Assert.False(activeToken.IsCancellationRequested);
+
+            release.SetResult();
+            var loaded = await NextAsync(updates, stop.Token);
+            Assert.Equal(ExplorerView.Ready, loaded.View);
+            Assert.Equal(1, Assert.Single(Assert.IsType<ListDirectoryResult>(loaded.Page).Entries).FileId);
+        }
+        finally
+        {
+            release.TrySetResult();
+        }
+    }
+
+    [Fact]
+    public async Task SelectingEntryPreservesIncompletePageAndTreeStates()
+    {
+        StubReader reader = new()
+        {
+            ReadPage = (request, _) => Task.FromResult(Ready(Page(request, entries: [File(1)], partial: true))),
+            ReadTree = (request, _) => Task.FromResult(Ready(new GetDirectoryTreeResult
+            {
+                RootId = request.RootId,
+                RelativePath = request.RelativePath,
+                Entries = [],
+                Truncated = true,
+            })),
+            ReadMetadata = (request, _) => Task.FromResult(Ready(Details(request.FileId))),
+        };
+        using CancellationTokenSource stop = new(TimeSpan.FromSeconds(5));
+        await using DirectoryExplorerViewModel model = Create(reader, out var updates);
+        model.SetVisible(true);
+        await NextAsync(updates, stop.Token);
+        model.SelectRoot(1);
+        var partialPage = await NextAsync(updates, stop.Token);
+        Assert.Equal(ExplorerView.Incomplete, partialPage.View);
+
+        model.SelectEntry(1);
+        var pageDetails = await NextAsync(updates, stop.Token);
+        Assert.Equal(ExplorerView.Incomplete, pageDetails.View);
+        Assert.Same(partialPage.Page, pageDetails.Page);
+        Assert.NotNull(pageDetails.Details);
+
+        model.LoadTree();
+        var truncatedTree = await NextAsync(updates, stop.Token);
+        Assert.Equal(ExplorerView.Incomplete, truncatedTree.View);
+        Assert.Null(truncatedTree.Page);
+
+        model.SelectEntry(1);
+        var treeDetails = await NextAsync(updates, stop.Token);
+        Assert.Equal(ExplorerView.Incomplete, treeDetails.View);
+        Assert.Same(truncatedTree.Tree, treeDetails.Tree);
+        Assert.NotNull(treeDetails.Details);
+    }
+
+    [Fact]
+    public async Task MetadataEntryUnavailableRefreshesRootAndReportsOfflineStatus()
+    {
+        int rootReads = 0;
+        StubReader reader = new()
+        {
+            ReadRoots = _ => Task.FromResult(Roots(Interlocked.Increment(ref rootReads) == 1 ? RootStatus.Ready : RootStatus.Offline)),
+            ReadPage = (request, _) => Task.FromResult(Ready(Page(request, entries: [File(1)]))),
+            ReadMetadata = (_, _) => Task.FromResult(new ExplorerReadResult<GetFileMetadataResult>(ExplorerReadState.EntryUnavailable)),
+        };
+        using CancellationTokenSource stop = new(TimeSpan.FromSeconds(5));
+        await using DirectoryExplorerViewModel model = Create(reader, out var updates);
+        model.SetVisible(true);
+        await NextAsync(updates, stop.Token);
+        model.SelectRoot(1);
+        await NextAsync(updates, stop.Token);
+
+        model.SelectEntry(1);
+        var state = await NextAsync(updates, stop.Token);
+
+        Assert.Equal(2, Volatile.Read(ref rootReads));
+        Assert.Equal(ExplorerView.Failed, state.View);
+        Assert.Equal(ExplorerReadState.RootOffline, state.Failure);
+        Assert.Equal(RootStatus.Offline, state.SelectedRootStatus);
+        Assert.Null(state.Page);
+    }
+
+    [Fact]
     public async Task UnexpectedReaderFaultSurfacesClientErrorAndAllowsTheNextRefresh()
     {
         int reads = 0;
@@ -315,6 +424,24 @@ public sealed class DirectoryExplorerViewModelTests
     private static DirectoryEntry File(int id) =>
         new() { FileId = id, Name = "synthetic.txt", RelativePath = "synthetic.txt", EntryType = EntryType.File, SizeBytes = 1 };
 
+    private static GetFileMetadataResult Details(long fileId) =>
+        new()
+        {
+            FileId = fileId,
+            RootId = 1,
+            RelativePath = "synthetic.txt",
+            Name = "synthetic.txt",
+            Extension = ".txt",
+            EntryType = EntryType.File,
+            SizeBytes = 1,
+            CreatedAt = DateTimeOffset.UnixEpoch,
+            ModifiedAt = DateTimeOffset.UnixEpoch,
+            LastIndexedAt = DateTimeOffset.UnixEpoch,
+            Sha256 = null,
+            ExtractionStatus = ExtractionState.Unsupported,
+            Revision = 1,
+        };
+
     private sealed class StubReader : IDirectoryExplorerReader
     {
         internal Func<CancellationToken, Task<ExplorerReadResult<ListIndexRootsResult>>> ReadRoots { get; init; } =
@@ -323,11 +450,13 @@ public sealed class DirectoryExplorerViewModelTests
             (_, _) => throw new InvalidOperationException("Unexpected page read.");
         internal Func<GetDirectoryTreeRequest, CancellationToken, Task<ExplorerReadResult<GetDirectoryTreeResult>>> ReadTree { get; init; } =
             (_, _) => throw new InvalidOperationException("Unexpected tree read.");
+        internal Func<GetFileMetadataRequest, CancellationToken, Task<ExplorerReadResult<GetFileMetadataResult>>> ReadMetadata { get; init; } =
+            (_, _) => throw new InvalidOperationException("Unexpected metadata read.");
 
         public Task<ExplorerReadResult<ListIndexRootsResult>> RootsAsync(CancellationToken token) => ReadRoots(token);
         public Task<ExplorerReadResult<ListDirectoryResult>> PageAsync(ListDirectoryRequest request, CancellationToken token) => ReadPage(request, token);
         public Task<ExplorerReadResult<GetDirectoryTreeResult>> TreeAsync(GetDirectoryTreeRequest request, CancellationToken token) => ReadTree(request, token);
         public Task<ExplorerReadResult<GetFileMetadataResult>> MetadataAsync(GetFileMetadataRequest request, CancellationToken token) =>
-            throw new InvalidOperationException("Unexpected metadata read.");
+            ReadMetadata(request, token);
     }
 }

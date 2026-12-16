@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using System.Text.Json;
 using LocalFileIntelligence.Application.Explorer;
 using LocalFileIntelligence.Application.Persistence;
@@ -72,22 +73,28 @@ internal sealed class SqliteDirectoryBrowseReader(SqliteConnectionFactory factor
             return await FirstAsync(command, token).ConfigureAwait(false);
         }
 
-        public async Task<IReadOnlyList<BrowseEntry>> ReadChildrenAsync(long rootId, string parent, string after, int limit,
-            CancellationToken token)
+        public async IAsyncEnumerable<BrowseEntry> ReadChildrenAsync(long rootId, string parent, string after, int limit,
+            [EnumeratorCancellation] CancellationToken token)
         {
             await using var command = Command(ReadChildrenSql);
             command.Parameters.AddWithValue("$root", rootId);
             command.Parameters.AddWithValue("$parent", parent);
             command.Parameters.AddWithValue("$after", after);
             command.Parameters.AddWithValue("$limit", limit);
-            return await RowsAsync(command, token).ConfigureAwait(false);
+            await using var rows = await command.ExecuteReaderAsync(token).ConfigureAwait(false);
+            while (await rows.ReadAsync(token).ConfigureAwait(false))
+            {
+                token.ThrowIfCancellationRequested();
+                yield return ReadEntry(rows);
+            }
         }
 
-        public async Task<IReadOnlyList<BrowseEntry>> ReadEntriesAsync(long rootId, IReadOnlyList<long> ids, CancellationToken token)
+        public async IAsyncEnumerable<BrowseEntry> ReadEntriesAsync(long rootId, IReadOnlyList<long> ids,
+            [EnumeratorCancellation] CancellationToken token)
         {
             if (ids.Count == 0)
             {
-                return [];
+                yield break;
             }
 
             await using var command = Command(
@@ -97,7 +104,12 @@ internal sealed class SqliteDirectoryBrowseReader(SqliteConnectionFactory factor
                 """);
             command.Parameters.AddWithValue("$root", rootId);
             command.Parameters.AddWithValue("$ids", JsonSerializer.Serialize(ids));
-            return await RowsAsync(command, token).ConfigureAwait(false);
+            await using var rows = await command.ExecuteReaderAsync(token).ConfigureAwait(false);
+            while (await rows.ReadAsync(token).ConfigureAwait(false))
+            {
+                token.ThrowIfCancellationRequested();
+                yield return ReadEntry(rows);
+            }
         }
 
         private SqliteCommand Command(string sql)
@@ -112,19 +124,6 @@ internal sealed class SqliteDirectoryBrowseReader(SqliteConnectionFactory factor
         {
             await using var rows = await command.ExecuteReaderAsync(token).ConfigureAwait(false);
             return await rows.ReadAsync(token).ConfigureAwait(false) ? ReadEntry(rows) : null;
-        }
-
-        private static async Task<IReadOnlyList<BrowseEntry>> RowsAsync(SqliteCommand command, CancellationToken token)
-        {
-            await using var rows = await command.ExecuteReaderAsync(token).ConfigureAwait(false);
-            List<BrowseEntry> entries = [];
-            while (await rows.ReadAsync(token).ConfigureAwait(false))
-            {
-                token.ThrowIfCancellationRequested();
-                entries.Add(ReadEntry(rows));
-            }
-
-            return entries;
         }
 
         private static BrowseEntry ReadEntry(SqliteDataReader row)

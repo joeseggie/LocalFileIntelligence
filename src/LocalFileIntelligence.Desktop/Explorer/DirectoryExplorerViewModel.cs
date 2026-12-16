@@ -100,7 +100,6 @@ internal sealed class DirectoryExplorerViewModel(IDirectoryExplorerReader reader
             }
             else
             {
-                StopLocked();
                 _state = _state with { View = ExplorerView.InvalidFilter, Failure = null, CorrelationId = null };
             }
 
@@ -306,7 +305,11 @@ internal sealed class DirectoryExplorerViewModel(IDirectoryExplorerReader reader
 
         var metadata = await reader.MetadataAsync(new() { FileId = work.EntryId }, token).ConfigureAwait(false);
         return metadata is { State: ExplorerReadState.Ready, Value: { } item } && item.RootId == id && item.FileId == work.EntryId
-            ? state with { Details = item, View = ExplorerView.Ready }
+            ? state with
+            {
+                Details = item,
+                View = state.Page?.Partial == true || state.Tree?.Truncated == true ? ExplorerView.Incomplete : ExplorerView.Ready,
+            }
             : await ClassifyFailureAsync(state, FailureOf(metadata), metadata.CorrelationId, work.Kind, token).ConfigureAwait(false);
     }
 
@@ -320,7 +323,7 @@ internal sealed class DirectoryExplorerViewModel(IDirectoryExplorerReader reader
     private async Task<DirectoryExplorerState> ClassifyFailureAsync(DirectoryExplorerState state, ExplorerReadState failure,
         Guid? correlationId, ActionKind kind, CancellationToken token)
     {
-        if (failure == ExplorerReadState.Unavailable || (failure == ExplorerReadState.EntryUnavailable && kind != ActionKind.Details))
+        if (failure is ExplorerReadState.Unavailable or ExplorerReadState.EntryUnavailable)
         {
             state = await RefreshRootAsync(state, token).ConfigureAwait(false);
             if (state.Failure is not null)
@@ -328,7 +331,7 @@ internal sealed class DirectoryExplorerViewModel(IDirectoryExplorerReader reader
                 return state;
             }
 
-            if (failure == ExplorerReadState.EntryUnavailable && state.IsIndexing)
+            if (failure == ExplorerReadState.EntryUnavailable && kind != ActionKind.Details && state.IsIndexing)
             {
                 return state with { View = ExplorerView.Indexing, Page = null, Tree = null, Details = null };
             }

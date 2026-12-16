@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.Json;
 using LocalFileIntelligence.Application.Explorer;
@@ -13,6 +14,53 @@ public sealed class DirectoryBrowseQueriesTests
 {
     private static readonly IpcRootGrant[] Grants = [new(1, AllowsContent: true, RootEnabled: true)];
     private static readonly TimeSpan Budget = TimeSpan.FromSeconds(5);
+
+    [Fact]
+    public async Task DeepBrowseStreamsChildrenAndAccountsForTheBaseChain()
+    {
+        List<BrowseEntry> entries = [];
+        string path = "";
+        for (int i = 0; i < 20; i++)
+        {
+            path = path.Length == 0 ? new string('a', 250) : path + "\\" + new string('a', 250);
+            entries.Add(Entry(i + 1, path, IndexEntryType.Directory));
+        }
+
+        for (int i = 0; i < 100; i++)
+        {
+            entries.Add(Entry(i + 21, path + "\\" + i.ToString("D3") + ".txt"));
+        }
+
+        Snapshot store = new([.. entries]);
+        var result = Assert.IsType<BrowseResult<BrowsePage>.Found>(
+            await Create(store).ListAsync(Grants, new(1, path, null, null, 100, 0, null), PageSize, default)).Value;
+        int baseCharacters = entries.Take(20).Sum(static entry => entry.Path.Length);
+        Assert.NotEmpty(result.Entries);
+        Assert.True(result.Entries.Count < 100);
+        Assert.True(baseCharacters + result.Entries.Sum(static entry => entry.Path.Length) <= 256 * 1024);
+        Assert.Equal(result.Entries.Count + 1, store.ChildRowsRead);
+        Assert.Equal(result.Entries.Count, result.NextOffset);
+    }
+
+    [Fact]
+    public async Task OversizedBaseChainFailsBeforeBrowsingOrProbing()
+    {
+        List<BrowseEntry> entries = [];
+        string path = "";
+        for (int i = 0; i < 50; i++)
+        {
+            path = path.Length == 0 ? new string('a', 250) : path + "\\" + new string('a', 250);
+            entries.Add(Entry(i + 1, path, IndexEntryType.Directory));
+        }
+
+        Snapshot store = new([.. entries]);
+        DirectoryBrowseQueries queries = Create(store, new Probe((_, _) => throw new InvalidOperationException()));
+        Assert.Equal(new BrowseResult<BrowsePage>.Failed(BrowseIssue.TooLarge, 1),
+            await queries.ListAsync(Grants, new(1, path, null, null, 25, 0, null), PageSize, default));
+        Assert.Equal(new BrowseResult<BrowseEntry>.Failed(BrowseIssue.TooLarge, 1),
+            await queries.MetadataAsync(Grants, 50, default));
+        Assert.Equal(0, store.ChildRowsRead);
+    }
 
     [Fact]
     public async Task GrantAndPathChecksPrecedeTheIndexReadAndStrictRevisionIsCheckedAtAdmission()
@@ -334,6 +382,7 @@ public sealed class DirectoryBrowseQueriesTests
         internal BrowseEntry[] Rows { get; } = entries;
         internal RootExclusionRules Rules { get; set; } = new([]);
         internal int Reads { get; private set; }
+        internal int ChildRowsRead { get; private set; }
 
         public Task<T> ReadAsync<T>(Func<IDirectoryBrowseSnapshot, CancellationToken, Task<T>> read, CancellationToken token)
         {
@@ -352,11 +401,28 @@ public sealed class DirectoryBrowseQueriesTests
         public Task<BrowseEntry?> FindEntryAsync(long id, IReadOnlyList<long> enabledRoots, CancellationToken token) =>
             Task.FromResult(Rows.SingleOrDefault(entry => entry.Id == id && enabledRoots.Contains(entry.RootId)));
 
-        public Task<IReadOnlyList<BrowseEntry>> ReadChildrenAsync(long rootId, string parent, string after, int limit, CancellationToken token) =>
-            Task.FromResult<IReadOnlyList<BrowseEntry>>(Rows.Where(entry => entry.RootId == rootId && entry.ParentKey == parent
-                && StringComparer.Ordinal.Compare(entry.Key, after) > 0).OrderBy(entry => entry.Key, StringComparer.Ordinal).Take(limit).ToArray());
+        public async IAsyncEnumerable<BrowseEntry> ReadChildrenAsync(long rootId, string parent, string after, int limit,
+            [EnumeratorCancellation] CancellationToken token)
+        {
+            await Task.CompletedTask;
+            foreach (BrowseEntry entry in Rows.Where(entry => entry.RootId == rootId && entry.ParentKey == parent
+                && StringComparer.Ordinal.Compare(entry.Key, after) > 0).OrderBy(entry => entry.Key, StringComparer.Ordinal).Take(limit))
+            {
+                token.ThrowIfCancellationRequested();
+                ChildRowsRead++;
+                yield return entry;
+            }
+        }
 
-        public Task<IReadOnlyList<BrowseEntry>> ReadEntriesAsync(long rootId, IReadOnlyList<long> ids, CancellationToken token) =>
-            Task.FromResult<IReadOnlyList<BrowseEntry>>(Rows.Where(entry => entry.RootId == rootId && ids.Contains(entry.Id)).ToArray());
+        public async IAsyncEnumerable<BrowseEntry> ReadEntriesAsync(long rootId, IReadOnlyList<long> ids,
+            [EnumeratorCancellation] CancellationToken token)
+        {
+            await Task.CompletedTask;
+            foreach (BrowseEntry entry in Rows.Where(entry => entry.RootId == rootId && ids.Contains(entry.Id)))
+            {
+                token.ThrowIfCancellationRequested();
+                yield return entry;
+            }
+        }
     }
 }
