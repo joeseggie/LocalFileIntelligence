@@ -101,11 +101,14 @@ without replaying uncertain controls. Synthetic Windows pipe tests exercise conc
 authenticated clients. Credentials cannot yet be provisioned in normal deployments,
 and [approved VM evidence](docs/development-guide.md#approved-ipc-identity-vm-checks)
 is still pending. LFI-061 adds an authenticated, read-only
-[owner dashboard operation](docs/ipc-contracts.md#dashboard-status) at IPC 1.1.
-Synthetic foreground tests read live counts and committed progress. Other query
-and control handlers remain unwired. Desktop has a headless refresh controller,
-not a rendered page or window lifecycle integration. The installed reader fails
-closed without supported control credential provisioning.
+[owner dashboard operation](docs/ipc-contracts.md#dashboard-status) at IPC 1.1,
+and LFI-064 adds [owner activity](docs/ipc-contracts.md#owner-activity) at IPC 1.2.
+The headless controllers report live counts and committed progress separately
+from paged scan/job history, recorded failures and retry state. Startup hints
+are last-reported SCM categories, not diagnoses; extraction failures are
+fixture-only. Other query and control handlers remain unwired. Rendering and
+window integration depend on #37. Installed reads fail closed without supported
+owner credential provisioning.
 
 `McpServer` fails explicitly until Phase 8; Desktop is still a library.
 
@@ -148,7 +151,7 @@ failure codes `4`-`9` are listed in the [CLI specification](docs/technical-speci
 | --- | --- |
 | [Technical specification](docs/technical-specification.md) | User-supplied baseline, scope, limits, and working-index acceptance criteria |
 | [Architecture](docs/architecture.md) | Components, project references, identity, IPC, and pipeline |
-| [Architecture decisions](docs/decisions/README.md) | ADR-001 through ADR-026 |
+| [Architecture decisions](docs/decisions/README.md) | Decision index (through ADR-029) |
 | [Database design](docs/database-design.md) | Initial tables, ISO 8601 timestamps, FTS5, and migration rules |
 | [IPC contracts](docs/ipc-contracts.md) | Internal v1 wire protocol, session handshakes, operations, and errors |
 | [MCP contracts](docs/mcp-contracts.md) | Nine read-only tools, three resources, three prompts, and privacy boundaries |

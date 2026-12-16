@@ -3,11 +3,13 @@ using LocalFileIntelligence.Infrastructure.Ipc;
 namespace LocalFileIntelligence.Desktop.Dashboard;
 
 internal sealed class DashboardRefreshController(
-    Func<CancellationToken, Task<DashboardReadOutcome>> read, TimeProvider clock, Func<Action, bool> tryPost) : IAsyncDisposable
+    Func<CancellationToken, Task<DashboardReadOutcome>> read, TimeProvider clock, Func<Action, bool> tryPost,
+    OwnerControlAdmission? admission = null) : IAsyncDisposable
 {
     private static readonly TimeSpan Interval = TimeSpan.FromSeconds(10);
     private const int RetryLimit = 3;
     private readonly object _gate = new();
+    private readonly OwnerControlAdmission _admission = admission ?? OwnerControlAdmission.Shared;
     private DashboardState _state = new();
     private TaskCompletionSource _wake = NewSignal();
     private Task? _poll;
@@ -104,6 +106,7 @@ internal sealed class DashboardRefreshController(
         {
             Task wake;
             TimeSpan? delay;
+            IDisposable? slot = null;
             CancellationTokenSource? attempt = null;
             DashboardState? refreshing = null;
             lock (_gate)
@@ -115,6 +118,11 @@ internal sealed class DashboardRefreshController(
 
                 wake = _wake.Task;
                 delay = _visible ? _nextDelay : null;
+                if (delay == TimeSpan.Zero && (slot = _admission.TryAdmitDashboardPoll()) is null)
+                {
+                    delay = _nextDelay = Interval;
+                }
+
                 if (delay == TimeSpan.Zero)
                 {
                     _attempt = attempt = new();
@@ -127,9 +135,9 @@ internal sealed class DashboardRefreshController(
                 }
             }
 
-            if (attempt is not null && refreshing is not null)
+            if (slot is not null && attempt is not null && refreshing is not null)
             {
-                await ReadOnceAsync(attempt, refreshing).ConfigureAwait(false);
+                await ReadOnceAsync(attempt, refreshing, slot).ConfigureAwait(false);
             }
             else if (delay is { } interval)
             {
@@ -157,7 +165,7 @@ internal sealed class DashboardRefreshController(
         }
     }
 
-    private async Task ReadOnceAsync(CancellationTokenSource attempt, DashboardState refreshing)
+    private async Task ReadOnceAsync(CancellationTokenSource attempt, DashboardState refreshing, IDisposable slot)
     {
         DashboardState? changed = null;
         try
@@ -197,6 +205,7 @@ internal sealed class DashboardRefreshController(
             finally
             {
                 attempt.Dispose();
+                slot.Dispose();
             }
         }
 

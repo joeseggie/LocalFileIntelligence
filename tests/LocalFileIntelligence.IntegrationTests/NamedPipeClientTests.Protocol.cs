@@ -3,6 +3,9 @@ using System.Text;
 using System.Threading.Channels;
 using LocalFileIntelligence.Application.Health;
 using LocalFileIntelligence.Contracts.V1;
+using LocalFileIntelligence.Desktop;
+using LocalFileIntelligence.Desktop.Activity;
+using LocalFileIntelligence.Desktop.Dashboard;
 using LocalFileIntelligence.Infrastructure.Ipc;
 using LocalFileIntelligence.WindowsService.Ipc;
 using static LocalFileIntelligence.IntegrationTests.NamedPipeEndpointTests;
@@ -54,11 +57,11 @@ public sealed partial class NamedPipeClientTests
     {
         using CancellationTokenSource test = new(Limit);
         using Peer peer = new(IpcEndpoint.Query);
-        await using NamedPipeClient client = peer.CreateClient(Verified with { VersionPolicy = new(new(1, 2)) });
+        await using NamedPipeClient client = peer.CreateClient(Verified with { VersionPolicy = new(new(1, 1)) });
         await ConnectToPeerAsync(peer, client, test.Token);
         Task<IpcResponse<OpenSessionResult>> open = client.OpenQuerySessionAsync(test.Token);
         IpcRequest handshake = await peer.ReadAsync(hasSession: false, test.Token);
-        IpcProtocolVersion newer = new(1, 3);
+        IpcProtocolVersion newer = IpcProtocolVersion.Current;
         if (denied)
         {
             await peer.ReplyAsync(handshake, new PipeReply.Failure(IpcErrorCodes.AccessDenied), test.Token, newer);
@@ -83,7 +86,8 @@ public sealed partial class NamedPipeClientTests
     {
         using CancellationTokenSource test = new(Limit);
         using Peer peer = new(IpcEndpoint.Query);
-        IpcVersionPolicy policy = new(new(1, 2), new Dictionary<string, int> { [QueryOperations.SearchFiles] = 2 });
+        int nextMinor = IpcProtocolVersion.Current.Minor + 1;
+        IpcVersionPolicy policy = new(new(1, nextMinor), new Dictionary<string, int> { [QueryOperations.SearchFiles] = nextMinor });
         await using NamedPipeClient client = peer.CreateClient(Verified with { VersionPolicy = policy });
         await peer.ConnectSessionAsync(client, test.Token);
 
@@ -99,9 +103,13 @@ public sealed partial class NamedPipeClientTests
     [WindowsTheory]
     [InlineData(0, 1)]
     [InlineData(1, 0)]
-    public async Task VersionOneZeroAndOneOneInteroperateOnBothEndpoints(int serverMinor, int clientMinor)
+    [InlineData(2, 0)]
+    [InlineData(2, 1)]
+    [InlineData(0, 2)]
+    [InlineData(1, 2)]
+    public async Task LegacyPinsStillInteroperateOnBothEndpoints(int serverMinor, int clientMinor)
     {
-        IpcProtocolVersion pin = new(1, 0);
+        IpcProtocolVersion pin = new(1, Math.Min(serverMinor, clientMinor));
         await using Fixture fixture = new(new(
             Query: static (_, _, _) => ValueTask.FromResult(QueryResult()),
             Control: static (_, _, _) => ValueTask.FromResult<PipeReply>(
@@ -118,7 +126,13 @@ public sealed partial class NamedPipeClientTests
         Assert.Equal(pin, ownerOpening.ProtocolVersion);
         Assert.NotNull(opening.Result);
         Assert.NotNull(ownerOpening.Result);
-        await FailsAsync(IpcClientFailureKind.InvalidOperation, () => DashboardAsync(control, test.Token));
+        if (pin.Minor == 0)
+        {
+            await FailsAsync(IpcClientFailureKind.InvalidOperation, () => DashboardAsync(control, test.Token));
+        }
+
+        await FailsAsync(IpcClientFailureKind.InvalidOperation, () => control.SendAsync<GetOwnerActivityRequest, GetOwnerActivityResult>(
+            ControlOperations.GetOwnerActivity, ScanActivityRequest(), test.Token));
         var queryReply = await ListRootsAsync(query, test.Token);
         var controlReply = await ListManagedRootsAsync(control, test.Token);
         Assert.Equal(pin, queryReply.ProtocolVersion);
@@ -152,13 +166,193 @@ public sealed partial class NamedPipeClientTests
         Task<DashboardReadOutcome> pending = reader.ReadAsync(test.Token);
         await accepting;
         IpcRequest opening = await peer.ReadAsync(hasSession: false, test.Token);
-        Assert.Equal(new IpcProtocolVersion(1, 1), opening.ProtocolVersion);
+        Assert.Equal(IpcProtocolVersion.Current, opening.ProtocolVersion);
         await peer.ReplyToHandshakeAsync(opening, test.Token, new(1, 0));
         DashboardReadOutcome outcome = await pending.WaitAsync(test.Token);
         Assert.Equal(DashboardReadState.Incompatible, outcome.State);
         Assert.False(outcome.IsTransient);
         await AssertClosedAsync(peer.Pipe, test.Token);
     }
+
+    [WindowsTheory]
+    [InlineData(0)]
+    [InlineData(1)]
+    public async Task OwnerActivityReaderClosesALegacySessionWithoutSendingAnOperation(int minor)
+    {
+        using CancellationTokenSource test = new(Limit);
+        using Peer peer = new(IpcEndpoint.Control);
+        OwnerActivityReader reader = new(() => peer.CreateClient(Verified), UnexpectedStartupProbe);
+        Task accepting = peer.Pipe.WaitForConnectionAsync(test.Token);
+        Task<OwnerActivityReadOutcome> pending = reader.ReadAsync(ScanActivityRequest(), test.Token);
+        await accepting;
+        IpcRequest opening = await peer.ReadAsync(hasSession: false, test.Token);
+        Assert.Equal(IpcProtocolVersion.Current, opening.ProtocolVersion);
+        await peer.ReplyToHandshakeAsync(opening, test.Token, new(1, minor));
+        var outcome = await pending.WaitAsync(test.Token);
+        Assert.Equal(OwnerActivityReadState.Incompatible, outcome.State);
+        Assert.Null(outcome.Page);
+        await AssertClosedAsync(peer.Pipe, test.Token);
+    }
+
+    [WindowsTheory]
+    [InlineData("matching", OwnerActivityReadState.Ready)]
+    [InlineData("filter", OwnerActivityReadState.InvalidMessage)]
+    [InlineData("view", OwnerActivityReadState.InvalidMessage)]
+    [InlineData("cursor", OwnerActivityReadState.InvalidMessage)]
+    public async Task OwnerActivityReaderRequiresMatchingPageEchoAndProgress(string scenario, OwnerActivityReadState expected)
+    {
+        using CancellationTokenSource test = new(Limit);
+        OwnerActivityView view = scenario == "view" ? OwnerActivityView.Jobs : OwnerActivityView.Scans;
+        OwnerActivityFilter filter = scenario == "filter" ? OwnerActivityFilter.All : OwnerActivityFilter.RecordedFailures;
+        await using Fixture fixture = new(new(Activity: (_, _, _) => ValueTask.FromResult<PipeReply>(
+            new PipeReply.Result<GetOwnerActivityResult>(new()
+            {
+                View = view,
+                Filter = filter,
+                Unavailable = null,
+                Page = new()
+                {
+                    EvaluatedAt = DateTimeOffset.UnixEpoch,
+                    NextBeforeId = scenario == "cursor" ? 9 : filter == OwnerActivityFilter.All ? null : 8,
+                    Scans = view == OwnerActivityView.Scans ? [] : null,
+                    Jobs = view == OwnerActivityView.Jobs ? [] : null,
+                },
+            }))));
+        OwnerActivityReader reader = new(() => NewAdapter(fixture, IpcEndpoint.Control), UnexpectedStartupProbe);
+        OwnerActivityReadOutcome outcome = await reader.ReadAsync(new()
+        {
+            View = OwnerActivityView.Scans,
+            Filter = OwnerActivityFilter.RecordedFailures,
+            BeforeId = 9,
+            Limit = 1,
+        }, test.Token);
+        Assert.Equal(expected, outcome.State);
+        if (expected == OwnerActivityReadState.Ready)
+        {
+            Assert.Equal(8, outcome.Page?.NextBeforeId);
+        }
+        else
+        {
+            Assert.Null(outcome.Page);
+        }
+    }
+
+    [WindowsTheory]
+    [InlineData(0x10, 1, 13, OwnerActivityReadState.StartupSchemaFailure)]
+    [InlineData(0x10, 1, 5, OwnerActivityReadState.StartupPermissionFailure)]
+    [InlineData(0x10, 1, 0, OwnerActivityReadState.ServiceUnavailable)]
+    [InlineData(0x10, 4, 13, OwnerActivityReadState.ServiceUnavailable)]
+    [InlineData(0x10, 2, 13, OwnerActivityReadState.ServiceUnavailable)]
+    [InlineData(0x20, 1, 13, OwnerActivityReadState.ServiceUnavailable)]
+    [InlineData(0, 0, 0, OwnerActivityReadState.ServiceUnavailable)]
+    public async Task OwnerActivityStartupHintIsLimitedToAnInstalledStoppedOwnProcess(
+        int type, int state, int code, OwnerActivityReadState expected)
+    {
+        using CancellationTokenSource test = new(Limit);
+        int probes = 0;
+        OwnerActivityReader reader = new(() => StartupClient(), _ =>
+        {
+            probes++;
+            return type == 0 ? null : new((uint)type, (uint)state, (uint)code);
+        });
+        OwnerActivityReadOutcome outcome = await reader.ReadAsync(ScanActivityRequest(), test.Token);
+        Assert.Equal(expected, outcome.State);
+        Assert.Null(outcome.Page);
+        Assert.Equal(1, probes);
+    }
+
+    [WindowsTheory]
+    [InlineData("foreground", OwnerActivityReadState.ServiceUnavailable)]
+    [InlineData("access", OwnerActivityReadState.AccessDenied)]
+    [InlineData("identity", OwnerActivityReadState.IdentityUnverified)]
+    public async Task OwnerActivityDoesNotProbeScmForOtherConnectionFailures(string scenario, OwnerActivityReadState expected)
+    {
+        using CancellationTokenSource test = new(Limit);
+        OwnerActivityReader reader = new(() => scenario switch
+        {
+            "foreground" => StartupClient(Guid.NewGuid()),
+            "access" => new(CurrentOwner(), IpcEndpoint.Control, null, new PipeClientHooks(
+                ConnectPipe: static (_, _) => Task.FromException(new UnauthorizedAccessException("synthetic access failure")))),
+            _ => new(CurrentOwner(), IpcEndpoint.Control, null, new PipeClientHooks(ConnectPipe: static (_, _) => Task.CompletedTask,
+                VerifyServer: static (_, _, _) => ValueTask.FromResult(PipeServerVerification.Unavailable))),
+        }, UnexpectedStartupProbe);
+        Assert.Equal(expected, (await reader.ReadAsync(ScanActivityRequest(), test.Token)).State);
+    }
+
+    [WindowsFact]
+    public async Task OwnerActivityDiscardsStartupHintOnCancellation()
+    {
+        using CancellationTokenSource test = new(Limit);
+        OwnerActivityReader reader = new(() => StartupClient(), _ =>
+        {
+            test.Cancel();
+            return new(0x10, 1, 13);
+        });
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => reader.ReadAsync(ScanActivityRequest(), test.Token));
+    }
+
+    [WindowsFact]
+    public async Task ActivityDoesNotConnectOrProbeWhileAStalledDashboardPollHoldsTheReadSlot()
+    {
+        using CancellationTokenSource test = new(Limit);
+        TaskCompletionSource polling = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource admissionTimer = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TestClock clock = new() { TimerCreated = due => { if (due == TimeSpan.FromSeconds(2)) { admissionTimer.TrySetResult(); } } };
+        OwnerControlAdmission admission = new();
+        await using DashboardRefreshController dashboard = new(async token =>
+        {
+            polling.TrySetResult();
+            await Task.Delay(Timeout.InfiniteTimeSpan, token);
+            return new(DashboardReadState.ServiceNotReachable);
+        }, clock, RunInline, admission);
+        Channel<ActivityState> states = Channel.CreateUnbounded<ActivityState>();
+        int clients = 0, probes = 0;
+        OwnerActivityReader reader = new(() =>
+        {
+            Interlocked.Increment(ref clients);
+            return StartupClient();
+        }, _ =>
+        {
+            Interlocked.Increment(ref probes);
+            return new(0x10, 1, 13);
+        });
+        await using ActivityController activity = new(reader.ReadAsync, clock, RunInline, admission);
+        activity.StateChanged += state => { if (!state.IsLoading) { states.Writer.TryWrite(state); } };
+        dashboard.SetVisible(true);
+        await polling.Task.WaitAsync(test.Token);
+        activity.SetVisible(true);
+        await admissionTimer.Task.WaitAsync(test.Token);
+        clock.Advance(TimeSpan.FromSeconds(2));
+        Assert.Equal(OwnerActivityReadState.Busy, (await states.Reader.ReadAsync(test.Token)).Outcome?.State);
+        Assert.Equal(0, Volatile.Read(ref clients));
+        Assert.Equal(0, Volatile.Read(ref probes));
+        await dashboard.DisposeAsync();
+        activity.RetryConnection();
+        ActivityState startup = await states.Reader.ReadAsync(test.Token);
+        Assert.Equal(OwnerActivityReadState.StartupSchemaFailure, startup.Outcome?.State);
+        Assert.Contains("Last reported", startup.StatusText, StringComparison.Ordinal);
+        Assert.Equal(1, Volatile.Read(ref clients));
+        Assert.Equal(1, Volatile.Read(ref probes));
+
+        static bool RunInline(Action action)
+        {
+            action();
+            return true;
+        }
+    }
+
+    private static GetOwnerActivityRequest ScanActivityRequest() => new()
+    {
+        View = OwnerActivityView.Scans,
+        Filter = OwnerActivityFilter.All,
+    };
+
+    private static NamedPipeClient StartupClient(Guid? foreground = null) =>
+        new(CurrentOwner(), IpcEndpoint.Control, foreground, new PipeClientHooks(
+            ConnectPipe: static (_, _) => Task.FromException(new IOException("synthetic unavailable endpoint"))));
+
+    private static ServiceStartupStatus? UnexpectedStartupProbe(CancellationToken _) =>
+        throw new InvalidOperationException("The startup probe must not run.");
 
     [WindowsTheory]
     [InlineData("missing-sid", DashboardReadState.ClientStateError)]
@@ -403,10 +597,13 @@ public sealed partial class NamedPipeClientTests
     }
 
     [WindowsTheory]
-    [InlineData("cancel")]
-    [InlineData("disconnect")]
-    [InlineData("client-deadline")]
-    public async Task IssuedDashboardReadNeverHasAnUnknownMutationOutcome(string scenario)
+    [InlineData("cancel", false)]
+    [InlineData("disconnect", false)]
+    [InlineData("client-deadline", false)]
+    [InlineData("cancel", true)]
+    [InlineData("disconnect", true)]
+    [InlineData("client-deadline", true)]
+    public async Task IssuedOwnerReadNeverHasAnUnknownMutationOutcome(string scenario, bool activity)
     {
         using CancellationTokenSource test = new(Limit);
         using CancellationTokenSource caller = CancellationTokenSource.CreateLinkedTokenSource(test.Token);
@@ -414,8 +611,11 @@ public sealed partial class NamedPipeClientTests
         TestClock clock = new();
         await using NamedPipeClient client = peer.CreateClient(Verified with { Clock = clock, RequestBudget = Budget });
         await peer.ConnectSessionAsync(client, test.Token);
-        Task pending = DashboardAsync(client, caller.Token);
-        Assert.Equal(ControlOperations.GetDashboardStatus, (await peer.ReadAsync(hasSession: true, test.Token)).Operation);
+        Task pending = activity
+            ? client.SendAsync<GetOwnerActivityRequest, GetOwnerActivityResult>(ControlOperations.GetOwnerActivity, ScanActivityRequest(), caller.Token)
+            : DashboardAsync(client, caller.Token);
+        string operation = activity ? ControlOperations.GetOwnerActivity : ControlOperations.GetDashboardStatus;
+        Assert.Equal(operation, (await peer.ReadAsync(hasSession: true, test.Token)).Operation);
         if (scenario == "cancel")
         {
             await caller.CancelAsync();

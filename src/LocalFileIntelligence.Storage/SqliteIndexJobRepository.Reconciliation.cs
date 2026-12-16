@@ -9,8 +9,8 @@ public sealed partial class SqliteIndexJobRepository
 {
     private const int RootPriority = 50;
     private const string RootSuccess = "reconcile_completed";
-    private const string RootLimitedCoverage = "reconcile_coverage_only";
-    private const string RootFailurePrefix = "reconcile_failed:";
+    internal const string RootLimitedCoverage = "reconcile_coverage_only";
+    internal const string RootFailurePrefix = "reconcile_failed:";
     // The marker and outcome predicates must match the partial index in migration 0009.
     private const string RootPacingPredicate =
         $"""
@@ -60,7 +60,7 @@ public sealed partial class SqliteIndexJobRepository
         );
         """;
 
-    private static string IsRootMarker(string alias) =>
+    internal static string IsRootMarker(string alias) =>
         $"""
         {alias}.job_type = 'reconcile' AND {alias}.dedupe_key = '{IRootReconciliationScheduler.DedupeKey}'
         AND {alias}.file_id IS NULL AND {alias}.expected_file_revision IS NULL

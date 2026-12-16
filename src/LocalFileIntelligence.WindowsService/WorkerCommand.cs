@@ -70,7 +70,8 @@ internal sealed record WorkerPipeHooks(
     PipeTransportHooks? Transport = null,
     PipeDispatch? Dispatch = null,
     Action<PipeObservation>? Observe = null,
-    Func<IIpcAuthorizationReader, IIpcAuthorizationReader>? DecorateAuthorization = null);
+    Func<IIpcAuthorizationReader, IIpcAuthorizationReader>? DecorateAuthorization = null,
+    Func<CancellationToken, ValueTask>? ActivityReadCheckpoint = null);
 
 internal sealed record WorkerWatchHooks(
     Func<IRootWatcherFactory, IRootWatcherFactory>? DecorateFactory = null,

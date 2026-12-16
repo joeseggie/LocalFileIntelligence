@@ -161,7 +161,7 @@ version gaps, checksum mismatch, unknown schema objects, corruption, and unsuppo
 newer versions fail without resetting the database. Backups are retained; cleanup and
 retention policy are not implemented.
 
-The design snapshot matches the cumulative schema from embedded migrations 0001-0013
+The design snapshot matches the cumulative schema from embedded migrations 0001-0014
 plus the runner-created ledger table. Integration tests compare normalized SQL for
 each object and exercise fresh/repeat/upgrade/rollback/reopen/concurrent-lock cases
 on actual temporary files. In-memory design tests do not prove WAL or production
@@ -529,6 +529,14 @@ active-job bound for new producers. The dashboard does not validate old terminal
 history; the full in-process projection still does, and query `get_index_status`
 remains unwired. Inventory work still scales with stored entries and shares the
 same cooperative budget and reader pool.
+
+The [owner activity read](decisions/029-owner-activity.md) is a separate short
+snapshot; it does not aggregate inventory or read full status history. Pages
+seek on descending scan/job IDs. Migration 0014 adds `scan_runs_activity_candidates`
+and `jobs_activity_candidates` so the failure filter reads at most four times
+the requested page size plus one indexed candidate, with bounded gap, policy,
+and pacing lookups. A continuation can follow an empty page. Only typed failure
+categories leave Storage; no legacy text, path payloads or file IDs are projected.
 
 On Windows x64, fixed NTFS, and .NET SDK 10.0.404, the opt-in
 `MeasureIndexStatusOnSyntheticStore` fixture returned exact counts in warm reads:

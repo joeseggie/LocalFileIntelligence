@@ -1,4 +1,4 @@
--- Current schema snapshot after applying the immutable Phase 1 migrations.
+-- Current schema snapshot after applying the immutable embedded migrations.
 PRAGMA foreign_keys = ON;
 BEGIN IMMEDIATE;
 
@@ -180,6 +180,7 @@ CREATE TABLE scan_runs (
 ) STRICT;
 
 CREATE INDEX scan_runs_running ON scan_runs(root_id) WHERE status = 'running';
+CREATE INDEX scan_runs_activity_candidates ON scan_runs(id) WHERE status IN ('incomplete', 'failed');
 
 CREATE TABLE scan_run_gaps (
     scan_run_id INTEGER NOT NULL REFERENCES scan_runs(id) ON DELETE CASCADE,
@@ -223,6 +224,7 @@ CREATE TABLE index_jobs (
 CREATE UNIQUE INDEX jobs_active_dedupe ON index_jobs(root_id, job_type, dedupe_key)
 WHERE status IN ('queued', 'running');
 CREATE INDEX jobs_ready ON index_jobs(status, next_attempt_at, priority);
+CREATE INDEX jobs_activity_candidates ON index_jobs(id) WHERE status = 'failed';
 
 CREATE UNIQUE INDEX jobs_root_id ON index_jobs(root_id, id);
 CREATE INDEX jobs_by_file ON index_jobs(root_id, file_id) WHERE file_id IS NOT NULL;

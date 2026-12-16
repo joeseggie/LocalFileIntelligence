@@ -87,11 +87,18 @@ name is a credential.
 
 Each request checks the bound credential at admission and before reply release.
 Query responses also need a still-authorized declared scope. The 1.1
-`get_dashboard_status` operation is wired only on owner control and is subject
-to both credential checks; query credentials cannot read its owner totals.
-Its redacted result includes root IDs and counts but no names, paths, stored
-errors, physical identifiers or scan correlations. Other handlers remain unwired,
-and normal deployments cannot provision credentials yet.
+`get_dashboard_status` and 1.2 `get_owner_activity` reads are wired only on owner
+control and subject to both credential checks. The dashboard omits scan UUIDs;
+only owner activity can include a validated scan UUID to match a run with a
+redacted worker diagnostic. Neither reads raw logs or sends paths, file IDs,
+stored text/errors, credentials, or physical identifiers. Unknown legacy job
+text cannot become a wire reason without an exact allowlist match.
+
+After an installed connect-unavailable error, the activity client can query
+the fixed service name with read-only `SERVICE_QUERY_STATUS` and report a
+last-observed category. It neither probes arbitrary services nor authenticates
+a pipe by this observation. No other handlers are wired, and normal deployments
+cannot provision credentials yet. See [ADR-029](decisions/029-owner-activity.md).
 See [ADR-024](decisions/024-ipc-identity-and-authorization.md) for trust limits and
 non-disclosing failures. Same-user tests do not prove installed SCM, cross-user,
 remote, or lookalike rejection; the [approved VM gate](development-guide.md#approved-ipc-identity-vm-checks)

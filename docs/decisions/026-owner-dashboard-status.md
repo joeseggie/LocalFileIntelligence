@@ -65,9 +65,9 @@ check the current state when dequeued and invoke subscribers outside the
 controller lock. If the dispatcher rejects work, the client-state error is
 available in controller state, but it cannot be delivered through that dispatcher.
 
-Once Desktop has another control consumer, share a process-wide gate: owner
-mutations go first; skip a poll if a mutation is active or waiting. Do not
-reserve a slot between polls.
+[ADR-029](029-owner-activity.md) adds a separate user-read slot and mutation
+reservation. A poll skips either contention without publishing an attempt or
+modifying its retry state, and never holds the slot between polls.
 
 ## Evidence and limits
 

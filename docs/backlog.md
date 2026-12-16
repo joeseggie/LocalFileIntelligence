@@ -32,8 +32,8 @@ inventory, stranded or clock-skewed runs, storage overlap, and job status throug
 service-internal queries only. Future enrollment should reject roots that overlap
 storage, or a later crawler policy must supply a verified storage-subtree
 exclusion. LFI-033 adds bounded, redacted worker diagnostics and makes loss and
-rotation visible without changing scan or health semantics. LFI-064/093 own
-diagnostic views and support workflows. LFI-040 watches eligible roots after
+rotation visible without changing scan or health semantics. LFI-093 owns
+diagnostic support workflows and export. LFI-040 watches eligible roots after
 the startup pass. LFI-041 normalizes and debounces transient watcher hints.
 LFI-042 admits and processes bounded durable file rechecks. LFI-043 classifies
 failures, persists bounded retry schedules, and exposes terminal failures
@@ -60,6 +60,18 @@ the full history read, define bounded retention or a different projection.
 Inventory still scales with stored rows; follow up with cached per-root counts
 whose invalidation is verified across index/policy revisions and cache
 fence/floor transitions. See [index status snapshots](database-design.md#index-status-snapshots).
+
+LFI-064 adds [headless owner activity](decisions/029-owner-activity.md):
+bounded committed scan/job pages, recorded failures, retry state and read-only
+recovery guidance. Finish rendered paging/retry and verify keyboard/focus,
+screen readers, high contrast, DPI and actual window close after #37. Live SCM
+startup hints and installed identity require the approved disposable VM; the
+current tests use synthetic exit/status observations. Once #37 and #116 are
+available, consider offering the existing confirmed `reindex_root` action for
+eligible failed-root rows under the shared admission policy, not a job-retry
+endpoint. LFI-070/071 own real extraction failure settlement and must keep its
+typed activity evidence consistent; no extractor is wired by LFI-064.
+
 LFI-084/086 should measure repeat observation writes and revision churn before
 relying on Phase 8 pagination stability during no-change reconciliation. LFI-094
 should measure no-change scan throughput and repeated-deadline duty cycle on

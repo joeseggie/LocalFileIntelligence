@@ -1,5 +1,6 @@
 using System.Threading.Channels;
 using LocalFileIntelligence.Contracts.V1;
+using LocalFileIntelligence.Desktop;
 using LocalFileIntelligence.Desktop.Dashboard;
 using LocalFileIntelligence.Infrastructure.Ipc;
 using static LocalFileIntelligence.IntegrationTests.RootTreeEnumeratorTests;
@@ -207,6 +208,45 @@ public sealed class DashboardRefreshControllerTests
     }
 
     [Fact]
+    public async Task SkippedPollsPreserveSnapshotRetryStateAndCadence()
+    {
+        OwnerControlAdmission admission = new();
+        await using Harness harness = new(admission: admission);
+        harness.Controller.SetVisible(true);
+        DashboardSnapshot snapshot = Empty(harness.Clock.GetUtcNow());
+        await harness.CompleteAsync(await harness.StartAsync(), new(DashboardReadState.Ready, Snapshot: snapshot));
+        await harness.TickAsync(10);
+        DashboardState stale = await harness.CompleteAsync(await harness.StartAsync(), new(DashboardReadState.ServiceNotReachable));
+
+        using (admission.BeginMutation())
+        {
+            for (int skipped = 0; skipped < 5; skipped++)
+            {
+                await harness.TickAsync(10);
+            }
+
+            Assert.False(harness.HasWaitingAttempt);
+            Assert.False(harness.HasWaitingPost);
+            Assert.Same(stale, harness.Controller.State);
+        }
+
+        await harness.TickAsync(10);
+        Attempt admitted = await harness.StartAsync();
+        Assert.True(harness.Controller.State.LastAttemptAt > stale.LastAttemptAt);
+        Assert.Same(snapshot, harness.Controller.State.Snapshot);
+        Assert.Null(admission.TryAdmitDashboardPoll());
+        await harness.CompleteAsync(admitted, new(DashboardReadState.ServiceNotReachable));
+        await harness.TickAsync(20);
+        Attempt pending = await harness.StartAsync();
+        harness.Controller.SetVisible(false);
+        Assert.True(pending.Token.IsCancellationRequested);
+        Assert.Null(admission.TryAdmitDashboardPoll());
+        pending.Reply.SetResult(new(DashboardReadState.ServiceNotReachable));
+        await harness.Controller.DisposeAsync();
+        using IDisposable released = Assert.IsAssignableFrom<IDisposable>(admission.TryAdmitDashboardPoll());
+    }
+
+    [Fact]
     public async Task HideCancelsAndDrainsBeforeResumingAndCloseSuppressesQueuedPosts()
     {
         await using Harness harness = new();
@@ -268,13 +308,14 @@ public sealed class DashboardRefreshControllerTests
         private readonly CancellationTokenSource _timeout = new(TimeSpan.FromSeconds(15));
         private DashboardState? _notified;
 
-        internal Harness(Func<bool>? dispatcherAvailable = null)
+        internal Harness(Func<bool>? dispatcherAvailable = null, OwnerControlAdmission? admission = null)
         {
             Clock = new(new DateTimeOffset(2026, 1, 1, 0, 0, 0, TimeSpan.Zero))
             {
                 TimerCreated = due => _timers.Writer.TryWrite(due),
             };
-            Controller = new(ReadAsync, Clock, action => (dispatcherAvailable?.Invoke() ?? true) && _posts.Writer.TryWrite(action));
+            Controller = new(ReadAsync, Clock, action => (dispatcherAvailable?.Invoke() ?? true) && _posts.Writer.TryWrite(action),
+                admission ?? new());
             Controller.StateChanged += state =>
             {
                 Notifications++;

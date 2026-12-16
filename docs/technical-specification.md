@@ -26,8 +26,10 @@ LFI-050 defines the [internal v1 IPC wire contract](ipc-contracts.md) and codec;
 LFI-051 hosts bounded local query/control pipes. LFI-053 verifies both pipe
 identities, enforces endpoint-specific credentials and rechecks reply authorization.
 Normal deployments cannot provision credentials yet. LFI-061 wires a compact
-owner-only dashboard status operation at IPC 1.1. Index queries, the full health
-history projection, and other owner controls are not exposed.
+owner-only dashboard status operation at IPC 1.1. LFI-064 exposes separate,
+redacted scan/job pages at IPC 1.2 with a headless client controller. Index
+queries, the full health history projection, and other owner controls are not
+exposed.
 
 The architecture decisions are indexed in `decisions/README.md`. They cover native
 UI, runtime, service identity, SQLite/FTS5, IPC, MCP stdio/process isolation, selected
