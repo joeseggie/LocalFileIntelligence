@@ -14,7 +14,7 @@ internal sealed record PipeDispatch(
     Func<PipeRequestContext, IpcRequest, CancellationToken, ValueTask<PipeReply>>? Control = null,
     Func<PipeRequestContext, IpcRequest, CancellationToken, ValueTask<PipeReply>>? Dashboard = null,
     Func<PipeRequestContext, IpcRequest, CancellationToken, ValueTask<PipeReply>>? Roots = null,
-    Func<Func<TimeSpan>, CancellationToken, Task<IDisposable?>>? EnterRootSettlement = null);
+    Func<RootSettlementTicket>? RegisterRootSettlement = null);
 
 internal sealed record PipeCodecHooks(
     Func<ReadOnlyMemory<byte>, IpcEndpoint, IpcProtocolVersion?, Guid, IpcVersionPolicy, IpcDecodedRequest>? ReadRequest = null,
@@ -72,6 +72,7 @@ internal sealed class PipeSessionDispatcher(
             CancellationTokenSource? deadline = null;
             long frameStarted = 0;
             CancellationTokenSource? request = null;
+            RootSettlementTicket? frameSettlement = null;
             Task<PreparedReply>? outstanding = null;
             Task? peerCancellation = null;
             try
@@ -135,7 +136,8 @@ internal sealed class PipeSessionDispatcher(
                 PreparedReply? prepared = null;
                 if (read is IpcRequestReadResult.Accepted entry && !token.IsCancellationRequested)
                 {
-                    outstanding = PrepareAsync(stream, endpoint, session, entry.Request, correlationId, replyVersion, frameStarted, token);
+                    outstanding = PrepareAsync(stream, endpoint, session, entry.Request, correlationId, replyVersion,
+                        frameStarted, frameSettlement, token);
                     using CancellationTokenSource probeStop = CancellationTokenSource.CreateLinkedTokenSource(token);
                     Task<PeerFailure?> probe = WatchPeerAsync(stream, probeStop.Token);
                     await Task.WhenAny(outstanding, probe).ConfigureAwait(false);
@@ -275,6 +277,7 @@ internal sealed class PipeSessionDispatcher(
                 {
                     request?.Dispose();
                     deadline?.Dispose();
+                    frameSettlement?.Dispose();
                 }
             }
 
@@ -284,6 +287,12 @@ internal sealed class PipeSessionDispatcher(
                 deadline = new(endpoint == IpcEndpoint.Query ? timing.Query : timing.Control, clock);
                 request = CancellationTokenSource.CreateLinkedTokenSource(connection.Token, deadline.Token, peerLost.Token,
                     session is null ? idleBudget.Token : CancellationToken.None);
+                if (session is not null && endpoint == IpcEndpoint.Control
+                    && dispatch is { Control: null, Roots: not null, RegisterRootSettlement: { } registerRootSettlement })
+                {
+                    frameSettlement = registerRootSettlement();
+                }
+
                 return request.Token;
             }
 
@@ -409,7 +418,7 @@ internal sealed class PipeSessionDispatcher(
 
     private async Task<PreparedReply> PrepareAsync(NamedPipeServerStream stream, IpcEndpoint endpoint,
         PipeSession? session, IpcRequest request, Guid correlationId, IpcProtocolVersion version,
-        long frameStarted, CancellationToken token)
+        long frameStarted, RootSettlementTicket? frameSettlement, CancellationToken token)
     {
         byte[]? body = null;
         bool committed = false;
@@ -420,11 +429,21 @@ internal sealed class PipeSessionDispatcher(
             if (session is not null && endpoint == IpcEndpoint.Control
                 && IsRootManagementRequest(request.Operation)
                 && dispatch is { Control: null, Roots: not null }
-                && dispatch?.EnterRootSettlement is { } enterRootSettlement)
+                && frameSettlement is not null)
             {
-                // Register before the forced yield below so later root requests cannot overtake this one.
-                rootSettlement = await enterRootSettlement(AdmissionBudget, token).ConfigureAwait(false);
-                rootSettlementBusy = rootSettlement is null;
+                rootSettlementBusy = !await frameSettlement.EnterAsync(AdmissionBudget, token).ConfigureAwait(false);
+                if (!rootSettlementBusy)
+                {
+                    rootSettlement = frameSettlement;
+                }
+                else
+                {
+                    frameSettlement.Dispose();
+                }
+            }
+            else
+            {
+                frameSettlement?.Dispose();
             }
 
             // SQLite can complete its async calls synchronously; keep the deadline waiter independent.

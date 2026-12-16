@@ -288,7 +288,7 @@ internal sealed class IndexingWorker(
         {
             Dashboard = new DashboardStatusHandler(health).ReadAsync,
             Roots = managedRoots.HandleAsync,
-            EnterRootSettlement = managedRoots.EnterSettlementAsync,
+            RegisterRootSettlement = managedRoots.RegisterSettlement,
         };
         PipeSessionDispatcher dispatcher = new(timing, clock, Observe, new(ownerSid, authorization), dispatch);
         NamedPipeEndpoint endpoint = new(ownerSid, PipeNames.For(ownerSid, instance), timing, clock, Observe, ipc?.Transport);

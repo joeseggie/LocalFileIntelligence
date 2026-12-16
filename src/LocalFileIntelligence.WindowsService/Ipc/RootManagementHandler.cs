@@ -12,7 +12,7 @@ namespace LocalFileIntelligence.WindowsService.Ipc;
 internal sealed class RootManagementHandler(WorkerStorageOwner storage, WorkerHealthQueries health,
     RootManagementWake wake, TimeProvider clock, TimeProvider indexingClock, WorkerRootControlHooks? hooks) : IDisposable
 {
-    private readonly SemaphoreSlim _settle = new(1, 1);
+    private readonly RootSettlementGate _settle = new(clock);
     private readonly SqliteIndexRootRepository _roots = new(storage.Factory);
     private readonly SqliteRootManagement _writes = new(storage.Factory, indexingClock, clock, hooks?.WriteCheckpoint);
 
@@ -41,21 +41,7 @@ internal sealed class RootManagementHandler(WorkerStorageOwner storage, WorkerHe
         return await MutateAsync(context, request, token).ConfigureAwait(false);
     }
 
-    internal async Task<IDisposable?> EnterSettlementAsync(Func<TimeSpan> admissionBudget, CancellationToken token)
-    {
-        using CancellationTokenSource wait = new(admissionBudget(), clock);
-        using CancellationTokenSource linked = CancellationTokenSource.CreateLinkedTokenSource(wait.Token, token);
-        try
-        {
-            await _settle.WaitAsync(linked.Token).ConfigureAwait(false);
-        }
-        catch (OperationCanceledException) when (wait.IsCancellationRequested && !token.IsCancellationRequested)
-        {
-            return null;
-        }
-
-        return new SettlementLease(_settle);
-    }
+    internal RootSettlementTicket RegisterSettlement() => _settle.Register();
 
     private async Task<PipeReply> MutateAsync(PipeRequestContext context, IpcRequest request, CancellationToken token)
     {
@@ -121,13 +107,6 @@ internal sealed class RootManagementHandler(WorkerStorageOwner storage, WorkerHe
     }
 
     public void Dispose() => _settle.Dispose();
-
-    private sealed class SettlementLease(SemaphoreSlim semaphore) : IDisposable
-    {
-        private SemaphoreSlim? _semaphore = semaphore;
-
-        public void Dispose() => Interlocked.Exchange(ref _semaphore, null)?.Release();
-    }
 
     private IVerifiedRootDirectory Verify(string path, IndexRoot? registered, CancellationToken token) =>
         (hooks?.Verify ?? WindowsRootDirectoryVerifier.OpenForControl)(path, registered, token);

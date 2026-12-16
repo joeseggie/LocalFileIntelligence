@@ -32,15 +32,16 @@ reindexing reopens the original binding. Disable and remove do not open it.
 
 Use the same bounded settle gate for owner mutations and list snapshots, acquired
 before authorization reads, verification or a writer lease. The dispatcher
-registers a decoded root request with the gate synchronously, before its forced
-async yield. The lease remains held through authorization, handler settlement
-and reply preparation. A request that cannot enter within its admission budget
-gets retryable `INDEX_BUSY`; cancellation removes a waiting request, and only an
-acquired lease is released. The gate does not include queries, the dashboard or
-indexing. Its order is the service-side registration order of decoded requests:
-it cannot establish send order for a frame on another connection that has not
-yet been consumed and decoded. A successful list is therefore not proof that
-such an unobserved request has settled.
+registers each authenticated control frame with the gate when its first byte is
+read, before consuming the rest of the frame. Once decoded, root requests retain
+their position through authorization, handler settlement and reply preparation;
+non-root requests release their reservation before authorization. A request that
+cannot enter within its admission budget gets retryable `INDEX_BUSY`; cancellation
+removes a waiting request, and only an acquired lease is released. The gate does
+not include queries, the dashboard or indexing. Its order is the service-side
+registration order of control frames, not send order: it cannot establish ordering
+for a frame that has not yet started a server-side read. A successful list therefore
+settles registered earlier frames but is not proof about an unobserved request.
 
 Recheck the bound control credential and current root data in the same immediate
 writer transaction. Enter only if at least 1.5 seconds remain in the request.
