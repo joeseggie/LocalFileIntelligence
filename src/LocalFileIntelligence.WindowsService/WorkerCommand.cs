@@ -7,6 +7,7 @@ using LocalFileIntelligence.Application.Health;
 using LocalFileIntelligence.Application.Persistence;
 using LocalFileIntelligence.Application.Watching;
 using LocalFileIntelligence.Indexer;
+using LocalFileIntelligence.Infrastructure.Enumeration;
 using LocalFileIntelligence.Infrastructure.Identity;
 using LocalFileIntelligence.Infrastructure.Ipc;
 using LocalFileIntelligence.Storage;
@@ -70,7 +71,9 @@ internal sealed record WorkerPipeHooks(
     PipeTransportHooks? Transport = null,
     PipeDispatch? Dispatch = null,
     Action<PipeObservation>? Observe = null,
-    Func<IIpcAuthorizationReader, IIpcAuthorizationReader>? DecorateAuthorization = null);
+    Func<IIpcAuthorizationReader, IIpcAuthorizationReader>? DecorateAuthorization = null,
+    TimeSpan? BrowseReadBudget = null,
+    Func<BrowseNativeProbe, BrowseNativeProbe>? DecorateBrowseProbe = null);
 
 internal sealed record WorkerWatchHooks(
     Func<IRootWatcherFactory, IRootWatcherFactory>? DecorateFactory = null,

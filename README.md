@@ -102,10 +102,13 @@ authenticated clients. Credentials cannot yet be provisioned in normal deploymen
 and [approved VM evidence](docs/development-guide.md#approved-ipc-identity-vm-checks)
 is still pending. LFI-061 adds an authenticated, read-only
 [owner dashboard operation](docs/ipc-contracts.md#dashboard-status) at IPC 1.1.
-Synthetic foreground tests read live counts and committed progress. Other query
-and control handlers remain unwired. Desktop has a headless refresh controller,
-not a rendered page or window lifecycle integration. The installed reader fails
-closed without supported control credential provisioning.
+Synthetic foreground tests read live counts and committed progress. The headless
+LFI-063 slice adds [grant-scoped directory browse](docs/ipc-contracts.md#directory-browse):
+enabled root summaries, paged indexed children, bounded trees and entry metadata.
+The worker verifies names and identities without reading file contents. Other
+query and control handlers remain unwired. Desktop has a dashboard controller
+and an explorer view model, not rendered pages or window lifecycle integration.
+Installed readers fail closed without supported credential provisioning.
 
 `McpServer` fails explicitly until Phase 8; Desktop is still a library.
 
@@ -148,7 +151,7 @@ failure codes `4`-`9` are listed in the [CLI specification](docs/technical-speci
 | --- | --- |
 | [Technical specification](docs/technical-specification.md) | User-supplied baseline, scope, limits, and working-index acceptance criteria |
 | [Architecture](docs/architecture.md) | Components, project references, identity, IPC, and pipeline |
-| [Architecture decisions](docs/decisions/README.md) | ADR-001 through ADR-026 |
+| [Architecture decisions](docs/decisions/README.md) | ADRs for the architecture and implemented boundaries |
 | [Database design](docs/database-design.md) | Initial tables, ISO 8601 timestamps, FTS5, and migration rules |
 | [IPC contracts](docs/ipc-contracts.md) | Internal v1 wire protocol, session handshakes, operations, and errors |
 | [MCP contracts](docs/mcp-contracts.md) | Nine read-only tools, three resources, three prompts, and privacy boundaries |

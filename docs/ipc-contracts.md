@@ -4,8 +4,10 @@ LFI-050 supplies the transport-only DTOs and UTF-8 JSON codec in
 `LocalFileIntelligence.Contracts.V1`. LFI-051 hosts the transport, LFI-052
 supplies the Windows client, LFI-053 enforces identity and authorization, and
 LFI-054 completes version negotiation and request lifecycle handling.
-LFI-061 wires the read-only owner dashboard; the other query and control
-operations below are wire contracts, not wired service capabilities. See
+LFI-061 wires the read-only owner dashboard. LFI-063 adds four
+[directory-browse query operations](#directory-browse); the other query and
+control operations below are wire contracts, not wired service capabilities. See
+[ADR-028](decisions/028-grant-scoped-directory-browse.md),
 [ADR-026](decisions/026-owner-dashboard-status.md),
 [ADR-025](decisions/025-ipc-negotiation-and-request-lifecycle.md),
 [ADR-024](decisions/024-ipc-identity-and-authorization.md),
@@ -324,6 +326,26 @@ digests and duplicate groups require content consent.
 `get_index_status` remains unwired. Any future query projection must be
 grant-scoped and bound its history reads as required by the [backlog](backlog.md).
 Redacted owner activity remains a later control operation for LFI-064.
+
+### Directory browse
+
+At IPC 1.0 and 1.1, the authenticated query endpoint serves enabled granted roots
+with `list_index_roots` (`includeDisabled=false`), `list_directory`,
+`get_directory_tree`, and `get_file_metadata`. The last three expose verified,
+root-relative metadata only. Digests are always null in this slice. No unused
+operation falls back to owner controls, the filesystem, or the database from
+Desktop.
+
+Use `""` to browse the root and a normalized relative path for a subdirectory.
+Directory pages use offsets, a maximum of 100 results and optional literal
+extension filters. A supplied `expectedIndexRevision` must match the initial
+read; otherwise the operation returns retryable `INDEX_BUSY`. Without that field
+the offset is best effort. A page may be `partial` when a candidate was no
+longer accessible or visible. Trees are breadth first and `truncated` when
+limits or omissions make the result incomplete. Missing, offline and ungranted
+objects do not appear as successful empty folders. See
+[ADR-028](decisions/028-grant-scoped-directory-browse.md) for precise limits,
+failure scopes and the headless client's refresh behavior.
 
 ## Owner controls
 

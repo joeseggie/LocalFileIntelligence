@@ -16,7 +16,7 @@ public sealed partial class SqliteConnectionFactory : IDisposable
     private readonly string _databasePath;
     private readonly string _connectionString;
     private readonly string _readOnlyConnectionString;
-    private readonly string _healthConnectionString;
+    private readonly string _shortReaderConnectionString;
     private readonly SemaphoreSlim _writerGate = new(1, 1);
     private readonly SemaphoreSlim _readerGate;
     private readonly SemaphoreSlim _connectionLifecycleGate = new(1, 1);
@@ -37,7 +37,7 @@ public sealed partial class SqliteConnectionFactory : IDisposable
             Pooling = false,
         }.ToString();
         _readOnlyConnectionString = ReaderConnectionString(BusyTimeoutMilliseconds);
-        _healthConnectionString = ReaderConnectionString(HealthBusyTimeoutMilliseconds);
+        _shortReaderConnectionString = ReaderConnectionString(HealthBusyTimeoutMilliseconds);
         _readerGate = new SemaphoreSlim(maxReaders, maxReaders);
 
         string ReaderConnectionString(int busyTimeoutMilliseconds) => new SqliteConnectionStringBuilder
@@ -233,14 +233,16 @@ public sealed partial class SqliteConnectionFactory : IDisposable
     {
         try
         {
-            return await OpenReaderAsync(_healthConnectionString, HealthBusyTimeoutMilliseconds, cancellationToken)
-                .ConfigureAwait(false);
+            return await OpenShortReaderAsync(cancellationToken).ConfigureAwait(false);
         }
         catch (ConnectionSettingsException error)
         {
             throw new InvalidDataException("Could not verify the SQLite health reader settings.", error);
         }
     }
+
+    internal Task<SqliteConnectionLease> OpenShortReaderAsync(CancellationToken cancellationToken) =>
+        OpenReaderAsync(_shortReaderConnectionString, HealthBusyTimeoutMilliseconds, cancellationToken);
 
     private async Task<SqliteConnectionLease> OpenReaderAsync(
         string connectionString, int busyTimeoutMilliseconds, CancellationToken cancellationToken)

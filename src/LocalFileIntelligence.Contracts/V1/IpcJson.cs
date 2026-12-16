@@ -230,6 +230,8 @@ public static class IpcJson
         IpcResponse<TResult> response, IpcEndpoint endpoint, string operation, Guid correlationId) where TResult : class =>
         WriteResponse(response, endpoint, operation, correlationId, policy: null);
 
+    internal static byte[] SerializeResult<T>(T value) => JsonSerializer.SerializeToUtf8Bytes(value, ResponseOptions);
+
     internal static byte[] WriteResponse<TResult>(IpcResponse<TResult> response, IpcEndpoint endpoint, string operation,
         Guid correlationId, IpcVersionPolicy? policy, bool allowSizeFallback = true) where TResult : class
     {

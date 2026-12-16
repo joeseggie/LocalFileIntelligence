@@ -16,7 +16,7 @@ public sealed class SqliteIndexRootRepository : IIndexRootRepository
         id, path, path_key, display_name, enabled, status, volume_identity, directory_identity,
         policy_revision, index_revision, created_at, updated_at, last_scan_at, last_error, scan_generation
         """;
-    private const string SelectColumns = RegistrationColumns + ", cache_state";
+    internal const string SelectColumns = RegistrationColumns + ", cache_state";
 
     public SqliteIndexRootRepository(SqliteConnectionFactory connectionFactory)
     {
@@ -556,7 +556,7 @@ public sealed class SqliteIndexRootRepository : IIndexRootRepository
         }
     }
 
-    private static IndexRoot ReadRoot(SqliteDataReader reader)
+    internal static IndexRoot ReadRoot(SqliteDataReader reader)
     {
         return new IndexRoot(
             reader.GetInt64(0),

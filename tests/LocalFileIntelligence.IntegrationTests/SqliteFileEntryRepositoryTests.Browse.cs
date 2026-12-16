@@ -1,0 +1,152 @@
+using LocalFileIntelligence.Application.Explorer;
+using LocalFileIntelligence.Application.Persistence;
+using LocalFileIntelligence.Storage;
+using static LocalFileIntelligence.IntegrationTests.DirectoryBrowseQueriesTests;
+
+namespace LocalFileIntelligence.IntegrationTests;
+
+public sealed partial class SqliteFileEntryRepositoryTests
+{
+    [Fact]
+    public async Task BrowseSeeksByParentAndDistinguishesACompletePageFromUnavailableEntries()
+    {
+        using TemporaryDirectory directory = new();
+        using SqliteConnectionFactory factory = await CreateMigratedFactoryAsync(directory.Path);
+        long id = await AddReadyRootAsync(factory);
+        SqliteIndexRootRepository roots = new(factory);
+        var root = Assert.IsType<IndexRoot>(await roots.GetByIdAsync(id));
+        await roots.ReplaceExclusionsAsync(id, root.PolicyRevision, [new(@"Project\skip.txt", false)], Timestamp);
+        await ExecuteBrowseSqlAsync(factory, id, """
+            WITH records(path, parent, leaf, kind, extension, status, gone, identity) AS (VALUES
+              ('Project', '', 'Project', 'directory', '', 'indexed', 0, 'id-p'),
+              ('Project\a.TXT', 'PROJECT', 'a.TXT', 'file', '.txt', 'indexed', 0, 'id-a'),
+              ('Project\b.txt', 'PROJECT', 'b.txt', 'file', '.txt', 'inaccessible', 0, 'id-b'),
+              ('Project\c.txt', 'PROJECT', 'c.txt', 'file', '.txt', 'failed', 0, 'id-c'),
+              ('Project\d.txt', 'PROJECT', 'd.txt', 'file', '.txt', 'indexed', 0, NULL),
+              ('Project\deleted.txt', 'PROJECT', 'deleted.txt', 'file', '.txt', 'indexed', 1, 'id-d'),
+              ('Project\dir.txt', 'PROJECT', 'dir.txt', 'directory', '.txt', 'indexed', 0, 'id-dir'),
+              ('Project\skip.txt', 'PROJECT', 'skip.txt', 'file', '.txt', 'indexed', 0, 'id-e'))
+            INSERT INTO file_entries (root_id, relative_path, path_key, parent_path_key, name, entry_type, extension,
+                indexing_status, extraction_status, is_deleted, volume_file_identity, deleted_at, created_at_fs, modified_at_fs, last_seen_at)
+            SELECT $id, path, upper(path), parent, leaf, kind, extension, status, 'pending', gone, identity,
+                CASE WHEN gone = 1 THEN $now END, $now, $now, $now FROM records;
+            """);
+
+        await using (var lease = await factory.OpenReaderAsync())
+        await using (var explain = lease.Connection.CreateCommand())
+        {
+            explain.CommandText = "EXPLAIN QUERY PLAN " + SqliteDirectoryBrowseReader.ReadChildrenSql;
+            explain.Parameters.AddWithValue("$root", id);
+            explain.Parameters.AddWithValue("$parent", "PROJECT");
+            explain.Parameters.AddWithValue("$after", "");
+            explain.Parameters.AddWithValue("$limit", 25);
+            await using var rows = await explain.ExecuteReaderAsync();
+            Assert.True(await rows.ReadAsync());
+            Assert.Contains("SEARCH file_entries USING INDEX entries_by_parent_path_key", rows.GetString(3));
+            Assert.False(await rows.ReadAsync());
+        }
+
+        var queries = Create(new SqliteDirectoryBrowseReader(factory));
+        IpcRootGrant[] grants = [new(id, false, true)];
+        BrowsePageRequest request = new(id, "project", null, [".TXT", ".txt"], 25, 0, null);
+        var page = Assert.IsType<BrowseResult<BrowsePage>.Found>(await queries.ListAsync(grants, request, PageSize, default)).Value;
+        Assert.Equal("Project", page.Path);
+        Assert.Equal(["a.TXT", "c.txt"], page.Entries.Select(entry => entry.Name));
+        Assert.True(page.Partial);
+        Assert.Null(page.NextOffset);
+
+        var empty = Assert.IsType<BrowseResult<BrowsePage>.Found>(
+            await queries.ListAsync(grants, request with { Path = @"project\dir.txt" }, PageSize, default)).Value;
+        Assert.Empty(empty.Entries);
+        Assert.False(empty.Partial);
+        foreach (string path in new[] { @"project\a.txt", @"project\deleted.txt", @"project\missing" })
+        {
+            Assert.Equal(new BrowseResult<BrowsePage>.Failed(BrowseIssue.EntryNotFound, id),
+                await queries.ListAsync(grants, request with { Path = path }, PageSize, default));
+        }
+    }
+
+    [Fact]
+    public async Task BrowseAllowsTheOffsetCeilingOnlyWithAProvablyExhaustedPage()
+    {
+        using TemporaryDirectory directory = new();
+        using SqliteConnectionFactory factory = await CreateMigratedFactoryAsync(directory.Path);
+        long id = await AddReadyRootAsync(factory);
+        await SeedBrowseRowsAsync(factory, id, 10001, ".txt");
+        var queries = Create(new SqliteDirectoryBrowseReader(factory));
+        IpcRootGrant[] grants = [new(id, false, true)];
+        BrowsePageRequest request = new(id, "", null, null, 100, 9950, null);
+        var first = Assert.IsType<BrowseResult<BrowsePage>.Found>(await queries.ListAsync(grants, request, PageSize, default)).Value;
+        Assert.Equal(50, first.Entries.Count);
+        Assert.Equal(10000, first.NextOffset);
+        var last = request with { Offset = 10000, Limit = 1 };
+        var terminal = Assert.IsType<BrowseResult<BrowsePage>.Found>(await queries.ListAsync(grants, last, PageSize, default)).Value;
+        Assert.Equal("010001.txt", Assert.Single(terminal.Entries).Name);
+        Assert.Null(terminal.NextOffset);
+
+        await ExecuteBrowseSqlAsync(factory, id, """
+            INSERT INTO file_entries (root_id, relative_path, path_key, parent_path_key, name, entry_type, extension,
+                volume_file_identity, indexing_status, extraction_status, created_at_fs, modified_at_fs, last_seen_at)
+            VALUES ($id, '010002.txt', '010002.TXT', '', '010002.txt', 'file', '.txt', 'id', 'indexed', 'pending', $now, $now, $now);
+            """);
+        Assert.Equal(new BrowseResult<BrowsePage>.Failed(BrowseIssue.TooLarge, id),
+            await queries.ListAsync(grants, last, PageSize, default));
+    }
+
+    [Theory]
+    [InlineData(12000, ".log", null)]
+    [InlineData(16385, ".log", BrowseIssue.TooLarge)]
+    [InlineData(16385, ".txt", BrowseIssue.Busy)]
+    public async Task BrowseDifferentiatesStableFilterAndTransientFloorExhaustion(int count, string extension, BrowseIssue? issue)
+    {
+        using TemporaryDirectory directory = new();
+        using SqliteConnectionFactory factory = await CreateMigratedFactoryAsync(directory.Path);
+        long id = await AddReadyRootAsync(factory);
+        await SeedBrowseRowsAsync(factory, id, count, extension);
+        if (issue == BrowseIssue.Busy)
+        {
+            await ExecuteBrowseSqlAsync(factory, id, """
+                UPDATE index_roots SET status = 'scanning', scan_generation = 1, visible_generation_floor = 1 WHERE id = $id;
+                """);
+        }
+
+        var queries = Create(new SqliteDirectoryBrowseReader(factory));
+        var result = await queries.ListAsync([new(id, false, true)], new(id, "", null, [".txt"], 25, 0, null), PageSize, default);
+        if (issue is { } expected)
+        {
+            Assert.Equal(new BrowseResult<BrowsePage>.Failed(expected, id), result);
+        }
+        else
+        {
+            var page = Assert.IsType<BrowseResult<BrowsePage>.Found>(result).Value;
+            Assert.Empty(page.Entries);
+            Assert.False(page.Partial);
+            Assert.Null(page.NextOffset);
+        }
+    }
+
+    private static Task SeedBrowseRowsAsync(SqliteConnectionFactory factory, long rootId, int count, string extension) =>
+        ExecuteBrowseSqlAsync(factory, rootId, """
+            WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i < $count),
+              names(name) AS (SELECT printf('%06d', i) || $extension FROM n)
+            INSERT INTO file_entries (root_id, relative_path, path_key, parent_path_key, name, entry_type, extension,
+                volume_file_identity, indexing_status, extraction_status, created_at_fs, modified_at_fs, last_seen_at)
+            SELECT $id, name, upper(name), '', name, 'file', $extension, 'identity', 'indexed', 'pending', $now, $now, $now FROM names;
+            """, ("$count", count), ("$extension", extension));
+
+    private static async Task ExecuteBrowseSqlAsync(SqliteConnectionFactory factory, long rootId, string sql,
+        params (string Name, object Value)[] parameters)
+    {
+        await using var lease = await factory.OpenWriterAsync();
+        await using var command = lease.Connection.CreateCommand();
+        command.CommandText = sql;
+        command.Parameters.AddWithValue("$id", rootId);
+        command.Parameters.AddWithValue("$now", UtcTimestamp.Format(Timestamp));
+        foreach (var (name, value) in parameters)
+        {
+            command.Parameters.AddWithValue(name, value);
+        }
+
+        await command.ExecuteNonQueryAsync();
+    }
+}

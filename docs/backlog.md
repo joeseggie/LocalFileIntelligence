@@ -60,6 +60,9 @@ the full history read, define bounded retention or a different projection.
 Inventory still scales with stored rows; follow up with cached per-root counts
 whose invalidation is verified across index/policy revisions and cache
 fence/floor transitions. See [index status snapshots](database-design.md#index-status-snapshots).
+LFI-063's headless slice reads grant-scoped, bounded directories and metadata
+over authenticated IPC. Rendered explorer acceptance remains open until the
+LFI-060 shell is available; installed credential provisioning remains LFI-083.
 LFI-084/086 should measure repeat observation writes and revision churn before
 relying on Phase 8 pagination stability during no-change reconciliation. LFI-094
 should measure no-change scan throughput and repeated-deadline duty cycle on

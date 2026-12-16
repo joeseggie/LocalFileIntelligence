@@ -90,8 +90,12 @@ Query responses also need a still-authorized declared scope. The 1.1
 `get_dashboard_status` operation is wired only on owner control and is subject
 to both credential checks; query credentials cannot read its owner totals.
 Its redacted result includes root IDs and counts but no names, paths, stored
-errors, physical identifiers or scan correlations. Other handlers remain unwired,
-and normal deployments cannot provision credentials yet.
+errors, physical identifiers or scan correlations. The
+[directory browse queries](decisions/028-grant-scoped-directory-browse.md) use
+admitted root grants, indexed visibility, and fresh bound NTFS handles before
+releasing metadata. They do not enumerate live children, read bytes, or disclose
+absolute paths, physical identifiers or digests. Normal deployments still cannot
+provision credentials.
 See [ADR-024](decisions/024-ipc-identity-and-authorization.md) for trust limits and
 non-disclosing failures. Same-user tests do not prove installed SCM, cross-user,
 remote, or lookalike rejection; the [approved VM gate](development-guide.md#approved-ipc-identity-vm-checks)
