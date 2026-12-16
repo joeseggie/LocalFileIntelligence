@@ -419,6 +419,7 @@ internal sealed class PipeSessionDispatcher(
             bool rootSettlementBusy = false;
             if (session is not null && endpoint == IpcEndpoint.Control
                 && IsRootManagementRequest(request.Operation)
+                && dispatch is { Control: null, Roots: not null }
                 && dispatch?.EnterRootSettlement is { } enterRootSettlement)
             {
                 // Register before the forced yield below so later root requests cannot overtake this one.

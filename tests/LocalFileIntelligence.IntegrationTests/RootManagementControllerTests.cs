@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Threading.Channels;
 using LocalFileIntelligence.Contracts.V1;
 using LocalFileIntelligence.Desktop;
@@ -216,6 +217,127 @@ public sealed class RootManagementControllerTests
         Assert.Empty(client.Enrollments);
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task DisposalCancelsBlockedOwnerInteractionAndSuppressesQueuedNotifications(bool blockPicker)
+    {
+        using CancellationTokenSource test = new(TimeSpan.FromSeconds(10));
+        TaskCompletionSource interactionEntered = NewSignal(), cancellationObserved = NewSignal();
+        ConcurrentQueue<Action> posted = new();
+        OwnerControlAdmission admission = new();
+        Picker picker = new()
+        {
+            Path = @"C:\Synthetic",
+            Select = blockPicker
+                ? async token =>
+                {
+                    await BlockUntilCancelledAsync(token, interactionEntered, cancellationObserved);
+                    return @"C:\Synthetic";
+                }
+            : null,
+        };
+        Confirmations confirmation = new()
+        {
+            Decide = blockPicker
+                ? null
+                : async token =>
+                {
+                    await BlockUntilCancelledAsync(token, interactionEntered, cancellationObserved);
+                    return true;
+                },
+        };
+        FakeClient client = new();
+        await using RootManagementController controller = new(client, picker, confirmation,
+            action => { posted.Enqueue(action); return true; }, admission);
+        int notifications = 0;
+        controller.StateChanged += _ => Interlocked.Increment(ref notifications);
+
+        Task<bool> action = controller.RegisterAsync();
+        await interactionEntered.Task.WaitAsync(test.Token);
+        Task closing = controller.DisposeAsync().AsTask();
+        await cancellationObserved.Task.WaitAsync(test.Token);
+        await Task.WhenAll(action, closing).WaitAsync(test.Token);
+
+        while (posted.TryDequeue(out Action? notify))
+        {
+            notify();
+        }
+
+        Assert.Equal(0, Volatile.Read(ref notifications));
+        Assert.Empty(client.Enrollments);
+        Assert.Equal(blockPicker ? 0 : 1, confirmation.Requests.Count);
+        Assert.True(admission.TryAdmitDashboardPoll());
+    }
+
+    [Fact]
+    public async Task DisposalCancelsAndDrainsMutationBeforeReleasingAdmissionWithoutFollowUp()
+    {
+        using CancellationTokenSource test = new(TimeSpan.FromSeconds(10));
+        OwnerControlAdmission admission = new();
+        TaskCompletionSource mutationEntered = NewSignal(), cancellationObserved = NewSignal(), allowDrain = NewSignal();
+        ConcurrentQueue<Action> posted = new();
+        FakeClient client = new()
+        {
+            Enroll = async token =>
+            {
+                mutationEntered.SetResult();
+                using CancellationTokenRegistration registration = token.Register(() => cancellationObserved.TrySetResult());
+                await allowDrain.Task.WaitAsync(test.Token);
+                return new(RootControlState.Uncertain, Authenticated: true);
+            },
+        };
+        RootManagementController controller = new(client, new Picker { Path = @"C:\Synthetic" },
+            new Confirmations(), action => { posted.Enqueue(action); return true; }, admission);
+        int notifications = 0;
+        controller.StateChanged += _ => Interlocked.Increment(ref notifications);
+
+        Task<bool> action = controller.RegisterAsync();
+        Task? closing = null;
+        try
+        {
+            await mutationEntered.Task.WaitAsync(test.Token);
+            Assert.False(admission.TryAdmitDashboardPoll());
+
+            closing = controller.DisposeAsync().AsTask();
+            await cancellationObserved.Task.WaitAsync(test.Token);
+            Assert.False(action.IsCompleted);
+            Assert.False(closing.IsCompleted);
+            Assert.False(admission.TryAdmitDashboardPoll());
+
+            allowDrain.SetResult();
+            await Task.WhenAll(action, closing).WaitAsync(test.Token);
+
+            while (posted.TryDequeue(out Action? notify))
+            {
+                notify();
+            }
+
+            Assert.Equal(0, Volatile.Read(ref notifications));
+            Assert.Single(client.Enrollments);
+            Assert.Empty(client.Cursors);
+            Assert.True(admission.TryAdmitDashboardPoll());
+        }
+        finally
+        {
+            allowDrain.TrySetResult();
+            await controller.DisposeAsync();
+        }
+    }
+
+    [Theory]
+    [InlineData(IpcErrorCodes.RootPathUnsupported,
+        "This folder is unsupported. Select a fixed, local NTFS directory without reparse points, case-sensitive components, or offline placeholders.")]
+    [InlineData(IpcErrorCodes.RootVerificationFailed,
+        "The service could not verify the selected folder or its registered identity. Check that the folder is available and accessible.")]
+    public void RootPathFailuresExplainSelectionAndIdentityChecks(string code, string expectedMessage)
+    {
+        RootManagementNotice notice = RootManagementCopy.Describe(
+            new RootControlOutcome<ManagedRoot>(RootControlState.Rejected, Code: code));
+
+        Assert.Equal(expectedMessage, notice.Message);
+    }
+
     [Fact]
     public async Task ActiveMutationSkipsTheNextDashboardPollWithoutInterruptingTheCurrentPoll()
     {
@@ -268,6 +390,21 @@ public sealed class RootManagementControllerTests
     }
 
     private static TaskCompletionSource NewSignal() => new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    private static async Task BlockUntilCancelledAsync(CancellationToken token, TaskCompletionSource entered,
+        TaskCompletionSource cancellationObserved)
+    {
+        entered.SetResult();
+        try
+        {
+            await Task.Delay(Timeout.InfiniteTimeSpan, token);
+        }
+        catch (OperationCanceledException)
+        {
+            cancellationObserved.SetResult();
+            throw;
+        }
+    }
 
     private static bool PostInline(Action action) { action(); return true; }
 

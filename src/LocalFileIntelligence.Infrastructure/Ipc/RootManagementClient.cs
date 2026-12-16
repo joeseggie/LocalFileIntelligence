@@ -101,7 +101,7 @@ public sealed class RootManagementClient : IRootManagementClient
             }
             catch (IpcClientException error)
             {
-                return new(error.OutcomeUnknown && mutation ? RootControlState.Uncertain : error.Kind switch
+                RootControlState state = error.OutcomeUnknown && mutation ? RootControlState.Uncertain : error.Kind switch
                 {
                     IpcClientFailureKind.ConnectUnavailable or IpcClientFailureKind.Disconnected => RootControlState.Offline,
                     IpcClientFailureKind.HandshakeDeadline or IpcClientFailureKind.RequestDeadline => RootControlState.TimedOut,
@@ -113,7 +113,9 @@ public sealed class RootManagementClient : IRootManagementClient
                         RootControlState.Incompatible,
                     IpcClientFailureKind.InvalidRequest => RootControlState.Rejected,
                     _ => RootControlState.InvalidMessage,
-                }, Authenticated: authenticated);
+                };
+                return new(state, Code: state == RootControlState.Rejected ? error.ProtocolCode : null,
+                    Authenticated: authenticated);
             }
         }
     }

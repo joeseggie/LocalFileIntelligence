@@ -71,8 +71,8 @@ internal static class RootManagementCopy
             RootControlState.Uncertain => "The outcome is unknown. Refresh all managed roots before making more changes. The action will not be retried.",
             RootControlState.Rejected => failure.Code switch
             {
-                IpcErrorCodes.RootPathUnsupported => "This folder is unsupported. Select a directory on a fixed, local NTFS volume.",
-                IpcErrorCodes.RootVerificationFailed => "The service could not verify access to the original folder.",
+                IpcErrorCodes.RootPathUnsupported => "This folder is unsupported. Select a fixed, local NTFS directory without reparse points, case-sensitive components, or offline placeholders.",
+                IpcErrorCodes.RootVerificationFailed => "The service could not verify the selected folder or its registered identity. Check that the folder is available and accessible.",
                 IpcErrorCodes.RootStorageOverlap => "This folder overlaps the service data directory.",
                 IpcErrorCodes.RootOverlap => "This folder conflicts with an existing registration.",
                 IpcErrorCodes.RootNotFound => "This registration no longer exists.",
