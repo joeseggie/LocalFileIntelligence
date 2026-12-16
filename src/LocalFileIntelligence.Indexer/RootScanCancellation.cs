@@ -22,7 +22,7 @@ public sealed class RootScanCancellation
 
             scans.Add(lease);
             stale = _currentPolicies.TryGetValue(rootId, out long? currentPolicyRevision)
-                && currentPolicyRevision != policyRevision;
+                && (currentPolicyRevision is null || policyRevision < currentPolicyRevision);
         }
 
         if (stale)
@@ -48,7 +48,7 @@ public sealed class RootScanCancellation
             {
                 _currentPolicies[rootId] = currentPolicyRevision;
                 stale = hasScans
-                    ? scans!.Where(scan => currentPolicyRevision is null || scan.PolicyRevision != currentPolicyRevision).ToArray()
+                    ? scans!.Where(scan => currentPolicyRevision is null || scan.PolicyRevision < currentPolicyRevision).ToArray()
                     : [];
             }
         }
