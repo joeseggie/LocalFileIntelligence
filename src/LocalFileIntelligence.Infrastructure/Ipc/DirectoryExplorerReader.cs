@@ -81,7 +81,7 @@ public sealed class DirectoryExplorerReader : IDirectoryExplorerReader
             {
                 return new(error.Kind switch
                 {
-                    IpcClientFailureKind.ConnectUnavailable => ExplorerReadState.Unavailable,
+                    IpcClientFailureKind.ConnectUnavailable => ExplorerReadState.Disconnected,
                     IpcClientFailureKind.HandshakeDeadline or IpcClientFailureKind.RequestDeadline => ExplorerReadState.Busy,
                     IpcClientFailureKind.Disconnected => ExplorerReadState.Disconnected,
                     IpcClientFailureKind.CapabilityUnavailable => ExplorerReadState.Unprovisioned,

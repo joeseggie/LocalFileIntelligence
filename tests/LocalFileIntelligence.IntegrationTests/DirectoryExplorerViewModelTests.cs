@@ -298,6 +298,219 @@ public sealed class DirectoryExplorerViewModelTests
         Assert.Null(state.Page);
     }
 
+    [Theory]
+    [InlineData(RootStatus.Offline)]
+    [InlineData(RootStatus.Scanning)]
+    public async Task ExplicitRefreshReloadsSelectedRootSummaryAndPage(RootStatus initialStatus)
+    {
+        int rootReads = 0;
+        int pageReads = 0;
+        StubReader reader = new()
+        {
+            ReadRoots = _ => Task.FromResult(Roots(Interlocked.Increment(ref rootReads) == 1
+                ? initialStatus
+                : RootStatus.Ready)),
+            ReadPage = (request, _) =>
+            {
+                Interlocked.Increment(ref pageReads);
+                return Task.FromResult(Ready(Page(request, entries: [File(pageReads)])));
+            },
+        };
+        using CancellationTokenSource stop = new(TimeSpan.FromSeconds(5));
+        await using DirectoryExplorerViewModel model = Create(reader, out var updates);
+        model.SetVisible(true);
+        await NextAsync(updates, stop.Token);
+        model.SelectRoot(1);
+        var selected = await NextAsync(updates, stop.Token);
+        Assert.Equal(initialStatus, selected.SelectedRootStatus);
+
+        model.Refresh();
+        var refreshed = await NextAsync(updates, stop.Token);
+
+        Assert.Equal(2, Volatile.Read(ref rootReads));
+        Assert.Equal(2, Volatile.Read(ref pageReads));
+        Assert.Equal(RootStatus.Ready, refreshed.SelectedRootStatus);
+        Assert.False(refreshed.IsIndexing);
+        Assert.Equal(ExplorerView.Ready, refreshed.View);
+        Assert.Equal(2, Assert.Single(Assert.IsType<ListDirectoryResult>(refreshed.Page).Entries).FileId);
+    }
+
+    [Fact]
+    public async Task ExplicitRefreshRootSummaryFailureDoesNotReloadPage()
+    {
+        int rootReads = 0;
+        int pageReads = 0;
+        StubReader reader = new()
+        {
+            ReadRoots = _ => Task.FromResult(Interlocked.Increment(ref rootReads) == 1
+                ? Roots(RootStatus.Ready)
+                : new ExplorerReadResult<ListIndexRootsResult>(ExplorerReadState.Disconnected)),
+            ReadPage = (request, _) =>
+            {
+                Interlocked.Increment(ref pageReads);
+                return Task.FromResult(Ready(Page(request, entries: [File(1)])));
+            },
+        };
+        using CancellationTokenSource stop = new(TimeSpan.FromSeconds(5));
+        await using DirectoryExplorerViewModel model = Create(reader, out var updates);
+        model.SetVisible(true);
+        await NextAsync(updates, stop.Token);
+        model.SelectRoot(1);
+        await NextAsync(updates, stop.Token);
+
+        model.Refresh();
+        var failed = await NextAsync(updates, stop.Token);
+
+        Assert.Equal(2, Volatile.Read(ref rootReads));
+        Assert.Equal(1, Volatile.Read(ref pageReads));
+        Assert.Equal(ExplorerReadState.Disconnected, failed.Failure);
+        Assert.Null(failed.Page);
+    }
+
+    [Fact]
+    public async Task ExplicitRefreshUsesOneRootReadToClassifyEmptyListingAsIndexing()
+    {
+        int rootReads = 0;
+        int pageReads = 0;
+        StubReader reader = new()
+        {
+            ReadRoots = _ => Task.FromResult(Roots(Interlocked.Increment(ref rootReads) == 1
+                ? RootStatus.Ready
+                : RootStatus.Scanning)),
+            ReadPage = (request, _) => Task.FromResult(Ready(Page(request, entries:
+                Interlocked.Increment(ref pageReads) == 1 ? [File(1)] : []))),
+        };
+        using CancellationTokenSource stop = new(TimeSpan.FromSeconds(5));
+        await using DirectoryExplorerViewModel model = Create(reader, out var updates);
+        model.SetVisible(true);
+        await NextAsync(updates, stop.Token);
+        model.SelectRoot(1);
+        var selected = await NextAsync(updates, stop.Token);
+        Assert.Equal(ExplorerView.Ready, selected.View);
+
+        model.Refresh();
+        var refreshed = await NextAsync(updates, stop.Token);
+
+        Assert.Equal(2, Volatile.Read(ref rootReads));
+        Assert.Equal(2, Volatile.Read(ref pageReads));
+        Assert.Equal(RootStatus.Scanning, refreshed.SelectedRootStatus);
+        Assert.Equal(ExplorerView.Indexing, refreshed.View);
+        Assert.True(refreshed.IsIndexing);
+    }
+
+    [Fact]
+    public async Task ExplicitRefreshUsesOneRootReadToClassifyAmbiguousReplyAsIndexing()
+    {
+        int rootReads = 0;
+        int pageReads = 0;
+        StubReader reader = new()
+        {
+            ReadRoots = _ => Task.FromResult(Roots(Interlocked.Increment(ref rootReads) == 1
+                ? RootStatus.Ready
+                : RootStatus.Scanning)),
+            ReadPage = (request, _) => Interlocked.Increment(ref pageReads) == 1
+                ? Task.FromResult(Ready(Page(request, entries: [File(1)])))
+                : Task.FromResult(new ExplorerReadResult<ListDirectoryResult>(ExplorerReadState.EntryUnavailable)),
+        };
+        using CancellationTokenSource stop = new(TimeSpan.FromSeconds(5));
+        await using DirectoryExplorerViewModel model = Create(reader, out var updates);
+        model.SetVisible(true);
+        await NextAsync(updates, stop.Token);
+        model.SelectRoot(1);
+        await NextAsync(updates, stop.Token);
+
+        model.Refresh();
+        var refreshed = await NextAsync(updates, stop.Token);
+
+        Assert.Equal(2, Volatile.Read(ref rootReads));
+        Assert.Equal(2, Volatile.Read(ref pageReads));
+        Assert.Equal(RootStatus.Scanning, refreshed.SelectedRootStatus);
+        Assert.Equal(ExplorerView.Indexing, refreshed.View);
+        Assert.Null(refreshed.Failure);
+        Assert.Null(refreshed.Page);
+    }
+
+    [Fact]
+    public async Task ExplicitRefreshReportsOfflineRootFromItsSingleSummaryRead()
+    {
+        int rootReads = 0;
+        int pageReads = 0;
+        StubReader reader = new()
+        {
+            ReadRoots = _ => Task.FromResult(Roots(Interlocked.Increment(ref rootReads) == 1
+                ? RootStatus.Ready
+                : RootStatus.Offline)),
+            ReadPage = (request, _) =>
+            {
+                Interlocked.Increment(ref pageReads);
+                return Task.FromResult(Ready(Page(request, entries: [File(1)])));
+            },
+        };
+        using CancellationTokenSource stop = new(TimeSpan.FromSeconds(5));
+        await using DirectoryExplorerViewModel model = Create(reader, out var updates);
+        model.SetVisible(true);
+        await NextAsync(updates, stop.Token);
+        model.SelectRoot(1);
+        await NextAsync(updates, stop.Token);
+
+        model.Refresh();
+        var refreshed = await NextAsync(updates, stop.Token);
+
+        Assert.Equal(2, Volatile.Read(ref rootReads));
+        Assert.Equal(1, Volatile.Read(ref pageReads));
+        Assert.Equal(RootStatus.Offline, refreshed.SelectedRootStatus);
+        Assert.Equal(ExplorerReadState.RootOffline, refreshed.Failure);
+        Assert.Null(refreshed.Page);
+    }
+
+    [Fact]
+    public async Task HidingExplorerCancelsExplicitRefreshBeforeReloadingPage()
+    {
+        TaskCompletionSource refreshStarted = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource refreshCancelled = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        int rootReads = 0;
+        int pageReads = 0;
+        StubReader reader = new()
+        {
+            ReadRoots = async token =>
+            {
+                if (Interlocked.Increment(ref rootReads) == 1)
+                {
+                    return Roots(RootStatus.Ready);
+                }
+
+                using CancellationTokenRegistration registration = token.Register(() => refreshCancelled.TrySetResult());
+                refreshStarted.TrySetResult();
+                await Task.Delay(Timeout.InfiniteTimeSpan, token);
+                return Roots(RootStatus.Ready);
+            },
+            ReadPage = (request, _) =>
+            {
+                Interlocked.Increment(ref pageReads);
+                return Task.FromResult(Ready(Page(request, entries: [File(1)])));
+            },
+        };
+        using CancellationTokenSource stop = new(TimeSpan.FromSeconds(5));
+        {
+            await using DirectoryExplorerViewModel model = Create(reader, out var updates);
+            model.SetVisible(true);
+            await NextAsync(updates, stop.Token);
+            model.SelectRoot(1);
+            await NextAsync(updates, stop.Token);
+
+            model.Refresh();
+            await refreshStarted.Task.WaitAsync(stop.Token);
+            model.SetVisible(false);
+
+            var hidden = await NextAsync(updates, stop.Token);
+            Assert.Equal(ExplorerView.Hidden, hidden.View);
+            await refreshCancelled.Task.WaitAsync(stop.Token);
+        }
+
+        Assert.Equal(2, Volatile.Read(ref rootReads));
+        Assert.Equal(1, Volatile.Read(ref pageReads));
+    }
+
     [Fact]
     public async Task UnexpectedReaderFaultSurfacesClientErrorAndAllowsTheNextRefresh()
     {

@@ -11,7 +11,7 @@ namespace LocalFileIntelligence.IntegrationTests;
 public sealed class DirectoryExplorerReaderTests
 {
     [WindowsFact]
-    public async Task ConnectUnavailableIsReportedAsUnavailable()
+    public async Task ConnectUnavailableIsReportedAsDisconnected()
     {
         SecurityIdentifier owner = new(WellKnownSidType.BuiltinUsersSid, null);
         PipeClientHooks hooks = new(ConnectPipe: static (_, _) =>
@@ -20,7 +20,7 @@ public sealed class DirectoryExplorerReaderTests
 
         ExplorerReadResult<ListIndexRootsResult> result = await reader.RootsAsync(CancellationToken.None);
 
-        Assert.Equal(ExplorerReadState.Unavailable, result.State);
+        Assert.Equal(ExplorerReadState.Disconnected, result.State);
         Assert.Null(result.Value);
     }
 }

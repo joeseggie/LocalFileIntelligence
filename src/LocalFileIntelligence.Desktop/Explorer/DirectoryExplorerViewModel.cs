@@ -109,7 +109,9 @@ internal sealed class DirectoryExplorerViewModel(IDirectoryExplorerReader reader
         Publish(changed);
     }
 
-    internal void Refresh() => Schedule(state => new(state.RootId.HasValue ? ActionKind.Page : ActionKind.Roots, state));
+    internal void Refresh() => Schedule(state => state.RootId.HasValue
+        ? new(ActionKind.Page, state, RefreshRoot: true)
+        : new(ActionKind.Roots, state));
 
     internal void Continue() => Schedule(state => state.RootId.HasValue && state.Page?.NextOffset is { } offset
         ? new(ActionKind.Page, state, Offset: offset) : null);
@@ -264,6 +266,15 @@ internal sealed class DirectoryExplorerViewModel(IDirectoryExplorerReader reader
         long id = state.RootId ?? throw new InvalidOperationException("The explorer does not have a selected root.");
         if (work.Kind == ActionKind.Page)
         {
+            if (work.RefreshRoot)
+            {
+                state = await RefreshRootAsync(state, token).ConfigureAwait(false);
+                if (state.Failure is not null)
+                {
+                    return state;
+                }
+            }
+
             var page = await reader.PageAsync(new()
             {
                 RootId = id,
@@ -274,7 +285,8 @@ internal sealed class DirectoryExplorerViewModel(IDirectoryExplorerReader reader
             }, token).ConfigureAwait(false);
             if (page is not { State: ExplorerReadState.Ready, Value: { } data } || data.RootId != id)
             {
-                return await ClassifyFailureAsync(state, FailureOf(page), page.CorrelationId, work.Kind, token).ConfigureAwait(false);
+                return await ClassifyFailureAsync(state, FailureOf(page), page.CorrelationId, work.Kind, token, work.RefreshRoot)
+                    .ConfigureAwait(false);
             }
 
             bool changed = work.Offset > 0 && (state.RevisionChanged || state.Page?.IndexRevision != data.IndexRevision);
@@ -282,7 +294,8 @@ internal sealed class DirectoryExplorerViewModel(IDirectoryExplorerReader reader
             state = state with { Page = data, Path = data.RelativePath, RevisionChanged = changed, Details = null };
             if (exhausted)
             {
-                return await ClassifyEmptyAsync(state, work.Offset > 0 ? ExplorerView.EndOfListing : ExplorerView.Empty, token)
+                return await ClassifyEmptyAsync(state, work.Offset > 0 ? ExplorerView.EndOfListing : ExplorerView.Empty, token,
+                    work.RefreshRoot)
                     .ConfigureAwait(false);
             }
 
@@ -313,19 +326,24 @@ internal sealed class DirectoryExplorerViewModel(IDirectoryExplorerReader reader
             : await ClassifyFailureAsync(state, FailureOf(metadata), metadata.CorrelationId, work.Kind, token).ConfigureAwait(false);
     }
 
-    private async Task<DirectoryExplorerState> ClassifyEmptyAsync(DirectoryExplorerState state, ExplorerView whenReady, CancellationToken token)
+    private async Task<DirectoryExplorerState> ClassifyEmptyAsync(DirectoryExplorerState state, ExplorerView whenReady, CancellationToken token,
+        bool rootStatusRefreshed = false)
     {
-        DirectoryExplorerState updated = await RefreshRootAsync(state, token).ConfigureAwait(false);
+        DirectoryExplorerState updated = rootStatusRefreshed ? state : await RefreshRootAsync(state, token).ConfigureAwait(false);
         return updated.Failure is not null ? updated
             : updated with { View = updated.IsIndexing ? ExplorerView.Indexing : whenReady };
     }
 
     private async Task<DirectoryExplorerState> ClassifyFailureAsync(DirectoryExplorerState state, ExplorerReadState failure,
-        Guid? correlationId, ActionKind kind, CancellationToken token)
+        Guid? correlationId, ActionKind kind, CancellationToken token, bool rootStatusRefreshed = false)
     {
         if (failure is ExplorerReadState.Unavailable or ExplorerReadState.EntryUnavailable)
         {
-            state = await RefreshRootAsync(state, token).ConfigureAwait(false);
+            if (!rootStatusRefreshed)
+            {
+                state = await RefreshRootAsync(state, token).ConfigureAwait(false);
+            }
+
             if (state.Failure is not null)
             {
                 return state;
@@ -443,5 +461,6 @@ internal sealed class DirectoryExplorerViewModel(IDirectoryExplorerReader reader
         notify?.Invoke(state);
     }
 
-    private sealed record Work(ActionKind Kind, DirectoryExplorerState State, int Offset = 0, long EntryId = 0, long Generation = 0);
+    private sealed record Work(ActionKind Kind, DirectoryExplorerState State, int Offset = 0, long EntryId = 0, long Generation = 0,
+        bool RefreshRoot = false);
 }
