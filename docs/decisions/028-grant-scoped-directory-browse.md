@@ -63,6 +63,12 @@ checks, not an atomic SQLite/filesystem snapshot or a way to recall a released r
 ## Limits and failure scopes
 
 Page in `path_key` order using bounded seeks on `entries_by_parent_path_key`.
+For list pages, apply type/extension/exclusion/generation filters and the
+matching-candidate offset in the indexed query, so preceding rows are not
+decoded into application objects on each page. A separate bounded raw-window
+summary preserves the 16,384-candidate ceiling and below-floor busy result;
+offsets still count every matching row, including entries later found
+unavailable during native verification.
 Use v1's 25 default and 100 maximum page sizes and 10,000 maximum offset.
 Extensions are case-insensitive literals and match only files. Offsets count
 matching candidates, including unavailable rows that were consumed, but exclude

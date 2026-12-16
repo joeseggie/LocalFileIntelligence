@@ -38,8 +38,21 @@ public sealed class DirectoryBrowseQueriesTests
         Assert.NotEmpty(result.Entries);
         Assert.True(result.Entries.Count < 100);
         Assert.True(baseCharacters + result.Entries.Sum(static entry => entry.Path.Length) <= 256 * 1024);
-        Assert.Equal(result.Entries.Count + 1, store.ChildRowsRead);
+        Assert.Equal(result.Entries.Count + 1, store.PageRowsMaterialized);
         Assert.Equal(result.Entries.Count, result.NextOffset);
+    }
+
+    [Fact]
+    public async Task OffsetPageMaterializesOnlyItsMatchingRows()
+    {
+        Snapshot store = new([.. Enumerable.Range(1, 10_000).Select(index => Entry(index, $"{index:D5}.txt"))]);
+        var result = Assert.IsType<BrowseResult<BrowsePage>.Found>(
+            await Create(store).ListAsync(Grants, new(1, "", null, [".txt"], 25, 9_999, null),
+                PageSize, default)).Value;
+
+        Assert.Equal("10000.txt", Assert.Single(result.Entries).Name);
+        Assert.Null(result.NextOffset);
+        Assert.Equal(1, store.PageRowsMaterialized);
     }
 
     [Fact]
@@ -467,6 +480,7 @@ public sealed class DirectoryBrowseQueriesTests
         internal RootExclusionRules Rules { get; set; } = new([]);
         internal int Reads { get; private set; }
         internal int ChildRowsRead { get; private set; }
+        internal int PageRowsMaterialized { get; private set; }
 
         public Task<T> ReadAsync<T>(Func<IDirectoryBrowseSnapshot, CancellationToken, Task<T>> read, CancellationToken token)
         {
@@ -497,6 +511,39 @@ public sealed class DirectoryBrowseQueriesTests
                 yield return entry;
             }
         }
+
+        public Task<BrowsePageCandidateSummary> ReadPageCandidateSummaryAsync(BrowsePageCandidateQuery query,
+            int rawLimit, CancellationToken token)
+        {
+            BrowseEntry[] raw = Rows.Where(entry => entry.RootId == query.RootId && entry.ParentKey == query.ParentKey
+                && !entry.Deleted).OrderBy(static entry => entry.Key, StringComparer.Ordinal).Take(rawLimit).ToArray();
+            bool sawBelowFloor = raw.Any(entry => entry.Generation < query.VisibleGenerationFloor
+                && Matches(entry, query) && Rules.MatchKey(entry.Key) == ExclusionMatch.None);
+            int matching = raw.Count(entry => entry.Generation >= query.VisibleGenerationFloor && Matches(entry, query)
+                && Rules.MatchKey(entry.Key) == ExclusionMatch.None);
+            return Task.FromResult(new BrowsePageCandidateSummary(raw.Length, matching, sawBelowFloor));
+        }
+
+        public async IAsyncEnumerable<BrowseEntry> ReadPageCandidatesAsync(BrowsePageCandidateQuery query,
+            [EnumeratorCancellation] CancellationToken token)
+        {
+            await Task.CompletedTask;
+            foreach (BrowseEntry entry in Rows.Where(entry => entry.RootId == query.RootId && entry.ParentKey == query.ParentKey
+                && !entry.Deleted && entry.Generation >= query.VisibleGenerationFloor && Matches(entry, query)
+                && Rules.MatchKey(entry.Key) == ExclusionMatch.None)
+                .OrderBy(static entry => entry.Key, StringComparer.Ordinal).Skip(query.Offset).Take(query.Limit))
+            {
+                token.ThrowIfCancellationRequested();
+                PageRowsMaterialized++;
+                yield return entry;
+            }
+        }
+
+        private bool Matches(BrowseEntry entry, BrowsePageCandidateQuery query) =>
+            entry.IndexingStatus != FileEntryIndexingStatus.Excluded
+            && (query.Type is null || query.Type == entry.Type)
+            && (query.Extensions is null || entry.Type == IndexEntryType.File && query.Extensions.Contains(entry.Extension,
+                StringComparer.Ordinal));
 
         public async IAsyncEnumerable<BrowseEntry> ReadEntriesAsync(long rootId, IReadOnlyList<long> ids,
             [EnumeratorCancellation] CancellationToken token)

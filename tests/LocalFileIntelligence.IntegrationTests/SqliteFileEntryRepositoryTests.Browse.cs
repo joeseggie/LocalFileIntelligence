@@ -46,6 +46,29 @@ public sealed partial class SqliteFileEntryRepositoryTests
             Assert.False(await rows.ReadAsync());
         }
 
+        await using (var lease = await factory.OpenReaderAsync())
+        await using (var explain = lease.Connection.CreateCommand())
+        {
+            explain.CommandText = "EXPLAIN QUERY PLAN " + SqliteDirectoryBrowseReader.ReadPageCandidatesSql;
+            explain.Parameters.AddWithValue("$root", id);
+            explain.Parameters.AddWithValue("$parent", "PROJECT");
+            explain.Parameters.AddWithValue("$floor", 0);
+            explain.Parameters.AddWithValue("$type", DBNull.Value);
+            explain.Parameters.AddWithValue("$has_extensions", 0);
+            explain.Parameters.AddWithValue("$extensions", "[]");
+            explain.Parameters.AddWithValue("$limit", 2);
+            explain.Parameters.AddWithValue("$offset", 1);
+            await using var rows = await explain.ExecuteReaderAsync();
+            bool usesParentIndex = false;
+            while (await rows.ReadAsync())
+            {
+                usesParentIndex |= rows.GetString(3).Contains("SEARCH candidate USING INDEX entries_by_parent_path_key",
+                    StringComparison.Ordinal);
+            }
+
+            Assert.True(usesParentIndex);
+        }
+
         var queries = Create(new SqliteDirectoryBrowseReader(factory));
         IpcRootGrant[] grants = [new(id, false, true)];
         BrowsePageRequest request = new(id, "project", null, [".TXT", ".txt"], 25, 0, null);
@@ -54,6 +77,12 @@ public sealed partial class SqliteFileEntryRepositoryTests
         Assert.Equal(["a.TXT", "c.txt"], page.Entries.Select(entry => entry.Name));
         Assert.True(page.Partial);
         Assert.Null(page.NextOffset);
+
+        var afterUnavailable = Assert.IsType<BrowseResult<BrowsePage>.Found>(
+            await queries.ListAsync(grants, request with { Limit = 1, Offset = 1 }, PageSize, default)).Value;
+        Assert.Empty(afterUnavailable.Entries);
+        Assert.True(afterUnavailable.Partial);
+        Assert.Equal(2, afterUnavailable.NextOffset);
 
         await ExecuteBrowseSqlAsync(factory, id, """
             UPDATE file_entries SET indexing_status = 'indexed' WHERE root_id = $id AND path_key = 'PROJECT\B.TXT';
@@ -99,6 +128,22 @@ public sealed partial class SqliteFileEntryRepositoryTests
             """);
         Assert.Equal(new BrowseResult<BrowsePage>.Failed(BrowseIssue.TooLarge, id),
             await queries.ListAsync(grants, last, PageSize, default));
+    }
+
+    [Fact]
+    public async Task BrowsePageDoesNotFailRawCapWhenItsMatchingPageIsAlreadyAvailable()
+    {
+        using TemporaryDirectory directory = new();
+        using SqliteConnectionFactory factory = await CreateMigratedFactoryAsync(directory.Path);
+        long id = await AddReadyRootAsync(factory);
+        await SeedBrowseRowsAsync(factory, id, 20_000, ".txt");
+        var queries = Create(new SqliteDirectoryBrowseReader(factory));
+
+        var page = Assert.IsType<BrowseResult<BrowsePage>.Found>(
+            await queries.ListAsync([new(id, false, true)], new(id, "", null, [".txt"], 25, 0, null),
+                PageSize, default)).Value;
+        Assert.Equal(25, page.Entries.Count);
+        Assert.Equal(25, page.NextOffset);
     }
 
     [Theory]

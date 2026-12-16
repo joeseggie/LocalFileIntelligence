@@ -38,25 +38,17 @@ public sealed class DirectoryBrowseQueries(
                 HashSet<string>? extensions = request.Extensions?.Select(static extension => extension.ToLowerInvariant())
                     .ToHashSet(StringComparer.Ordinal);
                 int limit = request.Offset < MaximumOffset ? Math.Min(request.Limit, MaximumOffset - request.Offset) : request.Limit;
-                int skip = request.Offset;
-                await foreach (BrowsePathComponent component in candidates.ChildrenAsync(snapshot, folder.Key, ct,
-                    matches: entry => Matches(entry)).ConfigureAwait(false))
+                var query = new BrowsePageCandidateQuery(folder.Root.Id, folder.Key, request.Offset, limit + 1,
+                    request.Type, extensions?.ToArray(), folder.Root.VisibleGenerationFloor);
+                await foreach (BrowseEntry entry in candidates.PageChildrenAsync(snapshot, query, ct).ConfigureAwait(false))
                 {
-                    BrowseEntry entry = component.Entry!;
-                    if (skip > 0)
-                    {
-                        skip--;
-                    }
-                    else if (folder.VisibleCandidateCount == limit || !folder.TryAdd(component, 1))
+                    if (folder.VisibleCandidateCount == limit || !folder.TryAdd(ToComponent(entry), 1))
                     {
                         return true;
                     }
                 }
 
                 return false;
-
-                bool Matches(BrowseEntry entry) => (request.Type is null || request.Type == entry.Type)
-                    && (extensions is null || entry.Type == IndexEntryType.File && extensions.Contains(entry.Extension));
             },
             (folder, more, probes, ct) => VerifyPageAsync(folder, request.Offset, more, probes,
                 sizeBudget(folder.Path, folder.Root.Registration.IndexRevision), ct), token);
@@ -704,6 +696,25 @@ public sealed class DirectoryBrowseQueries(
     {
         private int _remaining = 16_384;
         private bool _sawBelowFloor;
+
+        public async IAsyncEnumerable<BrowseEntry> PageChildrenAsync(IDirectoryBrowseSnapshot snapshot,
+            BrowsePageCandidateQuery query, [EnumeratorCancellation] CancellationToken token)
+        {
+            int take = _remaining;
+            BrowsePageCandidateSummary summary = await snapshot.ReadPageCandidateSummaryAsync(query, take, token)
+                .ConfigureAwait(false);
+            _remaining -= summary.RawCount;
+            if (summary.RawCount == take && summary.MatchingCount < query.Offset + query.Limit)
+            {
+                throw new CandidateLimitException(summary.SawBelowFloor);
+            }
+
+            await foreach (BrowseEntry entry in snapshot.ReadPageCandidatesAsync(query, token).ConfigureAwait(false))
+            {
+                token.ThrowIfCancellationRequested();
+                yield return entry;
+            }
+        }
 
         public async IAsyncEnumerable<BrowsePathComponent> ChildrenAsync(IDirectoryBrowseSnapshot snapshot, string parent,
             [EnumeratorCancellation] CancellationToken token, bool includeTraversalOnly = false,

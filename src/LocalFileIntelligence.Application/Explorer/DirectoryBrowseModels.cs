@@ -32,6 +32,9 @@ public sealed record BrowseRootLabel(long Id, string Name, IndexRootStatus Statu
 public sealed record BrowseRootList(IReadOnlyList<BrowseRootLabel> Roots);
 public sealed record BrowsePageRequest(long RootId, string Path, IndexEntryType? Type, IReadOnlyList<string>? Extensions,
     int Limit, int Offset, long? ExpectedRevision);
+public sealed record BrowsePageCandidateQuery(long RootId, string ParentKey, int Offset, int Limit,
+    IndexEntryType? Type, IReadOnlyList<string>? Extensions, long VisibleGenerationFloor);
+public sealed record BrowsePageCandidateSummary(int RawCount, int MatchingCount, bool SawBelowFloor);
 public sealed record BrowsePage(long RootId, string Path, IReadOnlyList<BrowseEntry> Entries,
     int? NextOffset, long Revision, bool Partial);
 public sealed record BrowseTreeRequest(long RootId, string Path, int Depth, int Limit);
@@ -52,6 +55,9 @@ public interface IDirectoryBrowseSnapshot
     Task<BrowseEntry?> FindEntryAsync(long id, IReadOnlyList<long> enabledRoots, CancellationToken token);
     IAsyncEnumerable<BrowseEntry> ReadChildrenAsync(long rootId, string parent, string after, int limit,
         CancellationToken token);
+    Task<BrowsePageCandidateSummary> ReadPageCandidateSummaryAsync(BrowsePageCandidateQuery query, int rawLimit,
+        CancellationToken token);
+    IAsyncEnumerable<BrowseEntry> ReadPageCandidatesAsync(BrowsePageCandidateQuery query, CancellationToken token);
     IAsyncEnumerable<BrowseEntry> ReadEntriesAsync(long rootId, IReadOnlyList<long> ids, CancellationToken token);
 }
 
