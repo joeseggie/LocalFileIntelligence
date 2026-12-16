@@ -66,7 +66,11 @@ Scans/Jobs, All/Recorded failures, Older/Newest, Refresh/Retry connection, and
 fixed category-specific guidance. None of these actions retries a job, enrolls
 a folder, or queues a scan. Discard obsolete results after selection change,
 hide or close; clear data on terminal failures and label a retained page stale
-at its original evaluation time after transient failures.
+at its original evaluation time after transient failures. Returning to Activity
+re-reads the last requested cursor for the selected view and filter; Newest
+and Refresh still return to the newest page. A client-side I/O, JSON, or Windows
+read failure reports a redacted terminal error with no rows. Refresh can start
+another read.
 
 Use a fresh verified control connection per read. One process-wide slot covers
 dashboard and manual activity reads (and future managed-root lists); a manual
@@ -77,8 +81,10 @@ separate: it suppresses opportunistic polling without holding a connection acros
 confirmation/picker or blocking a user read. Dashboard first load and Refresh
 use the bounded user-read admission, not the poll path. If admission times out,
 show that the read is busy and allow another Refresh immediately, without
-recording a service attempt or changing the snapshot. A skipped timer poll does
-not touch dashboard attempts, retry/backoff state, or snapshot.
+recording a service attempt or changing the snapshot. Re-showing the dashboard
+resets its transient retry budget even if the slot stays busy. A skipped timer
+poll keeps the snapshot, attempt timestamps and failure count; the next poll
+is scheduled one base interval later.
 
 Migrations finish before pipes bind. Only an **installed** connect-unavailable
 result allows a read-only query of the fixed service's startup status. A stopped

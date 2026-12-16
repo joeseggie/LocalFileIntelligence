@@ -1,3 +1,5 @@
+using System.ComponentModel;
+using System.Text.Json;
 using LocalFileIntelligence.Contracts.V1;
 using LocalFileIntelligence.Infrastructure.Ipc;
 
@@ -37,7 +39,7 @@ internal sealed class ActivityController(
             _visible = visible;
             if (visible)
             {
-                QueuePage(0);
+                QueuePage(_state.RequestedBeforeId);
             }
             else
             {
@@ -127,7 +129,7 @@ internal sealed class ActivityController(
         _pending = new() { View = _state.View, Filter = _state.Filter, BeforeId = beforeId };
         _state = _state with { IsLoading = true, RequestedBeforeId = beforeId };
         CancelAttempt();
-        _pump ??= Task.Run(ReadPendingAsync);
+        _pump ??= Task.Run(PumpAsync);
     }
 
     private void CancelAttempt()
@@ -135,6 +137,22 @@ internal sealed class ActivityController(
         if (_cancelling is null && _attempt is { } attempt)
         {
             _cancelling = attempt.CancelAsync();
+        }
+    }
+
+    private async Task PumpAsync()
+    {
+        try
+        {
+            await ReadPendingAsync().ConfigureAwait(false);
+        }
+        finally
+        {
+            lock (_gate)
+            {
+                // A request can arrive after the loop finds no work but before it retires.
+                _pump = _visible && !_closed && _pending is not null ? Task.Run(PumpAsync) : null;
+            }
         }
     }
 
@@ -149,7 +167,6 @@ internal sealed class ActivityController(
             {
                 if (_closed || !_visible || _pending is not { } next)
                 {
-                    _pump = null;
                     return;
                 }
 
@@ -222,9 +239,10 @@ internal sealed class ActivityController(
 
         try
         {
+            token.ThrowIfCancellationRequested();
             return await read(request, token).ConfigureAwait(false);
         }
-        catch (Exception error) when (error is InvalidOperationException
+        catch (Exception error) when (error is InvalidOperationException or IOException or JsonException or Win32Exception
             || error is OperationCanceledException && !token.IsCancellationRequested)
         {
             return new(OwnerActivityReadState.ClientStateError);

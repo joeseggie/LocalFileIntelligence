@@ -223,6 +223,54 @@ public sealed class DashboardRefreshControllerTests
     }
 
     [Theory]
+    [InlineData(2)]
+    [InlineData(4)]
+    public async Task VisibilityResetsTransientBackoffEvenWhenTheFirstReadCannotBeAdmitted(int failuresBeforeHide)
+    {
+        OwnerControlAdmission admission = new();
+        await using Harness harness = new(admission: admission);
+        DashboardRefreshController controller = harness.Controller;
+        DashboardReadOutcome offline = new(DashboardReadState.ServiceNotReachable);
+        controller.SetVisible(true);
+        for (int attempt = 1; attempt <= failuresBeforeHide; attempt++)
+        {
+            await harness.CompleteAsync(await harness.StartAsync(), offline);
+            if (attempt < failuresBeforeHide)
+            {
+                await harness.TickAsync(attempt * 10);
+            }
+        }
+
+        DashboardState beforeHide = controller.State;
+        if (failuresBeforeHide == 2)
+        {
+            await harness.ExpectTimerAsync(20);
+        }
+        else
+        {
+            Assert.Equal(DashboardPauseReason.RetryExhausted, beforeHide.PauseReason);
+        }
+
+        controller.SetVisible(false);
+        await harness.DeliverAsync();
+        using IDisposable held = Assert.IsAssignableFrom<IDisposable>(admission.TryAdmitDashboardPoll());
+        controller.SetVisible(true);
+        Assert.True((await harness.DeliverAsync()).IsRefreshing);
+        await harness.TickAsync(2);
+        DashboardState busy = await harness.DeliverAsync();
+        Assert.NotNull(busy.RefreshNotice);
+        Assert.Equal(beforeHide.LastAttemptAt, busy.LastAttemptAt);
+        Assert.Null(busy.PauseReason);
+        Assert.False(harness.HasWaitingAttempt);
+
+        held.Dispose();
+        await harness.TickAsync(10);
+        DashboardState failed = await harness.CompleteAsync(await harness.StartAsync(), offline);
+        Assert.Null(failed.PauseReason);
+        await harness.ExpectTimerAsync(10);
+    }
+
+    [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public async Task UserReadStartsWhenThePriorReaderReleasesItsSlot(bool initialLoad)

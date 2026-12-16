@@ -54,8 +54,10 @@ internal sealed class DashboardRefreshController(
             }
             else if (_state.PauseReason != DashboardPauseReason.TerminalFailure)
             {
+                _failures = 0;
                 _userRequested = true;
-                _nextDelay = _state.PauseReason is null ? Interval : null;
+                _nextDelay = Interval;
+                _state = _state with { PauseReason = null };
                 _poll ??= Task.Run(PollAsync);
             }
 

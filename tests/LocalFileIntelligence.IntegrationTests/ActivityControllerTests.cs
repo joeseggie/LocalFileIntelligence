@@ -72,6 +72,59 @@ public sealed class ActivityControllerTests
     }
 
     [Fact]
+    public async Task ReshowAndRetryKeepTheOlderPageCursor()
+    {
+        await using Harness harness = new();
+        ActivityController controller = harness.Controller;
+        controller.SetVisible(true);
+        OwnerActivityPage newest = new() { EvaluatedAt = harness.Clock.GetUtcNow(), Scans = [], Jobs = null, NextBeforeId = 30 };
+        await harness.CompleteAsync(await harness.StartAsync(), new(OwnerActivityReadState.Ready, newest));
+        controller.Older();
+        Attempt older = await harness.StartAsync();
+        OwnerActivityPage history = new() { EvaluatedAt = harness.Clock.GetUtcNow(), Scans = [], Jobs = null, NextBeforeId = null };
+        await harness.CompleteAsync(older, new(OwnerActivityReadState.Ready, history));
+
+        controller.SetVisible(false);
+        Assert.True((await harness.DeliverAsync()).IsStale);
+        controller.SetVisible(true);
+        Attempt reloaded = await harness.StartAsync();
+        Assert.Equal(30, reloaded.Request.BeforeId);
+
+        ActivityState timedOut = await harness.CompleteAsync(reloaded, new(OwnerActivityReadState.TimedOut));
+        Assert.Same(history, timedOut.Page);
+        Assert.True(timedOut.IsStale);
+        controller.RetryConnection();
+        Attempt retry = await harness.StartAsync();
+        Assert.Equal(reloaded.Request.BeforeId, retry.Request.BeforeId);
+        Assert.False((await harness.CompleteAsync(retry, new(OwnerActivityReadState.Ready, history))).IsStale);
+    }
+
+    [Fact]
+    public async Task ReaderIoFailureClearsRowsAndAllowsRefreshAndClose()
+    {
+        await using Harness harness = new();
+        ActivityController controller = harness.Controller;
+        controller.SetVisible(true);
+        OwnerActivityPage page = new() { EvaluatedAt = harness.Clock.GetUtcNow(), Scans = [], Jobs = null, NextBeforeId = 30 };
+        OwnerActivityReadOutcome ready = new(OwnerActivityReadState.Ready, page);
+        await harness.CompleteAsync(await harness.StartAsync(), ready);
+
+        controller.Refresh();
+        Attempt failed = await harness.StartAsync();
+        failed.Reply.SetException(new IOException("Synthetic reader failure."));
+        ActivityState failure = await harness.DeliverAsync();
+        Assert.Equal(OwnerActivityReadState.ClientStateError, failure.Outcome?.State);
+        Assert.False(failure.IsLoading);
+        Assert.False(failure.IsStale);
+        Assert.Null(failure.Page);
+        Assert.DoesNotContain("Synthetic", failure.StatusText, StringComparison.Ordinal);
+
+        controller.Refresh();
+        Assert.Same(page, (await harness.CompleteAsync(await harness.StartAsync(), ready)).Page);
+        await controller.DisposeAsync().AsTask().WaitAsync(harness.Timeout);
+    }
+
+    [Fact]
     public async Task HidingAndClosingDiscardLateResultsAndQueuedDispatcherNotifications()
     {
         await using Harness harness = new();
@@ -209,11 +262,16 @@ public sealed class ActivityControllerTests
         internal async Task<ActivityState> CompleteAsync(Attempt attempt, OwnerActivityReadOutcome outcome)
         {
             attempt.Reply.SetResult(outcome);
-            (await NextPostAsync())();
-            ActivityState state = Controller.State;
+            ActivityState state = await DeliverAsync();
             Assert.False(state.IsLoading);
             Assert.Equal(outcome, state.Outcome);
             return state;
+        }
+
+        internal async Task<ActivityState> DeliverAsync()
+        {
+            (await NextPostAsync())();
+            return Controller.State;
         }
 
         internal ValueTask<Attempt> NextAttemptAsync() => _attempts.Reader.ReadAsync(Timeout);
