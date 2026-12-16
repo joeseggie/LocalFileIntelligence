@@ -182,7 +182,17 @@ internal sealed class TrayLifecycle(
         string status = ProjectStatus(state);
         if (status != _trayText)
         {
-            if (tray.TryUpdate(status))
+            bool updated;
+            try
+            {
+                updated = tray.TryUpdate(status);
+            }
+            catch (Exception failure) when (failure is InvalidOperationException or ExternalException or UnauthorizedAccessException)
+            {
+                updated = false;
+            }
+
+            if (updated)
             {
                 _trayText = status;
             }

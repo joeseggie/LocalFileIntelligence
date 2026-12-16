@@ -186,6 +186,60 @@ public sealed class TrayLifecycleTests
     }
 
     [Theory]
+    [InlineData("invalid")]
+    [InlineData("external")]
+    [InlineData("unauthorized")]
+    public async Task ThrowingHideStatusUpdateMakesTheWindowReachableAgain(string updateFailure)
+    {
+        await using Harness harness = new();
+        harness.Lifecycle.Start();
+        (await harness.NextReadAsync()).Reply.SetResult(TrayTestDashboard.Ready());
+        await harness.WaitForStatusAsync("Service healthy");
+        harness.Shell.BeforeEffect = effect =>
+        {
+            if (effect == "update")
+            {
+                throw updateFailure switch
+                {
+                    "invalid" => new InvalidOperationException(),
+                    "external" => new COMException(),
+                    _ => new UnauthorizedAccessException(),
+                };
+            }
+        };
+
+        Assert.True(harness.Lifecycle.Process(TrayInput.CloseRequested));
+        Assert.Equal(new[] { "hide", "remove", "show", "activate" }, harness.Shell.Calls.TakeLast(4));
+        Assert.False(harness.Shell.Registered);
+        Assert.Equal("DESKTOP_TRAY_UNAVAILABLE", Assert.Single(harness.Errors));
+        harness.Shell.BeforeEffect = null;
+        Assert.True(harness.Lifecycle.Process(TrayInput.CloseRequested));
+        Assert.Equal(DesktopOperationOutcome.Completed, (await harness.CompleteExitAsync()).Outcome);
+    }
+
+    [Fact]
+    public async Task ThrowingInitialStatusUpdateKeepsWindowReachable()
+    {
+        await using Harness harness = new();
+        harness.Shell.BeforeEffect = effect =>
+        {
+            if (effect == "update")
+            {
+                throw new InvalidOperationException();
+            }
+        };
+
+        harness.Lifecycle.Start();
+
+        Assert.False(harness.Shell.Registered);
+        Assert.Equal("DESKTOP_TRAY_UNAVAILABLE", Assert.Single(harness.Errors));
+        Assert.Single(harness.Shell.Calls, call => call == "show");
+        harness.Shell.BeforeEffect = null;
+        Assert.True(harness.Lifecycle.Process(TrayInput.CloseRequested));
+        Assert.Equal(DesktopOperationOutcome.Completed, (await harness.CompleteExitAsync()).Outcome);
+    }
+
+    [Theory]
     [InlineData("remove")]
     [InlineData("hide")]
     [InlineData("release")]

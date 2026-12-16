@@ -157,7 +157,7 @@ public sealed class DesktopInstanceCoordinatorTests
             readStarted.Set();
             return pending.Task.WaitAsync(TestTimeout, token);
         }, clock, dispatcher);
-        InvalidOperationException expected = new("Synthetic initial tray update failure.");
+        IOException expected = new("Synthetic initial tray update failure.");
         TrayTestShell shell = new()
         {
             BeforeEffect = effect =>
@@ -172,7 +172,7 @@ public sealed class DesktopInstanceCoordinatorTests
         DesktopInstanceCoordinator coordinator = new(activation, dispatcher.TryPost, clock, UnexpectedError);
         TrayLifecycle? attempted = null;
 
-        Assert.Same(expected, await Assert.ThrowsAsync<InvalidOperationException>(() => coordinator.StartAsync(release =>
+        Assert.Same(expected, await Assert.ThrowsAsync<IOException>(() => coordinator.StartAsync(release =>
             attempted = new(dashboard, shell, shell, dispatcher.TryPost, clock, release, UnexpectedError))));
         Assert.True(readToken.IsCancellationRequested);
         Assert.False(shell.Registered);
