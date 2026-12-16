@@ -195,7 +195,15 @@ internal sealed class TrayLifecycle(
 
     private void IconUnavailable()
     {
-        tray.Remove();
+        try
+        {
+            tray.Remove();
+        }
+        catch (Exception failure) when (failure is InvalidOperationException or ExternalException or UnauthorizedAccessException)
+        {
+            // The unavailable icon must not prevent restoring the window.
+        }
+
         _trayText = null;
         Process(TrayInput.IconUnavailable);
         reportError("DESKTOP_TRAY_UNAVAILABLE");

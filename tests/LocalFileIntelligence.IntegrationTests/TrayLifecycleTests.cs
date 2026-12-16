@@ -145,20 +145,44 @@ public sealed class TrayLifecycleTests
         Assert.Single(harness.Shell.Calls, call => call == "close");
     }
 
-    [Fact]
-    public async Task FailedHideStatusUpdateMakesTheWindowReachableAgain()
+    [Theory]
+    [InlineData("none")]
+    [InlineData("invalid")]
+    [InlineData("external")]
+    [InlineData("unauthorized")]
+    public async Task FailedHideStatusUpdateMakesTheWindowReachableAgain(string removalFailure)
     {
         await using Harness harness = new();
         harness.Lifecycle.Start();
         (await harness.NextReadAsync()).Reply.SetResult(TrayTestDashboard.Ready());
         await harness.WaitForStatusAsync("Service healthy");
         harness.Shell.CanUpdate = false;
+        harness.Shell.BeforeEffect = effect =>
+        {
+            if (effect == "remove")
+            {
+                Exception? failure = removalFailure switch
+                {
+                    "invalid" => new InvalidOperationException(),
+                    "external" => new COMException(),
+                    "unauthorized" => new UnauthorizedAccessException(),
+                    _ => null,
+                };
+                if (failure is not null)
+                {
+                    throw failure;
+                }
+            }
+        };
 
         Assert.True(harness.Lifecycle.Process(TrayInput.CloseRequested));
 
         Assert.Equal(new[] { "hide", "remove", "show", "activate" }, harness.Shell.Calls.TakeLast(4));
-        Assert.False(harness.Shell.Registered);
         Assert.Equal("DESKTOP_TRAY_UNAVAILABLE", Assert.Single(harness.Errors));
+        harness.Shell.BeforeEffect = null;
+        Assert.True(harness.Lifecycle.Process(TrayInput.CloseRequested));
+        Assert.Equal(DesktopOperationOutcome.Completed, (await harness.CompleteExitAsync()).Outcome);
+        Assert.False(harness.Shell.Registered);
     }
 
     [Theory]
