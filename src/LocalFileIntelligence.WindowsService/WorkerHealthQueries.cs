@@ -20,6 +20,7 @@ internal sealed class WorkerHealthQueries(TimeProvider clock, TimeSpan readBudge
     private CancellationToken _hostStopping;
     private CancellationToken _readStopping;
     private Task<IndexStatusResult>? _inFlight;
+    private Task<IndexStatusResult>? _dashboardInFlight;
 
     public ServiceLifecycle GetLifecycle()
     {
@@ -29,7 +30,22 @@ internal sealed class WorkerHealthQueries(TimeProvider clock, TimeSpan readBudge
         }
     }
 
-    public Task<IndexStatusResult> GetIndexStatusAsync(CancellationToken cancellationToken = default)
+    public Task<IndexStatusResult> GetIndexStatusAsync(CancellationToken cancellationToken = default) =>
+        GetStatusAsync(dashboard: false, cancellationToken);
+
+    public async Task<DashboardStatusResult> GetDashboardStatusAsync(CancellationToken cancellationToken = default)
+    {
+        IndexStatusResult status = await GetStatusAsync(dashboard: true, cancellationToken).ConfigureAwait(false);
+        return status switch
+        {
+            IndexStatusResult.Success success => ProjectDashboard(success),
+            IndexStatusResult.Failure failure => new DashboardStatusResult.Unavailable(
+                failure.Lifecycle, DashboardIssue(failure), failure.CorrelationId),
+            _ => throw new InvalidOperationException("The status read did not return a known result."),
+        };
+    }
+
+    private Task<IndexStatusResult> GetStatusAsync(bool dashboard, CancellationToken cancellationToken)
     {
         if (cancellationToken.IsCancellationRequested)
         {
@@ -46,20 +62,21 @@ internal sealed class WorkerHealthQueries(TimeProvider clock, TimeSpan readBudge
                 return Task.FromResult<IndexStatusResult>(new IndexStatusResult.Failure(lifecycle, IndexStatusErrors.Unavailable, Guid.NewGuid()));
             }
 
-            if (_inFlight is null)
+            ref Task<IndexStatusResult>? inFlight = ref ReadSlot(dashboard);
+            if (inFlight is null)
             {
                 reservation = new(TaskCreationOptions.RunContinuationsAsynchronously);
-                _inFlight = reservation.Task;
+                inFlight = reservation.Task;
             }
 
-            shared = _inFlight;
+            shared = inFlight;
         }
 
         if (reservation is not null)
         {
             long start = clock.GetTimestamp();
             // SQLite may finish every await synchronously. Publish the slot before queuing it.
-            _ = Task.Run(() => CompleteReadAsync(reservation, start));
+            _ = Task.Run(() => CompleteReadAsync(reservation, start, dashboard));
         }
 
         return shared.WaitAsync(cancellationToken);
@@ -173,7 +190,7 @@ internal sealed class WorkerHealthQueries(TimeProvider clock, TimeSpan readBudge
     {
         lock (_gate)
         {
-            return _inFlight ?? Task.CompletedTask;
+            return Task.WhenAll(_inFlight ?? Task.CompletedTask, _dashboardInFlight ?? Task.CompletedTask);
         }
     }
 
@@ -218,12 +235,15 @@ internal sealed class WorkerHealthQueries(TimeProvider clock, TimeSpan readBudge
         }
     }
 
-    private async Task CompleteReadAsync(TaskCompletionSource<IndexStatusResult> completion, long start)
+    private ref Task<IndexStatusResult>? ReadSlot(bool dashboard) =>
+        ref (dashboard ? ref _dashboardInFlight : ref _inFlight);
+
+    private async Task CompleteReadAsync(TaskCompletionSource<IndexStatusResult> completion, long start, bool dashboard)
     {
         Guid correlationId = Guid.NewGuid();
         try
         {
-            IndexStatusResult result = await ReadAsync(start, correlationId).ConfigureAwait(false);
+            IndexStatusResult result = await ReadAsync(start, correlationId, dashboard).ConfigureAwait(false);
             lock (_gate)
             {
                 ServiceLifecycle lifecycle = CurrentLifecycle();
@@ -241,7 +261,7 @@ internal sealed class WorkerHealthQueries(TimeProvider clock, TimeSpan readBudge
                 }
 
                 completion.SetResult(result);
-                _inFlight = null;
+                ReadSlot(dashboard) = null;
             }
         }
         catch (Exception error)
@@ -251,12 +271,12 @@ internal sealed class WorkerHealthQueries(TimeProvider clock, TimeSpan readBudge
             {
                 completion.SetException(error);
                 _ = completion.Task.Exception;
-                _inFlight = null;
+                ReadSlot(dashboard) = null;
             }
         }
     }
 
-    private async Task<IndexStatusResult> ReadAsync(long start, Guid correlationId)
+    private async Task<IndexStatusResult> ReadAsync(long start, Guid correlationId, bool dashboard)
     {
         ServiceLifecycle lifecycle;
         SqliteIndexStatusReader reader;
@@ -294,7 +314,9 @@ internal sealed class WorkerHealthQueries(TimeProvider clock, TimeSpan readBudge
         {
             linked.Token.ThrowIfCancellationRequested();
             DateTimeOffset now = clock.GetUtcNow();
-            ImmutableArray<RootIndexStatus> roots = await reader.ReadAsync(now, linked.Token).ConfigureAwait(false);
+            ImmutableArray<RootIndexStatus> roots = await (dashboard
+                ? reader.ReadForDashboardAsync(now, linked.Token)
+                : reader.ReadAsync(now, linked.Token)).ConfigureAwait(false);
             ImmutableDictionary<long, RuntimeState> runtimeAfterRead;
             lock (_gate)
             {
@@ -320,6 +342,39 @@ internal sealed class WorkerHealthQueries(TimeProvider clock, TimeSpan readBudge
     }
 
     internal static bool IsBusy(SqliteException error) => (error.SqliteErrorCode & 0xFF) is 5 or 6;
+
+    private static DashboardStatusIssue DashboardIssue(IndexStatusResult.Failure failure)
+    {
+        if (failure.Lifecycle.FatalCode is not null)
+        {
+            return DashboardStatusIssue.ServiceUnavailable;
+        }
+
+        return failure.Lifecycle.Phase switch
+        {
+            ServicePhase.Starting or ServicePhase.Migrating or ServicePhase.Recovering => DashboardStatusIssue.NotReady,
+            ServicePhase.Stopping => DashboardStatusIssue.Stopping,
+            _ => failure.Code switch
+            {
+                IndexStatusErrors.Busy => DashboardStatusIssue.Busy,
+                IndexStatusErrors.Deadline => DashboardStatusIssue.Deadline,
+                IndexStatusErrors.ReadFailed => DashboardStatusIssue.Unreadable,
+                _ => DashboardStatusIssue.ServiceUnavailable,
+            },
+        };
+    }
+
+    private static DashboardStatusResult.Available ProjectDashboard(IndexStatusResult.Success source)
+    {
+        var roots = source.Roots.Select(static root => new DashboardRootHealth(
+            root.Index.RootId, root.Index.Enabled, root.Index.Status, root.Health, root.Index.Inventory,
+            DashboardActiveJobs.From(root.Index.Jobs), root.Index.LatestScan is { } scan
+                ? new(scan.Generation, scan.Status, root.MetadataCoverage, root.RunningScan, scan.Progress) : null)).ToImmutableArray();
+        IndexStatusTotals totals = source.Totals;
+        return new(source.Lifecycle, source.EvaluatedAt, source.Health, roots,
+            new(totals.RegisteredRoots, totals.EnabledRoots, totals.CountedRoots, totals.CountedInventory,
+                DashboardActiveJobs.From(totals.Jobs)));
+    }
 
     private static IndexStatusResult.Success Project(
         ServiceLifecycle lifecycle, DateTimeOffset now, ImmutableArray<RootIndexStatus> roots,

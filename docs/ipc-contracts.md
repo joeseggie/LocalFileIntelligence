@@ -1,10 +1,12 @@
-# Internal IPC v1.0
+# Internal IPC v1.1
 
 LFI-050 supplies the transport-only DTOs and UTF-8 JSON codec in
 `LocalFileIntelligence.Contracts.V1`. LFI-051 hosts the transport, LFI-052
 supplies the Windows client, LFI-053 enforces identity and authorization, and
 LFI-054 completes version negotiation and request lifecycle handling.
-The operations below are wire contracts, not wired service capabilities. See
+LFI-061 wires the read-only owner dashboard; the other query and control
+operations below are wire contracts, not wired service capabilities. See
+[ADR-026](decisions/026-owner-dashboard-status.md),
 [ADR-025](decisions/025-ipc-negotiation-and-request-lifecycle.md),
 [ADR-024](decisions/024-ipc-identity-and-authorization.md),
 [ADR-023](decisions/023-versioned-ipc-contract.md), and
@@ -47,9 +49,9 @@ the original deadline still bounds the connection. See
 
 The server verifies the accepted pipe's client SID before reading the credential
 store. SYSTEM may connect under the DACL but cannot open a session. Normal
-deployments cannot provision query or control credentials yet and expose no
-index data, health or controls. Same-user fixtures inspect the live descriptor
-and pool, and exercise guarded authorization. Installed SCM, cross-user, remote
+deployments cannot provision query or control credentials yet, so the dashboard
+reader fails closed. Same-user fixtures inspect the live descriptor and pool
+and exercise guarded authorization and the live dashboard. Installed SCM, cross-user, remote
 and lookalike checks still need [approved Windows VM evidence](development-guide.md#approved-ipc-identity-vm-checks).
 
 ### Client transport and foreground routing
@@ -182,15 +184,17 @@ reply, including rejections and size fallbacks. A valid but different version
 fails with `PROTOCOL_VERSION_MISMATCH` before strict envelope and payload
 binding, authentication or dispatch. There is no renegotiation.
 
-Both production peers advertise 1.0. The major-1 envelope and both handshake
-shapes are fixed. Add operations or optional request fields after handshake only
+Both production peers advertise 1.1. The major-1 envelope and both handshake
+shapes are fixed. Existing operations still work at a 1.0 pin; `get_dashboard_status`
+requires minor 1. Add operations or optional request fields after handshake only
 with explicit minimum-minor support; the server rejects operations below their
 minimum with `UNKNOWN_OPERATION` before binding. Emit only semantics, enum
 values and error codes supported at the pin. Additional response fields are safe
 only if an older reader can ignore them without a change in meaning. Breaking
-changes need a new major. These rules describe the live transport: the unchanged
-public `IpcJson` codec entry points do not negotiate or pin a session and can
-read the known subset of a newer same-major frame.
+changes need a new major. Public `IpcJson` readers do not negotiate or pin a session
+and can read the known subset of a newer same-major frame. Public request/response
+writers now require `Current` (1.1); public rejection writing emits 1.1.
+Negotiated internal writers still emit their selected version, including 1.0.
 
 ## Sessions and deadlines
 
@@ -273,8 +277,10 @@ work, but drain it before the slot accepts again or the worker releases storage.
 A control deadline or disconnect cancels work before its commit region. Once a
 bounded commit starts, let it finish without sending a late success reply. A
 committed reply withheld by the authorization fence also closes without a
-definitive reply. `list_managed_roots` has ordinary `Disconnected` on stop; only
-a possibly issued mutation has an unknown outcome without a trustworthy reply.
+definitive reply. `list_managed_roots` and `get_dashboard_status` are read-only
+and have ordinary `Disconnected` on stop; only a possibly issued mutation has
+an unknown outcome without a trustworthy reply. The dashboard reader treats
+`CONTROL_TIMEOUT` as a transient read failure without changing the wire error.
 Refresh `list_managed_roots` before acting again; do not replay an uncertain write.
 There is no cancel message or cancellation reply in v1. The control response
 reader treats `SERVICE_UNAVAILABLE` as non-retryable even if the peer marks it
@@ -315,15 +321,15 @@ Never serialize the owner `IServiceHealthQueries` projection or disclose
 absolute paths/identities on this endpoint. Content matches, excerpts, raw text,
 digests and duplicate groups require content consent.
 
-No query or polling consumer should use `get_index_status` until job and scan
-history reads are bounded as required by the [backlog](backlog.md). Owner totals,
-Dashboard and redacted owner activity are later, additive control operations for
-LFI-061/LFI-064.
+`get_index_status` remains unwired. Any future query projection must be
+grant-scoped and bound its history reads as required by the [backlog](backlog.md).
+Redacted owner activity remains a later control operation for LFI-064.
 
 ## Owner controls
 
 | Operation | Request | Result |
 | --- | --- | --- |
+| `get_dashboard_status` (minor 1) | `GetDashboardStatusRequest`: `{}` | `GetDashboardStatusResult`: [phase and snapshot or typed reason](#dashboard-status) |
 | `list_managed_roots` | `ListManagedRootsRequest`: `afterRootId` (default 0), `limit` (1-32, default 8) | `ListManagedRootsResult`: `roots`, `nextAfterRootId` |
 | `enroll_root` | `EnrollRootRequest`: selected path | `ManagedRoot` after successful verification |
 | `set_root_enabled` | `SetRootEnabledRequest`: root ID, explicit `enabled` | Committed `ManagedRoot` |
@@ -343,7 +349,7 @@ Disabling gates work and access and clears cached digests/text. An enabled pause
 stops work without itself revoking read grants or dropping caches. Disable and
 removal provide logical cleanup, not physical erasure, and never delete source
 files or the database. Standalone purge, exclusion/display-name edits and client
-or grant administration are not v1.0 commands.
+or grant administration are not v1 commands.
 
 | Current state | Enable | Disable | Pause | Resume | Reindex |
 | --- | --- | --- | --- | --- | --- |
@@ -358,6 +364,37 @@ change that enables or resumes work or admits reindex. Unchanged state does not
 attest live access; disabling or removing does not require opening the folder.
 No control directly sets `scanning`. A reindex during a scan can queue one
 successor; `error` roots admit only guarded root reconciliation (ADR-021).
+
+### Dashboard status
+
+The request takes no root selector. The authenticated owner sees up to 32 roots
+in ascending ID order. The response requires `phase`, `snapshot`, and
+`snapshotUnavailable`; exactly one of the last two is null.
+
+| Phase | Snapshot or `snapshotUnavailable` |
+| --- | --- |
+| `starting`, `migrating`, `recovering` | `not_ready` |
+| `indexing`, `idle` | Committed `snapshot`, or `busy`, `deadline`, `unreadable` |
+| `stopping` | `stopping` if a benign stop reply can still be sent |
+
+If host stop wins transport selection, control closes without a substitute reply.
+Both benign stop outcomes are transient for this read. Fatal/stopped and existing
+service or authorization-store failures use redacted `SERVICE_UNAVAILABLE` when
+a reply is admissible. Missing counts are not zero counts.
+
+A snapshot contains `evaluatedAt` (UTC), `health` (`healthy`, `degraded` or `unknown`),
+`totals` and `roots`. Totals include `registeredRoots`, `enabledRoots`, `countedRoots`,
+`inventory` (`files`, `directories`) and `jobs` (`queued`, `running`, `expiredRunning`).
+Each root includes `rootId`, `enabled`, `status`, `health`, `jobs`, and nullable
+`inventory`, `inventoryOmission`, and `latestScan`. Inventory counts only eligible
+stored files and descendant directories; omitted roots contribute no inventory,
+not zero per-root counts. Omissions distinguish disabled, offline, access-denied,
+error and cache-fenced roots. Jobs include queued reservations/delays and persisted
+running leases, not just runnable or executing work. The latest scan provides
+`generation`, `status`, `coverage`, nullable `runningState`, and committed
+`filesDiscovered`, `filesProcessed`, and `filesFailed`; no percentage is implied.
+All counts are nonnegative 64-bit integers. Root IDs are not credentials. The
+reply omits paths, names, contents, stored errors, and internal correlations.
 
 ## Stable errors
 
@@ -380,7 +417,7 @@ failure to the reader; do not log the unknown token or peer message.
 | Missing or rejected endpoint authorization | `ACCESS_DENIED` | No |
 | Confirmed admission pressure before a control write | `INDEX_BUSY` | Yes |
 | Classified service failure while serving a control request (not shutdown) | `SERVICE_UNAVAILABLE` | No |
-| Deadline elapsed; control outcome unknown | `CONTROL_TIMEOUT` | No |
+| Deadline elapsed; a possibly issued mutation's outcome is unknown | `CONTROL_TIMEOUT` | No |
 
 Handlers must classify failures without matching exception text. Owner-only
 codes (`ROOT_PATH_UNSUPPORTED`, `ROOT_STORAGE_OVERLAP`, `ROOT_OVERLAP`,

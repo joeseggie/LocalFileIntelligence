@@ -11,7 +11,8 @@ internal sealed record PipeSession(IpcEndpoint Endpoint, Guid Id, VerifiedPipeCl
 
 internal sealed record PipeDispatch(
     Func<PipeRequestContext, IpcRequest, CancellationToken, ValueTask<PipeReply>>? Query = null,
-    Func<PipeRequestContext, IpcRequest, CancellationToken, ValueTask<PipeReply>>? Control = null);
+    Func<PipeRequestContext, IpcRequest, CancellationToken, ValueTask<PipeReply>>? Control = null,
+    Func<PipeRequestContext, IpcRequest, CancellationToken, ValueTask<PipeReply>>? Dashboard = null);
 
 internal sealed record PipeCodecHooks(
     Func<ReadOnlyMemory<byte>, IpcEndpoint, IpcProtocolVersion?, Guid, IpcVersionPolicy, IpcDecodedRequest>? ReadRequest = null,
@@ -449,7 +450,8 @@ internal sealed class PipeSessionDispatcher(
                     return Rejected(PipeRejection.Denied(PipeReason.AuthenticationFailed));
                 }
 
-                var handler = endpoint == IpcEndpoint.Query ? dispatch?.Query : dispatch?.Control;
+                var handler = endpoint == IpcEndpoint.Query ? dispatch?.Query : dispatch?.Control
+                    ?? (request.Operation == ControlOperations.GetDashboardStatus ? dispatch?.Dashboard : null);
                 if (handler is null)
                 {
                     return Rejected(PipeRejection.Unavailable(PipeReason.HandlerFailed));

@@ -16,13 +16,13 @@ namespace LocalFileIntelligence.IntegrationTests;
 public sealed partial class NamedPipeEndpointTests
 {
     [WindowsTheory]
-    [InlineData(IpcEndpoint.Query, 1, 1, false)]
-    [InlineData(IpcEndpoint.Control, 1, 1, false)]
-    [InlineData(IpcEndpoint.Query, 1, 1, true)]
-    [InlineData(IpcEndpoint.Control, 1, 1, true)]
+    [InlineData(IpcEndpoint.Query, 1, 0, false)]
+    [InlineData(IpcEndpoint.Control, 1, 0, false)]
+    [InlineData(IpcEndpoint.Query, 1, 2, true)]
+    [InlineData(IpcEndpoint.Control, 1, 2, true)]
     [InlineData(IpcEndpoint.Query, 2, 0, false)]
     [InlineData(IpcEndpoint.Control, 2, 0, false)]
-    public async Task AuthenticatedHandshakeSelectsV10AndRejectsDriftBeforeDispatch(
+    public async Task AuthenticatedHandshakeSelectsCurrentAndRejectsDriftBeforeDispatch(
         IpcEndpoint endpoint, int major, int minor, bool reopen)
     {
         int calls = 0, binds = 0;
@@ -200,8 +200,9 @@ public sealed partial class NamedPipeEndpointTests
         using CancellationTokenSource test = new(Limit);
         using (NamedPipeClientStream old = await fixture.ConnectAsync(endpoint, test.Token))
         {
-            await OpenAsync(old, endpoint, test.Token);
-            Guid id = await SendRawAsync(old, IpcProtocolVersion.Current, operation, """{"future":true}""", test.Token);
+            IpcProtocolVersion v10 = new(1, 0);
+            await OpenAsync(old, endpoint, test.Token, v10, v10);
+            Guid id = await SendRawAsync(old, v10, operation, """{"future":true}""", test.Token);
             var reply = await ReadListReplyAsync(old, endpoint, id, test.Token);
             Assert.Equal(IpcErrorCodes.UnknownOperation, Assert.IsType<IpcError>(reply.Error).Code);
             Assert.Equal(0, reader.Reads);
@@ -214,6 +215,25 @@ public sealed partial class NamedPipeEndpointTests
         Guid allowed = await SendRequestAsync(supported, endpoint, test.Token, v11);
         Assert.Equal((v11, null), await ReadListReplyAsync(supported, endpoint, allowed, test.Token));
         Assert.Equal(2, reader.Reads);
+    }
+
+    [WindowsTheory]
+    [InlineData(IpcEndpoint.Query, 1)]
+    [InlineData(IpcEndpoint.Control, 0)]
+    public async Task DashboardIsUnavailableOnQueryOrBelowMinorOneAfterHandshake(IpcEndpoint endpoint, int minor)
+    {
+        FixturePipeAuthorizationReader reader = new();
+        await using Fixture fixture = new(Authenticated, reader: reader);
+        using CancellationTokenSource test = new(Limit);
+        using NamedPipeClientStream client = await fixture.ConnectAsync(endpoint, test.Token);
+        IpcProtocolVersion pin = new(1, minor);
+        await OpenAsync(client, endpoint, test.Token, pin, pin);
+        Guid id = await SendRawAsync(client, pin, ControlOperations.GetDashboardStatus, "{}", test.Token);
+        (IpcProtocolVersion version, IpcError? error) = await ReadListReplyAsync(client, endpoint, id, test.Token);
+        Assert.Equal(pin, version);
+        Assert.Equal(IpcErrorCodes.UnknownOperation, Assert.IsType<IpcError>(error).Code);
+        Assert.Equal(0, reader.Reads);
+        await AssertClosedAsync(client, test.Token);
     }
 
     [WindowsTheory]

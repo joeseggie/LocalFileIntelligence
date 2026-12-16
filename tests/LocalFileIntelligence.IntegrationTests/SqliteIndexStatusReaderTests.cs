@@ -63,7 +63,7 @@ public sealed class SqliteIndexStatusReaderTests(ITestOutputHelper output) : IDi
                 (2, 'sentinel-dedupe-7', 'cancelled', NULL, NULL))
             INSERT INTO index_jobs (root_id, job_type, dedupe_key, status, created_at, next_attempt_at,
                 started_at, lease_owner, lease_until, error_message, expected_policy_revision)
-            SELECT root, 'reconcile', dedupe, state, $stamp, $stamp, CASE WHEN until IS NOT NULL THEN $stamp END,
+            SELECT root, 'reconcile', dedupe, state, $stamp, $future, CASE WHEN until IS NOT NULL THEN $stamp END,
                 CASE WHEN until IS NOT NULL THEN 'sentinel-lease-owner' END, until, detail, 1 FROM sample;
             INSERT INTO scan_runs (root_id, generation, scan_type, status, started_at, completed_at, error_message, last_relative_path)
             VALUES (2, 1, 'manual', 'completed', $stamp, $stamp, 'sentinel-scan-error', 'sentinel-scan-path');
@@ -93,6 +93,18 @@ public sealed class SqliteIndexStatusReaderTests(ITestOutputHelper output) : IDi
         Assert.Equal("legacy", status.Roots[1].Index.LatestScan?.ReasonCode);
         string rendered = JsonSerializer.Serialize(status) + status + string.Concat(status.Roots);
         Assert.DoesNotContain("sentinel", rendered, StringComparison.OrdinalIgnoreCase);
+
+        DashboardStatusResult.Available dashboard = await DashboardAsync(health);
+        Assert.Equal(status.EvaluatedAt, dashboard.EvaluatedAt);
+        Assert.Equal(new DashboardStatusTotals(6, 5, 2, status.Totals.CountedInventory, new(1, 2, 1)), dashboard.Totals);
+        Assert.Equal(5, dashboard.Totals.CountedInventory.Files.Total);
+        Assert.Equal(4, dashboard.Totals.CountedInventory.Directories.Total);
+        Assert.Equal(status.Roots.Select(row => row.Index.Inventory), dashboard.Roots.Select(row => row.Inventory));
+        Assert.Equal(new DashboardActiveJobs(1, 2, 1), dashboard.Roots[0].Jobs);
+        Assert.Equal(default, dashboard.Roots[1].Jobs);
+        Assert.Equal(ScanCoverage.Unknown, dashboard.Roots[1].LatestScan?.Coverage);
+        Assert.DoesNotContain("sentinel", JsonSerializer.Serialize(dashboard), StringComparison.OrdinalIgnoreCase);
+
         await using SqliteConnectionLease lease = await factory.OpenReaderAsync();
         await using SqliteCommand command = lease.Connection.CreateCommand();
         command.CommandText = "SELECT COUNT(*) FROM index_jobs WHERE status = 'running' AND lease_owner = 'sentinel-lease-owner';";
@@ -108,9 +120,13 @@ public sealed class SqliteIndexStatusReaderTests(ITestOutputHelper output) : IDi
         Assert.Equal(IndexHealth.Healthy, empty.Health);
         Assert.Empty(empty.Roots);
         Assert.Equal(new IndexStatusTotals(0, 0, 0, 0, 0, 0, new(default, default), default), empty.Totals);
+        DashboardStatusResult.Available dashboard = await DashboardAsync(health);
+        Assert.Empty(dashboard.Roots);
+        Assert.Equal(new DashboardStatusTotals(0, 0, 0, new(default, default), default), dashboard.Totals);
 
         await AddRootsAsync(factory, 33);
         await AssertFailureAsync(health, IndexStatusErrors.ReadFailed);
+        await AssertDashboardIssueAsync(health, DashboardStatusIssue.Unreadable);
     }
 
     [Theory]
@@ -197,6 +213,90 @@ public sealed class SqliteIndexStatusReaderTests(ITestOutputHelper output) : IDi
             VALUES (1, 2, 'manual', $status, $stamp, CASE WHEN $status = 'completed' THEN $stamp END);
             """, ("$stamp", UtcTimestamp.Format(Now)), ("$status", latestStatus));
         await AssertFailureAsync(Ready(factory), IndexStatusErrors.ReadFailed);
+        await AssertDashboardIssueAsync(Ready(factory), DashboardStatusIssue.Unreadable);
+    }
+
+    [Theory]
+    [InlineData("queued")]
+    [InlineData("running")]
+    public async Task DashboardCountsTheActiveJobLimitExactlyAndRejectsAnExtraRow(string status)
+    {
+        using SqliteConnectionFactory factory = await OpenAsync(1);
+        int limit = PathRecheckLimits.MaximumActiveJobs;
+        bool running = status == "running";
+        string? lease = running ? UtcTimestamp.Format(Now.AddSeconds(1)) : null;
+        const string insert =
+            """
+            WITH RECURSIVE seq(n) AS (VALUES ($first) UNION ALL SELECT n+1 FROM seq WHERE n < $last)
+            INSERT INTO index_jobs (root_id, job_type, dedupe_key, status, created_at, next_attempt_at, started_at,
+                lease_owner, lease_until, expected_policy_revision)
+            SELECT 1, 'reconcile', 'synthetic-active-' || n, $status, $stamp, $stamp,
+                CASE WHEN $lease IS NOT NULL THEN $stamp END,
+                CASE WHEN $lease IS NOT NULL THEN 'synthetic-worker' END, $lease, 1 FROM seq;
+            """;
+        WorkerHealthQueries health = Ready(factory);
+        await AddAsync(1, limit);
+        DashboardStatusResult.Available snapshot = await DashboardAsync(health);
+        DashboardActiveJobs expected = running ? new(0, limit, 0) : new(limit, 0, 0);
+        Assert.Equal(expected, snapshot.Totals.Jobs);
+        Assert.Equal(expected, Assert.Single(snapshot.Roots).Jobs);
+
+        await AddAsync(limit + 1, limit + 1);
+        await AssertDashboardIssueAsync(health, DashboardStatusIssue.Unreadable);
+
+        Task AddAsync(int first, int last) => ExecuteAsync(factory, insert, ("$first", first), ("$last", last),
+            ("$status", status), ("$stamp", UtcTimestamp.Format(Now)), ("$lease", (object?)lease ?? DBNull.Value));
+    }
+
+    [Fact]
+    public async Task DashboardUsesActiveIndexesAndDoesNotValidateTerminalHistory()
+    {
+        using SqliteConnectionFactory factory = await OpenAsync(1);
+        await AddTerminalHistoryAsync(factory, 500);
+        await using (SqliteConnectionLease lease = await factory.OpenReaderAsync())
+        {
+            await AssertIndexedAsync(SqliteIndexStatusReader.RunningScansSql, "scan_runs_running", "scan_runs");
+            await AssertIndexedAsync(SqliteIndexStatusReader.QueuedJobsSql, "jobs_ready", "index_jobs");
+            await AssertIndexedAsync(SqliteIndexStatusReader.RunningJobsSql, "jobs_ready", "index_jobs");
+
+            async Task AssertIndexedAsync(string sql, string index, string table)
+            {
+                await using SqliteCommand command = lease.Connection.CreateCommand();
+                command.CommandText = "EXPLAIN QUERY PLAN " + sql;
+                command.Parameters.AddWithValue("$limit", PathRecheckLimits.MaximumActiveJobs + 1);
+                await using SqliteDataReader reader = await command.ExecuteReaderAsync();
+                List<string> plan = [];
+                while (await reader.ReadAsync())
+                {
+                    plan.Add(reader.GetString(3));
+                }
+
+                Assert.Contains(plan, step => step.Contains($"INDEX {index}", StringComparison.Ordinal));
+                Assert.DoesNotContain(plan, step => step == $"SCAN {table}");
+            }
+        }
+
+        await ExecuteAsync(factory,
+            "PRAGMA ignore_check_constraints=ON; UPDATE index_jobs SET status = 'historical-invalid' WHERE id = 1;");
+        WorkerHealthQueries health = Ready(factory);
+        DashboardStatusResult.Available snapshot = await DashboardAsync(health);
+        Assert.Equal(default, snapshot.Totals.Jobs);
+        Assert.Equal(500, Assert.Single(snapshot.Roots).LatestScan?.Generation);
+        await AssertFailureAsync(health, IndexStatusErrors.ReadFailed);
+    }
+
+    [Fact]
+    public async Task DashboardRejectsAMalformedRunningLease()
+    {
+        using SqliteConnectionFactory factory = await OpenAsync(1);
+        await ExecuteAsync(factory,
+            """
+            PRAGMA ignore_check_constraints=ON;
+            INSERT INTO index_jobs (root_id, job_type, dedupe_key, status, created_at, next_attempt_at,
+                started_at, lease_owner, lease_until, expected_policy_revision)
+            VALUES (1, 'reconcile', 'synthetic-malformed-lease', 'running', $stamp, $stamp, $stamp, 'owner', 'invalid', 1);
+            """, ("$stamp", UtcTimestamp.Format(Now)));
+        await AssertDashboardIssueAsync(Ready(factory), DashboardStatusIssue.Unreadable);
     }
 
     [Fact]
@@ -414,9 +514,11 @@ public sealed class SqliteIndexStatusReaderTests(ITestOutputHelper output) : IDi
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task DeadlineIncludesReaderAdmissionAndBatchWork(bool waitForReaderSlot)
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public async Task DeadlineIncludesReaderAdmissionAndBatchWork(bool waitForReaderSlot, bool dashboard)
     {
         using SqliteConnectionFactory factory = await OpenAsync(1, maxReaders: 1);
         await AddFilesAsync(factory, 1026);
@@ -433,13 +535,13 @@ public sealed class SqliteIndexStatusReaderTests(ITestOutputHelper output) : IDi
             }
         });
 
-        Task<IndexStatusResult> reading = health.GetIndexStatusAsync();
+        Task reading = dashboard ? AssertDashboardIssueAsync(health, DashboardStatusIssue.Deadline)
+            : AssertFailureAsync(health, IndexStatusErrors.Deadline);
         try
         {
             await (waitForReaderSlot ? clock.TimerCreated : between.Task).WaitAsync(Wait);
             clock.Advance(TimeSpan.FromSeconds(3));
-            IndexStatusResult.Failure failure = Assert.IsType<IndexStatusResult.Failure>(await reading.WaitAsync(Wait));
-            Assert.Equal(IndexStatusErrors.Deadline, failure.Code);
+            await reading.WaitAsync(Wait);
             Assert.Equal(waitForReaderSlot ? 0 : 2, checkpoints);
         }
         finally
@@ -465,6 +567,7 @@ public sealed class SqliteIndexStatusReaderTests(ITestOutputHelper output) : IDi
         lockCommand.CommandText = "PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE; UPDATE index_roots SET index_revision = 99;";
         await lockCommand.ExecuteNonQueryAsync();
         await AssertFailureAsync(Ready(factory), IndexStatusErrors.Busy);
+        await AssertDashboardIssueAsync(Ready(factory), DashboardStatusIssue.Busy);
         Assert.True(WorkerHealthQueries.IsBusy(new SqliteException("synthetic busy recovery", 261)));
         Assert.True(WorkerHealthQueries.IsBusy(new SqliteException("synthetic shared-cache lock", 262)));
         Assert.False(WorkerHealthQueries.IsBusy(new SqliteException("synthetic constraint", 19)));
@@ -522,18 +625,7 @@ public sealed class SqliteIndexStatusReaderTests(ITestOutputHelper output) : IDi
         await MeasureAsync("100,000 synthetic files", 0, null);
 
         const int historyRows = 100_000;
-        await ExecuteAsync(factory,
-            """
-            WITH RECURSIVE seq(n) AS (VALUES (1) UNION ALL SELECT n+1 FROM seq WHERE n < $count)
-            INSERT INTO scan_runs (root_id, generation, scan_type, status, started_at, completed_at)
-            SELECT 1, n, 'reconciliation', 'completed', $stamp, $stamp FROM seq;
-            WITH RECURSIVE seq(n) AS (VALUES (1) UNION ALL SELECT n+1 FROM seq WHERE n < $count)
-            INSERT INTO index_jobs (root_id, job_type, dedupe_key, status, created_at, next_attempt_at,
-                started_at, completed_at, expected_policy_revision, attempts, error_message)
-            SELECT 1, 'reconcile', 'root-reconcile', 'completed', $stamp, $stamp, $stamp, $stamp, 1, 1, 'reconcile_completed'
-            FROM seq;
-            """,
-            ("$count", historyRows), ("$stamp", UtcTimestamp.Format(Now)));
+        await AddTerminalHistoryAsync(factory, historyRows);
         await MeasureAsync("100,000 files, 100,000 jobs, 100,000 scans", historyRows, historyRows);
 
         async Task MeasureAsync(string workload, long completedJobs, long? latestGeneration)
@@ -554,9 +646,38 @@ public sealed class SqliteIndexStatusReaderTests(ITestOutputHelper output) : IDi
                 Assert.Equal(IndexStatusErrors.Deadline, Assert.IsType<IndexStatusResult.Failure>(measured).Code);
                 output.WriteLine($"{workload}: {timer.Elapsed.TotalMilliseconds:F0} ms, explicit deadline.");
             }
+
+            _ = await health.GetDashboardStatusAsync().WaitAsync(Wait);
+            timer.Restart();
+            DashboardStatusResult dashboard = await health.GetDashboardStatusAsync().WaitAsync(Wait);
+            timer.Stop();
+            if (dashboard is DashboardStatusResult.Available snapshot)
+            {
+                Assert.Equal(99_999, snapshot.Totals.CountedInventory.Files.Total);
+                Assert.Equal(default, snapshot.Totals.Jobs);
+                Assert.Equal(latestGeneration, Assert.Single(snapshot.Roots).LatestScan?.Generation);
+                output.WriteLine($"Dashboard, {workload}: {timer.Elapsed.TotalMilliseconds:F0} ms, exact counts.");
+            }
+            else
+            {
+                Assert.Equal(DashboardStatusIssue.Deadline, Assert.IsType<DashboardStatusResult.Unavailable>(dashboard).Issue);
+                output.WriteLine($"Dashboard, {workload}: {timer.Elapsed.TotalMilliseconds:F0} ms, explicit deadline.");
+            }
         }
     }
 
+    private static Task AddTerminalHistoryAsync(SqliteConnectionFactory factory, int historyRows) => ExecuteAsync(factory,
+            """
+            WITH RECURSIVE seq(n) AS (VALUES (1) UNION ALL SELECT n+1 FROM seq WHERE n < $count)
+            INSERT INTO scan_runs (root_id, generation, scan_type, status, started_at, completed_at)
+            SELECT 1, n, 'reconciliation', 'completed', $stamp, $stamp FROM seq;
+            WITH RECURSIVE seq(n) AS (VALUES (1) UNION ALL SELECT n+1 FROM seq WHERE n < $count)
+            INSERT INTO index_jobs (root_id, job_type, dedupe_key, status, created_at, next_attempt_at,
+                started_at, completed_at, expected_policy_revision, attempts, error_message)
+            SELECT 1, 'reconcile', 'root-reconcile', 'completed', $stamp, $stamp, $stamp, $stamp, 1, 1, 'reconcile_completed'
+            FROM seq;
+            """,
+            ("$count", historyRows), ("$stamp", UtcTimestamp.Format(Now)));
     private static WorkerHealthQueries Ready(SqliteConnectionFactory factory, TimeProvider? clock = null,
         Func<CancellationToken, ValueTask>? checkpoint = null, bool idle = true)
     {
@@ -574,6 +695,16 @@ public sealed class SqliteIndexStatusReaderTests(ITestOutputHelper output) : IDi
 
     private static async Task<IndexStatusResult.Success> SuccessAsync(IServiceHealthQueries health) =>
         Assert.IsType<IndexStatusResult.Success>(await health.GetIndexStatusAsync().WaitAsync(Wait));
+
+    private static async Task<DashboardStatusResult.Available> DashboardAsync(IServiceHealthQueries health) =>
+        Assert.IsType<DashboardStatusResult.Available>(await health.GetDashboardStatusAsync().WaitAsync(Wait));
+
+    private static async Task AssertDashboardIssueAsync(IServiceHealthQueries health, DashboardStatusIssue issue)
+    {
+        var failure = Assert.IsType<DashboardStatusResult.Unavailable>(await health.GetDashboardStatusAsync().WaitAsync(Wait));
+        Assert.Equal(issue, failure.Issue);
+        Assert.NotEqual(Guid.Empty, failure.CorrelationId);
+    }
 
     private static async Task<IndexStatusResult.Failure> AssertFailureAsync(IServiceHealthQueries health, string code)
     {

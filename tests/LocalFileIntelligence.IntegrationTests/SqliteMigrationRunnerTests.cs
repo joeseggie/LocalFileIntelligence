@@ -33,9 +33,9 @@ public sealed partial class SqliteMigrationRunnerTests
         await ExecuteAsync(
             snapshot,
             File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "Fixtures", "schema.sql")));
-        Assert.Equal(12, await ScalarAsync<long>(lease.Connection, "SELECT count(*) FROM schema_migrations;"));
+        Assert.Equal(13, await ScalarAsync<long>(lease.Connection, "SELECT count(*) FROM schema_migrations;"));
         (string Type, string Name, string? Sql)[] migrated = await GetSchemaObjectsAsync(lease.Connection);
-        Assert.Equal(49, migrated.Length);
+        Assert.Equal(50, migrated.Length);
         Assert.Equal(await GetSchemaObjectsAsync(snapshot), migrated);
     }
 
@@ -86,7 +86,7 @@ public sealed partial class SqliteMigrationRunnerTests
         await SqliteMigrationRunner.ApplyAsync(factory);
 
         await using SqliteConnectionLease lease = await factory.OpenReaderAsync();
-        Assert.Equal(12, await ScalarAsync<long>(lease.Connection, "SELECT count(*) FROM schema_migrations;"));
+        Assert.Equal(13, await ScalarAsync<long>(lease.Connection, "SELECT count(*) FROM schema_migrations;"));
         Assert.Empty(await FtsRowIdsAsync(lease.Connection, "former"));
         Assert.Equal(new[] { 2L }, await FtsRowIdsAsync(lease.Connection, "current"));
         Assert.Equal("pending", await ScalarAsync<string>(lease.Connection, "SELECT extraction_status FROM file_entries WHERE id = 1;"));
@@ -127,7 +127,7 @@ public sealed partial class SqliteMigrationRunnerTests
         await SqliteMigrationRunner.ApplyAsync(factory);
         await using SqliteConnectionLease upgraded = await factory.OpenWriterAsync();
         SqliteConnection connection = upgraded.Connection;
-        Assert.Equal(12, await ScalarAsync<long>(connection, "SELECT count(*) FROM schema_migrations;"));
+        Assert.Equal(13, await ScalarAsync<long>(connection, "SELECT count(*) FROM schema_migrations;"));
         Assert.Equal(checksum, await ScalarAsync<string>(connection, prefixChecksums));
         Assert.Equal(2, await ScalarAsync<long>(connection,
             "SELECT count(*) FROM index_roots WHERE cache_state = 'current' AND visible_generation_floor = 0;"));

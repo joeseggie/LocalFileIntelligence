@@ -1,4 +1,5 @@
 using LocalFileIntelligence.Application.Enumeration;
+using LocalFileIntelligence.Core.Configuration;
 
 namespace LocalFileIntelligence.Application.Persistence;
 
@@ -16,7 +17,8 @@ public static class PathRecheckLimits
     public const int BatchKeys = 32;
     public const int BatchCharacters = 32768;
     public const int SlotsPerRoot = 32;
-    public const int TotalSlots = 992;
+    public const int MaximumActiveJobs = 1024;
+    public const int TotalSlots = MaximumActiveJobs - IndexingConfiguration.MaximumSelectedFolders;
 }
 
 public sealed record PathRecheckLease(

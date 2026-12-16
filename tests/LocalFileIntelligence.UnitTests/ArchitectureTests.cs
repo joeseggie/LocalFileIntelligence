@@ -118,6 +118,27 @@ public sealed class ArchitectureTests
         }
     }
 
+    [Fact]
+    public void DesktopSourcesUseOnlyTheIpcNamespaceFromInfrastructure()
+    {
+        const string nonIpcReference = @"\bInfrastructure\b\s*(?:;|\.\s*(?!\s*Ipc\b)\w)";
+        const string nonIpcImport = @"(?:\A|;)\s*(?:global::)?LocalFileIntelligence\.Infrastructure\s*(?:;|\z|\.\s*(?!\s*Ipc\b)\w)";
+        string fixtures = Path.Combine(AppContext.BaseDirectory, "Fixtures");
+        string[] sources = Directory.GetFiles(Path.Combine(fixtures, "Desktop"), "*.cs", SearchOption.AllDirectories);
+        Assert.NotEmpty(sources);
+        foreach (string source in sources)
+        {
+            Assert.DoesNotMatch(nonIpcReference, File.ReadAllText(source));
+        }
+
+        foreach (string project in new[] { "LocalFileIntelligence.Desktop.csproj", "Directory.Build.props" })
+        {
+            XDocument configuration = XDocument.Load(Path.Combine(fixtures, "Projects", project));
+            Assert.All(configuration.Descendants("Using").Attributes("Include"),
+                import => Assert.DoesNotMatch(nonIpcImport, import.Value));
+        }
+    }
+
     private static bool IsWireType(Type type, Assembly contracts)
     {
         if (type.IsByRef)

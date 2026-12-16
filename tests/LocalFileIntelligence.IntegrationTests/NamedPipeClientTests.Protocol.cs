@@ -1,5 +1,7 @@
 using System.IO.Pipes;
+using System.Text;
 using System.Threading.Channels;
+using LocalFileIntelligence.Application.Health;
 using LocalFileIntelligence.Contracts.V1;
 using LocalFileIntelligence.Infrastructure.Ipc;
 using LocalFileIntelligence.WindowsService.Ipc;
@@ -81,7 +83,7 @@ public sealed partial class NamedPipeClientTests
     {
         using CancellationTokenSource test = new(Limit);
         using Peer peer = new(IpcEndpoint.Query);
-        IpcVersionPolicy policy = new(new(1, 2), new Dictionary<string, int> { [QueryOperations.SearchFiles] = 1 });
+        IpcVersionPolicy policy = new(new(1, 2), new Dictionary<string, int> { [QueryOperations.SearchFiles] = 2 });
         await using NamedPipeClient client = peer.CreateClient(Verified with { VersionPolicy = policy });
         await peer.ConnectSessionAsync(client, test.Token);
 
@@ -95,23 +97,350 @@ public sealed partial class NamedPipeClientTests
     }
 
     [WindowsTheory]
-    [InlineData(0)]
-    [InlineData(1)]
-    public async Task NewerClientCompletesHandshakeAndRequestAgainstOlderDispatcher(int serverMinor)
+    [InlineData(0, 1)]
+    [InlineData(1, 0)]
+    public async Task VersionOneZeroAndOneOneInteroperateOnBothEndpoints(int serverMinor, int clientMinor)
     {
-        IpcProtocolVersion server = new(1, serverMinor);
-        await using Fixture fixture = new(new(Query: static (_, _, _) => ValueTask.FromResult(QueryResult())),
-            codec: serverMinor == 0 ? null : new(VersionPolicy: new(server)));
+        IpcProtocolVersion pin = new(1, 0);
+        await using Fixture fixture = new(new(
+            Query: static (_, _, _) => ValueTask.FromResult(QueryResult()),
+            Control: static (_, _, _) => ValueTask.FromResult<PipeReply>(
+                new PipeReply.Result<ListManagedRootsResult>(new() { Roots = [], NextAfterRootId = null }))),
+            codec: new(VersionPolicy: new(new(1, serverMinor))));
         using CancellationTokenSource test = new(Limit);
-        await using NamedPipeClient client = NewAdapter(fixture, IpcEndpoint.Query, Verified with { VersionPolicy = new(new(1, 2)) });
-        await client.ConnectAsync(test.Token);
-        var opening = await client.OpenQuerySessionAsync(test.Token);
-        Assert.Equal(server, opening.ProtocolVersion);
+        PipeClientHooks hooks = Verified with { VersionPolicy = new(new(1, clientMinor)) };
+        await using NamedPipeClient query = NewAdapter(fixture, IpcEndpoint.Query, hooks);
+        await using NamedPipeClient control = NewAdapter(fixture, IpcEndpoint.Control, hooks);
+        await Task.WhenAll(query.ConnectAsync(test.Token), control.ConnectAsync(test.Token));
+        var opening = await query.OpenQuerySessionAsync(test.Token);
+        var ownerOpening = await control.OpenControlSessionAsync(test.Token);
+        Assert.Equal(pin, opening.ProtocolVersion);
+        Assert.Equal(pin, ownerOpening.ProtocolVersion);
         Assert.NotNull(opening.Result);
-        var reply = await ListRootsAsync(client, test.Token);
-        Assert.Equal(server, reply.ProtocolVersion);
-        Assert.NotNull(reply.Result);
+        Assert.NotNull(ownerOpening.Result);
+        await FailsAsync(IpcClientFailureKind.InvalidOperation, () => DashboardAsync(control, test.Token));
+        var queryReply = await ListRootsAsync(query, test.Token);
+        var controlReply = await ListManagedRootsAsync(control, test.Token);
+        Assert.Equal(pin, queryReply.ProtocolVersion);
+        Assert.Equal(pin, controlReply.ProtocolVersion);
+        Assert.NotNull(queryReply.Result);
+        Assert.NotNull(controlReply.Result);
     }
+
+    [WindowsFact]
+    public async Task DashboardOnQueryIsRejectedLocallyWithoutWritingAFrame()
+    {
+        using CancellationTokenSource test = new(Limit);
+        using Peer peer = new(IpcEndpoint.Query);
+        await using NamedPipeClient client = peer.CreateClient(Verified);
+        await peer.ConnectSessionAsync(client, test.Token);
+        await FailsAsync(IpcClientFailureKind.InvalidOperation, () => DashboardAsync(client, test.Token));
+        Task<IpcResponse<ListIndexRootsResult>> pending = ListRootsAsync(client, test.Token);
+        IpcRequest request = await peer.ReadAsync(hasSession: true, test.Token);
+        Assert.Equal(QueryOperations.ListIndexRoots, request.Operation);
+        await peer.ReplyAsync(request, QueryResult(), test.Token);
+        Assert.NotNull((await pending).Result);
+    }
+
+    [WindowsFact]
+    public async Task DashboardReaderClosesALowerPinWithoutSendingAnOperation()
+    {
+        using CancellationTokenSource test = new(Limit);
+        using Peer peer = new(IpcEndpoint.Control);
+        DashboardStatusReader reader = new(() => peer.CreateClient(Verified));
+        Task accepting = peer.Pipe.WaitForConnectionAsync(test.Token);
+        Task<DashboardReadOutcome> pending = reader.ReadAsync(test.Token);
+        await accepting;
+        IpcRequest opening = await peer.ReadAsync(hasSession: false, test.Token);
+        Assert.Equal(new IpcProtocolVersion(1, 1), opening.ProtocolVersion);
+        await peer.ReplyToHandshakeAsync(opening, test.Token, new(1, 0));
+        DashboardReadOutcome outcome = await pending.WaitAsync(test.Token);
+        Assert.Equal(DashboardReadState.Incompatible, outcome.State);
+        Assert.False(outcome.IsTransient);
+        await AssertClosedAsync(peer.Pipe, test.Token);
+    }
+
+    [WindowsTheory]
+    [InlineData("missing-sid", DashboardReadState.ClientStateError)]
+    [InlineData("factory-argument", DashboardReadState.ClientStateError)]
+    [InlineData("unverified", DashboardReadState.IdentityUnverified)]
+    [InlineData("capability", DashboardReadState.CapabilityUnavailable)]
+    public async Task DashboardReaderFailsClosedBeforeSendingCredentials(string scenario, DashboardReadState expected)
+    {
+        using CancellationTokenSource test = new(Limit);
+        using Peer peer = new(IpcEndpoint.Control);
+        DashboardStatusReader reader = new(() => scenario switch
+        {
+            "missing-sid" => null,
+            "factory-argument" => throw new ArgumentException("synthetic factory failure"),
+            "unverified" => peer.CreateClient(Verified with
+            {
+                VerifyServer = static (_, _, _) => ValueTask.FromResult(PipeServerVerification.Unavailable),
+            }),
+            _ => peer.CreateClient(Verified with { ReadCapability = null }),
+        });
+        Task? accepting = scenario is "unverified" or "capability" ? peer.Pipe.WaitForConnectionAsync(test.Token) : null;
+        DashboardReadOutcome outcome = await reader.ReadAsync(test.Token);
+        Assert.Equal(expected, outcome.State);
+        Assert.False(outcome.IsTransient);
+        Assert.Null(outcome.Snapshot);
+        if (accepting is not null)
+        {
+            await accepting;
+            await AssertClosedAsync(peer.Pipe, test.Token);
+        }
+    }
+
+    [WindowsTheory]
+    [InlineData(ServicePhase.Starting, DashboardStatusIssue.NotReady, DashboardServicePhase.Starting,
+        DashboardSnapshotIssue.NotReady, DashboardReadState.Starting, true)]
+    [InlineData(ServicePhase.Migrating, DashboardStatusIssue.NotReady, DashboardServicePhase.Migrating,
+        DashboardSnapshotIssue.NotReady, DashboardReadState.Starting, true)]
+    [InlineData(ServicePhase.Recovering, DashboardStatusIssue.NotReady, DashboardServicePhase.Recovering,
+        DashboardSnapshotIssue.NotReady, DashboardReadState.Starting, true)]
+    [InlineData(ServicePhase.Stopping, DashboardStatusIssue.Stopping, DashboardServicePhase.Stopping,
+        DashboardSnapshotIssue.Stopping, DashboardReadState.Stopping, true)]
+    [InlineData(ServicePhase.Indexing, DashboardStatusIssue.Busy, DashboardServicePhase.Indexing,
+        DashboardSnapshotIssue.Busy, DashboardReadState.StatusBusy, true)]
+    [InlineData(ServicePhase.Idle, DashboardStatusIssue.Deadline, DashboardServicePhase.Idle,
+        DashboardSnapshotIssue.Deadline, DashboardReadState.CountsDeadline, true)]
+    [InlineData(ServicePhase.Idle, DashboardStatusIssue.Unreadable, DashboardServicePhase.Idle,
+        DashboardSnapshotIssue.Unreadable, DashboardReadState.StatusUnreadable, false)]
+    [InlineData(ServicePhase.Stopped, DashboardStatusIssue.ServiceUnavailable, null,
+        null, DashboardReadState.StatusUnreadable, false)]
+    public async Task DashboardReaderReportsPhaseOnlyHealthResults(ServicePhase servicePhase, DashboardStatusIssue issue,
+        DashboardServicePhase? phase, DashboardSnapshotIssue? wireIssue, DashboardReadState expected, bool transient)
+    {
+        using CancellationTokenSource test = new(Limit);
+        DashboardStatusHandler handler = new(new UnavailableDashboardQueries(new(new(servicePhase), issue, Guid.NewGuid())));
+        TaskCompletionSource<PipeReply> served = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using Fixture fixture = new(new(Dashboard: async (context, request, token) =>
+        {
+            PipeReply reply = await handler.ReadAsync(context, request, token);
+            served.SetResult(reply);
+            return reply;
+        }));
+        DashboardStatusReader reader = new(() => NewAdapter(fixture, IpcEndpoint.Control));
+
+        DashboardReadOutcome outcome = await reader.ReadAsync(test.Token);
+        Assert.Equal(expected, outcome.State);
+        Assert.Equal(transient, outcome.IsTransient);
+        Assert.Equal(phase, outcome.Phase);
+        Assert.Null(outcome.Snapshot);
+        PipeReply wireReply = await served.Task.WaitAsync(test.Token);
+        if (wireIssue is { } reason)
+        {
+            GetDashboardStatusResult result = Assert.IsType<PipeReply.Result<GetDashboardStatusResult>>(wireReply).Value;
+            Assert.Equal(reason, result.SnapshotUnavailable);
+            Assert.Null(outcome.CorrelationId);
+        }
+        else
+        {
+            Assert.Equal(new PipeReply.Failure(IpcErrorCodes.ServiceUnavailable), wireReply);
+            Assert.NotEqual(Guid.Empty, Assert.IsType<Guid>(outcome.CorrelationId));
+        }
+    }
+
+    [WindowsTheory]
+    [InlineData(IpcErrorCodes.IndexBusy, true, DashboardReadState.StatusBusy, true)]
+    [InlineData(IpcErrorCodes.IndexBusy, false, DashboardReadState.StatusUnreadable, false)]
+    [InlineData(IpcErrorCodes.AccessDenied, false, DashboardReadState.AccessDenied, false)]
+    [InlineData(IpcErrorCodes.UnknownOperation, false, DashboardReadState.Incompatible, false)]
+    [InlineData(IpcErrorCodes.ProtocolVersionMismatch, false, DashboardReadState.Incompatible, false)]
+    [InlineData(IpcErrorCodes.InvalidRequest, false, DashboardReadState.InvalidMessage, false)]
+    [InlineData(IpcErrorCodes.SizeLimitExceeded, false, DashboardReadState.InvalidMessage, false)]
+    public async Task DashboardReaderDistinguishesControlErrors(string code, bool retryable, DashboardReadState expected, bool transient)
+    {
+        using CancellationTokenSource test = new(Limit);
+        await using Fixture fixture = new(new(Control: (_, _, _) => ValueTask.FromResult<PipeReply>(new PipeReply.Failure(code, retryable))));
+        DashboardStatusReader reader = new(() => NewAdapter(fixture, IpcEndpoint.Control));
+
+        DashboardReadOutcome outcome = await reader.ReadAsync(test.Token);
+        Assert.Equal(expected, outcome.State);
+        Assert.Equal(transient, outcome.IsTransient);
+        Assert.Null(outcome.Phase);
+        Assert.Null(outcome.Snapshot);
+        Assert.NotEqual(Guid.Empty, Assert.IsType<Guid>(outcome.CorrelationId));
+    }
+
+    [WindowsTheory]
+    [InlineData(false, DashboardReadState.ServiceBusyOrUnavailable)]
+    [InlineData(true, DashboardReadState.AccessDenied)]
+    public async Task DashboardReaderDistinguishesMissingAndDeniedConnections(bool denied, DashboardReadState expected)
+    {
+        using CancellationTokenSource test = new(Limit);
+        TaskCompletionSource<TimeSpan> timer = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TestClock clock = new() { TimerCreated = due => timer.TrySetResult(due) };
+        PipeClientHooks hooks = Verified with { Clock = clock, ConnectBudget = Budget };
+        if (denied)
+        {
+            hooks = hooks with { ConnectPipe = static (_, _) => Task.FromException(new UnauthorizedAccessException()) };
+        }
+
+        DashboardStatusReader reader = new(() => new(CurrentOwner(), IpcEndpoint.Control, Guid.NewGuid(), hooks));
+        Task<DashboardReadOutcome> pending = reader.ReadAsync(test.Token);
+        if (!denied)
+        {
+            Assert.Equal(Budget, await timer.Task.WaitAsync(test.Token));
+            Assert.False(pending.IsCompleted);
+            clock.Advance(Budget);
+        }
+
+        DashboardReadOutcome outcome = await pending.WaitAsync(test.Token);
+        Assert.Equal(expected, outcome.State);
+        Assert.Equal(!denied, outcome.IsTransient);
+        Assert.Null(outcome.Phase);
+        Assert.Null(outcome.Snapshot);
+        Assert.Null(outcome.CorrelationId);
+    }
+
+    [WindowsTheory]
+    [InlineData("disconnect", DashboardReadState.ServiceNotReachable, true)]
+    [InlineData("client-deadline", DashboardReadState.TimedOut, true)]
+    [InlineData("malformed-response", DashboardReadState.InvalidMessage, false)]
+    [InlineData("unknown-error", DashboardReadState.UnexpectedResponse, false)]
+    public async Task DashboardReaderDistinguishesFailureAfterTheReadIsSent(string scenario, DashboardReadState expected, bool transient)
+    {
+        using CancellationTokenSource test = new(Limit);
+        using Peer peer = new(IpcEndpoint.Control);
+        TestClock clock = new();
+        DashboardStatusReader reader = new(() => peer.CreateClient(Verified with { Clock = clock, RequestBudget = Budget }));
+        Task accepting = peer.Pipe.WaitForConnectionAsync(test.Token);
+        Task<DashboardReadOutcome> pending = reader.ReadAsync(test.Token);
+        await accepting;
+        await peer.ReplyToHandshakeAsync(await peer.ReadAsync(hasSession: false, test.Token), test.Token);
+        IpcRequest request = await peer.ReadAsync(hasSession: true, test.Token);
+        Assert.Equal(ControlOperations.GetDashboardStatus, request.Operation);
+
+        Guid? correlation = null;
+        switch (scenario)
+        {
+            case "disconnect":
+                peer.Pipe.Dispose();
+                break;
+            case "client-deadline":
+                clock.Advance(Budget);
+                break;
+            case "malformed-response":
+                await IpcFrames.WriteAsync(peer.Pipe, "{}"u8.ToArray(), test.Token);
+                break;
+            case "unknown-error":
+                correlation = Guid.NewGuid();
+                byte[] body = Encoding.UTF8.GetBytes($$$"""
+                    {"protocolVersion":{"major":{{{request.ProtocolVersion.Major}}},"minor":{{{request.ProtocolVersion.Minor}}}},
+                    "requestId":"{{{request.RequestId:D}}}","error":{"code":"FUTURE_FAILURE","message":"Synthetic peer detail.",
+                    "retryable":true,"correlationId":"{{{correlation:D}}}"}}
+                    """);
+                await IpcFrames.WriteAsync(peer.Pipe, body, test.Token);
+                break;
+            default:
+                throw new ArgumentOutOfRangeException(nameof(scenario));
+        }
+
+        DashboardReadOutcome outcome = await pending.WaitAsync(test.Token);
+        Assert.Equal(expected, outcome.State);
+        Assert.Equal(transient, outcome.IsTransient);
+        Assert.Null(outcome.Phase);
+        Assert.Null(outcome.Snapshot);
+        Assert.Equal(correlation, outcome.CorrelationId);
+    }
+
+    private sealed class UnavailableDashboardQueries(DashboardStatusResult.Unavailable status) : IServiceHealthQueries
+    {
+        public ServiceLifecycle GetLifecycle() => status.Lifecycle;
+
+        public Task<IndexStatusResult> GetIndexStatusAsync(CancellationToken cancellationToken) => throw new NotSupportedException();
+
+        public Task<DashboardStatusResult> GetDashboardStatusAsync(CancellationToken cancellationToken) =>
+            Task.FromResult<DashboardStatusResult>(status);
+    }
+
+    [WindowsFact]
+    public async Task DashboardReaderTreatsTheLegacyServerControlDeadlineAsATransientReadFailure()
+    {
+        TestClock serverClock = new();
+        TaskCompletionSource entered = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource<IpcError> wire = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        PipeServerTiming timing = PipeServerTiming.Default with { Control = TimeSpan.FromSeconds(4) };
+        await using Fixture fixture = new(new(Control: SlowAsync), timing, serverClock,
+            codec: new(WriteRejection: (rejection, endpoint, correlation, version, policy) =>
+            {
+                byte[] encoded = IpcJson.WriteRejection(rejection, endpoint, correlation, version, policy);
+                var response = IpcJson.ReadResponse<GetDashboardStatusResult>(
+                    encoded, endpoint, ControlOperations.GetDashboardStatus, rejection.RequestId.GetValueOrDefault());
+                wire.TrySetResult(Assert.IsType<IpcError>(response.Error));
+                return encoded;
+            }));
+        using CancellationTokenSource test = new(Limit);
+        DashboardStatusReader reader = new(() => NewAdapter(fixture, IpcEndpoint.Control, Verified with { Clock = new TestClock() }));
+        Task<DashboardReadOutcome> pending = reader.ReadAsync(test.Token);
+        try
+        {
+            await entered.Task.WaitAsync(test.Token);
+            serverClock.Advance(timing.Control);
+            DashboardReadOutcome failure = await pending.WaitAsync(test.Token);
+            Assert.Equal(DashboardReadState.TimedOut, failure.State);
+            Assert.True(failure.IsTransient);
+            IpcError error = await wire.Task.WaitAsync(test.Token);
+            Assert.Equal(IpcErrorCodes.ControlTimeout, error.Code);
+            Assert.False(error.Retryable);
+            Assert.Equal(error.CorrelationId, failure.CorrelationId);
+        }
+        finally
+        {
+            serverClock.Advance(timing.TerminalWrite);
+            release.TrySetResult();
+        }
+
+        async ValueTask<PipeReply> SlowAsync(PipeRequestContext _, IpcRequest request, CancellationToken __)
+        {
+            Assert.Equal(ControlOperations.GetDashboardStatus, request.Operation);
+            entered.SetResult();
+            await release.Task;
+            return new PipeReply.Failure(IpcErrorCodes.ServiceUnavailable);
+        }
+    }
+
+    [WindowsTheory]
+    [InlineData("cancel")]
+    [InlineData("disconnect")]
+    [InlineData("client-deadline")]
+    public async Task IssuedDashboardReadNeverHasAnUnknownMutationOutcome(string scenario)
+    {
+        using CancellationTokenSource test = new(Limit);
+        using CancellationTokenSource caller = CancellationTokenSource.CreateLinkedTokenSource(test.Token);
+        using Peer peer = new(IpcEndpoint.Control);
+        TestClock clock = new();
+        await using NamedPipeClient client = peer.CreateClient(Verified with { Clock = clock, RequestBudget = Budget });
+        await peer.ConnectSessionAsync(client, test.Token);
+        Task pending = DashboardAsync(client, caller.Token);
+        Assert.Equal(ControlOperations.GetDashboardStatus, (await peer.ReadAsync(hasSession: true, test.Token)).Operation);
+        if (scenario == "cancel")
+        {
+            await caller.CancelAsync();
+            Assert.Equal(caller.Token, (await Assert.ThrowsAsync<OperationCanceledException>(() => pending.WaitAsync(test.Token))).CancellationToken);
+        }
+        else
+        {
+            IpcClientFailureKind expected;
+            if (scenario == "disconnect")
+            {
+                peer.Pipe.Dispose();
+                expected = IpcClientFailureKind.Disconnected;
+            }
+            else
+            {
+                clock.Advance(Budget);
+                expected = IpcClientFailureKind.RequestDeadline;
+            }
+
+            Assert.False((await FailsAsync(expected, () => pending)).OutcomeUnknown);
+        }
+    }
+
+    private static Task<IpcResponse<GetDashboardStatusResult>> DashboardAsync(NamedPipeClient client, CancellationToken token) =>
+        client.SendAsync<GetDashboardStatusRequest, GetDashboardStatusResult>(ControlOperations.GetDashboardStatus, new(), token);
 
     [WindowsTheory]
     [InlineData(IpcEndpoint.Query, 4)]

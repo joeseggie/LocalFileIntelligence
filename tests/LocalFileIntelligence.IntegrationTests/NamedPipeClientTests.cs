@@ -662,7 +662,7 @@ public sealed partial class NamedPipeClientTests
             int major = scenario == "major" ? 2 : 1;
             string operation = scenario == "operation" ? QueryOperations.SearchFiles : request.Operation;
             string body = scenario == "json" ? "{" :
-                $$$"""{"protocolVersion":{"major":{{{major}}},"minor":0},"requestId":"{{{id:D}}}","operation":"{{{operation}}}","result":{"roots":[]}}""";
+                $$$"""{"protocolVersion":{"major":{{{major}}},"minor":{{{request.ProtocolVersion.Minor}}}},"requestId":"{{{id:D}}}","operation":"{{{operation}}}","result":{"roots":[]}}""";
             await IpcFrames.WriteAsync(peer.Pipe, Encoding.UTF8.GetBytes(body), test.Token);
             IpcClientException failure = await FailsAsync(IpcClientFailureKind.ProtocolError, () => pending);
             Assert.Equal(scenario == "major" ? IpcErrorCodes.ProtocolVersionMismatch : IpcErrorCodes.InvalidRequest, failure.ProtocolCode);
@@ -783,12 +783,17 @@ public sealed partial class NamedPipeClientTests
     [WindowsFact]
     public void PublicIpcSurfaceDoesNotExposeVerificationOrTransportInternals()
     {
-        Type[] expected = [typeof(NamedPipeClient), typeof(IpcClientException), typeof(IpcControlCanceledException), typeof(IpcClientFailureKind)];
+        Type[] expected =
+        [
+            typeof(NamedPipeClient), typeof(IpcClientException), typeof(IpcControlCanceledException), typeof(IpcClientFailureKind),
+            typeof(DashboardStatusReader), typeof(DashboardReadOutcome), typeof(DashboardReadState),
+        ];
         Type[] actual = typeof(NamedPipeClient).Assembly.GetExportedTypes()
             .Where(type => type.Namespace == typeof(NamedPipeClient).Namespace).ToArray();
         Assert.Equal(expected.OrderBy(type => type.Name), actual.OrderBy(type => type.Name));
         Assert.Equal(new[] { typeof(SecurityIdentifier), typeof(IpcEndpoint), typeof(Guid?) },
             Assert.Single(typeof(NamedPipeClient).GetConstructors()).GetParameters().Select(parameter => parameter.ParameterType));
+        Assert.Empty(Assert.Single(typeof(DashboardStatusReader).GetConstructors()).GetParameters());
     }
 
     private static NamedPipeClient NewAdapter(Fixture fixture, IpcEndpoint endpoint, PipeClientHooks? hooks = null) =>

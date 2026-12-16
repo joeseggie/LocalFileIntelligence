@@ -222,19 +222,29 @@ public sealed partial class WorkerHostTests
     }
 
     [WindowsFact]
-    public async Task SynchronousHealthReadCoalescesAndDrainsBeforeStorageRelease()
+    public async Task DashboardCoalescesAndBothHealthReadsDrainBeforeStorageRelease()
     {
-        using ManualResetEventSlim release = new();
-        TaskCompletionSource entered = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        using ManualResetEventSlim releaseDashboard = new();
+        using ManualResetEventSlim releaseFull = new();
+        TaskCompletionSource enteredDashboard = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource enteredFull = new(TaskCreationOptions.RunContinuationsAsynchronously);
         TaskCompletionSource idle = new(TaskCreationOptions.RunContinuationsAsynchronously);
         int reads = 0;
         IServiceHealthQueries? query = null;
         WorkerRunHooks hooks = new(CaptureHealthQueries: value => query = value,
             HealthClock: new TestClock(DateTimeOffset.UtcNow), HealthReadCheckpoint: _ =>
             {
-                Interlocked.Increment(ref reads);
-                entered.TrySetResult();
-                Assert.True(release.Wait(TestTimeout));
+                if (Interlocked.Increment(ref reads) == 1)
+                {
+                    enteredDashboard.TrySetResult();
+                    Assert.True(releaseDashboard.Wait(TestTimeout));
+                }
+                else
+                {
+                    enteredFull.TrySetResult();
+                    Assert.True(releaseFull.Wait(TestTimeout));
+                }
+
                 return ValueTask.CompletedTask;
             });
         using CancellationTokenSource stop = new(TestTimeout);
@@ -247,16 +257,16 @@ public sealed partial class WorkerHostTests
             await idle.Task.WaitAsync(TestTimeout);
             IServiceHealthQueries health = Assert.IsAssignableFrom<IServiceHealthQueries>(query);
             TaskCompletionSource returned = new(TaskCreationOptions.RunContinuationsAsynchronously);
-            Task<IndexStatusResult> first = Task.Run(() =>
+            Task<DashboardStatusResult> first = Task.Run(() =>
             {
-                Task<IndexStatusResult> awaiting = health.GetIndexStatusAsync(caller.Token);
+                Task<DashboardStatusResult> awaiting = health.GetDashboardStatusAsync(caller.Token);
                 returned.SetResult();
                 return awaiting;
             });
-            await entered.Task.WaitAsync(TestTimeout);
+            await enteredDashboard.Task.WaitAsync(TestTimeout);
             await returned.Task.WaitAsync(TimeSpan.FromSeconds(5));
             Assert.Equal(ServicePhase.Idle, health.GetLifecycle().Phase);
-            Task<IndexStatusResult> second = health.GetIndexStatusAsync();
+            Task<DashboardStatusResult> second = health.GetDashboardStatusAsync();
             caller.Cancel();
             OperationCanceledException cancelled = await Assert.ThrowsAnyAsync<OperationCanceledException>(
                 () => first.WaitAsync(TimeSpan.FromSeconds(5)));
@@ -264,6 +274,8 @@ public sealed partial class WorkerHostTests
             Assert.False(second.IsCompleted);
             Assert.Equal(1, Volatile.Read(ref reads));
 
+            Task<IndexStatusResult> full = health.GetIndexStatusAsync();
+            await enteredFull.Task.WaitAsync(TestTimeout);
             stop.Cancel();
             await AssertUnavailableAsync(health, ServicePhase.Stopping);
             Assert.False(host.IsCompleted);
@@ -272,15 +284,21 @@ public sealed partial class WorkerHostTests
             {
                 using FileStream exclusive = new(ownershipFile, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
             });
-            release.Set();
-            IndexStatusResult.Failure stopped = Assert.IsType<IndexStatusResult.Failure>(await second.WaitAsync(TestTimeout));
+            releaseDashboard.Set();
+            var stopping = Assert.IsType<DashboardStatusResult.Unavailable>(await second.WaitAsync(TestTimeout));
+            Assert.Equal(DashboardStatusIssue.Stopping, stopping.Issue);
+            Assert.Equal(ServicePhase.Stopping, stopping.Lifecycle.Phase);
+            Assert.False(host.IsCompleted);
+            releaseFull.Set();
+            IndexStatusResult.Failure stopped = Assert.IsType<IndexStatusResult.Failure>(await full.WaitAsync(TestTimeout));
             Assert.Equal(IndexStatusErrors.Unavailable, stopped.Code);
             Assert.False(stopped.Lifecycle.IsReady);
-            Assert.Equal(1, Volatile.Read(ref reads));
+            Assert.Equal(2, Volatile.Read(ref reads));
         }
         finally
         {
-            release.Set();
+            releaseDashboard.Set();
+            releaseFull.Set();
             stop.Cancel();
             await host.WaitAsync(TestTimeout);
         }
@@ -306,6 +324,16 @@ public sealed partial class WorkerHostTests
         Assert.False(failure.Lifecycle.IsReady);
         Assert.Equal(IndexStatusErrors.Unavailable, failure.Code);
         Assert.NotEqual(Guid.Empty, failure.CorrelationId);
+
+        var dashboard = Assert.IsType<DashboardStatusResult.Unavailable>(
+            await health.GetDashboardStatusAsync().WaitAsync(TestTimeout));
+        Assert.Equal(phase, dashboard.Lifecycle.Phase);
+        Assert.Equal(phase switch
+        {
+            ServicePhase.Starting or ServicePhase.Migrating or ServicePhase.Recovering => DashboardStatusIssue.NotReady,
+            ServicePhase.Stopping when dashboard.Lifecycle.FatalCode is null => DashboardStatusIssue.Stopping,
+            _ => DashboardStatusIssue.ServiceUnavailable,
+        }, dashboard.Issue);
     }
 
     private static async Task<IndexStatusResult.Success> ReadHealthAsync(IServiceHealthQueries health) =>
