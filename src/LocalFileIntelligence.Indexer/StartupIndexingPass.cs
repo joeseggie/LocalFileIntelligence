@@ -16,6 +16,7 @@ public readonly record struct StartupRootObservation(
 
 public interface IStartupPassObserver
 {
+    void RootsRead(IReadOnlyList<IndexRoot> roots) { }
     void RecoveryCompleted();
     void ScanStarted(ScanRun run);
     void RootObserved(long rootId, StartupRootObservation observation);
@@ -61,6 +62,7 @@ public sealed class StartupIndexingPass(
         Action<StartupIndexingEvent> report, IStartupPassObserver? observer, CancellationToken cancellationToken)
     {
         IReadOnlyList<IndexRoot> registeredRoots = await roots.ListAsync(cancellationToken).ConfigureAwait(false);
+        observer?.RootsRead(registeredRoots);
         HashSet<long> deferred = [];
         int recoveredScans = 0;
         int overlappingRoots = 0;
@@ -107,7 +109,7 @@ public sealed class StartupIndexingPass(
             catch (Exception error) when (error is KeyNotFoundException or InvalidOperationException)
             {
                 IndexRoot? current = await roots.GetByIdAsync(root.Id, cancellationToken).ConfigureAwait(false);
-                if (CanStartScan(current))
+                if (CanStartScan(current) && current.PolicyRevision == root.PolicyRevision)
                 {
                     throw;
                 }

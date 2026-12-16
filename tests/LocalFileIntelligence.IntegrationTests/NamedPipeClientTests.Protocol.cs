@@ -252,7 +252,7 @@ public sealed partial class NamedPipeClientTests
     public async Task DashboardReaderDistinguishesControlErrors(string code, bool retryable, DashboardReadState expected, bool transient)
     {
         using CancellationTokenSource test = new(Limit);
-        await using Fixture fixture = new(new(Control: (_, _, _) => ValueTask.FromResult<PipeReply>(new PipeReply.Failure(code, retryable))));
+        await using Fixture fixture = new(new(Dashboard: (_, _, _) => ValueTask.FromResult<PipeReply>(new PipeReply.Failure(code, retryable))));
         DashboardStatusReader reader = new(() => NewAdapter(fixture, IpcEndpoint.Control));
 
         DashboardReadOutcome outcome = await reader.ReadAsync(test.Token);
@@ -363,7 +363,7 @@ public sealed partial class NamedPipeClientTests
         TaskCompletionSource release = new(TaskCreationOptions.RunContinuationsAsynchronously);
         TaskCompletionSource<IpcError> wire = new(TaskCreationOptions.RunContinuationsAsynchronously);
         PipeServerTiming timing = PipeServerTiming.Default with { Control = TimeSpan.FromSeconds(4) };
-        await using Fixture fixture = new(new(Control: SlowAsync), timing, serverClock,
+        await using Fixture fixture = new(new(Dashboard: SlowAsync), timing, serverClock,
             codec: new(WriteRejection: (rejection, endpoint, correlation, version, policy) =>
             {
                 byte[] encoded = IpcJson.WriteRejection(rejection, endpoint, correlation, version, policy);

@@ -102,9 +102,13 @@ authenticated clients. Credentials cannot yet be provisioned in normal deploymen
 and [approved VM evidence](docs/development-guide.md#approved-ipc-identity-vm-checks)
 is still pending. LFI-061 adds an authenticated, read-only
 [owner dashboard operation](docs/ipc-contracts.md#dashboard-status) at IPC 1.1.
-Synthetic foreground tests read live counts and committed progress. Other query
-and control handlers remain unwired. Desktop has a headless refresh controller,
-not a rendered page or window lifecycle integration. The installed reader fails
+Synthetic foreground tests read live counts and committed progress. LFI-062
+adds authenticated [owner root controls](docs/ipc-contracts.md#owner-controls)
+for listing, verified disabled-by-default registration, enable/disable, removal,
+and reindex admission. Disable and removal revoke work and indexed access at
+commit without changing source files. Pause and production query handlers
+remain unwired. Desktop has headless workflow controllers, not rendered pages,
+a native picker, or window lifecycle integration. Installed clients fail
 closed without supported control credential provisioning.
 
 `McpServer` fails explicitly until Phase 8; Desktop is still a library.
@@ -148,7 +152,7 @@ failure codes `4`-`9` are listed in the [CLI specification](docs/technical-speci
 | --- | --- |
 | [Technical specification](docs/technical-specification.md) | User-supplied baseline, scope, limits, and working-index acceptance criteria |
 | [Architecture](docs/architecture.md) | Components, project references, identity, IPC, and pipeline |
-| [Architecture decisions](docs/decisions/README.md) | ADR-001 through ADR-026 |
+| [Architecture decisions](docs/decisions/README.md) | ADR-001 through ADR-027 |
 | [Database design](docs/database-design.md) | Initial tables, ISO 8601 timestamps, FTS5, and migration rules |
 | [IPC contracts](docs/ipc-contracts.md) | Internal v1 wire protocol, session handshakes, operations, and errors |
 | [MCP contracts](docs/mcp-contracts.md) | Nine read-only tools, three resources, three prompts, and privacy boundaries |

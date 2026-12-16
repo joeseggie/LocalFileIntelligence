@@ -1,0 +1,273 @@
+using System.Threading.Channels;
+using LocalFileIntelligence.Contracts.V1;
+using LocalFileIntelligence.Desktop;
+using LocalFileIntelligence.Desktop.Dashboard;
+using LocalFileIntelligence.Desktop.RootManagement;
+using LocalFileIntelligence.Infrastructure.Ipc;
+using static LocalFileIntelligence.IntegrationTests.RootTreeEnumeratorTests;
+
+namespace LocalFileIntelligence.IntegrationTests;
+
+public sealed class RootManagementControllerTests
+{
+    [Fact]
+    public async Task SelectionAndRegistrationNeverImplyConsentToEnable()
+    {
+        FakeClient client = new();
+        ManagedRoot before = Root(1, @"C:\Synthetic\Existing", true);
+        ManagedRoot registered = Root(2, @"C:\Synthetic\Canonical");
+        client.Pages.Enqueue(Page([before]));
+        var picker = new Picker();
+        var confirmation = new Confirmations();
+        await using RootManagementController controller = new(client, picker, confirmation, PostInline, new());
+        Assert.True(await controller.RefreshAsync());
+        Assert.Null(controller.State.SelectedRootId);
+        Assert.False(await controller.SetEnabledAsync(true));
+
+        Assert.True(await controller.RegisterAsync()); // Picker cancelled.
+        Assert.Empty(confirmation.Requests);
+        picker.Path = @"C:\Synthetic\canonical\";
+        confirmation.Allow = false;
+        Assert.True(await controller.RegisterAsync());
+        Assert.Empty(client.Enrollments);
+        Assert.Equal(picker.Path, Assert.Single(confirmation.Requests).Path);
+
+        confirmation.Allow = true;
+        client.Enrollment = Ok(registered);
+        Assert.True(await controller.RegisterAsync());
+        Assert.Equal(picker.Path, Assert.Single(client.Enrollments));
+        Assert.Equal("Registered, not indexing", controller.State.Notice?.Message);
+        Assert.Equal(2, controller.State.SelectedRootId);
+
+        confirmation.Allow = false;
+        Assert.True(await controller.SetEnabledAsync(true));
+        RootConfirmation consent = confirmation.Requests[^1];
+        Assert.Equal(RootAction.Enable, consent.Action);
+        Assert.Equal(registered.CanonicalPath, consent.Path);
+        Assert.Contains("files and subfolders within " + registered.CanonicalPath, consent.Message, StringComparison.Ordinal);
+        Assert.Contains("Saved exclusions", consent.Message, StringComparison.Ordinal);
+        Assert.Empty(client.Changes);
+        Assert.False(controller.State.Roots[1].Enabled);
+
+        confirmation.Allow = true;
+        client.EnableReply = Ok(Root(2, registered.CanonicalPath, true));
+        await controller.SetEnabledAsync(true);
+        Assert.True(Assert.Single(client.Changes).Enabled);
+        Assert.True(controller.State.Roots[1].Enabled);
+    }
+
+    [Fact]
+    public async Task UncertainEnrollmentBlocksWritesUntilAnEntireNewTraversalCompletes()
+    {
+        Guid correlation = Guid.NewGuid();
+        ManagedRoot first = Root(4, @"C:\Synthetic\First");
+        ManagedRoot last = Root(81, @"C:\Synthetic\New");
+        FakeClient client = new() { Enrollment = new(RootControlState.Uncertain, CorrelationId: correlation, Authenticated: true) };
+        client.Pages.Enqueue(Page([first]));
+        client.Pages.Enqueue(Page([first], first.RootId));
+        client.Pages.Enqueue(new(RootControlState.Busy, Authenticated: true));
+        await using RootManagementController controller = new(client, new Picker { Path = last.CanonicalPath },
+            new Confirmations(), PostInline, new());
+        await controller.RefreshAsync();
+        Assert.True(await controller.RegisterAsync());
+        Assert.True(controller.State.RequiresRefresh);
+        Assert.Equal(first.RootId, Assert.Single(controller.State.Roots).RootId);
+        Assert.False(await controller.RegisterAsync());
+        Assert.False(await controller.RemoveAsync());
+
+        client.Pages.Enqueue(Page([last], first.RootId));
+        Assert.True(await controller.RefreshAsync());
+        Assert.True(controller.State.RequiresRefresh);
+        Assert.Equal(RootControlState.InvalidMessage, controller.State.Notice?.Status);
+
+        client.Pages.Enqueue(Page([first], first.RootId));
+        client.Pages.Enqueue(Page([last]));
+        Assert.True(await controller.RefreshAsync());
+        Assert.False(controller.State.RequiresRefresh);
+        Assert.Equal(new long[] { 4, 81 }, controller.State.Roots.Select(static item => item.RootId));
+        Assert.Null(controller.State.SelectedRootId);
+        Assert.Single(client.Enrollments);
+        Assert.Equal(new long[] { 0, 0, 4, 0, 0, 4 }, client.Cursors);
+    }
+
+    [Theory]
+    [InlineData(RootControlState.Busy, null, "busy")]
+    [InlineData(RootControlState.Rejected, IpcErrorCodes.RootPathUnsupported, "unsupported")]
+    public async Task KnownFailuresRemainVisibleAfterTheReadOnlyRefresh(RootControlState failure, string? code, string message)
+    {
+        Guid correlation = Guid.NewGuid();
+        FakeClient client = new() { Enrollment = new(failure, Code: code, CorrelationId: correlation, Authenticated: true) };
+        client.Pages.Enqueue(Page([]));
+        await using RootManagementController controller = new(client, new Picker { Path = @"C:\Synthetic" }, new Confirmations(), PostInline, new());
+        await controller.RegisterAsync();
+        Assert.False(controller.State.RequiresRefresh);
+        Assert.True(controller.State.IsEmpty);
+        var notice = Assert.IsType<RootManagementNotice>(controller.State.Notice);
+        Assert.Equal(failure, notice.Status);
+        Assert.Equal(correlation, notice.CorrelationId);
+        Assert.Contains(message, notice.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Single(client.Cursors);
+        Assert.Single(client.Enrollments);
+    }
+
+    [Fact]
+    public async Task CleanupAndReindexHaveDistinctOwnerExplanations()
+    {
+        ManagedRoot root = Root(1, @"C:\Synthetic\Existing", true);
+        FakeClient client = new() { EnableReply = Ok(Root(1, root.CanonicalPath)), RemoveReply = Ok(new RemoveRootResult { RootId = 1 }) };
+        client.Pages.Enqueue(Page([root]));
+        Confirmations confirmation = new();
+        await using RootManagementController controller = new(client, new Picker(), confirmation, PostInline, new());
+        await controller.RefreshAsync();
+        Assert.True(controller.Select(1));
+        foreach (ReindexDisposition disposition in Enum.GetValues<ReindexDisposition>())
+        {
+            client.ReindexReply = Ok(new ReindexRootResult { RootId = root.RootId, Disposition = disposition });
+            await controller.ReindexAsync();
+            string message = Assert.IsType<RootManagementNotice>(controller.State.Notice).Message;
+            Assert.StartsWith(disposition == ReindexDisposition.Queued ? "Reindex queued" : "A reindex is already queued", message);
+            Assert.Contains("30 minutes", message, StringComparison.Ordinal);
+            Assert.Contains("other work", message, StringComparison.Ordinal);
+        }
+
+        await controller.SetEnabledAsync(false);
+        await controller.RemoveAsync();
+        Assert.True(controller.State.IsEmpty);
+        Assert.Equal(new[] { RootAction.Disable, RootAction.Remove }, confirmation.Requests.Select(static request => request.Action));
+        Assert.Contains("Keep the registration and file metadata", confirmation.Requests[0].Message, StringComparison.Ordinal);
+        Assert.Contains("exclusions, and access grants", confirmation.Requests[1].Message, StringComparison.Ordinal);
+        Assert.All(confirmation.Requests, request =>
+        {
+            Assert.Contains("Source files are unchanged", request.Message, StringComparison.Ordinal);
+            Assert.Contains("not secure erase", request.Message, StringComparison.Ordinal);
+            Assert.Contains("write-ahead log (WAL)", request.Message, StringComparison.Ordinal);
+        });
+    }
+
+    [Fact]
+    public async Task ActiveMutationSkipsTheNextDashboardPollWithoutInterruptingTheCurrentPoll()
+    {
+        using CancellationTokenSource test = new(TimeSpan.FromSeconds(10));
+        OwnerControlAdmission admission = new();
+        Channel<TimeSpan> timers = Channel.CreateUnbounded<TimeSpan>();
+        TestClock clock = new() { TimerCreated = due => timers.Writer.TryWrite(due) };
+        TaskCompletionSource readEntered = NewSignal(), dashboardDone = NewSignal(), allowWrite = NewSignal(), pickerEntered = NewSignal();
+        TaskCompletionSource<DashboardReadOutcome> finishRead = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        int reads = 0;
+        await using DashboardRefreshController dashboard = new(async token =>
+        {
+            Interlocked.Increment(ref reads);
+            readEntered.TrySetResult();
+            return await finishRead.Task.WaitAsync(token);
+        }, clock, PostInline, admission);
+        dashboard.StateChanged += state => { if (!state.IsRefreshing) { dashboardDone.TrySetResult(); } };
+        Picker picker = new()
+        {
+            Select = async token =>
+            {
+                pickerEntered.SetResult();
+                await allowWrite.Task.WaitAsync(token);
+                return null;
+            },
+        };
+        await using RootManagementController roots = new(new FakeClient(), picker, new Confirmations(), PostInline, admission);
+        dashboard.SetVisible(true);
+        await readEntered.Task.WaitAsync(test.Token);
+        Task<bool> write = roots.RegisterAsync();
+        try
+        {
+            await pickerEntered.Task.WaitAsync(test.Token);
+            finishRead.SetResult(new(DashboardReadState.Ready));
+            await dashboardDone.Task.WaitAsync(test.Token);
+            Assert.Equal(DashboardReadState.Ready, dashboard.State.Outcome.State);
+            Assert.False(admission.TryAdmitDashboardPoll());
+            Assert.Equal(TimeSpan.FromSeconds(10), await timers.Reader.ReadAsync(test.Token));
+            dashboard.Refresh();
+            Assert.Equal(TimeSpan.FromSeconds(10), await timers.Reader.ReadAsync(test.Token));
+            Assert.Equal(1, Volatile.Read(ref reads));
+        }
+        finally
+        {
+            allowWrite.TrySetResult();
+        }
+
+        Assert.True(await write);
+        Assert.True(admission.TryAdmitDashboardPoll());
+    }
+
+    private static TaskCompletionSource NewSignal() => new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    private static bool PostInline(Action action) { action(); return true; }
+
+    private static RootControlOutcome<T> Ok<T>(T result) where T : class => new(RootControlState.Succeeded, result, Authenticated: true);
+
+    private static RootControlOutcome<ListManagedRootsResult> Page(ManagedRoot[] roots, long? next = null) =>
+        Ok(new ListManagedRootsResult { Roots = roots, NextAfterRootId = next });
+
+    private static ManagedRoot Root(long id, string path, bool enabled = false) => new()
+    {
+        RootId = id,
+        CanonicalPath = path,
+        DisplayName = path[(path.LastIndexOf('\\') + 1)..],
+        Enabled = enabled,
+        Status = RootStatus.Pending,
+        PolicyRevision = 1,
+        IndexRevision = 0,
+        LastScanAt = null,
+    };
+
+    private sealed class Picker : IRootFolderPicker
+    {
+        internal string? Path { get; set; }
+        internal Func<CancellationToken, Task<string?>>? Select { get; init; }
+        public Task<string?> PickAsync(CancellationToken token) => Select?.Invoke(token) ?? Task.FromResult(Path);
+    }
+
+    private sealed class Confirmations : IRootConfirmation
+    {
+        internal bool Allow { get; set; } = true;
+        internal List<RootConfirmation> Requests { get; } = [];
+        public Task<bool> ConfirmAsync(RootConfirmation request, CancellationToken token)
+        {
+            Requests.Add(request);
+            return Task.FromResult(Allow);
+        }
+    }
+
+    private sealed class FakeClient : IRootManagementClient
+    {
+        internal List<string> Enrollments { get; } = [];
+        internal List<SetRootEnabledRequest> Changes { get; } = [];
+        internal List<long> Cursors { get; } = [];
+        internal Queue<RootControlOutcome<ListManagedRootsResult>> Pages { get; } = new();
+        internal RootControlOutcome<ManagedRoot>? Enrollment { get; set; }
+        internal RootControlOutcome<ManagedRoot>? EnableReply { get; set; }
+        internal RootControlOutcome<RemoveRootResult>? RemoveReply { get; init; }
+        internal RootControlOutcome<ReindexRootResult>? ReindexReply { get; set; }
+
+        public Task<RootControlOutcome<ListManagedRootsResult>> ListAsync(ListManagedRootsRequest request, CancellationToken token)
+        {
+            Assert.Equal(32, request.Limit);
+            Cursors.Add(request.AfterRootId);
+            return Task.FromResult(Pages.Dequeue());
+        }
+
+        public Task<RootControlOutcome<ManagedRoot>> EnrollAsync(EnrollRootRequest request, CancellationToken token)
+        {
+            Enrollments.Add(request.SelectedPath);
+            return Task.FromResult(Assert.IsType<RootControlOutcome<ManagedRoot>>(Enrollment));
+        }
+
+        public Task<RootControlOutcome<ManagedRoot>> SetEnabledAsync(SetRootEnabledRequest request, CancellationToken token)
+        {
+            Changes.Add(request);
+            return Task.FromResult(Assert.IsType<RootControlOutcome<ManagedRoot>>(EnableReply));
+        }
+
+        public Task<RootControlOutcome<RemoveRootResult>> RemoveAsync(RootIdRequest request, CancellationToken token) =>
+            Task.FromResult(Assert.IsType<RootControlOutcome<RemoveRootResult>>(RemoveReply));
+
+        public Task<RootControlOutcome<ReindexRootResult>> ReindexAsync(RootIdRequest request, CancellationToken token) =>
+            Task.FromResult(Assert.IsType<RootControlOutcome<ReindexRootResult>>(ReindexReply));
+    }
+}

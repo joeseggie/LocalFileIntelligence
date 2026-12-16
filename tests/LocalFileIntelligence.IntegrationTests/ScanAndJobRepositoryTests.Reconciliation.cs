@@ -1,6 +1,7 @@
 using LocalFileIntelligence.Application.Enumeration;
 using LocalFileIntelligence.Application.Health;
 using LocalFileIntelligence.Application.Persistence;
+using LocalFileIntelligence.Contracts.V1;
 using LocalFileIntelligence.Indexer;
 using LocalFileIntelligence.Storage;
 using Microsoft.Data.Sqlite;
@@ -10,6 +11,88 @@ namespace LocalFileIntelligence.IntegrationTests;
 
 public sealed partial class ScanAndJobRepositoryTests
 {
+    [Theory]
+    [InlineData(false, "paused", true, IndexRootStatus.Paused, true, false)]
+    [InlineData(false, "error", true, IndexRootStatus.Pending, true, true)]
+    [InlineData(true, "paused", false, IndexRootStatus.Paused, true, false)]
+    [InlineData(true, "scanning", false, IndexRootStatus.Pending, true, false)]
+    [InlineData(true, "offline", false, IndexRootStatus.Pending, true, false)]
+    [InlineData(true, "ready", true, IndexRootStatus.Ready, false, false)]
+    [InlineData(false, "paused", false, IndexRootStatus.Paused, false, false)]
+    public async Task OwnerEnablementUsesCurrentStateAndQueuesOnlyOnTransitionToEnabledPending(
+        bool wasEnabled, string before, bool enabled, IndexRootStatus expected, bool changed, bool queued)
+    {
+        await using DatabaseFixture db = await DatabaseFixture.CreateAsync();
+        await db.ExecuteAsync("UPDATE index_roots SET enabled = $enabled, status = $status WHERE id = 1;",
+            ("$enabled", wasEnabled), ("$status", before));
+        SqliteIndexRootRepository roots = new(db.Factory);
+        IndexRoot initial = Assert.IsType<IndexRoot>(await roots.GetByIdAsync(1));
+        IpcCredential credential = await SeedOwnerAsync(db);
+        TestClock clock = new(StartTime);
+        SqliteRootManagement controls = new(db.Factory, clock, TimeProvider.System);
+        int commits = 0;
+        RootMutationResult result = await controls.ApplyAsync(credential, new RootMutation.SetEnabled(1, enabled,
+            enabled && !wasEnabled ? initial : null), () => TimeSpan.FromSeconds(2), static value => value,
+            () => commits++, static _ => { }, default);
+        Assert.Null(result.Rejection);
+        IndexRoot root = Assert.IsType<IndexRoot>(result.Root);
+        Assert.Equal(expected, root.Status);
+        Assert.Equal(enabled, root.Enabled);
+        Assert.Equal(changed, result.Changed);
+        Assert.Equal(changed ? 1 : 0, commits);
+        Assert.Equal(initial.PolicyRevision + commits, root.PolicyRevision);
+        Assert.Equal(initial.IndexRevision + commits, root.IndexRevision);
+        Assert.Equal(root, await roots.GetByIdAsync(1));
+        Assert.Equal(queued ? 1 : 0, await db.ScalarAsync(
+            "SELECT count(*) FROM index_jobs WHERE status = 'queued' AND expected_policy_revision = $id;", root.PolicyRevision));
+    }
+
+    [Theory]
+    [InlineData(RootMarkerDisposition.CoverageOnly)]
+    [InlineData(RootMarkerDisposition.Failed)]
+    public async Task OwnerReindexQueuesAndCoalescesWithoutExpeditingTheCurrentPolicyRetryFloor(RootMarkerDisposition disposition)
+    {
+        await using DatabaseFixture db = await DatabaseFixture.CreateAsync();
+        IpcCredential credential = await SeedOwnerAsync(db);
+        TestClock clock = new(StartTime);
+        SqliteIndexJobRepository jobs = new(db.Factory, clock);
+        SqliteScanRunRepository scans = new(db.Factory);
+        await jobs.TryEnqueueAsync(1, 1, StartTime, default);
+        RootMarker first = await PendingRootAsync(jobs);
+        ScanRun? active = null;
+        if (disposition == RootMarkerDisposition.CoverageOnly)
+        {
+            active = Assert.IsType<ScanRun>(await jobs.TryStartRootScanAsync(first, false, default));
+            await scans.FinishAsync(active, ScanTerminalReason.CoverageGaps, StartTime);
+        }
+
+        Assert.True(await jobs.RecordRootOutcomeAsync(first, active, false, disposition == RootMarkerDisposition.CoverageOnly
+            ? new(disposition, ScanTerminalReason.CoverageGaps) : new(disposition, ProbeFailure: RootProbeFailure.Unverified), default));
+        IndexRoot root = Assert.IsType<IndexRoot>(await new SqliteIndexRootRepository(db.Factory).GetByIdAsync(1));
+        SqliteRootManagement controls = new(db.Factory, clock, TimeProvider.System);
+        Assert.True((await ReindexAsync()).Changed);
+        RootMutationResult duplicate = await ReindexAsync();
+        Assert.Null(duplicate.Rejection);
+        Assert.False(duplicate.Changed);
+        Assert.Equal(root, duplicate.Root);
+        RootMarker queued = await PendingRootAsync(jobs);
+        Assert.NotEqual(first.Id, queued.Id);
+        clock.Advance(TimeSpan.FromMinutes(29));
+        Assert.Null(await jobs.TryStartRootScanAsync(queued, false, default));
+        clock.Advance(TimeSpan.FromMinutes(1));
+        Assert.NotNull(await jobs.TryStartRootScanAsync(queued, false, default));
+
+        Task<RootMutationResult> ReindexAsync() => controls.ApplyAsync(credential, new RootMutation.Reindex(1, root),
+            () => TimeSpan.FromSeconds(2), static value => value, static () => { }, static _ => { }, default);
+    }
+
+    private static async Task<IpcCredential> SeedOwnerAsync(DatabaseFixture db)
+    {
+        await PipeAuthorizationFixture.SeedCredentialAsync(db.Factory, IpcEndpoint.Control);
+        return Assert.IsType<IpcCredential>(await new SqliteIpcAuthorizationReader(db.Factory)
+            .FindCredentialAsync(PipeAuthorizationFixture.ControlProfile, default));
+    }
+
     [Theory]
     [InlineData(RootBindingLossKind.Missing, false)]
     [InlineData(RootBindingLossKind.Replaced, false)]

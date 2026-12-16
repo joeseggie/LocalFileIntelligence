@@ -27,7 +27,7 @@ public sealed class WorkerHostCollection;
 
 [Collection(nameof(WorkerHostCollection))]
 [SupportedOSPlatform("windows")]
-public sealed partial class WorkerHostTests : IDisposable
+public sealed partial class WorkerHostTests(Xunit.Abstractions.ITestOutputHelper testOutput) : IDisposable
 {
     private static readonly TimeSpan TestTimeout = TimeSpan.FromSeconds(30);
     private string? _fixture;

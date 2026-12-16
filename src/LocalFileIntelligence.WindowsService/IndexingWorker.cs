@@ -281,13 +281,20 @@ internal sealed class IndexingWorker(
         WorkerPipeDiagnostics pipeDiagnostics = new(diagnostics, clock, timing.DiagnosticRepeat);
         IIpcAuthorizationReader authorization = new SqliteIpcAuthorizationReader(storage.Factory);
         authorization = ipc?.DecorateAuthorization?.Invoke(authorization) ?? authorization;
-        PipeDispatch dispatch = (ipc?.Dispatch ?? new()) with { Dashboard = new DashboardStatusHandler(health).ReadAsync };
+        RootManagementWake wake = new();
+        using RootManagementHandler managedRoots = new(storage, health, wake, clock,
+            hooks?.IndexingClock ?? TimeProvider.System, ipc?.Roots);
+        PipeDispatch dispatch = (ipc?.Dispatch ?? new()) with
+        {
+            Dashboard = new DashboardStatusHandler(health).ReadAsync,
+            Roots = managedRoots.HandleAsync,
+        };
         PipeSessionDispatcher dispatcher = new(timing, clock, Observe, new(ownerSid, authorization), dispatch);
         NamedPipeEndpoint endpoint = new(ownerSid, PipeNames.For(ownerSid, instance), timing, clock, Observe, ipc?.Transport);
 
         using CancellationTokenSource serviceStop = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
         Task transport = endpoint.RunAsync(dispatcher.RunAsync, serviceStop.Token);
-        Task indexing = RunIndexingLoopsAsync(storage, diagnostics, serviceStop.Token);
+        Task indexing = RunIndexingLoopsAsync(storage, diagnostics, wake, serviceStop.Token);
         try
         {
             await Task.WhenAny(transport, indexing);
@@ -314,8 +321,14 @@ internal sealed class IndexingWorker(
         }
     }
 
-    private async Task RunIndexingLoopsAsync(WorkerStorageOwner storage, WorkerDiagnostics diagnostics, CancellationToken stoppingToken)
+    private async Task RunIndexingLoopsAsync(WorkerStorageOwner storage, WorkerDiagnostics diagnostics, RootManagementWake wake,
+        CancellationToken stoppingToken)
     {
+        if (hooks?.Ipc?.Roots?.BeforeRecovery is { } beforeRecovery)
+        {
+            await beforeRecovery(stoppingToken);
+        }
+
         SqliteIndexRootRepository roots = new(storage.Factory);
         SqliteScanRunRepository scans = new(storage.Factory);
         WorkerPathJobHooks? pathHooks = hooks?.PathJobs;
@@ -373,6 +386,7 @@ internal sealed class IndexingWorker(
             reconciliation is null ? null : reconciliation.NotifyRearmed);
         watchHooks?.CaptureRefresh?.Invoke(coordinator.RequestRefresh);
         rootHooks?.CaptureWake?.Invoke(processor.SignalWork);
+        wake.Attach(coordinator.RequestRefresh, processor.SignalWork);
 
         using CancellationTokenSource peers = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
         Task watches = coordinator.RunAsync(peers.Token, peers.CancelAsync);
@@ -440,6 +454,8 @@ internal sealed class IndexingWorker(
     private sealed class StartupObserver(WorkerHealthQueries health, WorkerDiagnostics diagnostics, Guid passId) : IStartupPassObserver
     {
         internal HashSet<long> DeferredRoots { get; } = [];
+
+        public void RootsRead(IReadOnlyList<IndexRoot> roots) => health.RootsRead(roots);
 
         public void RecoveryCompleted()
         {

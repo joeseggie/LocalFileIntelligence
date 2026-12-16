@@ -12,7 +12,8 @@ internal sealed record PipeSession(IpcEndpoint Endpoint, Guid Id, VerifiedPipeCl
 internal sealed record PipeDispatch(
     Func<PipeRequestContext, IpcRequest, CancellationToken, ValueTask<PipeReply>>? Query = null,
     Func<PipeRequestContext, IpcRequest, CancellationToken, ValueTask<PipeReply>>? Control = null,
-    Func<PipeRequestContext, IpcRequest, CancellationToken, ValueTask<PipeReply>>? Dashboard = null);
+    Func<PipeRequestContext, IpcRequest, CancellationToken, ValueTask<PipeReply>>? Dashboard = null,
+    Func<PipeRequestContext, IpcRequest, CancellationToken, ValueTask<PipeReply>>? Roots = null);
 
 internal sealed record PipeCodecHooks(
     Func<ReadOnlyMemory<byte>, IpcEndpoint, IpcProtocolVersion?, Guid, IpcVersionPolicy, IpcDecodedRequest>? ReadRequest = null,
@@ -68,6 +69,7 @@ internal sealed class PipeSessionDispatcher(
             using CancellationTokenSource idle = CancellationTokenSource.CreateLinkedTokenSource(connection.Token, idleBudget.Token);
             using CancellationTokenSource peerLost = new();
             CancellationTokenSource? deadline = null;
+            long frameStarted = 0;
             CancellationTokenSource? request = null;
             Task<PreparedReply>? outstanding = null;
             Task? peerCancellation = null;
@@ -132,7 +134,7 @@ internal sealed class PipeSessionDispatcher(
                 PreparedReply? prepared = null;
                 if (read is IpcRequestReadResult.Accepted entry && !token.IsCancellationRequested)
                 {
-                    outstanding = PrepareAsync(stream, endpoint, session, entry.Request, correlationId, replyVersion, token);
+                    outstanding = PrepareAsync(stream, endpoint, session, entry.Request, correlationId, replyVersion, frameStarted, token);
                     using CancellationTokenSource probeStop = CancellationTokenSource.CreateLinkedTokenSource(token);
                     Task<PeerFailure?> probe = WatchPeerAsync(stream, probeStop.Token);
                     await Task.WhenAny(outstanding, probe).ConfigureAwait(false);
@@ -277,6 +279,7 @@ internal sealed class PipeSessionDispatcher(
 
             CancellationToken BeginFrame()
             {
+                frameStarted = clock.GetTimestamp();
                 deadline = new(endpoint == IpcEndpoint.Query ? timing.Query : timing.Control, clock);
                 request = CancellationTokenSource.CreateLinkedTokenSource(connection.Token, deadline.Token, peerLost.Token,
                     session is null ? idleBudget.Token : CancellationToken.None);
@@ -404,7 +407,8 @@ internal sealed class PipeSessionDispatcher(
     private sealed record PeerFailure(int? NativeError);
 
     private async Task<PreparedReply> PrepareAsync(NamedPipeServerStream stream, IpcEndpoint endpoint,
-        PipeSession? session, IpcRequest request, Guid correlationId, IpcProtocolVersion version, CancellationToken token)
+        PipeSession? session, IpcRequest request, Guid correlationId, IpcProtocolVersion version,
+        long frameStarted, CancellationToken token)
     {
         byte[]? body = null;
         bool committed = false;
@@ -450,14 +454,20 @@ internal sealed class PipeSessionDispatcher(
                     return Rejected(PipeRejection.Denied(PipeReason.AuthenticationFailed));
                 }
 
-                var handler = endpoint == IpcEndpoint.Query ? dispatch?.Query : dispatch?.Control
-                    ?? (request.Operation == ControlOperations.GetDashboardStatus ? dispatch?.Dashboard : null);
+                var handler = endpoint == IpcEndpoint.Query ? dispatch?.Query : request.Operation switch
+                {
+                    ControlOperations.GetDashboardStatus => dispatch?.Dashboard,
+                    ControlOperations.ListManagedRoots or ControlOperations.EnrollRoot or ControlOperations.SetRootEnabled
+                        or ControlOperations.RemoveRoot or ControlOperations.ReindexRoot => dispatch?.Control ?? dispatch?.Roots,
+                    _ => dispatch?.Control,
+                };
                 if (handler is null)
                 {
                     return Rejected(PipeRejection.Unavailable(PipeReason.HandlerFailed));
                 }
 
-                reply = await handler(new(session.Id, session.Client.Credential.Id, session.Endpoint, admitted), request, token).ConfigureAwait(false);
+                reply = await handler(new(session.Id, session.Client.Credential, session.Endpoint, admitted, AdmissionBudget,
+                    () => committed = endpoint == IpcEndpoint.Control), request, token).ConfigureAwait(false);
             }
 
             token.ThrowIfCancellationRequested();
@@ -466,7 +476,7 @@ internal sealed class PipeSessionDispatcher(
                 return Rejected(PipeRejection.Unavailable(PipeReason.InvalidReply));
             }
 
-            committed = endpoint == IpcEndpoint.Control && reply.Committed;
+            committed |= endpoint == IpcEndpoint.Control && reply.Committed;
             try
             {
                 body = reply.Encode(endpoint, request, correlationId, version, _versionPolicy);
@@ -532,6 +542,8 @@ internal sealed class PipeSessionDispatcher(
         }
 
         PreparedReply Rejected(PipeRejection rejection) => new(Rejection: rejection, Committed: committed);
+
+        TimeSpan AdmissionBudget() => TimeSpan.FromTicks(Math.Max(0, (timing.Control - clock.GetElapsedTime(frameStarted)).Ticks / 2));
     }
 
     private static bool HasRequiredQueryFailureScope(string code, PipeReplyScope scope) => code switch

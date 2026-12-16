@@ -331,6 +331,7 @@ public sealed class SqliteIndexStatusReaderTests(ITestOutputHelper output) : IDi
         using SqliteConnectionFactory factory = await OpenAsync(1);
         ScanRun run = await new SqliteScanRunRepository(factory).StartAsync(1, ScanType.Initial, Now);
         WorkerHealthQueries health = Ready(factory, idle: false);
+        health.RootAdded(run.RootId);
         health.RootObserved(run.RootId, new(RootStartupState.FinishUncommitted,
             matching ? run.CorrelationId : Guid.Empty, ScanTerminalReason.WriteFailed, HashCoverageComplete: true));
 
@@ -346,7 +347,7 @@ public sealed class SqliteIndexStatusReaderTests(ITestOutputHelper output) : IDi
     }
 
     [Fact]
-    public async Task ObservationOverflowFailsStatusReadsWithoutStoppingIndexing()
+    public async Task LateUnregisteredObservationsDoNotInvalidateStatusReads()
     {
         using SqliteConnectionFactory factory = await OpenAsync(1);
         TaskCompletionSource entered = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -358,6 +359,7 @@ public sealed class SqliteIndexStatusReaderTests(ITestOutputHelper output) : IDi
             entered.TrySetResult();
             await release.Task.WaitAsync(token);
         }, idle: false);
+        health.RootAdded(1);
 
         Task<IndexStatusResult> reading = health.GetIndexStatusAsync();
         try
@@ -374,10 +376,9 @@ public sealed class SqliteIndexStatusReaderTests(ITestOutputHelper output) : IDi
             await reading.WaitAsync(Wait);
         }
 
-        IndexStatusResult.Failure inFlight = Assert.IsType<IndexStatusResult.Failure>(await reading);
-        Assert.Equal(IndexStatusErrors.ReadFailed, inFlight.Code);
+        var inFlight = Assert.IsType<IndexStatusResult.Success>(await reading);
+        Assert.Equal(1, Assert.Single(inFlight.Roots).Index.RootId);
         Assert.Equal(ServicePhase.Indexing, health.GetLifecycle().Phase);
-        await AssertFailureAsync(health, IndexStatusErrors.ReadFailed);
         Assert.Equal(1, Volatile.Read(ref checkpoints));
     }
 
@@ -459,6 +460,7 @@ public sealed class SqliteIndexStatusReaderTests(ITestOutputHelper output) : IDi
             }
         });
 
+        health.RootAdded(1);
         ScanRun? active = startDuringRead ? null : await StartRuntimeScanAsync();
         ScanRun? successor = null;
         Task<IndexStatusResult> reading = health.GetIndexStatusAsync();

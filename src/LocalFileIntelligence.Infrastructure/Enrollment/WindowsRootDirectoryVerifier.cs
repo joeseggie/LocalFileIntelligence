@@ -10,6 +10,14 @@ using Microsoft.Win32.SafeHandles;
 
 namespace LocalFileIntelligence.Infrastructure.Enrollment;
 
+internal enum RootVerificationFailure { Unsupported, Unverified, OwnerUnavailable }
+
+internal sealed class RootControlVerificationException(RootVerificationFailure failure)
+    : IOException("The service could not verify the selected folder.")
+{
+    internal RootVerificationFailure Failure { get; } = failure;
+}
+
 [SupportedOSPlatform("windows")]
 public sealed class WindowsRootDirectoryVerifier : IRootDirectoryVerifier
 {
@@ -30,6 +38,63 @@ public sealed class WindowsRootDirectoryVerifier : IRootDirectoryVerifier
         catch (DirectoryVerificationException error)
         {
             throw new IOException(error.Message);
+        }
+        catch (OwnerContextException error)
+        {
+            throw new UnauthorizedAccessException(error.Message);
+        }
+    }
+
+    internal static IVerifiedRootDirectory OpenForControl(
+        string selectedPath, IndexRoot? registered, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        try
+        {
+            _ = SelectedFolderPath.Normalize(selectedPath);
+        }
+        catch (FormatException)
+        {
+            throw new RootControlVerificationException(RootVerificationFailure.Unsupported);
+        }
+
+        VerifiedDirectory? directory = null;
+        try
+        {
+            directory = OpenVerified(selectedPath, forScan: registered is not null, token);
+            if (registered is not null)
+            {
+                RequireMatchingRegistration(registered, directory.Path, directory.VolumeIdentity, directory.Identity);
+            }
+
+            token.ThrowIfCancellationRequested();
+            VerifiedDirectory verified = directory;
+            directory = null;
+            return verified;
+        }
+        catch (OwnerContextException)
+        {
+            throw new RootControlVerificationException(RootVerificationFailure.OwnerUnavailable);
+        }
+        catch (DirectoryVerificationException error)
+        {
+            throw new RootControlVerificationException(error.Issue is DirectoryVerificationIssue.Unsafe
+                or DirectoryVerificationIssue.UnsupportedVolume or DirectoryVerificationIssue.OfflinePlaceholder
+                || registered is null && error.Issue == DirectoryVerificationIssue.NotDirectory
+                ? RootVerificationFailure.Unsupported : RootVerificationFailure.Unverified);
+        }
+        catch (DirectoryNativeException error)
+        {
+            throw new RootControlVerificationException(WindowsDirectoryErrors.IsUnsupportedSelection(error, registered is null)
+                ? RootVerificationFailure.Unsupported : RootVerificationFailure.Unverified);
+        }
+        catch (FormatException)
+        {
+            throw new RootControlVerificationException(RootVerificationFailure.Unverified);
+        }
+        finally
+        {
+            directory?.Dispose();
         }
     }
 
@@ -143,7 +208,7 @@ public sealed class WindowsRootDirectoryVerifier : IRootDirectoryVerifier
         using WindowsIdentity identity = WindowsIdentity.GetCurrent();
         if (identity.IsSystem || identity.User is null)
         {
-            throw new UnauthorizedAccessException("Root enrollment requires a Windows owner account.");
+            throw new OwnerContextException();
         }
 
         string[] components = path[3..].Split('\\');
@@ -260,6 +325,9 @@ public sealed class WindowsRootDirectoryVerifier : IRootDirectoryVerifier
 
     private static DirectoryVerificationException UnavailableBindingVolume() =>
         new(DirectoryVerificationIssue.Unavailable, "The registered fixed volume is not currently bound to this drive.");
+
+    private sealed class OwnerContextException()
+        : UnauthorizedAccessException("Root enrollment requires a Windows owner account.");
 
     private sealed class BindingLossException(RootBindingLossKind kind) : IOException("The registered directory binding was lost.")
     {

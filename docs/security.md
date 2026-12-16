@@ -209,7 +209,7 @@ logical, not secure erasure. Names and keys stay out of diagnostics, status, IPC
 No notification authorizes inventory changes or byte reads on its own.
 
 Disable/removal and access drift stop observation on detection, not instantaneously.
-Future root controls should signal a post-commit refresh; the enqueue transaction
+Owner root controls signal a post-commit refresh; the enqueue transaction
 independently rejects revoked state or stale policy even before a watch drains.
 Fresh verification before enqueue is a point-in-time check. An ineligible,
 replaced, or disconnected binding is not re-enrolled, and watcher failure does not
@@ -237,6 +237,10 @@ content or digests simply because indexing used to be allowed. Disabling a root
 or marking it offline or access denied clears cached digests and extracted content.
 Root removal gates queries and cascades dependent records in one transaction.
 Revocation is not delayed until the next scan.
+The first mutating statement is the cancellation cutoff for owner control
+transactions; a timed-out cleanup may still settle. Verify the registration
+state over authenticated control before issuing another command. See
+[ADR-027](decisions/027-owner-root-management.md).
 
 A non-success scan diagnosis (including `root_access_denied`) does not itself
 purge cached rows or authorize their use. Independently proven loss of the
