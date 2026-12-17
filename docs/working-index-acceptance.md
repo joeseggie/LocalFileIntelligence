@@ -21,7 +21,7 @@ evidence that its workflow runs in the installed build.
 | 5. SQLite persistence | Service storage exists; #40 and supported credentials are needed to verify stored metadata through Desktop. |
 | 6. Dashboard counts and state | #36 / LFI-054 and #38 / LFI-061 closed; authenticated IPC 1.1 and headless polling exist, rendered UI and deployed credentials do not. |
 | 7. Close Desktop independently | #42 / LFI-065 open; exercise real window and tray exit when available. |
-| 8. Closed-UI incremental updates | Watch/recheck support and #31 / LFI-045 exist; #42, #40, and provisioned credentials are needed for observable installed evidence. |
+| 8. Closed-UI incremental updates | Watch/recheck support and #31 / LFI-045 exist. Requires #42, #40, provisioned credentials and a supported evidence source proving both revisions committed before Desktop relaunch. Without that source, mark this criterion `Blocked`. |
 | 9. Restart without false deletion | #24, #25 and #31 closed; live no-sweep evidence and authorized dashboard/explorer observations are pending. |
 | 10. No cloud dependency | Worker processing is local by design; #43 / LFI-066 (settings) and the installed offline proof are pending. |
 
@@ -32,7 +32,15 @@ credentials or roots, bypass IPC validation, or substitute a foreground instance
 #41 / LFI-064 is not required: the owner can read redacted local JSONL diagnostics.
 
 Use the [Windows Service runbook](windows-service.md) for staging, separate
-administrator/owner roles, storage ACLs, installation, and data-preserving teardown.
+administrator/owner roles, storage ACLs and installation. Throughout this run,
+the separate elevated administrator performs
+[Stop, Start and Uninstall](windows-service.md#3-manage-diagnose-and-uninstall)
+using the staged `Manage-LocalFileIntelligence.ps1` with `-Apply -Confirm`, the
+original owner and data path, and no concurrent Services MMC operation. The
+non-elevated owner observes the service and operates Desktop and the fixture.
+`Start` reports SCM state, not readiness. For every start that is allowed to
+complete, the owner matches fresh `WORKER_STARTED` and `WORKER_STARTUP_PASS`
+records for the new `worker_id` before accepting the instance as ready.
 Check the [installed IPC identity prerequisites](development-guide.md#approved-ipc-identity-vm-checks).
 Approval must cover installation, private storage provisioning and indexing only
 the synthetic fixture; the optional coverage-gap ACL change needs its own approval.
@@ -44,35 +52,63 @@ endpoint protection; report a blocked step instead.
 
 ## Synthetic fixture
 
+Recipe dry run at review: **Not run**; endpoint protection blocked execution.
+Before scheduling the VM, verify the paths, byte lengths, and filesystem counts
+(4/3 -> 5/3 -> 4/3) in an approved scratch environment. Use a new synthetic
+fixture and a separate empty mock service data directory; do not install the
+service or enroll a root for the dry run.
+
 As the non-elevated owner, set `$fixtureParent` to a verified owner-writable,
-unsynchronized fixed NTFS directory, not the profile or a drive root. The fixture
-and service data directory must not overlap in either direction. Set `$fixtureName`
-to `'LFI-Fixture-' + [Guid]::NewGuid().ToString('N')`. The recipe refuses an
-existing destination; do not reuse a fixture or apply it to any real data.
+unsynchronized fixed NTFS directory. Do not use the profile or drive root itself;
+a dedicated, unsynchronized subdirectory of the profile is acceptable. Set `$data`
+to the owner-provisioned service data directory used at installation. Use verified
+absolute paths without aliases; the lexical overlap guard below does not replace
+the service's handle checks. Keep the fixture and service data directory disjoint.
+Use a new fixture; never apply the recipe to existing or real data.
 
 ```powershell
-$parent = Get-Item -LiteralPath $fixtureParent -ErrorAction Stop
-if ($parent -isnot [IO.DirectoryInfo] -or $parent.FullName -notmatch '^[A-Za-z]:\\' -or
-    $parent.FullName -eq $parent.Root.FullName -or $fixtureName -notmatch '^(LFI-Fixture|scratch)-[a-f0-9]{32}$') {
-    throw 'Use an existing local fixture parent and a fresh fixture name.'
-}
-$volume = [IO.DriveInfo]::new($parent.Root.FullName)
-if ($volume.DriveType -ne 'Fixed' -or $volume.DriveFormat -ne 'NTFS') {
-    throw 'Fixed NTFS required.'
-}
-for ($part = $parent; $null -ne $part; $part = $part.Parent) {
-    if ($part.Attributes -band [IO.FileAttributes]::ReparsePoint) {
-        throw 'Reparse path refused.'
+function Get-LocalFixtureDirectory([string]$Path) {
+    if ($Path -notmatch '^[A-Za-z]:\\') {
+        throw 'Use a drive-qualified filesystem path.'
     }
+    $item = Get-Item -LiteralPath $Path -ErrorAction Stop
+    if ($item -isnot [IO.DirectoryInfo]) {
+        throw 'Expected an existing directory.'
+    }
+    $volume = [IO.DriveInfo]::new($item.Root.FullName)
+    if ($volume.DriveType -ne 'Fixed' -or $volume.DriveFormat -ne 'NTFS') {
+        throw 'Fixed NTFS required.'
+    }
+    for ($part = $item; $null -ne $part; $part = $part.Parent) {
+        if ($part.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+            throw 'Reparse path refused.'
+        }
+    }
+    $item
 }
-$fixture = New-Item -ItemType Directory -Path (Join-Path $parent.FullName $fixtureName) -ErrorAction Stop
+
+function Test-FixtureOverlap([string]$Left, [string]$Right) {
+    $Left = $Left.Replace('/', '\').TrimEnd('\') + '\'
+    $Right = $Right.Replace('/', '\').TrimEnd('\') + '\'
+    $Left.StartsWith($Right, [StringComparison]::OrdinalIgnoreCase) -or
+        $Right.StartsWith($Left, [StringComparison]::OrdinalIgnoreCase)
+}
+
+$parent = Get-LocalFixtureDirectory $fixtureParent
+$serviceData = (Get-LocalFixtureDirectory $data).FullName
+if ($parent.FullName -eq $parent.Root.FullName -or
+    $parent.FullName -eq [Environment]::GetFolderPath('UserProfile')) {
+    throw 'Choose a dedicated fixture parent, not the drive or profile root.'
+}
+$fixturePath = Join-Path $parent.FullName ('LFI-Fixture-' + [Guid]::NewGuid().ToString('N'))
+if (Test-FixtureOverlap $fixturePath $serviceData) {
+    throw 'The fixture and service data directory must not overlap.'
+}
+$fixture = New-Item -ItemType Directory -Path $fixturePath -ErrorAction Stop
 foreach ($path in 'selected', 'selected\nested', 'selected\nested\deep', 'selected\empty', 'unselected') {
     New-Item -ItemType Directory -Path (Join-Path $fixture.FullName $path) -ErrorAction Stop | Out-Null
 }
-$selected = (Get-Item -LiteralPath (Join-Path $fixture.FullName 'selected') -ErrorAction Stop).FullName
-if ($PSVersionTable.PSVersion.Major -ge 7 -and -not [IO.Path]::IsPathFullyQualified($selected)) {
-    throw 'A fully qualified selected path is required.'
-}
+$selected = (Get-LocalFixtureDirectory (Join-Path $fixture.FullName 'selected')).FullName
 foreach ($path in 'selected\keep.txt', 'selected\nested\edit.txt', 'selected\nested\deep\keep-deep.txt',
     'selected\nested\deep\drop.txt', 'unselected\never.txt') {
     [IO.File]::WriteAllBytes((Join-Path $fixture.FullName $path), [byte[]](0x41..0x44))
@@ -82,6 +118,29 @@ foreach ($path in 'selected\keep.txt', 'selected\nested\edit.txt', 'selected\nes
 Each initial file is 4 bytes. `empty` has no children. Only `selected` is eligible:
 4 files and 3 descendant directories (the selected root itself is not counted).
 `unselected\never.txt` is a negative control and must stay outside the index.
+
+### Resume or switch sessions
+
+Privately record the VM, `$selected`, the installed `$data` and, after enrollment,
+the `rootId`. Before editing, deleting or changing ACLs, verify the record matches
+the intended VM and installed root. Set `$recordedSelected` and `$data` from that
+record, load only the two helper definitions above (do not recreate the fixture),
+and resolve the directories again rather than trusting old shell variables:
+
+```powershell
+$root = Get-LocalFixtureDirectory $recordedSelected
+$serviceData = (Get-LocalFixtureDirectory $data).FullName
+if ($root.Name -cne 'selected' -or $root.Parent.Name -notmatch '^LFI-Fixture-[a-f0-9]{32}$' -or
+    (Test-FixtureOverlap $root.Parent.FullName $serviceData)) {
+    throw 'The original synthetic fixture is required.'
+}
+$selected = $root.FullName
+$nested = (Get-LocalFixtureDirectory (Join-Path $selected 'nested')).FullName
+$deep = (Get-LocalFixtureDirectory (Join-Path $nested 'deep')).FullName
+```
+
+Confirm each file to be edited or removed is the exact expected regular fixture
+file, not a reparse point. Refuse mismatched paths, contents or sizes.
 
 ## Acceptance checklist
 
@@ -99,26 +158,27 @@ as the only required privilege. Use read-only SCM observations (e.g.
 `qsidtype`, `qprivs`) and approved read-only observation of the running process's
 actual token user, privileges and Session 0. Do not change rights to obtain evidence.
 
-The owner matches a fresh `WORKER_STARTED` and `WORKER_STARTUP_PASS` by `worker_id`.
-SCM `RUNNING` alone is not readiness. Launch WinUI as the same non-elevated owner
-and confirm authenticated access to the installed worker.
+After the owner confirms the startup records, launch WinUI as the same
+non-elevated owner and confirm authenticated access to the installed worker.
 
 ### 3-6. Select, index, and verify the baseline
 
 Confirm a fresh authenticated dashboard shows zero registered and enabled roots.
 Use LFI-062 to select only `selected`, consent to its exact scope, and explicitly
-enable it. Confirm one registered, enabled, and counted root with 4 files and
+enable it. Confirm one registered, enabled and counted root with 4 files and
 3 descendant directories. Use the IPC-backed LFI-063 explorer to verify file sizes,
 entry types, nested paths and the empty directory. Do not read SQLite from Desktop.
 
-Before measuring changes, verify first-attachment catch-up. Compare fresh scan
+#### Settled baseline
+
+Verify first-attachment catch-up before measuring changes. Compare fresh scan
 generations before and after enablement, or before and after a controlled start:
 on a restart the startup scan and first watch catch-up are distinct generations.
 The first arm is silent; `ROOT_WATCH_RESUMED` means rearm. If catch-up is
 ambiguous, observe it on a controlled restart before the measured trial. Establish
 a clean baseline without overflow, suspension recovery or other reconcile triggers.
-In two fresh dashboard polls spaced beyond current successor pacing, require
-unchanged generation and inventory, phase `idle`, root `ready`/`healthy`,
+In two fresh dashboard polls spaced beyond current successor pacing (30 seconds),
+require unchanged generation and inventory, phase `idle`, root `ready`/`healthy`,
 latest scan `completed` with `verified` coverage and null `runningState`, and
 zero running and expired-running jobs. Queued work can include delayed jobs or
 nonclaimable reservations; it need not be zero.
@@ -130,9 +190,11 @@ without that terminal generation supplies a conservative lower bound at its
 may corroborate a verified finish. `ROOT_RECONCILE_RESULT` is optional everywhere:
 it records outcomes, not triggers, and identical routine results may be suppressed.
 
-With WinUI visible, separately stop and start the service. Require an explicit
-unavailable state or timestamped stale counts, not fabricated zeros or old counts
-shown as live. Record UTC, SCM state, and observable failed-poll classifications.
+With WinUI visible, have the administrator
+[Stop and Start the service](windows-service.md#3-manage-diagnose-and-uninstall).
+Require an explicit unavailable state or timestamped stale counts, not fabricated
+zeros or old counts shown as live. Record UTC, SCM state, and observable
+failed-poll classifications.
 Credit automatic recovery only when a transient failure recovers in the same UI
 process before retry exhaustion without manual refresh. On the reviewed build a
 fresh connection during `STOP_PENDING` can report terminal `IdentityUnverified`
@@ -140,68 +202,98 @@ because `WindowsPipeIdentity.VerifyServiceEvidence` requires `RUNNING`. Record i
 as an [ADR-026](decisions/026-owner-dashboard-status.md) follow-up, not automatic
 recovery; use Refresh after verified restart for terminal or exhausted cases.
 Use at most three outage trials, including a stop during an active drain if
-observable. Do not infer hidden states. Separately add/remove a distinct root-level
-test file with the UI open and observe automatic count changes, allowing watch and
-IPC time plus the polling cadence. Finish or revert these changes before criterion 8.
+observable. Do not infer hidden states. Separately
+[re-resolve the fixture](#resume-or-switch-sessions), add/remove a distinct
+root-level test file with the UI open, and observe automatic count changes,
+allowing watch and IPC time plus the polling cadence.
+
+After the **last Start** and removal of the temporary file, confirm the owner has
+matched the new worker's startup records and inventory is back to 4 files/3
+directories. Reapply the [settled baseline](#settled-baseline) checks: require the
+last start's catch-up and two fresh, stable polls beyond successor pacing.
+Record the latest verified terminal generation, its `evaluatedAt` and receipt
+bounds, and the current SCM PID and `worker_id`. If neither the finish time nor
+its lower bound is available, repeat the baseline before timing the trial.
+Criterion 8 uses only this re-established baseline for identity, generation
+and timing comparisons.
 
 ### 7-8. Exit Desktop and observe incremental commits
 
-Close the WinUI window and exit the tray if needed. Record the Desktop process
-exit and relaunch times and the same SCM PID and `worker_id` before exit, during
-the closed window, and after reopen. While Desktop is absent, confirm `added.txt`
-does not exist, overwrite `nested\edit.txt` **in place** and create `added.txt`
-at the root (this avoids a new entry in an indexed subdirectory):
+Re-resolve the small fixture using [the session checks](#resume-or-switch-sessions).
+Close the WinUI window and exit the tray if needed. Record Desktop process exit
+and relaunch UTC using the VM clock, and the same SCM PID and `worker_id` before
+exit, during the closed window, and after reopen. While Desktop is absent,
+confirm `added.txt` does not exist, overwrite `nested\edit.txt` **in place**, and
+create `added.txt` at the root (avoiding a new entry in an indexed subdirectory):
 
 ```powershell
 [IO.File]::WriteAllBytes((Join-Path $selected 'nested\edit.txt'), [byte[]](0x41..0x50))
 [IO.File]::WriteAllBytes((Join-Path $selected 'added.txt'), [byte[]](0x41..0x48))
 ```
 
-Record the write UTCs. Require committed 5 files/3 directories and indexed sizes
-of 16 bytes for `nested\edit.txt` and 8 for `added.txt`, before relaunch. Use a
-candidate-supported, authenticated read-only IPC observer or equivalent timestamped
-commit evidence, without launching WinUI or opening SQLite. A path-free aggregate
-diagnostic or the first fresh poll after relaunch is not proof of both commits.
-Confirm the same entries and counts in WinUI after reopen. Do not restart, reindex,
-change settings, or send an owner-control mutation during this trial.
+Record write UTCs. Require committed 5 files/3 directories and indexed sizes of
+16 bytes for `nested\edit.txt` and 8 for `added.txt` before relaunch. Use one
+evidence source verified on the candidate before the trial:
+
+- An approved read-only IPC observer takes timestamped committed dashboard and
+  indexed-entry reads in the closed window, using supported installed
+  authentication and scope for each operation. It does not launch WinUI.
+- LFI-063 shows a verified service commit timestamp for each current indexed
+  revision after reopen. Each timestamp must be after the corresponding write
+  and before the recorded relaunch UTC. The candidate must demonstrate that
+  the value is populated for metadata updates and bound to that revision;
+  neither filesystem timestamps nor an unpopulated `lastIndexedAt` qualify.
+
+If neither source is supported, leave criterion 8 `Blocked` rather than
+improvising a client or opening SQLite. A path-free aggregate diagnostic or the
+first fresh poll after relaunch is not proof of both commits. Confirm the entries
+and counts in WinUI after reopen. Do not restart, reindex, change settings, or
+send an owner-control mutation during the measured window.
 
 An unchanged generation supports direct path publication. A new generation can
 also pass if the updates follow the edits, and timing and observations rule out
 startup/first attachment, periodic work, owner actions and overflow/suspension
-recovery. Target ten minutes from the baseline finish or its conservative lower
-bound, well before periodic reconciliation. Record the mechanism and generations;
+recovery. Complete the edits and obtain evidence of both pre-relaunch commits
+within ten minutes after the re-established baseline finish (use its conservative
+lower bound if needed), well before the latest verified finish plus
+`RootReconciliationProcessor.Interval`. Record the mechanism and generations;
 `PATH_JOB_RESULT` (`hash_recent`/`hash_verified` or `root_recheck_required`) can
 corroborate it but has no path and is rate-limited per root, outcome and disposition.
-If possible, wait beyond that five-minute rate limit after an earlier
-`root_recheck_required`, without nearing the periodic run. If attribution or the
-pre-relaunch commits remain unproven, record `Inconclusive`; retry at most twice
-with fresh settled fixtures. A generation advance by itself is not a failure.
+An earlier matching result in the same worker, including the add/remove trial,
+can suppress it for five minutes. Two edits sharing the same outcome/disposition
+can yield just one notice; restarting the worker resets the limiter. If practical,
+leave that margin before edits without overrunning the measured window; never
+restart for diagnostics within the trial. If the supported evidence is
+inconclusive, retry at most twice with fresh settled fixtures. A generation
+advance alone is not a failure.
 
 ### 5 and 9. Verify persistence and restart safety
 
 Before and after restart, the owner records only name, byte length, and
-`LastWriteTimeUtc` for `index.db` and, when present, `index.db-wal` in the fixture
-data directory (`Get-Item -LiteralPath` for each exact file). Require `index.db`
-after readiness. The WAL can be reset or removed on checkpoint/close; file metadata
-is corroboration only. The administrator does not inspect owner storage, and
-observers do not open or copy the service-owned database.
+`LastWriteTimeUtc` for `index.db` and, when present, `index.db-wal` in the
+service data directory (`$data`) used at installation. Use `Get-Item -LiteralPath`
+for each exact file. Require `index.db` after readiness. The WAL can be reset or
+removed on checkpoint/close; file metadata is corroboration only. The administrator
+does not inspect owner storage, and observers do not open or copy the database.
 
 Use a [no-sweep trial](#no-sweep-trial-variants) before proving true deletion.
-If the trial used the separate bulk fixture, return to the original small fixture
-and data directory and confirm its 5/3 baseline. With Desktop and the service
-stopped and the original ACL restored if changed, the owner removes only
-`nested\deep\drop.txt`:
+If the trial used the separate bulk VM, return to the original VM, not a different
+data directory on the same registration. Confirm its 5/3 baseline and re-resolve
+its small fixture. With Desktop closed, have the administrator
+[Stop the service](windows-service.md#3-manage-diagnose-and-uninstall). After
+restoring the original ACL if changed, the owner removes only `nested\deep\drop.txt`:
 
 ```powershell
 Remove-Item -LiteralPath (Join-Path $selected 'nested\deep\drop.txt') -ErrorAction Stop
 ```
 
-Start the service with Desktop closed and reuse its data directory. After verified
-coverage and catch-up, confirm via authorized IPC-backed WinUI that the same enabled
-`rootId` and a later generation persist without re-enrollment. Expect 4 files/3
-directories; only `drop.txt` is gone. Check the unchanged paths and updated sizes
-of `nested\edit.txt` and `added.txt`. A complete scan alone cannot prove that
-an incomplete scan did not sweep.
+The administrator [Starts the service](windows-service.md#3-manage-diagnose-and-uninstall)
+with Desktop closed and the original data directory. After the owner confirms
+the fresh startup records, verify coverage and catch-up. In authorized IPC-backed
+WinUI, confirm the same enabled `rootId` and a later generation without
+re-enrollment. Expect 4 files/3 directories; only `drop.txt` is gone. Check the
+unchanged paths and updated sizes of `nested\edit.txt` and `added.txt`. A complete
+scan alone cannot prove that an incomplete scan did not sweep.
 
 ### 10. Run without cloud services
 
@@ -224,31 +316,62 @@ and `RootScanRunner.RootBudget` (10 min per root). These are pacing/budgets, not
 Follow the service runbook for startup deadlines and record a bounded watch/poll
 window. A timeout does not justify raising product limits.
 
-- **Partial coverage (preferred, with separate ACL approval).** With service and
-  Desktop stopped, the owner verifies the exact synthetic `nested\deep` directory.
-  Record its SDDL privately and save its DACL (`icacls.exe $deep /save $aclBackup`,
-  new owner-private file outside the selected root). Add only `RD` (list-directory)
-  denial for the verified owner SID (`icacls.exe $deep /deny ('*{0}:(RD)' -f $ownerSid)`),
-  without inheritance flags or `/T`. Check native results. After `Start`, require
-  `coverage_gaps`, incomplete coverage and degraded health, without a drop from the
-  counted 5/3 despite unobserved files. Omitted inventory is not evidence of deletion
-  or a no-sweep pass. Stop and restore the saved DACL with
+- **Partial coverage (preferred, with separate ACL approval).** Close Desktop
+  and have the administrator [Stop the service](windows-service.md#3-manage-diagnose-and-uninstall).
+  In the non-elevated owner session, re-resolve `$selected`, `$nested` and `$deep`.
+  Derive `$ownerSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value`
+  and verify it matches the enrolled SID. Set `$aclBackup` to a new file under a
+  verified owner-private directory outside both `$selected` and `$data`; require
+  `Test-Path -LiteralPath $aclBackup -ErrorAction Stop` to be false. Record the
+  original SDDL privately and save the DACL (`icacls.exe $deep /save $aclBackup`).
+  Add only `RD` (list-directory) denial for that SID
+  (`icacls.exe $deep /deny ('*{0}:(RD)' -f $ownerSid)`), without inheritance flags
+  or `/T`. Check native results. Have the administrator
+  [Start the service](windows-service.md#3-manage-diagnose-and-uninstall).
+  With the fresh startup records confirmed, require `coverage_gaps`, incomplete
+  coverage and degraded health without a drop from the counted 5/3 despite
+  unobserved files. Omitted inventory is not evidence of deletion or a no-sweep
+  pass. Have the administrator [Stop it](windows-service.md#3-manage-diagnose-and-uninstall)
+  before the owner restores the saved DACL with
   `icacls.exe $nested /restore $aclBackup`, where `$nested` is the exact parent.
   Require the original `(Get-Acl -LiteralPath $deep).Sddl` and list access before
   restarting. Do not change the root binding, descendant ACLs, or storage.
-- **Active scan (fallback without ACL approval, or supplemental).** In a separate
-  fresh run add `selected\bulk\` with `N` deterministic files; before edits expect
-  `4 + N` files and 4 directories. Calibrate `N` for visible progress well within
-  the walk budget. After a verified baseline, use normal SCM `Start` with the same
-  eligible root to trigger a startup scan. In one trial exit Desktop on a running
-  generation and prove it completed while Desktop was absent. In another trial
-  stop the service before verified completion and start again without changing files.
+- **Active scan (fallback without ACL approval, or supplemental).** Use a
+  separate approved disposable VM with its own registration, service data
+  directory and fresh fixture. Do not add a second root to the small-fixture
+  store or change its installed `-DataDirectory`. Choose and record a positive
+  integer `$N` calibrated for visible progress well within the walk budget.
+  After resolving that VM's fixture, and before enrollment, generate the bulk
+  subtree as the owner:
+
+  ```powershell
+  if ($N -isnot [int] -or $N -lt 1) { throw 'Set a positive integer file count.' }
+  $bulk = New-Item -ItemType Directory -Path (Join-Path $selected 'bulk') -ErrorAction Stop
+  for ($i = 1; $i -le $N; $i++) {
+      [IO.File]::WriteAllBytes((Join-Path $bulk.FullName ('f{0:D5}.txt' -f $i)), [byte[]](0x41..0x44))
+  }
+  ```
+
+  Verify `4 + N` files and 4 descendant directories in the settled baseline.
+  Use the administrator's [Stop and Start procedure](windows-service.md#3-manage-diagnose-and-uninstall)
+  to trigger scans on the same eligible root. In one trial, exit Desktop on an
+  observed running generation. Bound that generation's verified finish to the
+  closed window, for example with a supported read-only IPC observation that
+  it is still running after exit and a matching startup `SCAN_COMPLETED` record
+  before relaunch. A candidate-supported `lastScanAt` tied to that generation
+  and inside the closed window can also prove this; a completion log alone
+  provides only an upper bound. In another trial have the administrator stop
+  the service while a scan is running, before verified completion, then start
+  again without changing source files.
   Optional supported reindex only queues work; confirm an actual running scan.
-  Distinguish committed cancellation from orphan recovery, corroborated by the
-  fresh worker's `WORKER_STARTUP_PASS.recovered_scans`. Require no loss in a fresh
-  counted snapshot before the new scan verifies coverage and exact expected paths
-  and counts after it completes. Post-completion counts alone or a missed running
-  window are inconclusive. This covers interruption, not traversal denial.
+
+  Capture in-flight observations before readiness; an intentionally interrupted
+  start need not produce a startup pass. Confirm the fresh startup records after
+  the recovery start. Distinguish committed cancellation from orphan recovery
+  (use `WORKER_STARTUP_PASS.recovered_scans` for the latter). Require no loss in
+  a fresh counted snapshot before the new scan verifies coverage and exact
+  paths/counts after it completes. Post-completion counts alone or a missed
+  running window are inconclusive. This covers interruption, not traversal denial.
 
 ## Evidence and teardown
 
