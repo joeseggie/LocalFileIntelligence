@@ -171,37 +171,49 @@ public sealed partial class SqliteIndexRootRepositoryTests
             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i <= $cap)
             INSERT INTO file_entries (root_id, relative_path, path_key, parent_path_key, name, extension, entry_type,
                 created_at_fs, modified_at_fs, last_seen_at, extraction_status, indexing_status)
-            SELECT $id, 'Cache\file-' || i, 'CACHE\FILE-' || i, 'CACHE', 'file-' || i, '', 'file',
+            SELECT $id, 'Cache\Nested\file-' || i, 'CACHE\NESTED\FILE-' || i, 'CACHE\NESTED', 'file-' || i, '', 'file',
                 $stamp, $stamp, $stamp, 'pending', 'pending' FROM n;
             """, ("$id", root.Id), ("$cap", cap), ("$stamp", stamp));
-        RootExclusionRules broad = new([new("Cache", true), new(@"Cache\file-1", false)]);
+        IndexPathExclusion exact = new(@"Cache\Nested\file-1", false);
+        IndexPathExclusion ancestor = new("Cache", true);
+        RootExclusionRules broad = new([ancestor, exact]);
         Assert.Equal(OwnerPolicyStatus.Limit, (await ReplaceAsync(broad)).Status);
         Assert.Equal(root, await roots.GetByIdAsync(root.Id));
         Assert.Equal(0, await CountExcludedAsync());
         Assert.Equal(0, await ScalarAsync(factory, "SELECT count(*) FROM excluded_paths;"));
 
         await ExecuteWriterAsync(factory, "UPDATE file_entries SET is_deleted = 1, deleted_at = $stamp WHERE path_key = $key;",
-            ("$stamp", stamp), ("$key", $@"CACHE\FILE-{cap + 1}"));
+            ("$stamp", stamp), ("$key", $@"CACHE\NESTED\FILE-{cap + 1}"));
         Assert.Equal(OwnerPolicyStatus.Deferred, (await ReplaceAsync(broad)).Status);
         Assert.Equal(cap, await CountExcludedAsync());
         root = Assert.IsType<IndexRoot>(await roots.GetByIdAsync(root.Id));
 
         await ExecuteWriterAsync(factory,
             "UPDATE file_entries SET is_deleted = 0, deleted_at = NULL, indexing_status = 'excluded' WHERE path_key = $key;",
-            ("$key", $@"CACHE\FILE-{cap + 1}"));
+            ("$key", $@"CACHE\NESTED\FILE-{cap + 1}"));
+
+        RootExclusionRules nested = new([ancestor, exact, new(@"Cache\Nested", true)]);
+        Assert.Empty(SqliteIndexRootRepository.PlanOwnerTransitionRanges(broad, nested));
+        Assert.Empty(SqliteIndexRootRepository.PlanOwnerTransitionRanges(nested, broad));
+        Assert.Equal(OwnerPolicyStatus.Deferred, (await ReplaceAsync(nested)).Status);
+        root = Assert.IsType<IndexRoot>(await roots.GetByIdAsync(root.Id));
+        Assert.Equal(OwnerPolicyStatus.ConfirmationRequired, (await ReplaceAsync(broad, confirmExpansion: false)).Status);
+        Assert.Equal(OwnerPolicyStatus.Deferred, (await ReplaceAsync(broad)).Status);
+        root = Assert.IsType<IndexRoot>(await roots.GetByIdAsync(root.Id));
+
         Assert.Equal(OwnerPolicyStatus.Limit, (await ReplaceAsync(new([]))).Status);
         Assert.Equal(root, await roots.GetByIdAsync(root.Id));
         Assert.Equal(cap + 1, await CountExcludedAsync());
         Assert.Equal(2, await ScalarAsync(factory, "SELECT count(*) FROM excluded_paths;"));
 
-        Assert.Equal(OwnerPolicyStatus.Deferred, (await ReplaceAsync(new([new(@"Cache\file-1", false)]))).Status);
+        Assert.Equal(OwnerPolicyStatus.Deferred, (await ReplaceAsync(new([exact]))).Status);
         Assert.Equal(1, await CountExcludedAsync());
         Assert.Equal(0, await ScalarAsync(factory, "SELECT count(*) FROM index_jobs;"));
         await AssertFtsIntegrityAsync(factory);
 
         Task<long> CountExcludedAsync() => ScalarAsync(factory, "SELECT count(*) FROM file_entries WHERE indexing_status = 'excluded';");
-        Task<OwnerPolicyWrite> ReplaceAsync(RootExclusionRules rules) =>
-            roots.ReplaceOwnerPolicyAsync(root, rules, true, credential, root.CreatedAt, _ => false, default);
+        Task<OwnerPolicyWrite> ReplaceAsync(RootExclusionRules rules, bool confirmExpansion = true) =>
+            roots.ReplaceOwnerPolicyAsync(root, rules, confirmExpansion, credential, root.CreatedAt, _ => false, default);
     }
 
     private static async Task<IpcCredential> SeedControlAsync(SqliteConnectionFactory factory)

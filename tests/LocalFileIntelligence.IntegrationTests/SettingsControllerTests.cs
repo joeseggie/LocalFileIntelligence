@@ -179,8 +179,12 @@ public sealed class SettingsControllerTests
         await controller.LoadIntervalAsync(test.Token);
         controller.SetIntervalDraft(60);
         Task saving = controller.SaveIntervalAsync(test.Token);
+        Assert.True(controller.State.Busy);
         await entered.Task.WaitAsync(test.Token);
         Assert.Throws<InvalidOperationException>(() => { _ = controller.SaveIntervalAsync(test.Token); });
+        Assert.Throws<InvalidOperationException>(() => { _ = controller.LoadIntervalAsync(test.Token); });
+        Assert.Throws<InvalidOperationException>(() => controller.SetIntervalDraft(90));
+        Assert.Equal(60, controller.State.DraftInterval);
         await controller.DisposeAsync().AsTask().WaitAsync(test.Token);
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => saving);
         Assert.Single(client.Saves);

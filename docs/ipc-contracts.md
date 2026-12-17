@@ -348,8 +348,9 @@ Redacted owner activity remains a later control operation for LFI-064.
 
 `ManagedRoot` includes `rootId`, recorded `canonicalPath`, `displayName`,
 `enabled`, `status`, `policyRevision`, `indexRevision`, and nullable
-`lastScanAt`, not physical identifiers. Include disabled registrations. Page in ascending root ID; reduce the
-page to fit the frame and return the last emitted ID only if more remain.
+`lastScanAt`, not physical identifiers. Include disabled registrations. Page in
+ascending root ID; reduce the page to fit the negotiated reply frame and return
+the last emitted ID only if more remain.
 Enrollment rejects overlap with the guarded service storage in either direction.
 New registrations are disabled/pending; repeating enrollment for the same path
 and identity returns the existing registration unchanged. Removal unregisters
@@ -386,6 +387,8 @@ An exclusions read returns the registered root's rules and policy revision from
 one snapshot. A replacement submits the complete list of `{relativePath, recursive}`
 rules; both rule fields are required. The server verifies added or changed names,
 returns saved long-name spellings and preserves the spelling of unmodified rules.
+Read, changed and unchanged snapshots order rules by ordinal normalized path key;
+verification errors still refer to the submitted rule order.
 Removing any rule or changing recursive to exact requires `confirmScopeExpansion:true`,
 even if another rule still covers the path. Empty `rules` clears the policy only
 with confirmation if it was nonempty. The request size cap also applies to the

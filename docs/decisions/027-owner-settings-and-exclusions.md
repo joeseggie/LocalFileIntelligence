@@ -34,13 +34,20 @@ rules; no failed draft protects a name. Keep a root disabled before editing
 when separate root controls are available and that protection is needed.
 
 Perform named verification before acquiring the writer and keep verification
-pins through commit. Recheck the bound control credential, registration and
-revision in the writer transaction. Removal or recursive-to-exact edits need
-explicit confirmation checked against current rules. Commit the new policy,
+pins through commit. Native named lookups occupy the handler's thread during
+their five-second cooperative budget; at most two control slots can do this
+concurrently. No extra thread or queue is used, and cancellation cannot interrupt
+an in-progress native call. Recheck the bound control credential, registration
+and revision in the writer transaction. Removal or recursive-to-exact edits
+need explicit confirmation checked against current rules. Commit the new policy,
 revision, marks, digest/text/FTS invalidation, stale path-job cancellation and
 eligible reconciliation marker together. Cancellation before commit rolls back;
 let an entered commit settle. Mark actual writes as committed before reply
 processing; a lost reply requires reloading affected state, not replay.
+The client also requires a settings save reply that matches the requested value
+and revision rules before adopting it. Storage faults return redacted
+`SERVICE_UNAVAILABLE` and use the correlated `settings_storage_failed` diagnostic
+when the settings reply is released.
 
 Effective policy edits create fresh demand (prior-policy floors do not transfer).
 Paused or disabled roots can catch up when eligible: a terminal scan under an
@@ -56,17 +63,23 @@ decoder now enforces each operation's introducing minor, including minor 1 for
 `get_dashboard_status`. Public writers require/emit `Current`; negotiated writers
 use their selected minor.
 An optional fixed reason and bounded input-rule index is carried only by the
-new exclusion write's rule failure. The MCP schemas and SQLite schema do not
-change. Desktop uses only IPC; the rendered page, accessibility checks and
-XAML boundary guard depend on LFI-060. Production credential provisioning
-remains deferred.
+new exclusion write's rule failure. Saved snapshots use ordinal normalized-key
+order regardless of whether the result is a read, an edit or a no-op. The MCP
+schemas and SQLite schema do not change. Desktop uses only IPC. The LFI-060 page
+must disable and guard load/save commands and draft inputs while
+`SettingsController.State.Busy` is true; overlapping controller calls are
+rejected rather than queued. The rendered page, accessibility checks and XAML
+boundary guard depend on LFI-060. Production credential provisioning remains
+deferred.
 
 Rules retain their existing count and path limits plus the encoded request
 budget. Named lookups have a cooperative time/work cap. Bound one atomic edit
-to 50,000 live rows that actually change exclusion status. For larger edits,
-use smaller independent changes only if they preserve the intended policy;
-single oversized changes are not supported. This does not guarantee latency
-under contention or for large stored text.
+to 50,000 live rows that actually change exclusion status. Skip candidate ranges
+that are recursively excluded by both the old and new policies. For larger
+edits, use smaller independent changes only if they preserve the intended
+policy; single oversized changes are not supported. This does not guarantee
+latency under contention, with many unchanged rows in a changed range, or for
+large stored text.
 
 The opt-in Release fixture used fixed NTFS and 50,003 synthetic indexed rows
 with short stored text. `EXPLAIN QUERY PLAN` used the `(root_id, path_key)` index

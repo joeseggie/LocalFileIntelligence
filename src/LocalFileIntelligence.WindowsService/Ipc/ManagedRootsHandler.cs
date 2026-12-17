@@ -6,7 +6,7 @@ namespace LocalFileIntelligence.WindowsService.Ipc;
 
 internal sealed class ManagedRootsHandler(IIndexRootRepository roots)
 {
-    internal async ValueTask<PipeReply> ReadAsync(PipeRequestContext _, IpcRequest request, CancellationToken token)
+    internal async ValueTask<PipeReply> ReadAsync(PipeRequestContext context, IpcRequest request, CancellationToken token)
     {
         if (request is not IpcRequest<ListManagedRootsRequest> list)
         {
@@ -25,8 +25,8 @@ internal sealed class ManagedRootsHandler(IIndexRootRepository roots)
             try
             {
                 byte[] encoded = IpcJson.WriteResponse(IpcResponse<ListManagedRootsResult>.Success(
-                    IpcProtocolVersion.Current, request.RequestId, page), IpcEndpoint.Control, request.Operation,
-                    request.RequestId, policy: null, allowSizeFallback: false);
+                    request.ProtocolVersion, request.RequestId, page), context.Endpoint, request.Operation,
+                    request.RequestId, context.VersionPolicy, allowSizeFallback: false);
                 CryptographicOperations.ZeroMemory(encoded);
                 return new PipeReply.Result<ListManagedRootsResult>(page);
             }

@@ -12,7 +12,7 @@ internal enum PipeReason
     FirstInstanceDenied, BindFailed, InstanceLost, FastRetriesExhausted, Recovered,
     InvalidLength, TruncatedFrame, ConnectionFailed, InvalidRequest, PayloadTooLarge, UnknownOperation,
     VersionMismatch, AccessDenied, AuthenticationUnavailable, AuthenticationFailed, PeerRejected, AuthorizationStoreFailed,
-    GrantRevoked, CodecFailed, HandlerFailed, InvalidReply,
+    GrantRevoked, CodecFailed, HandlerFailed, SettingsStorageFailed, InvalidReply,
     HandshakeTimeout, IdleTimeout, RequestDeadline,
 }
 

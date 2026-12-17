@@ -150,8 +150,8 @@ retires the pair and triggers bounded retries without stopping indexing.
   Responses match the ID and echo the operation on success, or carry a stable
   error. [ADR-025](decisions/025-ipc-negotiation-and-request-lifecycle.md) pins the
   same-major handshake selection in both directions and rejects version drift.
-  IPC 1.1 adds `get_dashboard_status`; 1.2 adds root listing, local settings, and
-  exclusion edits. The existing 1.0 operations remain compatible.
+  IPC 1.1 adds `get_dashboard_status`; 1.2 adds local settings and exclusion
+  edits. The now-hosted root listing keeps its 1.0 contract.
 - Four query slots and two control slots, one in-flight request per connection,
   no application accept queue. Both use a 10-second request deadline and reuse
   healthy handles across disconnects. See [runtime behavior](ipc-contracts.md#hosted-transport).

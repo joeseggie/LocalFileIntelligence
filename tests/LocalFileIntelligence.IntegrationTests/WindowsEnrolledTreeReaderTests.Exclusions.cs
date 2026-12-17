@@ -140,7 +140,7 @@ public sealed partial class WindowsEnrolledTreeReaderTests
         OwnerExclusionEditor editor = new(roots, verifier, _ => false, clock);
         OwnerSettingsHandler handler = new(new SqliteLocalSettingsRepository(database), roots, editor, clock,
             _ => throw new InvalidOperationException("The budget expired before saving."));
-        PipeRequestContext context = new(Guid.NewGuid(), credential.Id, IpcEndpoint.Control, [], credential);
+        PipeRequestContext context = new(Guid.NewGuid(), credential.Id, IpcEndpoint.Control, [], credential, IpcVersionPolicy.Default);
         IpcRequest<ReplaceRootExclusionsRequest> request = new(IpcProtocolVersion.Current, Guid.NewGuid(), ControlOperations.ReplaceRootExclusions,
             new() { RootId = root.Id, ExpectedPolicyRevision = root.PolicyRevision, Rules = [new() { RelativePath = "entry.txt", Recursive = false }] });
         var failure = Assert.IsType<PipeReply.Failure>(await handler.HandleAsync(context, request, default));

@@ -299,8 +299,11 @@ LFI-066 exposes owner-only settings and exclusion edits over IPC 1.2. Configurat
 CLI and startup do not set these values. Synthetic fixed-NTFS tests use seeded
 credentials and the live foreground transport; test-only credential composition
 must not ship as a production fallback. The headless settings controller reloads
-uncertain writes and yields the dashboard pipe slot to mutations. Rendered-page
-interaction, accessibility/DPI checks and XAML architecture coverage await LFI-060.
+uncertain writes and yields the dashboard pipe slot to mutations. In LFI-060,
+disable and guard load/save commands and draft inputs while the controller's
+`State.Busy` is true, including keyboard shortcuts and repeated activation.
+Rendered-page interaction, accessibility/DPI checks and XAML architecture
+coverage await LFI-060.
 
 To measure the verified recursive edit at the 50,000-live-row limit, run from
 the repository root after a Release build:

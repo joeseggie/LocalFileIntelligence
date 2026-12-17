@@ -12,7 +12,7 @@ namespace LocalFileIntelligence.WindowsService.Ipc;
 
 internal sealed record VerifiedPipeClient(IpcCredential Credential, DeclaredLocality Locality);
 internal sealed record PipeRequestContext(Guid SessionId, long ClientId, IpcEndpoint Endpoint,
-    IReadOnlyList<IpcRootGrant> Grants, IpcCredential Credential);
+    IReadOnlyList<IpcRootGrant> Grants, IpcCredential Credential, IpcVersionPolicy VersionPolicy);
 
 internal enum PipeScopeKind { Root, File, Aggregate }
 internal readonly record struct PipeRootAccess(long RootId, bool Content = false);

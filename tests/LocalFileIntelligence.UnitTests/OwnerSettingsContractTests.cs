@@ -45,6 +45,19 @@ public sealed class OwnerSettingsContractTests
         Assert.Equal(IpcErrorCodes.InvalidRequest, Assert.IsType<IpcRequestReadResult.Rejected>(Read(operation, payload)).Error.Code);
 
     [Theory]
+    [InlineData(IpcErrorCodes.ExclusionPathUnverified, null, ExclusionRuleFailure.Missing)]
+    [InlineData(IpcErrorCodes.ServiceUnavailable, 0, ExclusionRuleFailure.Missing)]
+    [InlineData(IpcErrorCodes.ExclusionPathUnverified, -1, ExclusionRuleFailure.Missing)]
+    [InlineData(IpcErrorCodes.ExclusionPathUnverified, 256, ExclusionRuleFailure.Missing)]
+    [InlineData(IpcErrorCodes.ExclusionPathUnverified, 0, (ExclusionRuleFailure)99)]
+    public void InvalidRuleDetailsAreArgumentErrorsForTheWriter(string code, int? index, ExclusionRuleFailure reason)
+    {
+        ExclusionRuleError? detail = index is int row ? new() { Index = row, Reason = reason } : null;
+        var error = Assert.Throws<ArgumentException>(() => IpcError.Create(code, Correlation, false, detail));
+        Assert.Equal("exclusionRule", error.ParamName);
+    }
+
+    [Theory]
     [InlineData(0, "missing", true)]
     [InlineData(255, "alias", true)]
     [InlineData(-1, "invalid", false)]

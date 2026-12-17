@@ -177,6 +177,50 @@ public sealed partial class NamedPipeClientTests
     }
 
     [WindowsTheory]
+    [InlineData(60, true, 75, false, OwnerSettingsStatus.OutcomeUnknown)]
+    [InlineData(30, false, 30, true, OwnerSettingsStatus.OutcomeUnknown)]
+    [InlineData(null, false, 30, true, OwnerSettingsStatus.OutcomeUnknown)]
+    [InlineData(null, false, 60, false, OwnerSettingsStatus.OutcomeUnknown)]
+    [InlineData(30, true, 30, true, OwnerSettingsStatus.Ready)]
+    [InlineData(null, false, 30, false, OwnerSettingsStatus.Ready)]
+    public async Task OwnerSettingsClientRequiresAReplyConsistentWithTheSave(int? requestedMinutes, bool expectDefaultRevision,
+        int replyMinutes, bool replyHasDefaultRevision, OwnerSettingsStatus expected)
+    {
+        using CancellationTokenSource test = new(Limit);
+        using Peer peer = new(IpcEndpoint.Control);
+        OwnerSettingsClient client = new(() => peer.CreateClient(Verified));
+        Task accepting = peer.Pipe.WaitForConnectionAsync(test.Token);
+        UpdateLocalSettingsRequest edit = requestedMinutes.HasValue
+            ? new() { IntervalMinutes = requestedMinutes, ExpectedRevision = expectDefaultRevision ? Guid.Empty : Guid.NewGuid() }
+            : new() { ResetMalformed = true };
+        var saving = client.SaveAsync(edit, test.Token);
+        await accepting;
+        IpcRequest opening = await peer.ReadAsync(hasSession: false, test.Token);
+        await peer.ReplyToHandshakeAsync(opening, test.Token);
+        IpcRequest request = await peer.ReadAsync(hasSession: true, test.Token);
+        Assert.Equal(ControlOperations.UpdateLocalSettings, request.Operation);
+        Guid revision = replyHasDefaultRevision ? Guid.Empty : Guid.NewGuid();
+        await peer.ReplyAsync(request, new PipeReply.Result<LocalSettingsSnapshot>(new()
+        {
+            IntervalMinutes = replyMinutes,
+            Revision = revision,
+        }), test.Token);
+
+        var outcome = await saving.WaitAsync(test.Token);
+        Assert.Equal(expected, outcome.Status);
+        if (expected == OwnerSettingsStatus.Ready)
+        {
+            var snapshot = Assert.IsType<LocalSettingsSnapshot>(outcome.Value);
+            Assert.Equal((replyMinutes, revision), (snapshot.IntervalMinutes, snapshot.Revision));
+        }
+        else
+        {
+            Assert.Null(outcome.Value);
+        }
+        await AssertClosedAsync(peer.Pipe, test.Token);
+    }
+
+    [WindowsTheory]
     [InlineData("missing-sid", DashboardReadState.ClientStateError)]
     [InlineData("factory-argument", DashboardReadState.ClientStateError)]
     [InlineData("unverified", DashboardReadState.IdentityUnverified)]

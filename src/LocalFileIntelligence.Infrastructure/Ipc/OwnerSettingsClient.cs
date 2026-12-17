@@ -44,7 +44,11 @@ public sealed class OwnerSettingsClient : IOwnerSettingsClient
         ExchangeAsync<GetLocalSettingsRequest, LocalSettingsSnapshot>(ControlOperations.GetLocalSettings, new(), false, token);
 
     public Task<OwnerSettingsOutcome<LocalSettingsSnapshot>> SaveAsync(UpdateLocalSettingsRequest edit, CancellationToken token) =>
-        ExchangeAsync<UpdateLocalSettingsRequest, LocalSettingsSnapshot>(ControlOperations.UpdateLocalSettings, edit, true, token);
+        ExchangeAsync<UpdateLocalSettingsRequest, LocalSettingsSnapshot>(ControlOperations.UpdateLocalSettings, edit, true, token,
+            snapshot => edit.ResetMalformed == true
+                ? snapshot.IntervalMinutes == LocalIndexSettings.DefaultInterval && snapshot.Revision != Guid.Empty
+                : snapshot.IntervalMinutes == edit.IntervalMinutes
+                    && (snapshot.Revision != Guid.Empty || snapshot.Revision == edit.ExpectedRevision));
 
     public Task<OwnerSettingsOutcome<ListManagedRootsResult>> ListRootsAsync(long afterRootId, CancellationToken token) =>
         ExchangeAsync<ListManagedRootsRequest, ListManagedRootsResult>(ControlOperations.ListManagedRoots, new() { AfterRootId = afterRootId },

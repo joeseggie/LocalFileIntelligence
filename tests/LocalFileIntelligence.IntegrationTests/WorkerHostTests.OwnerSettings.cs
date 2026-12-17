@@ -4,11 +4,13 @@ using System.Security.Principal;
 using LocalFileIntelligence.Application.Persistence;
 using LocalFileIntelligence.Contracts.V1;
 using LocalFileIntelligence.Core.Configuration;
+using LocalFileIntelligence.Desktop.Settings;
 using LocalFileIntelligence.Indexer;
 using LocalFileIntelligence.Infrastructure.Identity;
 using LocalFileIntelligence.Infrastructure.Ipc;
 using LocalFileIntelligence.Storage;
 using LocalFileIntelligence.WindowsService;
+using static LocalFileIntelligence.IntegrationTests.NamedPipeEndpointTests;
 using static LocalFileIntelligence.IntegrationTests.PipeAuthorizationFixture;
 using static LocalFileIntelligence.IntegrationTests.RootTreeEnumeratorTests;
 using static LocalFileIntelligence.IntegrationTests.SqliteConnectionFactoryTests;
@@ -22,6 +24,7 @@ public sealed partial class WorkerHostTests
     {
         string selected = CreateDirectory("synthetic-exclusions");
         string another = CreateDirectory("synthetic-second-registration");
+        Directory.CreateDirectory(Path.Combine(selected, "Cache"));
         Directory.CreateDirectory(Path.Combine(selected, "Mixed", "Folder"));
         IndexRoot root;
         IndexRoot second;
@@ -48,12 +51,16 @@ public sealed partial class WorkerHostTests
             Assert.Collection(listed.Roots,
                 first => { Assert.Equal(root.Id, first.RootId); Assert.False(first.Enabled); },
                 last => Assert.Equal(second.Id, last.RootId));
-            await using (NamedPipeClient paging = new(owner, IpcEndpoint.Control, instance, self.SafeHandle, ReadFixtureCapability))
+            using (var paging = NewClient(PipeNames.For(owner.Value, instance), IpcEndpoint.Control))
             {
+                IpcProtocolVersion pin = new(1, 0);
                 await paging.ConnectAsync(stop.Token);
-                Assert.NotNull((await paging.OpenControlSessionAsync(stop.Token)).Result);
-                var page = Assert.IsType<ListManagedRootsResult>((await paging.SendAsync<ListManagedRootsRequest, ListManagedRootsResult>(
-                    ControlOperations.ListManagedRoots, new() { Limit = 1 }, stop.Token)).Result);
+                await OpenAsync(paging, IpcEndpoint.Control, stop.Token, pin, pin);
+                Guid requestId = await SendAsync(paging, ControlOperations.ListManagedRoots, new ListManagedRootsRequest { Limit = 1 }, stop.Token, pin);
+                var response = await ReplyAsync<ListManagedRootsResult>(paging, IpcEndpoint.Control, ControlOperations.ListManagedRoots,
+                    requestId, stop.Token);
+                Assert.Equal(pin, response.ProtocolVersion);
+                var page = Assert.IsType<ListManagedRootsResult>(response.Result);
                 Assert.Equal(root.Id, Assert.Single(page.Roots).RootId);
                 Assert.Equal(root.Id, page.NextAfterRootId);
                 var continuation = Assert.IsType<ListManagedRootsResult>((await client.ListRootsAsync(root.Id, stop.Token)).Value);
@@ -75,15 +82,33 @@ public sealed partial class WorkerHostTests
                 [new() { RelativePath = "mixed/folder", Recursive = true }])).Value);
             Assert.Equal(ExclusionReconciliation.Deferred, changed.Reconciliation);
             Assert.Equal(@"Mixed\Folder", Assert.Single(changed.Snapshot.Rules).RelativePath);
-            var loaded = Assert.IsType<RootExclusionsSnapshot>((await client.ReadExclusionsAsync(root.Id, stop.Token)).Value);
-            Assert.True(loaded.PolicyRevision > listed.Roots[0].PolicyRevision);
-            Assert.Equal(@"Mixed\Folder", Assert.Single(loaded.Rules).RelativePath);
+            RootExclusionsSnapshot loaded;
+            await using (SettingsController controller = new(client, new()))
+            {
+                await controller.LoadExclusionsAsync(root.Id, token: stop.Token);
+                Assert.Equal(changed.Snapshot.PolicyRevision, controller.State.SavedPolicy?.PolicyRevision);
+                Assert.Equal(@"Mixed\Folder", Assert.Single(controller.State.DraftRules).RelativePath);
+
+                controller.SetExclusionDraft([SettingsController.NewFolderRule("cache"), .. controller.State.DraftRules]);
+                await controller.SaveExclusionsAsync(false, stop.Token);
+                Assert.Equal(ExclusionReconciliation.Deferred, controller.State.Reconciliation);
+                Assert.Equal(["Cache", @"Mixed\Folder"], controller.State.DraftRules.Select(static rule => rule.RelativePath));
+
+                await controller.SaveExclusionsAsync(false, stop.Token);
+                Assert.Equal(ExclusionReconciliation.Unchanged, controller.State.Reconciliation);
+                Assert.Equal(["Cache", @"Mixed\Folder"], controller.State.DraftRules.Select(static rule => rule.RelativePath));
+
+                await controller.LoadExclusionsAsync(root.Id, token: stop.Token);
+                loaded = Assert.IsType<RootExclusionsSnapshot>(controller.State.SavedPolicy);
+                Assert.Equal(changed.Snapshot.PolicyRevision + 1, loaded.PolicyRevision);
+                Assert.Equal(["Cache", @"Mixed\Folder"], controller.State.DraftRules.Select(static rule => rule.RelativePath));
+            }
 
             const string missing = "private-synthetic-not-present.txt";
             var unverified = await SaveAsync(loaded.PolicyRevision, [.. loaded.Rules, new() { RelativePath = missing, Recursive = false }]);
             Assert.Equal(OwnerSettingsStatus.RuleUnverified, unverified.Status);
             var detail = Assert.IsType<ExclusionRuleError>(unverified.Error?.ExclusionRule);
-            Assert.Equal((1, ExclusionRuleFailure.Missing), (detail.Index, detail.Reason));
+            Assert.Equal((loaded.Rules.Count, ExclusionRuleFailure.Missing), (detail.Index, detail.Reason));
             Assert.DoesNotContain(missing, unverified.Error?.Message);
 
             Directory.Move(selected, selected + "-old");
@@ -117,6 +142,65 @@ public sealed partial class WorkerHostTests
                 Rules = rules,
                 ConfirmScopeExpansion = confirm,
             }, stop.Token);
+    }
+
+    [WindowsFact]
+    public async Task OwnerPolicyStorageFaultReportsARedactedCorrelatedFailure()
+    {
+        const string privateDetail = "private-synthetic-exclusion-storage-fault";
+        string selected = CreateDirectory("synthetic-exclusion-storage");
+        Directory.CreateDirectory(Path.Combine(selected, "Cache"));
+        IndexRoot root;
+        using (SqliteConnectionFactory seed = await CreateMigratedAsync(Data))
+        {
+            root = await EnrollAsync(new(seed), selected, enabled: false);
+            await SeedCredentialAsync(seed, IpcEndpoint.Control);
+            await ExecuteAsync(seed,
+                $"""
+                CREATE TRIGGER synthetic_reject_exclusion BEFORE INSERT ON excluded_paths
+                BEGIN SELECT RAISE(ABORT, '{privateDetail}'); END;
+                """);
+        }
+
+        using Process self = Process.GetCurrentProcess();
+        Guid instance = Guid.NewGuid();
+        SecurityIdentifier owner = new(WindowsServiceTokenFactsReader.ReadPrimaryUserSid());
+        using CancellationTokenSource stop = new(TestTimeout);
+        TaskCompletionSource idle = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        using StartupOutput output = new(() => idle.TrySetResult());
+        using StringWriter error = new(CultureInfo.InvariantCulture);
+        Task<int> host = RunForegroundAsync(Data, output, error, stop.Token, new(Ipc: new(NameSuffix: instance)));
+        OwnerSettingsClient client = new(() => new(owner, IpcEndpoint.Control, instance, self.SafeHandle, ReadFixtureCapability));
+        IpcError failure;
+        try
+        {
+            await idle.Task.WaitAsync(stop.Token);
+            var attempted = await client.ReplaceExclusionsAsync(new()
+            {
+                RootId = root.Id,
+                ExpectedPolicyRevision = root.PolicyRevision,
+                Rules = [new() { RelativePath = "Cache", Recursive = true }],
+            }, stop.Token);
+            Assert.Equal(OwnerSettingsStatus.Unavailable, attempted.Status);
+            failure = Assert.IsType<IpcError>(attempted.Error);
+            Assert.Equal(IpcErrorCodes.ServiceUnavailable, failure.Code);
+            Assert.False(failure.Retryable);
+            Assert.DoesNotContain(privateDetail, failure.Message);
+
+            var reloaded = Assert.IsType<RootExclusionsSnapshot>((await client.ReadExclusionsAsync(root.Id, stop.Token)).Value);
+            Assert.Equal(root.PolicyRevision, reloaded.PolicyRevision);
+            Assert.Empty(reloaded.Rules);
+        }
+        finally
+        {
+            await stop.CancelAsync();
+            Assert.Equal(0, await host.WaitAsync(TestTimeout));
+        }
+        Assert.Empty(error.ToString());
+        var diagnostic = Assert.Single(ReadDiagnostics(Data), entry => WorkerDiagnosticsTests.Code(entry) == "IPC_REQUEST_FAILED"
+            && entry.GetProperty("correlation_id").GetGuid() == failure.CorrelationId);
+        Assert.Equal("settings_storage_failed", diagnostic.GetProperty("ipc_reason").GetString());
+        Assert.DoesNotContain(privateDetail, diagnostic.GetRawText());
     }
 
     [WindowsFact]

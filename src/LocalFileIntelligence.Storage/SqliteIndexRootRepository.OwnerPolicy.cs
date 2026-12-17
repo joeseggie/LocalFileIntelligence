@@ -100,48 +100,23 @@ public sealed partial class SqliteIndexRootRepository
     private static async Task<ExclusionTransitions?> FindTransitionsAsync(SqliteTransaction tx, long id,
         RootExclusionRules previous, RootExclusionRules replacement, CancellationToken token)
     {
-        var affected = previous.Rules.Where(rule => !replacement.Contains(rule))
-            .Concat(replacement.Rules.Where(rule => !previous.Contains(rule)))
-            .GroupBy(static rule => rule.PathKey, StringComparer.Ordinal)
-            .Select(static group => (Key: group.Key, Recursive: group.Any(static rule => rule.Recursive))).ToArray();
-        HashSet<string> subtrees = affected.Where(static rule => rule.Recursive).Select(static rule => rule.Key)
-            .ToHashSet(StringComparer.Ordinal);
         ExclusionTransitions transitions = new([], []);
         await using SqliteCommand command = (tx.Connection ?? throw new InvalidOperationException("The writer is closed.")).CreateCommand();
         command.Transaction = tx;
         command.Parameters.AddWithValue("$root", id);
         SqliteParameter key = command.Parameters.Add("$key", SqliteType.Text);
         SqliteParameter after = command.Parameters.Add("$after", SqliteType.Text);
-        foreach (var rule in affected)
+        foreach (var (path, recursive) in PlanOwnerTransitionRanges(previous, replacement))
         {
-            if (CoveredByAncestor(rule.Key))
-            {
-                continue;
-            }
-
-            key.Value = rule.Key;
+            key.Value = path;
             after.Value = string.Empty;
             if (!await ReadRangeAsync(OwnerTransitionPoint, paged: false).ConfigureAwait(false)
-                || (rule.Recursive && !await ReadRangeAsync(OwnerTransitionRange, paged: true).ConfigureAwait(false)))
+                || (recursive && !await ReadRangeAsync(OwnerTransitionRange, paged: true).ConfigureAwait(false)))
             {
                 return null;
             }
         }
         return transitions;
-
-        bool CoveredByAncestor(string path)
-        {
-            var lookup = subtrees.GetAlternateLookup<ReadOnlySpan<char>>();
-            ReadOnlySpan<char> span = path;
-            foreach (Range component in span.Split('\\'))
-            {
-                if (component.End.Value < span.Length && lookup.Contains(span[..component.End.Value]))
-                {
-                    return true;
-                }
-            }
-            return false;
-        }
 
         async Task<bool> ReadRangeAsync(string sql, bool paged)
         {
@@ -183,6 +158,34 @@ public sealed partial class SqliteIndexRootRepository
             }
             while (paged && count == TransitionPageSize);
             return true;
+        }
+    }
+
+    internal static (string Key, bool Recursive)[] PlanOwnerTransitionRanges(RootExclusionRules previous, RootExclusionRules replacement)
+    {
+        var affected = previous.Rules.Where(rule => !replacement.Contains(rule))
+            .Concat(replacement.Rules.Where(rule => !previous.Contains(rule)))
+            .GroupBy(static rule => rule.PathKey, StringComparer.Ordinal)
+            // A recursive match in both policies fixes coverage for the entire candidate subtree.
+            .Where(group => previous.MatchKey(group.Key) != ExclusionMatch.Recursive
+                || replacement.MatchKey(group.Key) != ExclusionMatch.Recursive)
+            .Select(static group => (Key: group.Key, Recursive: group.Any(static rule => rule.Recursive))).ToArray();
+        HashSet<string> subtrees = affected.Where(static rule => rule.Recursive).Select(static rule => rule.Key)
+            .ToHashSet(StringComparer.Ordinal);
+        return affected.Where(rule => !CoveredByAncestor(rule.Key)).ToArray();
+
+        bool CoveredByAncestor(string path)
+        {
+            var lookup = subtrees.GetAlternateLookup<ReadOnlySpan<char>>();
+            ReadOnlySpan<char> span = path;
+            foreach (Range component in span.Split('\\'))
+            {
+                if (component.End.Value < span.Length && lookup.Contains(span[..component.End.Value]))
+                {
+                    return true;
+                }
+            }
+            return false;
         }
     }
 

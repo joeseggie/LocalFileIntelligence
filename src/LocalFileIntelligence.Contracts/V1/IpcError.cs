@@ -80,9 +80,7 @@ public sealed class IpcError
     internal IpcError(string code, string message, bool retryable, Guid correlationId, ExclusionRuleError? exclusionRule = null)
     {
         if (!IpcPayloadValidation.IsErrorCode(code) || !IpcPayloadValidation.Text(message, 1, 512)
-            || correlationId == Guid.Empty
-            || (code == IpcErrorCodes.ExclusionPathUnverified) != (exclusionRule is not null)
-            || exclusionRule is { } rule && (rule.Index is < 0 or >= 256 || !Enum.IsDefined(rule.Reason)))
+            || correlationId == Guid.Empty || !ValidExclusionDetail(code, exclusionRule))
         {
             throw new JsonException();
         }
@@ -118,8 +116,19 @@ public sealed class IpcError
             throw new ArgumentException("This IPC error cannot be retried.", nameof(retryable));
         }
 
+        if (!ValidExclusionDetail(code, exclusionRule))
+        {
+            throw new ArgumentException("Exclusion verification errors require a valid rule index and reason; other errors cannot carry rule detail.",
+                nameof(exclusionRule));
+        }
+
         return new(code, message, retryable, correlationId, exclusionRule);
     }
+
+    private static bool ValidExclusionDetail(string code, ExclusionRuleError? exclusionRule) =>
+        code == IpcErrorCodes.ExclusionPathUnverified
+            ? exclusionRule is { Index: >= 0 and < 256 } && Enum.IsDefined(exclusionRule.Reason)
+            : exclusionRule is null;
 }
 
 public sealed class IpcProtocolException : Exception

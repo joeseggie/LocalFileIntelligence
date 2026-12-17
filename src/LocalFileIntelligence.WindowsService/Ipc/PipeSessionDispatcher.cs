@@ -39,6 +39,8 @@ internal abstract record PipeReply
 
     internal sealed record Failure(string Code, bool Retryable = false, ExclusionRuleError? Rule = null) : PipeReply
     {
+        internal PipeReason? DiagnosticReason { get; init; }
+
         internal override byte[] Encode(IpcEndpoint endpoint, IpcRequest request, Guid correlationId,
             IpcProtocolVersion version, IpcVersionPolicy policy) =>
             IpcJson.WriteOperationError(version, request.RequestId, IpcError.Create(Code, correlationId, Retryable, Rule),
@@ -219,6 +221,11 @@ internal sealed class PipeSessionDispatcher(
                         }
 
                         return;
+                    }
+
+                    if (prepared?.DiagnosticReason is { } reason)
+                    {
+                        Report(reason);
                     }
 
                     if (!await WriteAsync(prepared?.Body ?? throw new InvalidOperationException("The IPC reply is missing."), token)
@@ -466,7 +473,8 @@ internal sealed class PipeSessionDispatcher(
                 }
 
                 IpcCredential credential = session.Client.Credential;
-                reply = await handler(new(session.Id, credential.Id, session.Endpoint, admitted, credential), request, token).ConfigureAwait(false);
+                reply = await handler(new(session.Id, credential.Id, session.Endpoint, admitted, credential, _versionPolicy),
+                    request, token).ConfigureAwait(false);
             }
 
             committed = endpoint == IpcEndpoint.Control && reply?.Committed == true;
@@ -516,7 +524,7 @@ internal sealed class PipeSessionDispatcher(
                 }
             }
 
-            PreparedReply prepared = new(body, opened);
+            PreparedReply prepared = new(body, opened, DiagnosticReason: (reply as PipeReply.Failure)?.DiagnosticReason);
             body = null;
             return prepared;
         }
@@ -569,7 +577,7 @@ internal sealed class PipeSessionDispatcher(
     };
 
     private sealed record PreparedReply(byte[]? Body = null, PipeSession? Session = null,
-        PipeRejection? Rejection = null, bool Committed = false) : IDisposable
+        PipeRejection? Rejection = null, bool Committed = false, PipeReason? DiagnosticReason = null) : IDisposable
     {
         public void Dispose()
         {

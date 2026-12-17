@@ -12,6 +12,7 @@ internal sealed class OwnerSettingsHandler(ILocalSettingsRepository settings, IO
 {
     internal async ValueTask<PipeReply> HandleAsync(PipeRequestContext context, IpcRequest request, CancellationToken token)
     {
+        PipeReply reply;
         try
         {
             switch (request)
@@ -21,11 +22,8 @@ internal sealed class OwnerSettingsHandler(ILocalSettingsRepository settings, IO
                 case IpcRequest<UpdateLocalSettingsRequest> update:
                     LocalSettingsWrite saved = await settings.SaveAsync(update.Payload.IntervalMinutes, update.Payload.ExpectedRevision,
                         update.Payload.ResetMalformed == true, context.Credential, clock.GetUtcNow(), token).ConfigureAwait(false);
-                    if (saved.Committed)
-                    {
-                        wake(false);
-                    }
-                    return Settings(saved.State) with { Committed = saved.Committed };
+                    reply = Settings(saved.State) with { Committed = saved.Committed };
+                    break;
                 case IpcRequest<RootIdRequest> read:
                     OwnerPolicyRead policy = await policies.ReadOwnerPolicyAsync(read.Payload.RootId, token).ConfigureAwait(false);
                     return policy is { Status: OwnerPolicyStatus.Current, Root: { } root, Rules: { } rules }
@@ -37,11 +35,7 @@ internal sealed class OwnerSettingsHandler(ILocalSettingsRepository settings, IO
                         ExclusionEdits.ToDomain(edit.Rules).ToArray(), edit.ConfirmScopeExpansion, context.Credential,
                         canonical => ExclusionEdits.FitsReplacement(edit.RootId, ExclusionEdits.ToWire(canonical)), token)
                         .ConfigureAwait(false);
-                    if (result.Committed)
-                    {
-                        wake(true);
-                    }
-                    return result.Snapshot is { } snapshot
+                    reply = result.Snapshot is { } snapshot
                         ? new PipeReply.Result<ReplaceRootExclusionsResult>(new()
                         {
                             Snapshot = Snapshot(snapshot),
@@ -55,6 +49,7 @@ internal sealed class OwnerSettingsHandler(ILocalSettingsRepository settings, IO
                         })
                         { Committed = result.Committed }
                         : Failure(result.Status, result.RuleIndex, result.RuleIssue);
+                    break;
                 default:
                     throw new InvalidOperationException("The settings handler received a different request.");
             }
@@ -63,6 +58,17 @@ internal sealed class OwnerSettingsHandler(ILocalSettingsRepository settings, IO
         {
             return new PipeReply.Failure(IpcErrorCodes.IndexBusy, Retryable: true);
         }
+        catch (Exception error) when (error is SqliteException or IOException or InvalidDataException or UnauthorizedAccessException
+            or SqliteConnectionFactory.ConnectionSettingsException)
+        {
+            return StorageFailed();
+        }
+
+        if (reply.Committed)
+        {
+            wake(request is IpcRequest<ReplaceRootExclusionsRequest>);
+        }
+        return reply;
     }
 
     private static PipeReply Settings(LocalSettingsRead read) => read switch
@@ -73,6 +79,7 @@ internal sealed class OwnerSettingsHandler(ILocalSettingsRepository settings, IO
             Revision = current.Revision,
         }),
         { Status: LocalSettingsStatus.Busy } => new PipeReply.Failure(IpcErrorCodes.IndexBusy, Retryable: true),
+        { Status: LocalSettingsStatus.Unavailable } => StorageFailed(),
         _ => new PipeReply.Failure(read.Status switch
         {
             LocalSettingsStatus.Conflict => IpcErrorCodes.SettingsRevisionConflict,
@@ -85,6 +92,9 @@ internal sealed class OwnerSettingsHandler(ILocalSettingsRepository settings, IO
 
     private static RootExclusionsSnapshot Snapshot(RootExclusionSnapshot snapshot) =>
         new() { RootId = snapshot.RootId, PolicyRevision = snapshot.PolicyRevision, Rules = ExclusionEdits.ToWire(snapshot.Rules) };
+
+    private static PipeReply.Failure StorageFailed() =>
+        new(IpcErrorCodes.ServiceUnavailable) { DiagnosticReason = PipeReason.SettingsStorageFailed };
 
     private static PipeReply Failure(OwnerPolicyStatus status, int index = -1, ExclusionNameIssue? issue = null) =>
         status == OwnerPolicyStatus.RuleUnverified

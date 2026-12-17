@@ -16,7 +16,8 @@ public static class ExclusionEdits
         rules.Select(static rule => new IndexPathExclusion(rule.RelativePath, rule.Recursive));
 
     internal static IReadOnlyList<ExclusionRule> ToWire(RootExclusionRules rules) =>
-        rules.Rules.Select(static rule => new ExclusionRule { RelativePath = rule.RelativePath, Recursive = rule.Recursive }).ToArray();
+        rules.Rules.OrderBy(static rule => rule.PathKey, StringComparer.Ordinal)
+            .Select(static rule => new ExclusionRule { RelativePath = rule.RelativePath, Recursive = rule.Recursive }).ToArray();
 
     public static bool MatchesSaved(RootExclusionsSnapshot saved, IReadOnlyList<ExclusionRule> draft) =>
         RootExclusionRules.TryCreate(ToDomain(draft), out RootExclusionRules? rules, out _, out _)
