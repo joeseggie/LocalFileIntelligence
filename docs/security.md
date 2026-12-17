@@ -90,8 +90,13 @@ Query responses also need a still-authorized declared scope. The 1.1
 `get_dashboard_status` operation is wired only on owner control and is subject
 to both credential checks; query credentials cannot read its owner totals.
 Its redacted result includes root IDs and counts but no names, paths, stored
-errors, physical identifiers or scan correlations. Other handlers remain unwired,
-and normal deployments cannot provision credentials yet.
+errors, physical identifiers or scan correlations. LFI-066 also wires owner
+root listing and settings/exclusions. The settings and exclusion writes check
+the bound control credential's ID, endpoint, enabled state, generation and
+digest again in the same writer transaction as the change. Revocation after
+commit withholds the reply; the client reloads rather than replaying the write.
+Index query and other control handlers remain unwired, and normal deployments
+cannot provision credentials yet.
 See [ADR-024](decisions/024-ipc-identity-and-authorization.md) for trust limits and
 non-disclosing failures. Same-user tests do not prove installed SCM, cross-user,
 remote, or lookalike rejection; the [approved VM gate](development-guide.md#approved-ipc-identity-vm-checks)
@@ -161,14 +166,24 @@ names cannot be bypassed by a rule.
 
 Rules match enumerated long names, not 8.3 aliases or physical identities. Other
 hard-link names remain eligible. Unicode normalization forms are distinct, and
-.NET invariant uppercase may differ from a volume's NTFS case mapping. Typed
-aliases can under-exclude; LFI-066 should select verified on-disk names. An exact
-directory rule does not hide that component in the paths of its descendants.
+.NET invariant uppercase may differ from a volume's NTFS case mapping. LFI-066
+checks each named component, including the leaf, for a unique long-name match
+using the index key on the original verified local fixed-NTFS binding. It does
+not guess a Unicode equivalent or use a short alias. An exact directory rule
+does not hide that component in the paths of its descendants.
 
-Only the opt-in repository API edits rules today. Edits advance the root policy
-revision and mark and invalidate existing matching live rows in one transaction,
-independent of later scans. Unmatched files can still be hashed. Snapshot and
-eligibility lookup failures fail closed. Before reusing a digest or opening the
+The [owner edit](decisions/027-owner-settings-and-exclusions.md) checks additions
+and changes through pinned, verified parent directories, with no content read
+or leaf open. An opaque leaf may be pruned by its name record. This metadata-only
+exception also applies to a disabled or paused registration so an owner can
+pre-exclude names without enabling indexing. No scan or watch is admitted by
+verification. An unverified binding or storage overlap rejects additions and
+changes. A confirmed pure removal can commit without filesystem access. An
+enabled root that later verifies uses only its saved rules, not a failed draft.
+
+Edits advance the root policy revision and invalidate newly excluded index
+data in one transaction, independent of later scans. Unmatched files can still
+be hashed. Snapshot and eligibility lookup failures fail closed. Before reusing a digest or opening the
 hash capability, check the current scan, file revision and exclusion policy;
 publication independently checks them transactionally. A rule change can race an
 already admitted read, but the stale result cannot be published.

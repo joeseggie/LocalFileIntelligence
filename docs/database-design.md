@@ -299,8 +299,9 @@ exclusion. Publication changes only the digest and root index revision. The
 reserved `hash` job type is not executed;
 a future job must use its own lease guard in addition to the file/policy predicate.
 
-**Exclusions:** `ReplaceExclusionsAsync` is the only supported writer of exclusion
-rules; direct SQLite edits do not update policy history or invalidate cached data.
+**Exclusions:** The service's owner edit and the in-process `ReplaceExclusionsAsync`
+share the rule/revision and invalidation transaction. Direct SQLite edits are
+unsupported: they do not update policy history or invalidate cached data.
 The repository checks the expected revision even for a no-op. A replacement with
 the same normalized keys and recursive flags leaves the saved spellings and
 revisions unchanged, regardless of case, slash style, or input order. A changed set
@@ -308,20 +309,32 @@ and its root policy and index revisions commit together with updates to existing
 live rows. Marked rows become `excluded` and lose their digest, last-indexed time,
 revision-bound extracted content, and FTS terms. Previously excluded live rows
 that no longer match return to `pending` without restoring derived data or
-resurrecting tombstones. Marking under the new rules and resetting under the prior
-rules use indexed point and range updates on `(root_id, path_key)`.
-In one Windows run, the sparse edit (4 marked rows of 10,003) took about 15 ms
-and the dense edit (10,000 matches) took about 185 ms. The fixture verifies the
-point/range plans for both marking and resetting using the production SQL.
-These are uncontended upper bounds for that run, not latency guarantees.
+resurrecting tombstones. The owner transaction checks the revision, binding record
+and control credential, visits disjoint indexed points/subtrees on
+`(root_id, path_key)`, and limits atomic mark/reset writes to 50,000 distinct live
+rows. It does not charge unchanged coverage or tombstones. An edit that exceeds
+the cap leaves rules, entries, FTS and jobs unchanged. Otherwise an effective
+edit cancels stale path work and admits a new-policy reconciliation marker in
+the same transaction if the root is eligible. `get_root_exclusions` reads the
+revision and rules in one deferred transaction.
 
-Malformed persisted rules stop scans. An explicit replacement at the current
+Malformed persisted rules stop scans and block owner IPC edits. The separate
+in-process repair at the current
 revision can repair those rows without re-enrolling: replace the invalid set with
 validated rules and sweep that root's live `excluded` rows for unmatched entries,
 since the prior ranges cannot be trusted. Storage and database errors are not
 repaired this way. The atomic edit may stall the single writer for a large subtree
 or a repair, but other transactions cannot see new rules while old derived data
 remains eligible.
+
+**Local settings:** `settings.local_index_settings` is the fixed-name JSON row
+with `schemaVersion:1`, whole-number `intervalMinutes` (30-120), and a nonzero
+GUID `revision`. A missing row is a 30-minute default at the zero revision.
+Effective changes write a new revision and UTC `updated_at` under the bound
+credential and revision in the writer transaction. The 4 KiB decoder separates
+malformed v1 from unidentifiable or unsupported formats; only malformed v1 can
+be reset by explicit owner confirmation. Storage errors are not repair evidence.
+Read fallbacks do not write rows. No schema migration was needed.
 
 Metadata writers check the current rule predicate in their write transaction;
 file jobs and child paging reject both matching rules and marked rows. Child paging

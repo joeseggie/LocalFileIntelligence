@@ -1,0 +1,194 @@
+using LocalFileIntelligence.Contracts.V1;
+using LocalFileIntelligence.Desktop;
+using LocalFileIntelligence.Desktop.Dashboard;
+using LocalFileIntelligence.Desktop.Settings;
+using LocalFileIntelligence.Infrastructure.Ipc;
+using static LocalFileIntelligence.IntegrationTests.RootTreeEnumeratorTests;
+
+namespace LocalFileIntelligence.IntegrationTests;
+
+public sealed class SettingsControllerTests
+{
+    [Fact]
+    public async Task ExclusionDraftSurvivesRejectionAndAnUncertainSaveThenAdoptsCommittedSpelling()
+    {
+        Client client = new();
+        await using SettingsController controller = new(client, new());
+        await controller.LoadExclusionsAsync(1);
+        controller.SetExclusionDraft([new() { RelativePath = "cache", Recursive = false }, SettingsController.NewFolderRule("draft")]);
+        var preview = Assert.IsType<ExclusionDraftPreview>(controller.PreviewExclusions());
+        Assert.True(Assert.Single(preview.ScopeExpansions).Recursive);
+        await controller.SaveExclusionsAsync(false);
+        Assert.Empty(client.Edits);
+
+        client.PolicyStatus = OwnerSettingsStatus.RuleUnverified;
+        await controller.SaveExclusionsAsync(true);
+        Assert.True(Assert.Single(client.Edits).ConfirmScopeExpansion);
+        Assert.Equal(1, controller.State.PolicyNotice?.RuleIndex);
+        Assert.Equal("draft", controller.State.DraftRules[1].RelativePath);
+
+        client.PolicyStatus = OwnerSettingsStatus.OutcomeUnknown;
+        await controller.SaveExclusionsAsync(true);
+        Assert.True(controller.State.PolicyNeedsReload);
+        await controller.SaveExclusionsAsync(true);
+        Assert.Equal(2, client.Edits.Count);
+        client.PolicyStatus = OwnerSettingsStatus.Ready;
+        await controller.LoadExclusionsAsync(1);
+        Assert.False(controller.State.PolicyNeedsReload);
+        Assert.Equal("draft", controller.State.DraftRules[1].RelativePath);
+        await controller.SaveExclusionsAsync(true);
+        Assert.Equal("Draft", controller.State.DraftRules[1].RelativePath);
+        Assert.Equal(ExclusionReconciliation.Queued, controller.State.Reconciliation);
+        Assert.Contains("not complete", controller.State.PolicyNotice?.Message);
+    }
+
+    [Fact]
+    public async Task AResetRequiresMalformedStateAndExplicitConfirmation()
+    {
+        Client client = new() { IntervalStatus = OwnerSettingsStatus.UnsupportedSettingsFormat };
+        await using SettingsController controller = new(client, new());
+        await controller.LoadIntervalAsync();
+        Assert.False(controller.State.CanResetMalformed);
+        await controller.ResetMalformedIntervalAsync(true);
+        Assert.Empty(client.Saves);
+
+        client.IntervalStatus = OwnerSettingsStatus.MalformedSettings;
+        await controller.LoadIntervalAsync();
+        Assert.True(controller.State.CanResetMalformed);
+        await controller.ResetMalformedIntervalAsync(false);
+        Assert.Empty(client.Saves);
+        client.IntervalStatus = OwnerSettingsStatus.Ready;
+        await controller.ResetMalformedIntervalAsync(true);
+        Assert.True(Assert.Single(client.Saves).ResetMalformed);
+        Assert.Equal(30, controller.State.DraftInterval);
+        controller.SetIntervalDraft(121);
+        await controller.SaveIntervalAsync();
+        Assert.Equal(121, controller.State.DraftInterval);
+        Assert.Single(client.Saves);
+    }
+
+    [Fact]
+    public async Task ActiveAndPendingMutationsSkipDashboardPollingWithoutMarkingTheReadFailed()
+    {
+        using CancellationTokenSource test = new(TimeSpan.FromSeconds(10));
+        OwnerControlGate gate = new();
+        using IDisposable first = Assert.IsAssignableFrom<IDisposable>(gate.TryEnterPoll());
+        Task<IDisposable> pendingMutation = gate.EnterMutationAsync(test.Token);
+        Assert.False(pendingMutation.IsCompleted);
+        Assert.Null(gate.TryEnterPoll());
+
+        first.Dispose();
+        using IDisposable mutation = await pendingMutation;
+        TaskCompletionSource armed = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource polled = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TestClock clock = new() { TimerCreated = _ => armed.TrySetResult() };
+        await using DashboardRefreshController dashboard = new(_ =>
+        {
+            polled.TrySetResult();
+            return Task.FromResult(new DashboardReadOutcome(DashboardReadState.Starting));
+        }, clock, action => { action(); return true; }, gate);
+        dashboard.SetVisible(true);
+        await armed.Task.WaitAsync(test.Token);
+        Assert.False(polled.Task.IsCompleted);
+        Assert.False(dashboard.State.IsRefreshing);
+        Assert.Null(dashboard.State.PauseReason);
+        mutation.Dispose();
+        dashboard.Refresh();
+        await polled.Task.WaitAsync(test.Token);
+    }
+
+    [Fact]
+    public async Task ClosingTheControllerCancelsAndDrainsAnIssuedEditWithoutStartingAnother()
+    {
+        using CancellationTokenSource test = new(TimeSpan.FromSeconds(10));
+        TaskCompletionSource entered = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        Client client = new()
+        {
+            Save = async (_, token) =>
+            {
+                entered.SetResult();
+                await Task.Delay(Timeout.InfiniteTimeSpan, token);
+                throw new InvalidOperationException("The delay should have observed cancellation.");
+            },
+        };
+        await using SettingsController controller = new(client, new());
+        await controller.LoadIntervalAsync(test.Token);
+        controller.SetIntervalDraft(60);
+        Task saving = controller.SaveIntervalAsync(test.Token);
+        await entered.Task.WaitAsync(test.Token);
+        Assert.Throws<InvalidOperationException>(() => { _ = controller.SaveIntervalAsync(test.Token); });
+        await controller.DisposeAsync().AsTask().WaitAsync(test.Token);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => saving);
+        Assert.Single(client.Saves);
+        Assert.False(controller.State.Busy);
+    }
+
+    [Theory]
+    [InlineData("\u023A", "\u2C65", 100, 245)]
+    [InlineData("a", "\U0001F4C4", 100, 70)]
+    public void ExclusionByteBudgetChecksTheVerifiedSpellingAndSupplementaryNames(string input, string canonical, int count, int repeat)
+    {
+        Assert.True(ExclusionEdits.FitsReplacement(1, Rules(input)));
+        Assert.False(ExclusionEdits.FitsReplacement(1, Rules(canonical)));
+
+        ExclusionRule[] Rules(string spelling) => Enumerable.Range(0, count).Select(i => new ExclusionRule
+        {
+            RelativePath = string.Concat(Enumerable.Repeat(spelling, repeat)) + i,
+            Recursive = false,
+        }).ToArray();
+    }
+
+    private sealed class Client : IOwnerSettingsClient
+    {
+        internal OwnerSettingsStatus IntervalStatus { get; set; }
+        internal OwnerSettingsStatus PolicyStatus { get; set; }
+        internal Func<UpdateLocalSettingsRequest, CancellationToken, Task<OwnerSettingsOutcome<LocalSettingsSnapshot>>>? Save { get; init; }
+        internal List<ReplaceRootExclusionsRequest> Edits { get; } = [];
+        internal List<UpdateLocalSettingsRequest> Saves { get; } = [];
+
+        public Task<OwnerSettingsOutcome<LocalSettingsSnapshot>> ReadAsync(CancellationToken token) =>
+            Task.FromResult(IntervalStatus == OwnerSettingsStatus.Ready
+                ? new OwnerSettingsOutcome<LocalSettingsSnapshot>(IntervalStatus, new() { IntervalMinutes = 30, Revision = Guid.Empty })
+                : new(IntervalStatus));
+
+        public Task<OwnerSettingsOutcome<LocalSettingsSnapshot>> SaveAsync(UpdateLocalSettingsRequest edit, CancellationToken token)
+        {
+            Saves.Add(edit);
+            return Save?.Invoke(edit, token) ?? Task.FromResult(new OwnerSettingsOutcome<LocalSettingsSnapshot>(
+                OwnerSettingsStatus.Ready, new() { IntervalMinutes = edit.IntervalMinutes ?? 30, Revision = Guid.NewGuid() }));
+        }
+
+        public Task<OwnerSettingsOutcome<ListManagedRootsResult>> ListRootsAsync(long afterRootId, CancellationToken token) =>
+            throw new InvalidOperationException("This fixture does not list roots.");
+
+        public Task<OwnerSettingsOutcome<RootExclusionsSnapshot>> ReadExclusionsAsync(long rootId, CancellationToken token) =>
+            Task.FromResult(new OwnerSettingsOutcome<RootExclusionsSnapshot>(OwnerSettingsStatus.Ready, new()
+            {
+                RootId = rootId,
+                PolicyRevision = 1,
+                Rules = [new() { RelativePath = "Cache", Recursive = true }],
+            }));
+
+        public Task<OwnerSettingsOutcome<ReplaceRootExclusionsResult>> ReplaceExclusionsAsync(ReplaceRootExclusionsRequest edit,
+            CancellationToken token)
+        {
+            Edits.Add(edit);
+            return Task.FromResult(PolicyStatus switch
+            {
+                OwnerSettingsStatus.Ready => new OwnerSettingsOutcome<ReplaceRootExclusionsResult>(PolicyStatus, new()
+                {
+                    Snapshot = new()
+                    {
+                        RootId = edit.RootId,
+                        PolicyRevision = edit.ExpectedPolicyRevision + 1,
+                        Rules = [new() { RelativePath = "Cache", Recursive = false }, new() { RelativePath = "Draft", Recursive = true }],
+                    },
+                    Reconciliation = ExclusionReconciliation.Queued,
+                }),
+                OwnerSettingsStatus.RuleUnverified => new(PolicyStatus, Error: IpcError.Create(IpcErrorCodes.ExclusionPathUnverified,
+                    Guid.NewGuid(), false, new() { Index = 1, Reason = ExclusionRuleFailure.Missing })),
+                _ => new(PolicyStatus),
+            });
+        }
+    }
+}

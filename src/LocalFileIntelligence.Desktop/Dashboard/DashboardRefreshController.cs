@@ -3,7 +3,8 @@ using LocalFileIntelligence.Infrastructure.Ipc;
 namespace LocalFileIntelligence.Desktop.Dashboard;
 
 internal sealed class DashboardRefreshController(
-    Func<CancellationToken, Task<DashboardReadOutcome>> read, TimeProvider clock, Func<Action, bool> tryPost) : IAsyncDisposable
+    Func<CancellationToken, Task<DashboardReadOutcome>> read, TimeProvider clock, Func<Action, bool> tryPost,
+    OwnerControlGate? controlGate = null) : IAsyncDisposable
 {
     private static readonly TimeSpan Interval = TimeSpan.FromSeconds(10);
     private const int RetryLimit = 3;
@@ -104,6 +105,7 @@ internal sealed class DashboardRefreshController(
         {
             Task wake;
             TimeSpan? delay;
+            IDisposable? slot = null;
             CancellationTokenSource? attempt = null;
             DashboardState? refreshing = null;
             lock (_gate)
@@ -115,7 +117,7 @@ internal sealed class DashboardRefreshController(
 
                 wake = _wake.Task;
                 delay = _visible ? _nextDelay : null;
-                if (delay == TimeSpan.Zero)
+                if (delay == TimeSpan.Zero && (slot = (controlGate ?? OwnerControlGate.Shared).TryEnterPoll()) is not null)
                 {
                     _attempt = attempt = new();
                     refreshing = _state = _state with
@@ -125,11 +127,18 @@ internal sealed class DashboardRefreshController(
                         PauseReason = null,
                     };
                 }
+                else if (delay == TimeSpan.Zero)
+                {
+                    _nextDelay = delay = Interval;
+                }
             }
 
             if (attempt is not null && refreshing is not null)
             {
-                await ReadOnceAsync(attempt, refreshing).ConfigureAwait(false);
+                using (slot)
+                {
+                    await ReadOnceAsync(attempt, refreshing).ConfigureAwait(false);
+                }
             }
             else if (delay is { } interval)
             {

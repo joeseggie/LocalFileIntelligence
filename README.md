@@ -79,7 +79,8 @@ redacted diagnostics distinguish scheduled retries from terminal failures.
 Files that consistently exceed the ten-second hash budget can remain unhashed.
 LFI-044 [reconciles selected roots](docs/technical-specification.md#runtime-root-reconciliation)
 after the first verified watch attachment, reconnect, overflow, inconclusive
-lookups, and every 30 minutes per eligible root after its last finished scan.
+lookups, and periodically per eligible root after its last finished scan
+(30 minutes by default, configurable from 30 to 120).
 LFI-045 retires known missing paths after independent NTFS verification, with a
 bounded transaction for small subtrees. Only a verified, gap-free scan can sweep
 unseen entries; missed hints and oversized deletions can leave rows behind when
@@ -102,10 +103,14 @@ authenticated clients. Credentials cannot yet be provisioned in normal deploymen
 and [approved VM evidence](docs/development-guide.md#approved-ipc-identity-vm-checks)
 is still pending. LFI-061 adds an authenticated, read-only
 [owner dashboard operation](docs/ipc-contracts.md#dashboard-status) at IPC 1.1.
-Synthetic foreground tests read live counts and committed progress. Other query
-and control handlers remain unwired. Desktop has a headless refresh controller,
-not a rendered page or window lifecycle integration. The installed reader fails
-closed without supported control credential provisioning.
+Synthetic foreground tests read live counts and committed progress. LFI-066 adds
+owner root listing and [local settings and verified exclusions](docs/ipc-contracts.md#local-settings-and-exclusions)
+at IPC 1.2. Exclusion edits require confirmation before expanding index scope and
+atomically invalidate newly excluded index data. Other query and control handlers
+remain unwired. Desktop has headless dashboard and settings controllers, not
+rendered pages or window lifecycle integration. WinUI, accessibility/DPI checks,
+and XAML boundary coverage await LFI-060. The installed clients fail closed
+without supported control credential provisioning.
 
 `McpServer` fails explicitly until Phase 8; Desktop is still a library.
 

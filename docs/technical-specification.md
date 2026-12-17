@@ -26,7 +26,8 @@ LFI-050 defines the [internal v1 IPC wire contract](ipc-contracts.md) and codec;
 LFI-051 hosts bounded local query/control pipes. LFI-053 verifies both pipe
 identities, enforces endpoint-specific credentials and rechecks reply authorization.
 Normal deployments cannot provision credentials yet. LFI-061 wires a compact
-owner-only dashboard status operation at IPC 1.1. Index queries, the full health
+owner-only dashboard status operation at IPC 1.1. LFI-066 wires owner root
+listing and local settings/exclusions at IPC 1.2. Index queries, the full health
 history projection, and other owner controls are not exposed.
 
 The architecture decisions are indexed in `decisions/README.md`. They cover native
@@ -273,11 +274,21 @@ still need reconciliation unless a later targeted check resolves them.
 LFI-044 shares one dispatcher between file rechecks and root scans while watches
 run independently. A verified first attach, reconnect, overflow, policy change,
 or inconclusive file check can request root work. Each eligible root also gets a
-30-minute interval from its last committed finish, or first eligibility if no
-run exists. Periodic scheduling works without a watch and does not replay missed
-intervals. A shared UTC clock stamps jobs, scans and admission; an elapsed-time
-projection keeps a backward step from extending a periodic interval. Durable
-retry and pacing deadlines still use UTC.
+periodic interval (default 30 minutes, locally configurable from 30 to 120) from
+its last committed finish, or first eligibility if no run exists. Periodic
+scheduling works without a watch and does not replay missed intervals. If the
+latest terminal scan used an older policy, the next eligible turn can reconcile
+immediately, including after a paused edit or disable/re-enable. A queued
+first-attachment request can coalesce with policy work; a real gap after a scan
+starts can still require a successor.
+
+A shared UTC clock stamps jobs, scans and admission; an elapsed-time projection
+uses the same effective interval after a backward step. Settings changes apply
+on the next turn without cancelling admitted markers. On transient settings
+contention, retain the last valid cadence if available. Otherwise, or on
+malformed, unsupported or unavailable settings, use a non-persisted 120-minute
+cadence and report rate-limited, redacted diagnostics. Durable retry and pacing
+deadlines still use UTC and are not changed by the interval setting.
 
 Due roots run in effective due-time order, tie by root ID. A turn gives due file
 rechecks the next 60 seconds or 32 jobs, stopping early when none are due. A turn
@@ -612,7 +623,7 @@ measured product guarantees from Phase 0.
 | --- | --- |
 | Roots / crawl depth | 32 selected roots; depth 128, with visible incomplete-scan status at the limit |
 | Work ingestion | Queue 1,024; one extraction worker; 500 ms event debounce |
-| Reconciliation | Startup, overflow, reconnect, and every 30 minutes |
+| Reconciliation | Startup, overflow, reconnect, and periodically (default 30 minutes, configurable 30-120) |
 | Retries (other job types) | Finite attempts, explicit terminal failure, and no hot loop on permanent denial; delays defined by the owning issue |
 | Path recheck retries | Three attempts total; 30 and 60 seconds between attempts, or the existing cooldown if longer; terminal dispatch failures impose a 60-second floor, with cooldown up to 300 seconds |
 | Extraction | 16 MiB source; 2 Mi UTF-16 text units; 10 seconds; 256 MiB worker budget |
