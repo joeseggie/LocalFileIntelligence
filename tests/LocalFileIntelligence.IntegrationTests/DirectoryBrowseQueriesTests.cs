@@ -176,6 +176,75 @@ public sealed class DirectoryBrowseQueriesTests
     }
 
     [Fact]
+    public async Task TreeAllowsOneThousandEntryProbesInAdditionToTheBaseProbe()
+    {
+        Snapshot store = new([.. Enumerable.Range(1, 1_000).Select(index => Entry(index, $"{index:D4}.txt"))]);
+        int baseProbes = 0;
+        int entryProbes = 0;
+        DirectoryBrowseQueries queries = Create(store, new Probe((chain, _) =>
+        {
+            if (chain.Count == 0)
+            {
+                baseProbes++;
+            }
+            else
+            {
+                entryProbes++;
+            }
+
+            return Verified(chain);
+        }));
+
+        var tree = Tree(await queries.TreeAsync(Grants, new(1, "", 1, 1_000), TreeSize, default));
+
+        Assert.False(tree.Truncated);
+        Assert.Equal(1_000, tree.Entries.Count);
+        Assert.Equal(Enumerable.Range(1, 1_000).Select(index => $"{index:D4}.txt"),
+            tree.Entries.Select(node => node.Entry.Path));
+        Assert.Equal(1, baseProbes);
+        Assert.Equal(1_000, entryProbes);
+    }
+
+    [Fact]
+    public async Task TreeProbeLimitCountsTraversalOnlyExactExcludedDirectoriesAndKeepsVerifiedPrefix()
+    {
+        BrowseEntry[] visible = [.. Enumerable.Range(1, 999).Select(index => Entry(index, $"{index:D4}.txt"))];
+        Snapshot store = new([.. visible,
+            Entry(1_000, @"Z-hidden\note-a.txt"),
+            Entry(1_001, @"Z-hidden\note-b.txt")]);
+        store.Rules = new([new("Z-hidden", Recursive: false)]);
+        int baseProbes = 0;
+        int entryProbes = 0;
+        int traversalOnlyProbes = 0;
+        DirectoryBrowseQueries queries = Create(store, new Probe((chain, _) =>
+        {
+            if (chain.Count == 0)
+            {
+                baseProbes++;
+            }
+            else
+            {
+                entryProbes++;
+                if (chain[^1] is { Path: "Z-hidden", TraversalOnly: true, Entry: null, Identity: null })
+                {
+                    traversalOnlyProbes++;
+                }
+            }
+
+            return Verified(chain);
+        }));
+
+        var tree = Tree(await queries.TreeAsync(Grants, new(1, "", 2, 1_000), TreeSize, default));
+
+        Assert.True(tree.Truncated);
+        Assert.Equal(visible.Select(entry => entry.Path), tree.Entries.Select(node => node.Entry.Path));
+        Assert.DoesNotContain(tree.Entries, node => node.Entry.Path.StartsWith("Z-hidden\\", StringComparison.Ordinal));
+        Assert.Equal(1, baseProbes);
+        Assert.Equal(1_000, entryProbes);
+        Assert.Equal(1, traversalOnlyProbes);
+    }
+
+    [Fact]
     public async Task ExactExcludedDirectoryWithoutAnEntryAllowsOnlyItsEligibleChildren()
     {
         Snapshot store = new(Entry(2, @"Hidden\note.txt"));

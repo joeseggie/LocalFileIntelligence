@@ -827,6 +827,7 @@ public sealed class DirectoryBrowseQueries(
     {
         private readonly int _rootComponents = root.Path.Count(static c => c == '\\') + 1;
         private int _remaining = MaximumComponents;
+        private int _remainingProbes = 1_001;
 
         public async Task<ProbeOutcome> VerifyAsync(IReadOnlyList<BrowsePathComponent> chain, CancellationToken token)
         {
@@ -837,12 +838,13 @@ public sealed class DirectoryBrowseQueries(
             }
 
             int cost = _rootComponents + chain.Count;
-            if (cost > _remaining)
+            if (cost > _remaining || _remainingProbes == 0)
             {
                 return new(BrowseIssue.TooLarge);
             }
 
             _remaining -= cost;
+            _remainingProbes--;
             using CancellationTokenSource linked = CancellationTokenSource.CreateLinkedTokenSource(token, cutoff);
             try
             {
