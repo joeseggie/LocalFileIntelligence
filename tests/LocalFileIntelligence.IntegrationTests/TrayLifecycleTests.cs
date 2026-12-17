@@ -116,6 +116,36 @@ public sealed class TrayLifecycleTests
     }
 
     [Fact]
+    public async Task ReopenWithTerminalFailureAndBusyAdmissionOffersRefresh()
+    {
+        await using Harness harness = new();
+        harness.Lifecycle.Start();
+        (await harness.NextReadAsync()).Reply.SetResult(new(DashboardReadState.AccessDenied));
+        await harness.WaitForStatusAsync("Status access denied");
+        Assert.Equal(DashboardPauseReason.TerminalFailure, harness.Dashboard.State.PauseReason);
+
+        Assert.True(harness.Lifecycle.Process(TrayInput.CloseRequested));
+        using IDisposable held = Assert.IsAssignableFrom<IDisposable>(harness.Admission.TryReserveDashboardPoll());
+        bool busyDelivered = false;
+        harness.Dashboard.StateChanged += state => busyDelivered |= state.IsRefreshBusy;
+        harness.Lifecycle.Process(TrayInput.Open);
+        Assert.Equal(TimeSpan.FromSeconds(2), await harness.NextTimerAsync());
+        harness.Clock.Advance(TimeSpan.FromSeconds(2));
+        await harness.WaitForAsync(() => busyDelivered);
+
+        Assert.False(harness.HasReadWaiting);
+        Assert.Equal("Local File Intelligence: Last check: Status access denied. Use dashboard Refresh to retry.",
+            harness.Shell.Status);
+        held.Dispose();
+        harness.Dashboard.Refresh();
+        Attempt retry = await harness.NextReadAsync();
+        harness.Dispatcher.RunPending();
+        Assert.Contains("Checking status...", harness.Shell.Status);
+        retry.Reply.SetResult(TrayTestDashboard.Ready());
+        await harness.WaitForStatusAsync("Service healthy");
+    }
+
+    [Fact]
     public async Task MinimizedTrayQualifiesDeniedStatusAndRestoreRetriesOnce()
     {
         await using Harness harness = new();

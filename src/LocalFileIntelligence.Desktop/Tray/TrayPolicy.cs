@@ -124,6 +124,11 @@ internal static class TrayStatusText
                 : $"Last check: {status}. Open to retry.";
         }
 
+        if (state.IsRefreshBusy && state.PauseReason is not null)
+        {
+            return $"Last check: {status}. Use dashboard Refresh to retry.";
+        }
+
         if (checkingAfterResume || (state.IsRefreshing && routine))
         {
             return "Checking status...";
