@@ -429,7 +429,8 @@ public sealed class DirectoryBrowseQueriesTests
             Registration = store.Root.Registration with { Path = @"C:\" + string.Join('\\', Enumerable.Repeat("r", 48)) },
         };
         DirectoryBrowseHandler handler = new(Create(store, clock: new TestClock()));
-        PipeRequestContext context = new(Guid.NewGuid(), 1, IpcEndpoint.Query, Grants);
+        PipeRequestContext context = new(Guid.NewGuid(), PipeAuthorizationFixture.Credential(IpcEndpoint.Query),
+            IpcEndpoint.Query, Grants, static () => TimeSpan.FromSeconds(5), static () => { });
 
         var page = await handler.ReadAsync(context, new IpcRequest<ListDirectoryRequest>(IpcProtocolVersion.Current,
             Guid.NewGuid(), QueryOperations.ListDirectory, new() { RootId = 1, RelativePath = paths[^1], Limit = 100 }), default);
@@ -457,7 +458,8 @@ public sealed class DirectoryBrowseQueriesTests
         Snapshot store = new([.. paths.Select((path, i) => Entry(i + 1, path, IndexEntryType.Directory)),
             .. files.Select((path, i) => Entry(i + 100, path))]);
         DirectoryBrowseHandler handler = new(Create(store));
-        PipeRequestContext context = new(Guid.NewGuid(), 1, IpcEndpoint.Query, Grants);
+        PipeRequestContext context = new(Guid.NewGuid(), PipeAuthorizationFixture.Credential(IpcEndpoint.Query),
+            IpcEndpoint.Query, Grants, static () => TimeSpan.FromSeconds(5), static () => { });
 
         var first = await PageAsync(0);
         int next = Assert.IsType<int>(first.NextOffset);
@@ -487,7 +489,8 @@ public sealed class DirectoryBrowseQueriesTests
         BrowseEntry[] chain = Enumerable.Range(1, 115).Select(i => Entry(i,
             string.Join('\\', Enumerable.Repeat(component, i)), IndexEntryType.Directory)).ToArray();
         DirectoryBrowseHandler handler = new(Create(new Snapshot(chain)));
-        PipeReply reply = await handler.ReadAsync(new(Guid.NewGuid(), 1, IpcEndpoint.Query, Grants),
+        PipeReply reply = await handler.ReadAsync(new(Guid.NewGuid(), PipeAuthorizationFixture.Credential(IpcEndpoint.Query),
+            IpcEndpoint.Query, Grants, static () => TimeSpan.FromSeconds(5), static () => { }),
             new IpcRequest<GetFileMetadataRequest>(IpcProtocolVersion.Current, Guid.NewGuid(), QueryOperations.GetFileMetadata,
             new() { FileId = chain[^1].Id }), default);
         Assert.Equal(IpcErrorCodes.SizeLimitExceeded, Assert.IsType<PipeReply.Failure>(reply).Code);
@@ -501,7 +504,8 @@ public sealed class DirectoryBrowseQueriesTests
         Snapshot store = new(Entry(1, "synthetic.txt") with { RootId = rootId });
         store.Root = store.Root with { Registration = store.Root.Registration with { Id = rootId } };
         DirectoryBrowseHandler handler = new(Create(store));
-        PipeRequestContext context = new(Guid.NewGuid(), 1, IpcEndpoint.Query, [Grants[0], new(rootId, true, true)]);
+        PipeRequestContext context = new(Guid.NewGuid(), PipeAuthorizationFixture.Credential(IpcEndpoint.Query),
+            IpcEndpoint.Query, [Grants[0], new(rootId, true, true)], static () => TimeSpan.FromSeconds(5), static () => { });
 
         await CheckAsync<ListDirectoryRequest, ListDirectoryResult>(QueryOperations.ListDirectory,
             new() { RootId = rootId }, PipeScopeKind.Root);

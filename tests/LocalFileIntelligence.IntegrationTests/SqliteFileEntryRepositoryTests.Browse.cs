@@ -29,7 +29,8 @@ public sealed partial class SqliteFileEntryRepositoryTests
             """);
 
         DirectoryBrowseHandler handler = new(Create(new SqliteDirectoryBrowseReader(factory)));
-        PipeRequestContext context = new(Guid.NewGuid(), 1, IpcEndpoint.Query, [new(id, false, true)]);
+        PipeRequestContext context = new(Guid.NewGuid(), PipeAuthorizationFixture.Credential(IpcEndpoint.Query),
+            IpcEndpoint.Query, [new(id, false, true)], static () => TimeSpan.FromSeconds(5), static () => { });
 
         ListDirectoryResult first = await ReadPageAsync(EntryTypeFilter.File, [".txt"], offset: 0, limit: 1);
         Assert.Equal(["02-report.txt"], first.Entries.Select(static entry => entry.Name));
