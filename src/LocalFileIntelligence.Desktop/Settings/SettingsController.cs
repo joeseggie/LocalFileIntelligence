@@ -86,7 +86,7 @@ internal sealed class SettingsController(IOwnerSettingsClient client, OwnerContr
         RunAsync(async (state, ct) =>
         {
             bool sameRoot = state.SavedPolicy?.RootId == rootId;
-            bool dirty = state.SavedPolicy is { } saved && !SameRules(state.DraftRules, saved.Rules);
+            bool dirty = state.SavedPolicy is { } saved && !ExclusionEdits.MatchesSaved(saved, state.DraftRules);
             if (!sameRoot && !discardDraft && (dirty || state.PolicyNeedsReload))
             {
                 return state with { PolicyNotice = new("Reload or discard this root's draft before selecting another root.") };
@@ -144,7 +144,7 @@ internal sealed class SettingsController(IOwnerSettingsClient client, OwnerContr
             return state with
             {
                 PolicyNeedsReload = PolicyNeedsReload(outcome.Status),
-                PolicyNotice = SettingsNotice.From(outcome.Status, outcome.Error),
+                PolicyNotice = SettingsNotice.From(outcome.Status, outcome.Error, mutation: true),
             };
         }
         return state with
@@ -205,13 +205,11 @@ internal sealed class SettingsController(IOwnerSettingsClient client, OwnerContr
                 SavedInterval = outcome.Status is OwnerSettingsStatus.MalformedSettings or OwnerSettingsStatus.UnsupportedSettingsFormat
                     ? null : state.SavedInterval,
                 IntervalNeedsReload = NeedsReload(outcome.Status) || outcome.Status == OwnerSettingsStatus.UnsupportedSettingsFormat,
-                CanResetMalformed = outcome.Status == OwnerSettingsStatus.MalformedSettings,
-                IntervalNotice = SettingsNotice.From(outcome.Status, outcome.Error),
+                CanResetMalformed = outcome.Status == OwnerSettingsStatus.MalformedSettings
+                    || (reset && outcome.Status is OwnerSettingsStatus.Busy or OwnerSettingsStatus.TimedOut or OwnerSettingsStatus.Unavailable),
+                IntervalNotice = SettingsNotice.From(outcome.Status, outcome.Error, mutation: true),
             };
     }, token);
-
-    private static bool SameRules(IEnumerable<ExclusionRule> left, IEnumerable<ExclusionRule> right) =>
-        left.Select(static rule => (rule.RelativePath, rule.Recursive)).SequenceEqual(right.Select(static rule => (rule.RelativePath, rule.Recursive)));
 
     private static bool NeedsReload(OwnerSettingsStatus status) => status is OwnerSettingsStatus.OutcomeUnknown or OwnerSettingsStatus.Conflict;
 

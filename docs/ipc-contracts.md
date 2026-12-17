@@ -195,8 +195,10 @@ minimum with `UNKNOWN_OPERATION` before binding. Emit only semantics, enum
 values and error codes supported at the pin. Additional response fields are safe
 only if an older reader can ignore them without a change in meaning. Breaking
 changes need a new major. Public `IpcJson` readers do not negotiate or pin a session
-and can read the known subset of a newer same-major frame. Public request/response
-writers now require `Current` (1.2); public rejection writing emits 1.2.
+and can read the known subset of a newer same-major frame. The public request
+decoder rejects operations below their introducing minor, including
+`get_dashboard_status` on a 1.0 frame. Public request/response writers now require
+`Current` (1.2); public rejection writing emits 1.2.
 Negotiated internal writers still emit their selected version, including 1.0 and 1.1.
 
 ## Sessions and deadlines

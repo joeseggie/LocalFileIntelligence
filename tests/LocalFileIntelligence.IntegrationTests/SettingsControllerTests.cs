@@ -67,6 +67,70 @@ public sealed class SettingsControllerTests
         Assert.Single(client.Saves);
     }
 
+    [Theory]
+    [InlineData(OwnerSettingsStatus.Busy, true)]
+    [InlineData(OwnerSettingsStatus.TimedOut, true)]
+    [InlineData(OwnerSettingsStatus.Unavailable, true)]
+    [InlineData(OwnerSettingsStatus.OutcomeUnknown, false)]
+    [InlineData(OwnerSettingsStatus.Conflict, false)]
+    [InlineData(OwnerSettingsStatus.UnsupportedSettingsFormat, false)]
+    [InlineData(OwnerSettingsStatus.Denied, false)]
+    public async Task OnlyKnownTransientResetFailuresAllowRetryWithoutReload(OwnerSettingsStatus failure, bool retry)
+    {
+        Client client = new() { IntervalStatus = OwnerSettingsStatus.MalformedSettings, SaveStatus = failure };
+        await using SettingsController controller = new(client, new());
+        await controller.LoadIntervalAsync();
+        await controller.ResetMalformedIntervalAsync(true);
+        Assert.Equal(retry, controller.State.CanResetMalformed);
+        Assert.Null(controller.State.SavedInterval);
+
+        client.SaveStatus = OwnerSettingsStatus.Ready;
+        await controller.ResetMalformedIntervalAsync(true);
+        Assert.Equal(retry ? 2 : 1, client.Saves.Count);
+        Assert.All(client.Saves, static edit => Assert.True(edit.ResetMalformed));
+        Assert.Equal(retry ? 30 : null, controller.State.SavedInterval?.IntervalMinutes);
+    }
+
+    [Theory]
+    [InlineData(OwnerSettingsStatus.Busy, "Reload", "No edit was saved")]
+    [InlineData(OwnerSettingsStatus.TimedOut, "The read timed out", "The save timed out before it was sent")]
+    public async Task NoticesDistinguishBusyAndTimedOutReadsFromWrites(OwnerSettingsStatus status, string readNotice, string writeNotice)
+    {
+        Client client = new() { IntervalStatus = status, SaveStatus = status };
+        await using SettingsController controller = new(client, new());
+        await controller.LoadIntervalAsync();
+        Assert.Contains(readNotice, controller.State.IntervalNotice?.Message);
+        Assert.DoesNotContain(writeNotice, controller.State.IntervalNotice?.Message);
+
+        client.IntervalStatus = OwnerSettingsStatus.Ready;
+        await controller.LoadIntervalAsync();
+        controller.SetIntervalDraft(60);
+        await controller.SaveIntervalAsync();
+        Assert.Contains(writeNotice, controller.State.IntervalNotice?.Message);
+    }
+
+    [Theory]
+    [InlineData("cache/logs", true, true)]
+    [InlineData("cache/logs", false, false)]
+    [InlineData("../cache/logs", true, false)]
+    public async Task OnlyEquivalentDraftRulesAllowRootSwitchWithoutDiscard(string path, bool recursive, bool canSwitch)
+    {
+        Client client = new()
+        {
+            StoredRules = [new() { RelativePath = @"Cache\Logs", Recursive = true }, new() { RelativePath = "Note.txt", Recursive = false }],
+        };
+        await using SettingsController controller = new(client, new());
+        await controller.LoadExclusionsAsync(1);
+        controller.SetExclusionDraft([new() { RelativePath = "note.txt", Recursive = false }, new() { RelativePath = path, Recursive = recursive }]);
+        await controller.LoadExclusionsAsync(2);
+        Assert.Equal(canSwitch ? 2L : 1L, controller.State.SavedPolicy?.RootId);
+        if (!canSwitch)
+        {
+            Assert.Equal(path, controller.State.DraftRules[1].RelativePath);
+            Assert.Contains("discard", controller.State.PolicyNotice?.Message);
+        }
+    }
+
     [Fact]
     public async Task ActiveAndPendingMutationsSkipDashboardPollingWithoutMarkingTheReadFailed()
     {
@@ -141,7 +205,9 @@ public sealed class SettingsControllerTests
     private sealed class Client : IOwnerSettingsClient
     {
         internal OwnerSettingsStatus IntervalStatus { get; set; }
+        internal OwnerSettingsStatus SaveStatus { get; set; }
         internal OwnerSettingsStatus PolicyStatus { get; set; }
+        internal IReadOnlyList<ExclusionRule> StoredRules { get; init; } = [new() { RelativePath = "Cache", Recursive = true }];
         internal Func<UpdateLocalSettingsRequest, CancellationToken, Task<OwnerSettingsOutcome<LocalSettingsSnapshot>>>? Save { get; init; }
         internal List<ReplaceRootExclusionsRequest> Edits { get; } = [];
         internal List<UpdateLocalSettingsRequest> Saves { get; } = [];
@@ -154,8 +220,9 @@ public sealed class SettingsControllerTests
         public Task<OwnerSettingsOutcome<LocalSettingsSnapshot>> SaveAsync(UpdateLocalSettingsRequest edit, CancellationToken token)
         {
             Saves.Add(edit);
-            return Save?.Invoke(edit, token) ?? Task.FromResult(new OwnerSettingsOutcome<LocalSettingsSnapshot>(
-                OwnerSettingsStatus.Ready, new() { IntervalMinutes = edit.IntervalMinutes ?? 30, Revision = Guid.NewGuid() }));
+            return Save?.Invoke(edit, token) ?? Task.FromResult(SaveStatus == OwnerSettingsStatus.Ready
+                ? new OwnerSettingsOutcome<LocalSettingsSnapshot>(SaveStatus, new() { IntervalMinutes = edit.IntervalMinutes ?? 30, Revision = Guid.NewGuid() })
+                : new(SaveStatus));
         }
 
         public Task<OwnerSettingsOutcome<ListManagedRootsResult>> ListRootsAsync(long afterRootId, CancellationToken token) =>
@@ -166,7 +233,7 @@ public sealed class SettingsControllerTests
             {
                 RootId = rootId,
                 PolicyRevision = 1,
-                Rules = [new() { RelativePath = "Cache", Recursive = true }],
+                Rules = StoredRules,
             }));
 
         public Task<OwnerSettingsOutcome<ReplaceRootExclusionsResult>> ReplaceExclusionsAsync(ReplaceRootExclusionsRequest edit,

@@ -18,6 +18,10 @@ public static class ExclusionEdits
     internal static IReadOnlyList<ExclusionRule> ToWire(RootExclusionRules rules) =>
         rules.Rules.Select(static rule => new ExclusionRule { RelativePath = rule.RelativePath, Recursive = rule.Recursive }).ToArray();
 
+    public static bool MatchesSaved(RootExclusionsSnapshot saved, IReadOnlyList<ExclusionRule> draft) =>
+        RootExclusionRules.TryCreate(ToDomain(draft), out RootExclusionRules? rules, out _, out _)
+        && rules.IsEquivalentTo(new(ToDomain(saved.Rules)));
+
     public static ExclusionDraftPreview Preview(RootExclusionsSnapshot saved, IReadOnlyList<ExclusionRule> draft)
     {
         if (!RootExclusionRules.TryCreate(ToDomain(draft), out RootExclusionRules? rules, out int index, out ExclusionRuleIssue? issue))

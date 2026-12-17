@@ -8,11 +8,12 @@ exclusion-edit deferral and ADR-021's fixed periodic interval.
 Allow only authenticated owner control to read and save the local reconciliation
 interval and per-root exclusions. The interval defaults to 30 minutes and accepts
 30-120 whole minutes. Store a versioned, revision-checked JSON value in the service's
-existing `settings` table. Unreadable state is visible: a transient failure can
-retain the last valid cadence, otherwise use a degraded 120-minute cadence without
-claiming a valid saved setting. A confirmed reset repairs only a known malformed
-v1 setting, never an unknown or newer schema. Retry floors and already queued work
-do not change.
+existing `settings` table. Contention or an unavailable read retains the last
+valid cadence, if any. Without one, or when the value is malformed or unsupported,
+use a degraded 120-minute cadence without claiming a valid saved setting. A
+settings change preserves a root's existing UTC and elapsed-time anchors if no
+scan has finished. A confirmed reset repairs only a known malformed v1 setting,
+never an unknown or newer schema. Retry floors and already queued work do not change.
 
 | Registered binding | Add/change a rule | Pure removal/clear |
 | --- | --- | --- |
@@ -26,6 +27,8 @@ names, content reads, hydration or watch/scan admission by the verifier. Require
 unique on-disk long-name matches through the leaf, using the index's invariant
 key, without guessing aliases or Unicode equivalence. An opaque leaf can be
 excluded using only its name record. Save and return the verified spelling.
+If another named query needs a fresh root handle, apply the same binding and
+delete-pending checks; a failure is reported for the root, not for a rule.
 An enabled root that is temporarily unverified can resume under its *saved*
 rules; no failed draft protects a name. Keep a root disabled before editing
 when separate root controls are available and that protection is needed.
@@ -48,8 +51,10 @@ coalesce pending first-attachment demand with pending policy work.
 ## Compatibility, limits and evidence
 
 IPC 1.2 adds four owner operations; existing 1.0/1.1 wire shapes, negotiated
-pins and query operations remain unchanged. As with 1.1, public non-negotiated
-writers require/emit `Current`; negotiated writers use their selected minor.
+pins and query operations remain unchanged. The public non-negotiated request
+decoder now enforces each operation's introducing minor, including minor 1 for
+`get_dashboard_status`. Public writers require/emit `Current`; negotiated writers
+use their selected minor.
 An optional fixed reason and bounded input-rule index is carried only by the
 new exclusion write's rule failure. The MCP schemas and SQLite schema do not
 change. Desktop uses only IPC; the rendered page, accessibility checks and

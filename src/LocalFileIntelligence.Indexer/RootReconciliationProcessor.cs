@@ -116,14 +116,29 @@ public sealed class RootReconciliationProcessor(
 
             DateTimeOffset utc = clock.GetUtcNow();
             TimeSpan now = Now;
-            if (!_cadence.TryGetValue(state.RootId, out Cadence cadence) || cadence.Policy != state.PolicyRevision
-                || cadence.Generation != state.Generation || cadence.Finish != state.FinishedAt
-                || cadence.SettingsRevision != effective?.Revision || cadence.Interval != interval)
+            bool sameScan = _cadence.TryGetValue(state.RootId, out Cadence cadence)
+                && cadence.Policy == state.PolicyRevision && cadence.Generation == state.Generation && cadence.Finish == state.FinishedAt;
+            if (!sameScan || cadence.SettingsRevision != effective?.Revision || cadence.Interval != interval)
             {
-                bool policyChanged = state.FinishedAt.HasValue && state.ScanPolicyRevision < state.PolicyRevision;
-                DateTimeOffset due = policyChanged ? utc : (state.FinishedAt ?? utc) + interval;
-                cadence = new(state.PolicyRevision, state.Generation, state.FinishedAt, due,
-                    now + BoundInterval(due - utc, interval), effective?.Revision, interval);
+                if (sameScan && state.FinishedAt is null)
+                {
+                    // Keep the first-observation anchors independent of settings changes and clock steps.
+                    TimeSpan change = interval - cadence.Interval;
+                    cadence = cadence with
+                    {
+                        UtcDue = cadence.UtcDue + change,
+                        ElapsedDue = cadence.ElapsedDue + change,
+                        SettingsRevision = effective?.Revision,
+                        Interval = interval,
+                    };
+                }
+                else
+                {
+                    bool policyChanged = state.FinishedAt.HasValue && state.ScanPolicyRevision < state.PolicyRevision;
+                    DateTimeOffset due = policyChanged ? utc : (state.FinishedAt ?? utc) + interval;
+                    cadence = new(state.PolicyRevision, state.Generation, state.FinishedAt, due,
+                        now + BoundInterval(due - utc, interval), effective?.Revision, interval);
+                }
                 _cadence[state.RootId] = cadence;
             }
 
@@ -464,7 +479,7 @@ public sealed class RootReconciliationProcessor(
             _settingsNotices[read.Status] = now + TimeSpan.FromMinutes(5);
             observeSettingsFault?.Invoke(read.Status);
         }
-        if (read.Status != LocalSettingsStatus.Busy)
+        if (read.Status is not (LocalSettingsStatus.Busy or LocalSettingsStatus.Unavailable))
         {
             _lastSettings = null;
         }

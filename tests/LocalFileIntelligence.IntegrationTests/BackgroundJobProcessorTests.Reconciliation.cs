@@ -51,8 +51,44 @@ public sealed partial class BackgroundJobProcessorTests
             (_, _) => { }, default);
     }
 
-    [Fact]
-    public async Task MalformedSettingsDoNotReuseTheLastValidFrequency()
+    [Theory]
+    [InlineData(-10)]
+    [InlineData(10)]
+    public async Task AnUnscannedRootKeepsBothCadenceAnchorsAcrossSettingsRecovery(int utcShiftMinutes)
+    {
+        await using DatabaseFixture db = await DatabaseFixture.CreateAsync();
+        TestClock clock = new(Start);
+        SqliteIndexRootRepository roots = new(db.Factory);
+        SqliteIndexJobRepository jobs = new(db.Factory, clock);
+        SqliteScanRunRepository scans = new(db.Factory);
+        SettingsProbe settings = new() { Reading = new(LocalSettingsStatus.Current, new(90, Guid.NewGuid())) };
+        RootReconciliationProcessor processor = new(roots, jobs, jobs, scans, EmptyRunner(db, roots, scans, clock),
+            root => root.Id != 1, _ => null, clock, settings, [], _ => { }, () => { });
+        Assert.False(await TurnAsync());
+        clock.Advance(TimeSpan.FromMinutes(20));
+        settings.Reading = new(LocalSettingsStatus.Unavailable);
+        Assert.False(await TurnAsync());
+        clock.ShiftUtc(TimeSpan.FromMinutes(utcShiftMinutes));
+        clock.Advance(TimeSpan.FromMinutes(10));
+        settings.Reading = new(LocalSettingsStatus.Current, new(60, Guid.NewGuid()));
+        Assert.False(await TurnAsync());
+
+        TimeSpan remaining = TimeSpan.FromMinutes(30 - Math.Max(0, utcShiftMinutes));
+        clock.Advance(remaining - TimeSpan.FromSeconds(1));
+        Assert.False(await TurnAsync());
+        Assert.Null(await scans.GetLatestAsync(1));
+        clock.Advance(TimeSpan.FromSeconds(1));
+        Assert.True(await TurnAsync());
+        Assert.Equal(ScanStatus.Completed, (await scans.GetLatestAsync(1))?.Status);
+
+        Task<bool> TurnAsync() => processor.TryRunTurnAsync(true, (_, _) => Task.FromResult<VerifiedRootProbe>(default),
+            (_, _) => { }, default);
+    }
+
+    [Theory]
+    [InlineData(LocalSettingsStatus.Busy)]
+    [InlineData(LocalSettingsStatus.Unavailable)]
+    public async Task MalformedSettingsDoNotReuseTheLastValidFrequency(LocalSettingsStatus transient)
     {
         await using DatabaseFixture db = await DatabaseFixture.CreateAsync();
         TestClock clock = new(Start);
@@ -62,7 +98,7 @@ public sealed partial class BackgroundJobProcessorTests
         RootScanRunner runner = EmptyRunner(db, roots, scans, clock);
         await runner.RunAsync(1, ScanType.Initial, Wait);
         LocalIndexSettings healthy = new(60, Guid.NewGuid());
-        SettingsProbe settings = new() { Reading = new(LocalSettingsStatus.Busy) };
+        SettingsProbe settings = new() { Reading = new(transient) };
         List<LocalSettingsStatus> notices = [];
         RootReconciliationProcessor processor = new(roots, jobs, jobs, scans, runner, root => root.Id != 1,
             _ => null, clock, settings, [], _ => { }, () => { }, observeSettingsFault: notices.Add);
@@ -71,7 +107,7 @@ public sealed partial class BackgroundJobProcessorTests
         Assert.False(await TurnAsync());
         settings.Reading = new(LocalSettingsStatus.Current, healthy);
         Assert.False(await TurnAsync());
-        settings.Reading = new(LocalSettingsStatus.Busy);
+        settings.Reading = new(transient);
         clock.Advance(TimeSpan.FromMinutes(29));
         Assert.True(await TurnAsync());
 
@@ -80,7 +116,7 @@ public sealed partial class BackgroundJobProcessorTests
         Assert.False(await TurnAsync());
         Assert.False(await TurnAsync());
         Assert.Single(notices, static notice => notice == LocalSettingsStatus.Malformed);
-        settings.Reading = new(LocalSettingsStatus.Busy);
+        settings.Reading = new(transient);
         Assert.False(await TurnAsync());
         settings.Reading = new(LocalSettingsStatus.Current, healthy);
         Assert.True(await TurnAsync());

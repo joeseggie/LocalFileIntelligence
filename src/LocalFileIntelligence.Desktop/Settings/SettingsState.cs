@@ -7,10 +7,14 @@ namespace LocalFileIntelligence.Desktop.Settings;
 internal sealed record SettingsNotice(string Message, OwnerSettingsStatus? Status = null, int? RuleIndex = null,
     Guid? CorrelationId = null)
 {
-    internal static SettingsNotice From(OwnerSettingsStatus status, IpcError? error) => new(status switch
+    internal static SettingsNotice From(OwnerSettingsStatus status, IpcError? error, bool mutation = false) => new(status switch
     {
-        OwnerSettingsStatus.Busy => "The index is busy. No edit was saved; try again after the worker settles.",
-        OwnerSettingsStatus.TimedOut => "The read timed out. Reload to try again.",
+        OwnerSettingsStatus.Busy => mutation
+            ? "The index is busy. No edit was saved; try again after the worker settles."
+            : "The index is busy. Reload after the worker settles.",
+        OwnerSettingsStatus.TimedOut => mutation
+            ? "The save timed out before it was sent. Try again."
+            : "The read timed out. Reload to try again.",
         OwnerSettingsStatus.Incompatible => "This service does not support settings. Use a compatible local worker.",
         OwnerSettingsStatus.Denied => "The service denied owner control. Check the owner connection.",
         OwnerSettingsStatus.CapabilityUnavailable => "The local owner-control credential is unavailable.",

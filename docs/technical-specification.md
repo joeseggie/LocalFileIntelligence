@@ -284,11 +284,13 @@ starts can still require a successor.
 
 A shared UTC clock stamps jobs, scans and admission; an elapsed-time projection
 uses the same effective interval after a backward step. Settings changes apply
-on the next turn without cancelling admitted markers. On transient settings
-contention, retain the last valid cadence if available. Otherwise, or on
-malformed, unsupported or unavailable settings, use a non-persisted 120-minute
-cadence and report rate-limited, redacted diagnostics. Durable retry and pacing
-deadlines still use UTC and are not changed by the interval setting.
+on the next turn without cancelling admitted markers. If no scan has finished,
+measure the new interval from the same UTC and elapsed-time anchors, not from
+the settings read. On settings contention or an unavailable read, retain the
+last valid cadence if available. Without one, or for malformed or unsupported
+settings, use a non-persisted 120-minute cadence. Report read failures with
+rate-limited, redacted diagnostics. Durable retry and pacing deadlines still use
+UTC and are not changed by the interval setting.
 
 Due roots run in effective due-time order, tie by root ID. A turn gives due file
 rechecks the next 60 seconds or 32 jobs, stopping early when none are due. A turn

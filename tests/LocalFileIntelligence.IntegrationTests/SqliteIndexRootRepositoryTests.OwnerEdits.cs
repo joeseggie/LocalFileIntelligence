@@ -104,6 +104,7 @@ public sealed partial class SqliteIndexRootRepositoryTests
         FileEntry file = await entries.UpsertAsync(initial.Id, new("record.txt", IndexEntryType.File, 1,
             initial.CreatedAt, initial.CreatedAt, initial.CreatedAt));
         await SqliteFileEntryRepositoryTests.SetCurrentContentAsync(factory, file, "owneredit");
+        FileEntry indexed = Assert.IsType<FileEntry>(await entries.GetByIdAsync(initial.Id, file.Id));
         SqliteIndexJobRepository jobs = new(factory, new RootTreeEnumeratorTests.TestClock(initial.CreatedAt));
         Assert.Equal(PathBatchOutcome.Queued,
             await jobs.TryEnqueuePathsAsync(ready.Id, ready.PolicyRevision, ["RECORD.TXT"], initial.CreatedAt, default));
@@ -124,8 +125,11 @@ public sealed partial class SqliteIndexRootRepositoryTests
         Assert.Equal(OwnerPolicyStatus.AdmissionFailed, (await ReplaceAsync(root, rule)).Status);
         Assert.Equal(root, await roots.GetByIdAsync(root.Id));
         Assert.Empty(Assert.IsType<RootExclusionRules>((await roots.ReadOwnerPolicyAsync(root.Id, default)).Rules).Rules);
+        Assert.Equal(indexed, await entries.GetByIdAsync(root.Id, file.Id));
         Assert.Equal([file.Id], await FtsRowIdsAsync(factory, "owneredit"));
+        await AssertFtsIntegrityAsync(factory);
         Assert.Equal("queued", await ReadPathJobStatusAsync());
+        Assert.Equal(0, await ScalarAsync(factory, "SELECT count(*) FROM index_jobs WHERE dedupe_key = 'root-reconcile';"));
         await ExecuteWriterAsync(factory, "DROP TRIGGER synthetic_reject_marker;");
         Assert.Equal(OwnerPolicyStatus.Queued, (await ReplaceAsync(root, rule)).Status);
         IndexRoot updated = Assert.IsType<IndexRoot>(await roots.GetByIdAsync(root.Id));

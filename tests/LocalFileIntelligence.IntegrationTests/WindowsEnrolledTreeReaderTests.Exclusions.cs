@@ -11,6 +11,7 @@ using LocalFileIntelligence.Infrastructure.Enrollment;
 using LocalFileIntelligence.Infrastructure.Enumeration;
 using LocalFileIntelligence.Infrastructure.Ipc;
 using LocalFileIntelligence.Storage;
+using LocalFileIntelligence.WindowsService.Ipc;
 using Microsoft.Data.Sqlite;
 using Microsoft.Win32.SafeHandles;
 using static LocalFileIntelligence.IntegrationTests.PipeAuthorizationFixture;
@@ -32,17 +33,166 @@ public sealed partial class WindowsEnrolledTreeReaderTests
         IndexRoot root = OpenSyntheticRoot() with { Enabled = false };
         WindowsVerifiedPathReader reader = new();
         using (ExclusionNameVerification verified = reader.Verify(root,
-            [Name(0, @"mixed\first.txt"), Name(1, "mixed\\caf\u00E9.txt"), Name(2, "mixed")], default))
+            [ExclusionName(0, @"mixed\first.txt"), ExclusionName(1, "mixed\\caf\u00E9.txt"), ExclusionName(2, "mixed")], default))
         {
             Assert.Equal(OwnerPolicyStatus.Current, verified.Status);
             Assert.Equal([@"Mixed\First.txt", "Mixed\\Caf\u00E9.txt", "Mixed"], verified.Names?.Select(static r => r.RelativePath));
         }
-        using ExclusionNameVerification missing = reader.Verify(root, [Name(4, "Mixed\\Cafe\u0301.txt")], default);
+        using ExclusionNameVerification missing = reader.Verify(root, [ExclusionName(4, "Mixed\\Cafe\u0301.txt")], default);
         Assert.Equal(OwnerPolicyStatus.RuleUnverified, missing.Status);
         Assert.Equal(4, missing.RuleIndex);
         Assert.Equal(ExclusionNameIssue.Missing, missing.RuleIssue);
+    }
 
-        static PendingExclusionName Name(int index, string path) => new(index, new(path, path.ToUpperInvariant(), false));
+    [WindowsFact]
+    public void ExclusionVerifierReportsLossOfTheRootBindingOnReopen()
+    {
+        IndexRoot root = OpenSyntheticRoot();
+        File.WriteAllText(Path.Combine(Selected, "first.txt"), "synthetic");
+        File.WriteAllText(Path.Combine(Selected, "second.txt"), "synthetic");
+        SafeFileHandle? anchor = null;
+        int opens = 0;
+
+        using ExclusionNameVerification result = new WindowsVerifiedPathReader().Verify(root,
+            [ExclusionName(0, "first.txt"), ExclusionName(1, "second.txt")], default,
+            maximumLookups: 2, TimeSpan.FromSeconds(30), OpenBinding);
+
+        Assert.Equal(2, opens);
+        Assert.Equal(OwnerPolicyStatus.BindingUnverified, result.Status);
+        Assert.Equal(-1, result.RuleIndex);
+        Assert.Null(result.RuleIssue);
+        Assert.True(Assert.IsType<SafeFileHandle>(anchor).IsClosed);
+
+        WindowsRootDirectoryVerifier.VerifiedDirectory OpenBinding(IndexRoot binding, CancellationToken token)
+        {
+            if (++opens == 2)
+            {
+                // Simulate binding loss without weakening the first handle's delete-sharing restriction.
+                throw new DirectoryVerificationException(DirectoryVerificationIssue.Replaced, "Synthetic binding loss.");
+            }
+            var opened = WindowsRootDirectoryVerifier.OpenForExclusions(binding, token);
+            anchor = opened.Handle;
+            return opened;
+        }
+    }
+
+    [WindowsTheory]
+    [InlineData(false, OwnerPolicyStatus.Current)]
+    [InlineData(true, OwnerPolicyStatus.Limit)]
+    public void ExclusionVerificationBoundsDistinctLookupsAndReleasesPins(bool overCap, OwnerPolicyStatus expected)
+    {
+        Directory.CreateDirectory(Path.Combine(Selected, "Cache"));
+        File.WriteAllText(Path.Combine(Selected, "Cache", "entry.txt"), "synthetic");
+        File.WriteAllText(Path.Combine(Selected, "extra.txt"), "synthetic");
+        IndexRoot root = OpenSyntheticRoot();
+        HashSet<SafeFileHandle> queried = [];
+        PendingExclusionName[] atCap = [ExclusionName(0, @"cache\entry.txt"), ExclusionName(1, "cache")];
+        WindowsVerifiedPathReader reader = new(Query);
+        using (ExclusionNameVerification result = reader.Verify(root, overCap ? [.. atCap, ExclusionName(2, "extra.txt")] : atCap,
+            default, maximumLookups: 2, TimeSpan.FromSeconds(30)))
+        {
+            Assert.Equal(expected, result.Status);
+            if (!overCap)
+            {
+                Assert.Equal([@"Cache\entry.txt", "Cache"], result.Names?.Select(static name => name.RelativePath));
+            }
+            else
+            {
+                Assert.Null(result.Pins);
+                Assert.All(queried, static handle => Assert.True(handle.IsClosed));
+            }
+        }
+        Assert.Equal(2, queried.Count);
+        Assert.All(queried, static handle => Assert.True(handle.IsClosed));
+
+        int Query(SafeFileHandle handle, Span<byte> page, string? filter, out nuint bytes)
+        {
+            queried.Add(handle);
+            return WindowsDirectoryCursor.QueryNamedPage(handle, page, filter, out bytes);
+        }
+    }
+
+    [WindowsFact]
+    public async Task ExpiredExclusionVerificationBudgetReportsASizeLimitUnlessTheCallerCancelled()
+    {
+        Directory.CreateDirectory(Selected);
+        File.WriteAllText(Path.Combine(Selected, "entry.txt"), "synthetic");
+        using SqliteConnectionFactory database = await CreateDatabaseAsync();
+        SqliteIndexRootRepository roots = new(database);
+        IndexRoot root = await EnrollEnabledAsync(roots);
+        await SeedCredentialAsync(database, IpcEndpoint.Control);
+        IpcCredential credential = Assert.IsType<IpcCredential>(
+            await new SqliteIpcAuthorizationReader(database).FindCredentialAsync(ControlProfile, default));
+        WindowsVerifiedPathReader reader = new();
+        ExclusionVerifierProbe verifier = new((binding, names, token) =>
+            reader.Verify(binding, names, token, maximumLookups: 1, TimeSpan.Zero));
+        PendingExclusionName[] pending = [ExclusionName(0, "entry.txt")];
+        using ExclusionNameVerification expired = verifier.Verify(root, pending, default);
+        Assert.Equal(OwnerPolicyStatus.Limit, expired.Status);
+        using CancellationTokenSource caller = new();
+        caller.Cancel();
+        Assert.ThrowsAny<OperationCanceledException>(() =>
+        {
+            using ExclusionNameVerification ignored = verifier.Verify(root, pending, caller.Token);
+        });
+
+        TestClock clock = new(Start);
+        OwnerExclusionEditor editor = new(roots, verifier, _ => false, clock);
+        OwnerSettingsHandler handler = new(new SqliteLocalSettingsRepository(database), roots, editor, clock,
+            _ => throw new InvalidOperationException("The budget expired before saving."));
+        PipeRequestContext context = new(Guid.NewGuid(), credential.Id, IpcEndpoint.Control, [], credential);
+        IpcRequest<ReplaceRootExclusionsRequest> request = new(IpcProtocolVersion.Current, Guid.NewGuid(), ControlOperations.ReplaceRootExclusions,
+            new() { RootId = root.Id, ExpectedPolicyRevision = root.PolicyRevision, Rules = [new() { RelativePath = "entry.txt", Recursive = false }] });
+        var failure = Assert.IsType<PipeReply.Failure>(await handler.HandleAsync(context, request, default));
+        Assert.Equal(IpcErrorCodes.SizeLimitExceeded, failure.Code);
+        Assert.False(failure.Committed);
+    }
+
+    [WindowsFact]
+    public async Task CancellingDuringExclusionVerificationReleasesPinsWithoutWriting()
+    {
+        Directory.CreateDirectory(Path.Combine(Selected, "Cache"));
+        File.WriteAllText(Path.Combine(Selected, "Cache", "entry.txt"), "synthetic");
+        using SqliteConnectionFactory database = await CreateDatabaseAsync();
+        SqliteIndexRootRepository roots = new(database);
+        IndexRoot root = await EnrollEnabledAsync(roots);
+        await SeedCredentialAsync(database, IpcEndpoint.Control);
+        IpcCredential credential = Assert.IsType<IpcCredential>(
+            await new SqliteIpcAuthorizationReader(database).FindCredentialAsync(ControlProfile, default));
+        using CancellationTokenSource caller = new();
+        HashSet<SafeFileHandle> queried = [];
+        TestClock clock = new(Start);
+        OwnerExclusionEditor editor = new(roots, new WindowsVerifiedPathReader(Query), _ => false, clock);
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => editor.ReplaceAsync(root.Id, root.PolicyRevision,
+            [new(@"cache\entry.txt", false)], false, credential, _ => true, caller.Token));
+
+        Assert.Equal(2, queried.Count);
+        Assert.All(queried, static handle => Assert.True(handle.IsClosed));
+        OwnerPolicyRead policy = await roots.ReadOwnerPolicyAsync(root.Id, default);
+        Assert.Equal(root, policy.Root);
+        Assert.Empty(Assert.IsType<RootExclusionRules>(policy.Rules).Rules);
+        Assert.Null(Assert.Single(await new SqliteIndexJobRepository(database, clock).ReadRootWorkAsync([root.Id], default)).Marker);
+
+        int Query(SafeFileHandle handle, Span<byte> page, string? filter, out nuint bytes)
+        {
+            queried.Add(handle);
+            int status = WindowsDirectoryCursor.QueryNamedPage(handle, page, filter, out bytes);
+            if (filter == "entry.txt")
+            {
+                caller.Cancel();
+            }
+            return status;
+        }
+    }
+
+    private static PendingExclusionName ExclusionName(int index, string path) => new(index, new(path, path.ToUpperInvariant(), false));
+
+    private sealed class ExclusionVerifierProbe(
+        Func<IndexRoot, IReadOnlyList<PendingExclusionName>, CancellationToken, ExclusionNameVerification> verify) : IExclusionNameVerifier
+    {
+        public ExclusionNameVerification Verify(IndexRoot root, IReadOnlyList<PendingExclusionName> names, CancellationToken token) =>
+            verify(root, names, token);
     }
 
     [WindowsTheory]

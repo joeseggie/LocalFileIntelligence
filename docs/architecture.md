@@ -140,16 +140,18 @@ retires the pair and triggers bounded retries without stopping indexing.
 - [ADR-024](decisions/024-ipc-identity-and-authorization.md) verifies the connected
   Windows peer and server and adds separate query and control credentials. Only the
   service reads their digests and grants from SQLite; the client must verify the server
-  before loading a capability. Provisioning and DPAPI are deferred. Only the
-  read-only [owner dashboard](decisions/026-owner-dashboard-status.md) is wired;
-  index queries and root management remain unwired.
+  before loading a capability. Provisioning and DPAPI are deferred. Owner control
+  serves the [dashboard](decisions/026-owner-dashboard-status.md), root listing,
+  and [local settings and exclusions](decisions/027-owner-settings-and-exclusions.md).
+  Index queries and other root controls remain unwired.
 - Frame: 4-byte little-endian length followed by UTF-8 JSON. Check length before
   allocation; maximum 1 MiB/frame and 64 KiB/request payload.
 - Request envelope: `protocolVersion`, `requestId` (UUID), `operation`, `payload`.
   Responses match the ID and echo the operation on success, or carry a stable
   error. [ADR-025](decisions/025-ipc-negotiation-and-request-lifecycle.md) pins the
   same-major handshake selection in both directions and rejects version drift.
-  IPC 1.1 adds `get_dashboard_status` without changing the existing 1.0 operations.
+  IPC 1.1 adds `get_dashboard_status`; 1.2 adds root listing, local settings, and
+  exclusion edits. The existing 1.0 operations remain compatible.
 - Four query slots and two control slots, one in-flight request per connection,
   no application accept queue. Both use a 10-second request deadline and reuse
   healthy handles across disconnects. See [runtime behavior](ipc-contracts.md#hosted-transport).

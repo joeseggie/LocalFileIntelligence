@@ -23,6 +23,14 @@ public sealed class OwnerSettingsContractTests
             Read(operation, payload, endpoint: IpcEndpoint.Query)).Error.Code);
     }
 
+    [Fact]
+    public void PublicDecoderEnforcesTheDashboardsIntroducingMinor()
+    {
+        Assert.Equal(IpcErrorCodes.UnknownOperation, Assert.IsType<IpcRequestReadResult.Rejected>(
+            Read(ControlOperations.GetDashboardStatus, "{}", minor: 0)).Error.Code);
+        Assert.IsType<IpcRequestReadResult.Accepted>(Read(ControlOperations.GetDashboardStatus, "{}", minor: 1));
+    }
+
     [Theory]
     [InlineData(ControlOperations.GetLocalSettings, """{"rootId":1}""")]
     [InlineData(ControlOperations.UpdateLocalSettings, """{"intervalMinutes":29,"expectedRevision":"00000000-0000-0000-0000-000000000000"}""")]

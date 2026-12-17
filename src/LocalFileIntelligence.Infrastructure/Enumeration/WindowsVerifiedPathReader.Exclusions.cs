@@ -4,6 +4,7 @@ using LocalFileIntelligence.Application.Persistence;
 using LocalFileIntelligence.Core.Configuration;
 using LocalFileIntelligence.Infrastructure.Enrollment;
 using Microsoft.Win32.SafeHandles;
+using VerifiedDirectory = LocalFileIntelligence.Infrastructure.Enrollment.WindowsRootDirectoryVerifier.VerifiedDirectory;
 
 namespace LocalFileIntelligence.Infrastructure.Enumeration;
 
@@ -12,30 +13,27 @@ public sealed partial class WindowsVerifiedPathReader
     private const int MaximumExclusionLookups = 1024;
     private static readonly TimeSpan ExclusionLookupBudget = TimeSpan.FromSeconds(5);
 
-    public ExclusionNameVerification Verify(IndexRoot root, IReadOnlyList<PendingExclusionName> names, CancellationToken token)
+    public ExclusionNameVerification Verify(IndexRoot root, IReadOnlyList<PendingExclusionName> names, CancellationToken token) =>
+        Verify(root, names, token, MaximumExclusionLookups, ExclusionLookupBudget);
+
+    internal ExclusionNameVerification Verify(IndexRoot root, IReadOnlyList<PendingExclusionName> names, CancellationToken token,
+        int maximumLookups, TimeSpan lookupBudget, Func<IndexRoot, CancellationToken, VerifiedDirectory>? openBinding = null)
     {
-        using CancellationTokenSource budget = CancellationTokenSource.CreateLinkedTokenSource(token);
-        budget.CancelAfter(ExclusionLookupBudget);
-        CancellationToken lookup = budget.Token;
+        using CancellationTokenSource budget = new(lookupBudget);
+        using CancellationTokenSource request = CancellationTokenSource.CreateLinkedTokenSource(token, budget.Token);
+        CancellationToken lookup = request.Token;
         ExclusionPins pins = new();
         bool transferred = false;
         int index = -1;
         try
         {
-            DirectoryNode anchor;
-            ulong volume;
-            try
+            if (TryOpenBinding() is not { } directory)
             {
-                WindowsRootDirectoryVerifier.VerifiedDirectory directory = WindowsRootDirectoryVerifier.OpenForExclusions(root, lookup);
-                pins.Add(directory);
-                anchor = new(directory.Handle);
-                volume = directory.Identity.VolumeSerial;
-            }
-            catch (Exception error) when (WindowsDirectoryErrors.IsVerificationFailure(error))
-            {
-                lookup.ThrowIfCancellationRequested();
                 return new(OwnerPolicyStatus.BindingUnverified);
             }
+            pins.Add(directory);
+            DirectoryNode anchor = new(directory.Handle);
+            ulong volume = directory.Identity.VolumeSerial;
 
             List<IndexPathExclusion> verified = [];
             int lookups = 0;
@@ -54,33 +52,34 @@ public sealed partial class WindowsVerifiedPathReader
                     string requested = spellings[component];
                     if (!parent.Names.TryGetValue(requested, out WindowsDirectoryRecord found))
                     {
-                        if (++lookups > MaximumExclusionLookups)
+                        if (++lookups > maximumLookups)
                         {
                             return new(OwnerPolicyStatus.Limit);
                         }
                         NamedMatch match;
+                        string key = requested.ToUpperInvariant();
                         if (parent.Names.Count == 0)
                         {
-                            match = FindUnique(parent.Handle, requested, requested.ToUpperInvariant(), lookup, out found);
+                            match = FindUnique(parent.Handle, requested, key, lookup, out found);
+                        }
+                        else if (parent.Parent is { } grandparent && parent.Record is { } expected)
+                        {
+                            // NTFS retains a handle's first name filter. Reopen relative to the pinned parent.
+                            using SafeFileHandle fresh = OpenChild(grandparent.Handle, expected.Name);
+                            if (CheckDirectory(fresh, expected, volume, lookup) is not null)
+                            {
+                                return RuleError(ExclusionNameIssue.Unsafe);
+                            }
+                            match = FindUnique(fresh, requested, key, lookup, out found);
                         }
                         else
                         {
-                            // NTFS retains a handle's first name filter. Reopen relative to the pinned parent.
-                            using SafeFileHandle fresh = parent.Parent is { } grandparent && parent.Record is { } record
-                                ? OpenChild(grandparent.Handle, record.Name)
-                                : WindowsRootDirectoryVerifier.OpenForScan(root, out _, lookup);
-                            if (parent.Record is { } expected)
+                            using VerifiedDirectory? fresh = TryOpenBinding();
+                            if (fresh is null || fresh.Identity.VolumeSerial != volume)
                             {
-                                if (CheckDirectory(fresh, expected, volume, lookup) is not null)
-                                {
-                                    return RuleError(ExclusionNameIssue.Unsafe);
-                                }
+                                return new(OwnerPolicyStatus.BindingUnverified);
                             }
-                            else
-                            {
-                                WindowsRootDirectoryVerifier.RecheckForScan(root, fresh, volume, lookup);
-                            }
-                            match = FindUnique(fresh, requested, requested.ToUpperInvariant(), lookup, out found);
+                            match = FindUnique(fresh.Handle, requested, key, lookup, out found);
                         }
 
                         if (match != NamedMatch.Unique)
@@ -138,6 +137,20 @@ public sealed partial class WindowsVerifiedPathReader
             if (!transferred)
             {
                 pins.Dispose();
+            }
+        }
+
+        VerifiedDirectory? TryOpenBinding()
+        {
+            lookup.ThrowIfCancellationRequested();
+            try
+            {
+                return (openBinding ?? WindowsRootDirectoryVerifier.OpenForExclusions)(root, lookup);
+            }
+            catch (Exception error) when (WindowsDirectoryErrors.IsVerificationFailure(error))
+            {
+                lookup.ThrowIfCancellationRequested();
+                return null;
             }
         }
 

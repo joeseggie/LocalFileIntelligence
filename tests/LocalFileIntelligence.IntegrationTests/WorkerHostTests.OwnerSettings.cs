@@ -236,18 +236,31 @@ public sealed partial class WorkerHostTests
     }
 
     [WindowsTheory]
-    [InlineData("before")]
-    [InlineData("deadline-before")]
-    [InlineData("cancel-after")]
-    [InlineData("after")]
-    [InlineData("deadline")]
-    public async Task SettingsMutationIsFencedByRevocationAndDeadlines(string checkpoint)
+    [InlineData("before", false)]
+    [InlineData("deadline-before", false)]
+    [InlineData("cancel-after", false)]
+    [InlineData("after", false)]
+    [InlineData("deadline", false)]
+    [InlineData("before", true)]
+    [InlineData("deadline-before", true)]
+    [InlineData("cancel-after", true)]
+    [InlineData("after", true)]
+    [InlineData("deadline", true)]
+    public async Task SettingsMutationIsFencedByRevocationAndDeadlines(string checkpoint, bool exclusions)
     {
+        IndexRoot? root = null;
         using (SqliteConnectionFactory seed = await CreateMigratedAsync(Data))
         {
+            if (exclusions)
+            {
+                string selected = CreateDirectory("synthetic-exclusion-fence");
+                Directory.CreateDirectory(Path.Combine(selected, "Cache"));
+                root = await EnrollAsync(new(seed), selected, enabled: false);
+            }
             await SeedCredentialAsync(seed, IpcEndpoint.Control);
         }
         bool before = checkpoint is "before" or "deadline-before";
+        int handshakes = 0;
         int reads = 0;
         TaskCompletionSource<SqliteConnectionFactory> opened = new(TaskCreationOptions.RunContinuationsAsynchronously);
         TaskCompletionSource held = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -266,7 +279,11 @@ public sealed partial class WorkerHostTests
         Task<int> host = RunForegroundAsync(Data, output, error, stop.Token, new(
             BeforeMigration: (factory, _) => { opened.SetResult(factory); return Task.CompletedTask; },
             Ipc: new(NameSuffix: instance, Timing: timing, DecorateAuthorization: inner => new FixturePipeAuthorizationReader(
-                find: inner.FindCredentialAsync,
+                find: (profile, token) =>
+                {
+                    Interlocked.Increment(ref handshakes);
+                    return inner.FindCredentialAsync(profile, token);
+                },
                 read: async (credential, token) =>
                 {
                     if (Interlocked.Increment(ref reads) == (before ? 1 : 2))
@@ -287,7 +304,7 @@ public sealed partial class WorkerHostTests
         try
         {
             await idle.Task.WaitAsync(stop.Token);
-            var pending = client.SaveAsync(new() { IntervalMinutes = 70, ExpectedRevision = Guid.Empty }, request.Token);
+            var pending = MutateAsync();
             await held.Task.WaitAsync(stop.Token);
             SqliteConnectionFactory factory = await opened.Task.WaitAsync(stop.Token);
             if (checkpoint == "cancel-after")
@@ -299,17 +316,39 @@ public sealed partial class WorkerHostTests
                 await ExecuteAsync(factory, "UPDATE mcp_clients SET credential_generation = credential_generation + 1;");
                 release.TrySetResult();
             }
-            var result = await pending.WaitAsync(stop.Token);
-            Assert.Equal(checkpoint == "before" ? OwnerSettingsStatus.Denied : OwnerSettingsStatus.OutcomeUnknown, result.Status);
+            var (status, failure) = await pending.WaitAsync(stop.Token);
+            Assert.Equal(checkpoint == "before" ? OwnerSettingsStatus.Denied : OwnerSettingsStatus.OutcomeUnknown, status);
+            Assert.Equal(1, Volatile.Read(ref handshakes));
             if (checkpoint is "deadline" or "deadline-before")
             {
-                Assert.Equal(IpcErrorCodes.ControlTimeout, result.Error?.Code);
+                IpcError timeout = Assert.IsType<IpcError>(failure);
+                Assert.Equal(IpcErrorCodes.ControlTimeout, timeout.Code);
+                Assert.NotEqual(Guid.Empty, timeout.CorrelationId);
             }
             release.TrySetResult();
 
-            var reloaded = Assert.IsType<LocalSettingsSnapshot>((await client.ReadAsync(stop.Token)).Value);
-            Assert.Equal(before ? 30 : 70, reloaded.IntervalMinutes);
-            Assert.Equal(before, reloaded.Revision == Guid.Empty);
+            if (root is not null)
+            {
+                var reloaded = Assert.IsType<RootExclusionsSnapshot>((await client.ReadExclusionsAsync(root.Id, stop.Token)).Value);
+                Assert.Equal(root.PolicyRevision + (before ? 0 : 1), reloaded.PolicyRevision);
+                if (before)
+                {
+                    Assert.Empty(reloaded.Rules);
+                }
+                else
+                {
+                    ExclusionRule rule = Assert.Single(reloaded.Rules);
+                    Assert.Equal("Cache", rule.RelativePath);
+                    Assert.True(rule.Recursive);
+                }
+            }
+            else
+            {
+                var reloaded = Assert.IsType<LocalSettingsSnapshot>((await client.ReadAsync(stop.Token)).Value);
+                Assert.Equal(before ? 30 : 70, reloaded.IntervalMinutes);
+                Assert.Equal(before, reloaded.Revision == Guid.Empty);
+            }
+            Assert.Equal(2, Volatile.Read(ref handshakes));
         }
         finally
         {
@@ -318,5 +357,22 @@ public sealed partial class WorkerHostTests
             Assert.Equal(0, await host.WaitAsync(TestTimeout));
         }
         Assert.Empty(error.ToString());
+
+        async Task<(OwnerSettingsStatus Status, IpcError? Error)> MutateAsync()
+        {
+            if (root is not null)
+            {
+                var result = await client.ReplaceExclusionsAsync(new()
+                {
+                    RootId = root.Id,
+                    ExpectedPolicyRevision = root.PolicyRevision,
+                    Rules = [new() { RelativePath = "cache", Recursive = true }],
+                }, request.Token);
+                return (result.Status, result.Error);
+            }
+
+            var saved = await client.SaveAsync(new() { IntervalMinutes = 70, ExpectedRevision = Guid.Empty }, request.Token);
+            return (saved.Status, saved.Error);
+        }
     }
 }
