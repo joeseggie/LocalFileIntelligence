@@ -45,6 +45,7 @@ internal sealed record SettingsState
 {
     internal LocalSettingsSnapshot? SavedInterval { get; init; }
     internal int? DraftInterval { get; init; }
+    internal bool IntervalDraftEditedWithoutSnapshot { get; init; }
     internal bool IntervalNeedsReload { get; init; }
     internal bool CanResetMalformed { get; init; }
     internal SettingsNotice? IntervalNotice { get; init; }

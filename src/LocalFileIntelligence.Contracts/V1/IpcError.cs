@@ -102,7 +102,7 @@ public sealed class IpcError
     public static IpcError Create(string code, Guid correlationId, bool retryable = false) =>
         Create(code, correlationId, retryable, exclusionRule: null);
 
-    internal static IpcError Create(string code, Guid correlationId, bool retryable, ExclusionRuleError? exclusionRule)
+    public static IpcError Create(string code, Guid correlationId, bool retryable, ExclusionRuleError? exclusionRule)
     {
         string message = IpcErrorCodes.KnownMessage(code)
             ?? throw new ArgumentException("Only a known IPC error code can be sent.", nameof(code));

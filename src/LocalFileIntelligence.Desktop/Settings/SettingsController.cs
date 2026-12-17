@@ -1,6 +1,5 @@
 using System.Collections.Immutable;
 using LocalFileIntelligence.Contracts.V1;
-using LocalFileIntelligence.Core.Configuration;
 using LocalFileIntelligence.Infrastructure.Ipc;
 
 namespace LocalFileIntelligence.Desktop.Settings;
@@ -19,7 +18,11 @@ internal sealed class SettingsController(IOwnerSettingsClient client, OwnerContr
         get { lock (_sync) { return _state; } }
     }
 
-    internal void SetIntervalDraft(int? minutes) => Edit(state => state with { DraftInterval = minutes });
+    internal void SetIntervalDraft(int? minutes) => Edit(state => state with
+    {
+        DraftInterval = minutes,
+        IntervalDraftEditedWithoutSnapshot = state.SavedInterval is null,
+    });
 
     internal void SetExclusionDraft(IReadOnlyList<ExclusionRule> rules) =>
         Edit(state => state with { DraftRules = rules.ToImmutableArray(), Reconciliation = null });
@@ -41,8 +44,9 @@ internal sealed class SettingsController(IOwnerSettingsClient client, OwnerContr
         {
             return state with
             {
-                DraftInterval = state.DraftInterval != state.SavedInterval?.IntervalMinutes ? state.DraftInterval : saved.IntervalMinutes,
+                DraftInterval = HasIntervalDraftEdits(state) ? state.DraftInterval : saved.IntervalMinutes,
                 SavedInterval = saved,
+                IntervalDraftEditedWithoutSnapshot = false,
                 CanResetMalformed = false,
                 IntervalNeedsReload = false,
                 IntervalNotice = null,
@@ -54,6 +58,9 @@ internal sealed class SettingsController(IOwnerSettingsClient client, OwnerContr
         return state with
         {
             SavedInterval = malformed || unsupported ? null : state.SavedInterval,
+            DraftInterval = malformed || unsupported ? DraftAfterDroppingSavedInterval(state) : state.DraftInterval,
+            IntervalDraftEditedWithoutSnapshot = malformed || unsupported
+                ? HasIntervalDraftEdits(state) : state.IntervalDraftEditedWithoutSnapshot,
             CanResetMalformed = malformed,
             IntervalNeedsReload = unsupported || (!malformed && state.IntervalNeedsReload),
             IntervalNotice = SettingsNotice.From(outcome.Status, outcome.Error),
@@ -183,7 +190,7 @@ internal sealed class SettingsController(IOwnerSettingsClient client, OwnerContr
             {
                 return state with { IntervalNotice = new("Load supported local settings before saving.") };
             }
-            if (state.DraftInterval is not int minutes || !LocalIndexSettings.IsValidInterval(minutes))
+            if (state.DraftInterval is not int minutes || !LocalSettingsEdits.IsValidInterval(minutes))
             {
                 return state with { IntervalNotice = new("Enter a whole number from 30 to 120 minutes.") };
             }
@@ -192,11 +199,17 @@ internal sealed class SettingsController(IOwnerSettingsClient client, OwnerContr
 
         using IDisposable slot = await _control.EnterMutationAsync(ct).ConfigureAwait(false);
         var outcome = await client.SaveAsync(edit, ct).ConfigureAwait(false);
+        if (!reset && outcome.Value is { } reply && state.SavedInterval is { } saved
+            && edit.IntervalMinutes != saved.IntervalMinutes && reply.Revision == saved.Revision)
+        {
+            outcome = new(OwnerSettingsStatus.OutcomeUnknown);
+        }
         return outcome.Value is { } result
             ? state with
             {
                 SavedInterval = result,
                 DraftInterval = result.IntervalMinutes,
+                IntervalDraftEditedWithoutSnapshot = false,
                 CanResetMalformed = false,
                 IntervalNotice = new("Local reconciliation interval saved."),
             }
@@ -204,12 +217,24 @@ internal sealed class SettingsController(IOwnerSettingsClient client, OwnerContr
             {
                 SavedInterval = outcome.Status is OwnerSettingsStatus.MalformedSettings or OwnerSettingsStatus.UnsupportedSettingsFormat
                     ? null : state.SavedInterval,
+                DraftInterval = outcome.Status is OwnerSettingsStatus.MalformedSettings or OwnerSettingsStatus.UnsupportedSettingsFormat
+                    ? DraftAfterDroppingSavedInterval(state) : state.DraftInterval,
+                IntervalDraftEditedWithoutSnapshot = outcome.Status is OwnerSettingsStatus.MalformedSettings or OwnerSettingsStatus.UnsupportedSettingsFormat
+                    ? HasIntervalDraftEdits(state) : state.IntervalDraftEditedWithoutSnapshot,
                 IntervalNeedsReload = NeedsReload(outcome.Status) || outcome.Status == OwnerSettingsStatus.UnsupportedSettingsFormat,
                 CanResetMalformed = outcome.Status == OwnerSettingsStatus.MalformedSettings
                     || (reset && outcome.Status is OwnerSettingsStatus.Busy or OwnerSettingsStatus.TimedOut or OwnerSettingsStatus.Unavailable),
                 IntervalNotice = SettingsNotice.From(outcome.Status, outcome.Error, mutation: true),
             };
     }, token);
+
+    private static bool HasIntervalDraftEdits(SettingsState state) =>
+        state.SavedInterval is { } saved
+            ? state.DraftInterval != saved.IntervalMinutes
+            : state.IntervalDraftEditedWithoutSnapshot;
+
+    private static int? DraftAfterDroppingSavedInterval(SettingsState state) =>
+        HasIntervalDraftEdits(state) ? state.DraftInterval : null;
 
     private static bool NeedsReload(OwnerSettingsStatus status) => status is OwnerSettingsStatus.OutcomeUnknown or OwnerSettingsStatus.Conflict;
 

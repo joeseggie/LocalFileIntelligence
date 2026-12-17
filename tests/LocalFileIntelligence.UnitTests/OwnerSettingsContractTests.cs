@@ -58,6 +58,35 @@ public sealed class OwnerSettingsContractTests
     }
 
     [Theory]
+    [InlineData(0, ExclusionRuleFailure.Missing)]
+    [InlineData(255, ExclusionRuleFailure.Alias)]
+    public void PublicFactoryProducesRuleFailuresForThePublicResponseCodec(int index, ExclusionRuleFailure reason)
+    {
+        Assert.NotNull(typeof(IpcError).GetMethod(nameof(IpcError.Create),
+            [typeof(string), typeof(Guid), typeof(bool), typeof(ExclusionRuleError)]));
+
+        Guid requestId = Guid.NewGuid();
+        IpcError error = IpcError.Create(IpcErrorCodes.ExclusionPathUnverified, Correlation, false,
+            new ExclusionRuleError { Index = index, Reason = reason });
+        var response = IpcResponse<ReplaceRootExclusionsResult>.Failure(IpcProtocolVersion.Current, requestId, error);
+        byte[] body = IpcJson.WriteResponse(response, IpcEndpoint.Control, ControlOperations.ReplaceRootExclusions, Correlation);
+        IpcError decoded = Assert.IsType<IpcError>(IpcJson.ReadResponse<ReplaceRootExclusionsResult>(
+            body, IpcEndpoint.Control, ControlOperations.ReplaceRootExclusions, requestId).Error);
+        Assert.Equal(IpcErrorCodes.ExclusionPathUnverified, decoded.Code);
+        Assert.Equal(index, decoded.ExclusionRule?.Index);
+        Assert.Equal(reason, decoded.ExclusionRule?.Reason);
+        Assert.Equal(Correlation, decoded.CorrelationId);
+        Assert.False(decoded.Retryable);
+
+        var otherOperation = IpcResponse<LocalSettingsSnapshot>.Failure(IpcProtocolVersion.Current, requestId, error);
+        Assert.Equal(IpcErrorCodes.InvalidRequest, Assert.Throws<IpcProtocolException>(() =>
+            IpcJson.WriteResponse(otherOperation, IpcEndpoint.Control, ControlOperations.GetLocalSettings, Correlation)).Code);
+        var query = IpcResponse<ListIndexRootsResult>.Failure(IpcProtocolVersion.Current, requestId, error);
+        Assert.Equal(IpcErrorCodes.InvalidRequest, Assert.Throws<IpcProtocolException>(() =>
+            IpcJson.WriteResponse(query, IpcEndpoint.Query, QueryOperations.ListIndexRoots, Correlation)).Code);
+    }
+
+    [Theory]
     [InlineData(0, "missing", true)]
     [InlineData(255, "alias", true)]
     [InlineData(-1, "invalid", false)]

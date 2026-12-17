@@ -92,6 +92,147 @@ public sealed class SettingsControllerTests
     }
 
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ChangedIntervalWithUnchangedRevisionRequiresReloadButNoOpDoesNot(bool defaultRevision)
+    {
+        Guid revision = defaultRevision ? Guid.Empty : Guid.NewGuid();
+        Client client = new()
+        {
+            Interval = new() { IntervalMinutes = 30, Revision = revision },
+            Save = (edit, _) => Task.FromResult(new OwnerSettingsOutcome<LocalSettingsSnapshot>(OwnerSettingsStatus.Ready,
+                new() { IntervalMinutes = edit.IntervalMinutes!.Value, Revision = revision })),
+        };
+        await using SettingsController controller = new(client, new());
+        await controller.LoadIntervalAsync();
+
+        await controller.SaveIntervalAsync();
+        Assert.False(controller.State.IntervalNeedsReload);
+        Assert.Equal(30, controller.State.SavedInterval?.IntervalMinutes);
+
+        controller.SetIntervalDraft(60);
+        await controller.SaveIntervalAsync();
+        Assert.True(controller.State.IntervalNeedsReload);
+        Assert.Equal(OwnerSettingsStatus.OutcomeUnknown, controller.State.IntervalNotice?.Status);
+        Assert.Equal(30, controller.State.SavedInterval?.IntervalMinutes);
+        Assert.Equal(60, controller.State.DraftInterval);
+        await controller.SaveIntervalAsync();
+        Assert.Equal(2, client.Saves.Count);
+
+        client.Interval = new() { IntervalMinutes = 60, Revision = Guid.NewGuid() };
+        await controller.LoadIntervalAsync();
+        Assert.False(controller.State.IntervalNeedsReload);
+        Assert.Equal(60, controller.State.SavedInterval?.IntervalMinutes);
+    }
+
+    [Fact]
+    public async Task ChangedIntervalWithFreshRevisionIsAdopted()
+    {
+        Guid previous = Guid.NewGuid();
+        Client client = new() { Interval = new() { IntervalMinutes = 30, Revision = previous } };
+        await using SettingsController controller = new(client, new());
+        await controller.LoadIntervalAsync();
+        controller.SetIntervalDraft(60);
+        await controller.SaveIntervalAsync();
+
+        Assert.False(controller.State.IntervalNeedsReload);
+        Assert.Equal(60, controller.State.SavedInterval?.IntervalMinutes);
+        Assert.NotEqual(previous, controller.State.SavedInterval?.Revision);
+        Assert.Equal(60, controller.State.DraftInterval);
+    }
+
+    [Theory]
+    [InlineData(OwnerSettingsStatus.MalformedSettings, false, false)]
+    [InlineData(OwnerSettingsStatus.MalformedSettings, false, true)]
+    [InlineData(OwnerSettingsStatus.UnsupportedSettingsFormat, false, false)]
+    [InlineData(OwnerSettingsStatus.UnsupportedSettingsFormat, false, true)]
+    [InlineData(OwnerSettingsStatus.MalformedSettings, true, false)]
+    [InlineData(OwnerSettingsStatus.MalformedSettings, true, true)]
+    [InlineData(OwnerSettingsStatus.UnsupportedSettingsFormat, true, false)]
+    [InlineData(OwnerSettingsStatus.UnsupportedSettingsFormat, true, true)]
+    public async Task UnreadableIntervalDropsOnlyUntouchedDrafts(OwnerSettingsStatus failure, bool duringSave, bool edited)
+    {
+        Client client = new();
+        await using SettingsController controller = new(client, new());
+        await controller.LoadIntervalAsync();
+        if (edited)
+        {
+            controller.SetIntervalDraft(60);
+        }
+
+        if (duringSave)
+        {
+            client.SaveStatus = failure;
+            await controller.SaveIntervalAsync();
+        }
+        else
+        {
+            client.IntervalStatus = failure;
+            await controller.LoadIntervalAsync();
+        }
+        Assert.Null(controller.State.SavedInterval);
+        Assert.Equal(edited ? 60 : null, controller.State.DraftInterval);
+
+        client.IntervalStatus = OwnerSettingsStatus.Ready;
+        client.Interval = new() { IntervalMinutes = 90, Revision = Guid.NewGuid() };
+        await controller.LoadIntervalAsync();
+        Assert.Equal(edited ? 60 : 90, controller.State.DraftInterval);
+        Assert.Equal(90, controller.State.SavedInterval?.IntervalMinutes);
+    }
+
+    [Theory]
+    [InlineData(OwnerSettingsStatus.MalformedSettings)]
+    [InlineData(OwnerSettingsStatus.UnsupportedSettingsFormat)]
+    public async Task ClearedIntervalDraftSurvivesUnreadableAndThenValidReads(OwnerSettingsStatus failure)
+    {
+        Client client = new();
+        await using SettingsController controller = new(client, new());
+        await controller.LoadIntervalAsync();
+        Assert.Equal(30, controller.State.DraftInterval);
+        controller.SetIntervalDraft(null);
+
+        client.IntervalStatus = failure;
+        await controller.LoadIntervalAsync();
+        await controller.LoadIntervalAsync();
+        Assert.Null(controller.State.DraftInterval);
+
+        client.IntervalStatus = OwnerSettingsStatus.Ready;
+        client.Interval = new() { IntervalMinutes = 90, Revision = Guid.NewGuid() };
+        await controller.LoadIntervalAsync();
+        Assert.Null(controller.State.DraftInterval);
+        Assert.Equal(90, controller.State.SavedInterval?.IntervalMinutes);
+        await controller.SaveIntervalAsync();
+        Assert.Empty(client.Saves);
+        Assert.Contains("30 to 120", controller.State.IntervalNotice?.Message);
+    }
+
+    [Theory]
+    [InlineData(OwnerSettingsStatus.OutcomeUnknown)]
+    [InlineData(OwnerSettingsStatus.Conflict)]
+    public async Task UncertainIntervalSaveRequiresReloadAndKeepsDraft(OwnerSettingsStatus failure)
+    {
+        Client client = new() { SaveStatus = failure };
+        await using SettingsController controller = new(client, new());
+        await controller.LoadIntervalAsync();
+        controller.SetIntervalDraft(60);
+        await controller.SaveIntervalAsync();
+        Assert.True(controller.State.IntervalNeedsReload);
+        await controller.SaveIntervalAsync();
+        Assert.Single(client.Saves);
+
+        client.IntervalStatus = OwnerSettingsStatus.Busy;
+        await controller.LoadIntervalAsync();
+        Assert.True(controller.State.IntervalNeedsReload);
+
+        client.IntervalStatus = OwnerSettingsStatus.Ready;
+        client.Interval = new() { IntervalMinutes = 90, Revision = Guid.NewGuid() };
+        await controller.LoadIntervalAsync();
+        Assert.False(controller.State.IntervalNeedsReload);
+        Assert.Equal(60, controller.State.DraftInterval);
+        Assert.Equal(90, controller.State.SavedInterval?.IntervalMinutes);
+    }
+
+    [Theory]
     [InlineData(OwnerSettingsStatus.Busy, "Reload", "No edit was saved")]
     [InlineData(OwnerSettingsStatus.TimedOut, "The read timed out", "The save timed out before it was sent")]
     public async Task NoticesDistinguishBusyAndTimedOutReadsFromWrites(OwnerSettingsStatus status, string readNotice, string writeNotice)
@@ -211,6 +352,7 @@ public sealed class SettingsControllerTests
         internal OwnerSettingsStatus IntervalStatus { get; set; }
         internal OwnerSettingsStatus SaveStatus { get; set; }
         internal OwnerSettingsStatus PolicyStatus { get; set; }
+        internal LocalSettingsSnapshot Interval { get; set; } = new() { IntervalMinutes = 30, Revision = Guid.Empty };
         internal IReadOnlyList<ExclusionRule> StoredRules { get; init; } = [new() { RelativePath = "Cache", Recursive = true }];
         internal Func<UpdateLocalSettingsRequest, CancellationToken, Task<OwnerSettingsOutcome<LocalSettingsSnapshot>>>? Save { get; init; }
         internal List<ReplaceRootExclusionsRequest> Edits { get; } = [];
@@ -218,7 +360,7 @@ public sealed class SettingsControllerTests
 
         public Task<OwnerSettingsOutcome<LocalSettingsSnapshot>> ReadAsync(CancellationToken token) =>
             Task.FromResult(IntervalStatus == OwnerSettingsStatus.Ready
-                ? new OwnerSettingsOutcome<LocalSettingsSnapshot>(IntervalStatus, new() { IntervalMinutes = 30, Revision = Guid.Empty })
+                ? new OwnerSettingsOutcome<LocalSettingsSnapshot>(IntervalStatus, Interval)
                 : new(IntervalStatus));
 
         public Task<OwnerSettingsOutcome<LocalSettingsSnapshot>> SaveAsync(UpdateLocalSettingsRequest edit, CancellationToken token)
