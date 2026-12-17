@@ -147,7 +147,7 @@ internal sealed class TrayLifecycle(
         }
 
         // A hide notification can still be queued on resume. It is not a completed new read.
-        if (!state.IsRefreshing && !ReferenceEquals(_resumeBaseline, state))
+        if (!state.IsRefreshing && !state.IsRefreshBusy && !ReferenceEquals(_resumeBaseline, state))
         {
             _resumeBaseline = null;
         }

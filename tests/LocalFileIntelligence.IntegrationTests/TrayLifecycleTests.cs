@@ -1,6 +1,7 @@
 using System.Runtime.InteropServices;
 using System.Threading.Channels;
 using LocalFileIntelligence.Contracts.V1;
+using LocalFileIntelligence.Desktop;
 using LocalFileIntelligence.Desktop.Dashboard;
 using LocalFileIntelligence.Desktop.Tray;
 using LocalFileIntelligence.Infrastructure.Ipc;
@@ -86,6 +87,32 @@ public sealed class TrayLifecycleTests
         harness.Lifecycle.Process(TrayInput.Open);
         Assert.False(harness.HasReadWaiting);
         Assert.Single(harness.Shell.Calls, call => call == "show");
+    }
+
+    [Fact]
+    public async Task ReopenWithBusyAdmissionKeepsThePreviousResultFromAppearingCurrent()
+    {
+        await using Harness harness = new();
+        harness.Lifecycle.Start();
+        (await harness.NextReadAsync()).Reply.SetResult(TrayTestDashboard.Ready());
+        await harness.WaitForStatusAsync("Service healthy");
+        Assert.Equal(TimeSpan.FromSeconds(10), await harness.NextTimerAsync());
+
+        Assert.True(harness.Lifecycle.Process(TrayInput.CloseRequested));
+        using IDisposable held = Assert.IsAssignableFrom<IDisposable>(harness.Admission.TryReserveDashboardPoll());
+        bool busyDelivered = false;
+        harness.Dashboard.StateChanged += state => busyDelivered |= state.IsRefreshBusy;
+        harness.Lifecycle.Process(TrayInput.Open);
+        Assert.Equal(TimeSpan.FromSeconds(2), await harness.NextTimerAsync());
+        harness.Clock.Advance(TimeSpan.FromSeconds(2));
+        await harness.WaitForAsync(() => busyDelivered);
+
+        Assert.False(harness.HasReadWaiting);
+        Assert.Contains("Checking status...", harness.Shell.Status);
+        held.Dispose();
+        harness.Dashboard.Refresh();
+        (await harness.NextReadAsync()).Reply.SetResult(TrayTestDashboard.Ready(DashboardHealth.Degraded));
+        await harness.WaitForStatusAsync("Service degraded");
     }
 
     [Fact]
@@ -512,7 +539,7 @@ public sealed class TrayLifecycleTests
         {
             _ignoreCancellation = ignoreCancellation;
             Clock = new() { TimerCreated = due => _timers.Writer.TryWrite(due) };
-            Dashboard = TrayTestDashboard.Create(ReadAsync, Clock, Dispatcher);
+            Dashboard = TrayTestDashboard.Create(ReadAsync, Clock, Dispatcher, Admission);
             Lifecycle = new(Dashboard, Shell, Shell, action => AcceptExitDispatch && Dispatcher.TryPost(action), Clock, () =>
             {
                 Shell.Calls.Add("release");
@@ -521,6 +548,7 @@ public sealed class TrayLifecycleTests
         }
 
         internal TrayTestDispatcher Dispatcher { get; } = new();
+        internal OwnerControlAdmission Admission { get; } = new();
         internal TrayTestShell Shell { get; } = new();
         internal List<string> Errors { get; } = [];
         internal DashboardRefreshController Dashboard { get; }
@@ -536,6 +564,8 @@ public sealed class TrayLifecycleTests
 
         internal Task WaitForStatusAsync(string status) =>
             Dispatcher.RunUntilAsync(() => Shell.Status?.Contains(status, StringComparison.Ordinal) == true, _stop.Token);
+
+        internal Task WaitForAsync(Func<bool> done) => Dispatcher.RunUntilAsync(done, _stop.Token);
 
         internal async Task<DesktopExitResult> CompleteExitAsync()
         {
