@@ -46,6 +46,7 @@ public sealed partial class SqliteIndexRootRepositoryTests
     [InlineData("""{"schemaVersion":1,"schemaVersion":2}""", LocalSettingsStatus.Unsupported)]
     [InlineData("""{"schemaVersion":2,"other":true}""", LocalSettingsStatus.Unsupported)]
     [InlineData("""{"intervalMinutes":40}""", LocalSettingsStatus.Unsupported)]
+    [InlineData("""{"schemaVersion":1,"\uD800":0}""", LocalSettingsStatus.Unsupported)]
     public async Task OnlyIdentifiableMalformedV1SettingsCanBeReset(string json, LocalSettingsStatus status)
     {
         using TemporaryDirectory directory = new();

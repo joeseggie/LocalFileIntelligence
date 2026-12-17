@@ -153,7 +153,7 @@ internal sealed class SqliteLocalSettingsRepository(SqliteConnectionFactory fact
 
             return new(LocalSettingsStatus.Current, new(minutes, token));
         }
-        catch (JsonException)
+        catch (Exception error) when (error is JsonException or InvalidOperationException)
         {
             return new(LocalSettingsStatus.Unsupported);
         }

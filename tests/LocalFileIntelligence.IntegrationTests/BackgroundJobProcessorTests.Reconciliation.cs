@@ -85,6 +85,76 @@ public sealed partial class BackgroundJobProcessorTests
             (_, _) => { }, default);
     }
 
+    [Fact]
+    public async Task CompletedRootKeepsElapsedDeadlineAcrossClockRollbackAndIntervalEdit()
+    {
+        await using DatabaseFixture db = await DatabaseFixture.CreateAsync();
+        TestClock clock = new(Start);
+        SqliteIndexRootRepository roots = new(db.Factory);
+        SqliteIndexJobRepository jobs = new(db.Factory, clock);
+        SqliteScanRunRepository scans = new(db.Factory);
+        RootScanRunner runner = EmptyRunner(db, roots, scans, clock);
+        await runner.RunAsync(1, ScanType.Initial, Wait);
+
+        SettingsProbe settings = new() { Reading = new(LocalSettingsStatus.Current, new(90, Guid.NewGuid())) };
+        RootReconciliationProcessor processor = new(roots, jobs, jobs, scans, runner, root => root.Id != 1,
+            _ => null, clock, settings, [], _ => { }, () => { });
+        Assert.False(await TurnAsync());
+        clock.Advance(TimeSpan.FromMinutes(20));
+        clock.ShiftUtc(TimeSpan.FromMinutes(-10));
+        settings.Reading = new(LocalSettingsStatus.Current, new(60, Guid.NewGuid()));
+        Assert.False(await TurnAsync());
+
+        clock.Advance(TimeSpan.FromMinutes(39) + TimeSpan.FromSeconds(59));
+        Assert.False(await TurnAsync());
+        Assert.Equal(1, (await scans.GetLatestAsync(1))?.Generation);
+        clock.Advance(TimeSpan.FromSeconds(1));
+        Assert.True(await TurnAsync());
+        Assert.Equal(2, (await scans.GetLatestAsync(1))?.Generation);
+
+        Task<bool> TurnAsync() => processor.TryRunTurnAsync(true,
+            (_, _) => Task.FromResult<VerifiedRootProbe>(default), (_, _) => { }, default);
+    }
+
+    [Fact]
+    public async Task OverdueCompletedCadenceKeepsProjectedDeadlineAcrossIntervalIncreaseAndRollback()
+    {
+        await using DatabaseFixture db = await DatabaseFixture.CreateAsync();
+        TestClock clock = new(Start);
+        SqliteIndexRootRepository roots = new(db.Factory);
+        SqliteIndexJobRepository jobs = new(db.Factory, clock);
+        SqliteScanRunRepository scans = new(db.Factory);
+        RootScanRunner runner = EmptyRunner(db, roots, scans, clock);
+        await runner.RunAsync(1, ScanType.Initial, Wait);
+
+        clock.Advance(TimeSpan.FromMinutes(40));
+        Assert.Equal(ReconcileEnqueueOutcome.Queued, await jobs.TryEnqueueAsync(1, 1, clock.GetUtcNow(), default));
+        RootMarker queuedMarker = Assert.IsType<RootMarker>(Assert.Single(await jobs.ReadRootWorkAsync([1], default)).Marker);
+        await db.ExecuteAsync("UPDATE index_jobs SET next_attempt_at = $due WHERE id = $id;",
+            ("$due", UtcTimestamp.Format(clock.GetUtcNow().AddHours(3))), ("$id", queuedMarker.Id));
+
+        SettingsProbe settings = new() { Reading = new(LocalSettingsStatus.Current, new(30, Guid.NewGuid())) };
+        RootReconciliationProcessor processor = new(roots, jobs, jobs, scans, runner, root => root.Id != 1,
+            _ => null, clock, settings, [], _ => { }, () => { });
+        Assert.False(await TurnAsync());
+        settings.Reading = new(LocalSettingsStatus.Current, new(120, Guid.NewGuid()));
+        clock.Advance(TimeSpan.FromMinutes(1));
+        Assert.False(await TurnAsync());
+
+        await jobs.CancelAsync(queuedMarker.Id, clock.GetUtcNow());
+        clock.ShiftUtc(TimeSpan.FromMinutes(-30));
+        Assert.False(await TurnAsync());
+        clock.Advance(TimeSpan.FromMinutes(78) + TimeSpan.FromSeconds(59));
+        Assert.False(await TurnAsync());
+        Assert.Equal(1, (await scans.GetLatestAsync(1))?.Generation);
+        clock.Advance(TimeSpan.FromSeconds(1));
+        Assert.True(await TurnAsync());
+        Assert.Equal(2, (await scans.GetLatestAsync(1))?.Generation);
+
+        Task<bool> TurnAsync() => processor.TryRunTurnAsync(true,
+            (_, _) => Task.FromResult<VerifiedRootProbe>(default), (_, _) => { }, default);
+    }
+
     [Theory]
     [InlineData(LocalSettingsStatus.Busy)]
     [InlineData(LocalSettingsStatus.Unavailable)]
@@ -159,6 +229,55 @@ public sealed partial class BackgroundJobProcessorTests
             return default;
         }, (_, _) => { }, default));
         Assert.Equal(2, (await scans.GetLatestAsync(1))?.Generation);
+    }
+
+    [Fact]
+    public async Task DeferredExclusionEditCatchesUpLegacyScanWithoutPolicyEvenWhenIntervalChanges()
+    {
+        await using DatabaseFixture db = await DatabaseFixture.CreateAsync();
+        TestClock clock = new(Start);
+        SqliteIndexRootRepository roots = new(db.Factory);
+        SqliteIndexJobRepository jobs = new(db.Factory, clock);
+        SqliteScanRunRepository scans = new(db.Factory);
+        RootScanRunner runner = EmptyRunner(db, roots, scans, clock);
+        await runner.RunAsync(1, ScanType.Initial, Wait);
+
+        SettingsProbe settings = new() { Reading = new(LocalSettingsStatus.Current, new(30, Guid.NewGuid())) };
+        RootReconciliationProcessor processor = new(roots, jobs, jobs, scans, runner, root => root.Id != 1,
+            _ => null, clock, settings, [], _ => { }, () => { });
+        Assert.False(await TurnAsync());
+
+        // Model a completed pre-0007 scan: it has a finish time, but no policy or verified-end proof.
+        await db.ExecuteAsync(
+            "UPDATE scan_runs SET expected_policy_revision = NULL, correlation_id = NULL, verified_end = 0 WHERE root_id = 1;");
+        IndexRoot held = Assert.IsType<IndexRoot>(
+            await roots.UpdateStateAsync(1, enabled: true, IndexRootStatus.Paused, Start));
+        await PipeAuthorizationFixture.SeedCredentialAsync(db.Factory, IpcEndpoint.Control);
+        IpcCredential credential = Assert.IsType<IpcCredential>(await new SqliteIpcAuthorizationReader(db.Factory)
+            .FindCredentialAsync(PipeAuthorizationFixture.ControlProfile, default));
+        var edit = await roots.ReplaceOwnerPolicyAsync(held,
+            new([new("Cache", true)]), false, credential, Start, _ => false, default);
+        Assert.Equal(OwnerPolicyStatus.Deferred, edit.Status);
+        IndexRoot resumed = Assert.IsType<IndexRoot>(
+            await roots.UpdateStateAsync(1, enabled: true, IndexRootStatus.Ready, Start));
+
+        Assert.Equal(ReconcileEnqueueOutcome.Queued,
+            await jobs.TryEnqueueAsync(1, resumed.PolicyRevision, clock.GetUtcNow(), default));
+        RootMarker queuedMarker = Assert.IsType<RootMarker>(Assert.Single(await jobs.ReadRootWorkAsync([1], default)).Marker);
+        await db.ExecuteAsync("UPDATE index_jobs SET next_attempt_at = $due WHERE id = $id;",
+            ("$due", UtcTimestamp.Format(clock.GetUtcNow().AddHours(3))), ("$id", queuedMarker.Id));
+        Assert.False(await TurnAsync());
+
+        settings.Reading = new(LocalSettingsStatus.Current, new(120, Guid.NewGuid()));
+        Assert.False(await TurnAsync());
+        await jobs.CancelAsync(queuedMarker.Id, clock.GetUtcNow());
+        Assert.True(await TurnAsync());
+        ScanRunSnapshot caughtUp = Assert.IsType<ScanRunSnapshot>(await scans.GetLatestAsync(1));
+        Assert.Equal(2, caughtUp.Generation);
+        Assert.Equal(resumed.PolicyRevision, caughtUp.ExpectedPolicyRevision);
+
+        Task<bool> TurnAsync() => processor.TryRunTurnAsync(true,
+            (_, _) => Task.FromResult<VerifiedRootProbe>(default), (_, _) => { }, default);
     }
 
     private sealed class SettingsProbe : ILocalSettingsReader

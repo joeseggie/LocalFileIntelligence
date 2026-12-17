@@ -221,6 +221,54 @@ public sealed partial class NamedPipeClientTests
     }
 
     [WindowsTheory]
+    [InlineData(null, OwnerSettingsStatus.OutcomeUnknown)]
+    [InlineData("other", OwnerSettingsStatus.OutcomeUnknown)]
+    [InlineData("FOLDER\\FILE", OwnerSettingsStatus.Ready)]
+    public async Task OwnerSettingsClientRequiresExclusionSaveReplyToMatchRequestedRules(string? replyRule,
+        OwnerSettingsStatus expected)
+    {
+        using CancellationTokenSource test = new(Limit);
+        using Peer peer = new(IpcEndpoint.Control);
+        OwnerSettingsClient client = new(() => peer.CreateClient(Verified));
+        Task accepting = peer.Pipe.WaitForConnectionAsync(test.Token);
+        ReplaceRootExclusionsRequest edit = new()
+        {
+            RootId = 9,
+            ExpectedPolicyRevision = 5,
+            Rules = [new() { RelativePath = "folder/file", Recursive = true }],
+        };
+        var saving = client.ReplaceExclusionsAsync(edit, test.Token);
+        await accepting;
+        IpcRequest opening = await peer.ReadAsync(hasSession: false, test.Token);
+        await peer.ReplyToHandshakeAsync(opening, test.Token);
+        IpcRequest request = await peer.ReadAsync(hasSession: true, test.Token);
+        Assert.Equal(ControlOperations.ReplaceRootExclusions, request.Operation);
+
+        await peer.ReplyAsync(request, new PipeReply.Result<ReplaceRootExclusionsResult>(new()
+        {
+            Snapshot = new()
+            {
+                RootId = edit.RootId,
+                PolicyRevision = edit.ExpectedPolicyRevision + 1,
+                Rules = replyRule is null ? [] : [new() { RelativePath = replyRule, Recursive = true }],
+            },
+            Reconciliation = ExclusionReconciliation.Queued,
+        }), test.Token);
+
+        var outcome = await saving.WaitAsync(test.Token);
+        Assert.Equal(expected, outcome.Status);
+        if (expected == OwnerSettingsStatus.Ready)
+        {
+            Assert.NotNull(outcome.Value);
+        }
+        else
+        {
+            Assert.Null(outcome.Value);
+        }
+        await AssertClosedAsync(peer.Pipe, test.Token);
+    }
+
+    [WindowsTheory]
     [InlineData("missing-sid", DashboardReadState.ClientStateError)]
     [InlineData("factory-argument", DashboardReadState.ClientStateError)]
     [InlineData("unverified", DashboardReadState.IdentityUnverified)]

@@ -61,6 +61,7 @@ public sealed class OwnerSettingsClient : IOwnerSettingsClient
     public Task<OwnerSettingsOutcome<ReplaceRootExclusionsResult>> ReplaceExclusionsAsync(ReplaceRootExclusionsRequest edit, CancellationToken token) =>
         ExchangeAsync<ReplaceRootExclusionsRequest, ReplaceRootExclusionsResult>(ControlOperations.ReplaceRootExclusions, edit, true, token,
             result => result.Snapshot.RootId == edit.RootId && ValidRules(result.Snapshot.Rules)
+                && ExclusionEdits.MatchesSaved(result.Snapshot, edit.Rules)
                 && (result.Reconciliation == ExclusionReconciliation.Unchanged
                     ? result.Snapshot.PolicyRevision == edit.ExpectedPolicyRevision
                     : result.Snapshot.PolicyRevision > edit.ExpectedPolicyRevision));

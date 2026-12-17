@@ -118,9 +118,11 @@ public sealed class RootReconciliationProcessor(
             TimeSpan now = Now;
             bool sameScan = _cadence.TryGetValue(state.RootId, out Cadence cadence)
                 && cadence.Policy == state.PolicyRevision && cadence.Generation == state.Generation && cadence.Finish == state.FinishedAt;
+            bool policyChanged = state.FinishedAt.HasValue
+                && (state.ScanPolicyRevision is null || state.ScanPolicyRevision < state.PolicyRevision);
             if (!sameScan || cadence.SettingsRevision != effective?.Revision || cadence.Interval != interval)
             {
-                if (sameScan && state.FinishedAt is null)
+                if (sameScan && !policyChanged)
                 {
                     // Keep the first-observation anchors independent of settings changes and clock steps.
                     TimeSpan change = interval - cadence.Interval;
@@ -134,10 +136,9 @@ public sealed class RootReconciliationProcessor(
                 }
                 else
                 {
-                    bool policyChanged = state.FinishedAt.HasValue && state.ScanPolicyRevision < state.PolicyRevision;
                     DateTimeOffset due = policyChanged ? utc : (state.FinishedAt ?? utc) + interval;
                     cadence = new(state.PolicyRevision, state.Generation, state.FinishedAt, due,
-                        now + BoundInterval(due - utc, interval), effective?.Revision, interval);
+                        now + BoundElapsedProjection(due - utc, interval), effective?.Revision, interval);
                 }
                 _cadence[state.RootId] = cadence;
             }
@@ -486,8 +487,9 @@ public sealed class RootReconciliationProcessor(
         return _lastSettings;
     }
 
-    private static TimeSpan BoundInterval(TimeSpan wait, TimeSpan interval) =>
-        wait < TimeSpan.Zero ? TimeSpan.Zero : Min(wait, interval);
+    private static TimeSpan BoundElapsedProjection(TimeSpan wait, TimeSpan interval) =>
+        // A negative projection is already due; preserve it so a later interval increase keeps the true anchor.
+        Min(wait, interval);
 
     private static TimeSpan Min(TimeSpan a, TimeSpan b) => a <= b ? a : b;
 
