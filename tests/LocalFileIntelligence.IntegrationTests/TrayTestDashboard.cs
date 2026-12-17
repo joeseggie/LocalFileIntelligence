@@ -1,5 +1,6 @@
 using System.Threading.Channels;
 using LocalFileIntelligence.Contracts.V1;
+using LocalFileIntelligence.Desktop;
 using LocalFileIntelligence.Desktop.Dashboard;
 using LocalFileIntelligence.Desktop.Tray;
 using LocalFileIntelligence.Infrastructure.Ipc;
@@ -10,7 +11,7 @@ internal static class TrayTestDashboard
 {
     internal static DashboardRefreshController Create(
         Func<CancellationToken, Task<DashboardReadOutcome>> read, TimeProvider clock, TrayTestDispatcher dispatcher) =>
-        new(read, clock, dispatcher.TryPost);
+        new(read, clock, dispatcher.TryPost, new OwnerControlAdmission());
 
     internal static DashboardReadOutcome Ready(DashboardHealth health = DashboardHealth.Healthy) =>
         new(DashboardReadState.Ready, DashboardServicePhase.Idle, new()

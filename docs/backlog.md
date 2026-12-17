@@ -60,6 +60,10 @@ the full history read, define bounded retention or a different projection.
 Inventory still scales with stored rows; follow up with cached per-root counts
 whose invalidation is verified across index/policy revisions and cache
 fence/floor transitions. See [index status snapshots](database-design.md#index-status-snapshots).
+LFI-062 provides authenticated root controls and a headless Desktop workflow.
+The native picker, rendered consent and cleanup copy, accessibility checks and
+manual Windows acceptance remain open behind LFI-060. The Phase 6 independence
+gate is not established by same-user foreground tests.
 LFI-084/086 should measure repeat observation writes and revision churn before
 relying on Phase 8 pagination stability during no-change reconciliation. LFI-094
 should measure no-change scan throughput and repeated-deadline duty cycle on
@@ -88,8 +92,9 @@ This does not satisfy the LFI-065 dependency of LFI-086.
 
 ## Working-index acceptance gate
 
-Track this across dependent issues; do not close it just because Phase 0 or LFI-010
-passes:
+Track this across dependent issues using the
+[working-index acceptance runbook](working-index-acceptance.md). Do not close it
+just because Phase 0 or LFI-010 passes:
 
 - Install the service under a supported least-privileged account in an isolated VM.
 - Launch WinUI, select a synthetic root, and index its files and directories into SQLite.

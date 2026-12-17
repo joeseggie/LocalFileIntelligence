@@ -157,7 +157,7 @@ public sealed partial class WorkerHostTests
             var settled = Assert.IsType<DashboardSnapshot>(ready.Snapshot);
             Assert.Equal(DashboardScanStatus.Completed, Assert.Single(settled.Roots).LatestScan?.Status);
 
-            await using (DashboardRefreshController controller = new(reader.ReadAsync, new TestClock(), PostInline))
+            await using (DashboardRefreshController controller = new(reader.ReadAsync, new TestClock(), PostInline, new()))
             {
                 Volatile.Write(ref blockNextRead, 1);
                 controller.SetVisible(true);
@@ -197,7 +197,7 @@ public sealed partial class WorkerHostTests
     }
 
     [WindowsFact]
-    public async Task DashboardChecksControlCredentialAgainAtReleaseAndDoesNotEnableOtherControls()
+    public async Task DashboardChecksControlCredentialAgainAtReleaseAndPauseRemainsUnwired()
     {
         using (SqliteConnectionFactory seed = await CreateMigratedAsync(Data))
         {
@@ -246,8 +246,7 @@ public sealed partial class WorkerHostTests
             }
 
             await ExecuteAsync(factory, "UPDATE mcp_clients SET enabled = 1 WHERE profile_id = $id;", ("$id", ControlProfile));
-            await AssertUnsupportedAsync(ControlOperations.ListManagedRoots, new ListManagedRootsRequest());
-            await AssertUnsupportedAsync(ControlOperations.RemoveRoot, new RootIdRequest { RootId = 1 });
+            await AssertUnsupportedAsync(ControlOperations.SetRootPaused, new SetRootPausedRequest { RootId = 1, Paused = true });
         }
         finally
         {
@@ -297,7 +296,7 @@ public sealed partial class WorkerHostTests
                 return new(release.Task);
             }));
         DashboardStatusReader reader = new(() => new(owner, IpcEndpoint.Control, instance, self.SafeHandle, ReadFixtureCapability));
-        await using DashboardRefreshController controller = new(reader.ReadAsync, new TestClock(), PostInline);
+        await using DashboardRefreshController controller = new(reader.ReadAsync, new TestClock(), PostInline, new());
         controller.StateChanged += state =>
         {
             if (!state.IsRefreshing)

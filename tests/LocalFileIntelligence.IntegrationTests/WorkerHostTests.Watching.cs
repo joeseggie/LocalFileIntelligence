@@ -1,12 +1,17 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Globalization;
+using System.Security.Principal;
 using System.Text.Json;
 using System.Threading.Channels;
 using LocalFileIntelligence.Application.Enumeration;
 using LocalFileIntelligence.Application.Persistence;
 using LocalFileIntelligence.Application.Watching;
+using LocalFileIntelligence.Contracts.V1;
 using LocalFileIntelligence.Indexer;
 using LocalFileIntelligence.Infrastructure.Enumeration;
+using LocalFileIntelligence.Infrastructure.Identity;
+using LocalFileIntelligence.Infrastructure.Ipc;
 using LocalFileIntelligence.Infrastructure.Watching;
 using LocalFileIntelligence.Storage;
 using LocalFileIntelligence.WindowsService;
@@ -41,10 +46,10 @@ public sealed partial class WorkerHostTests
             root = await EnrollAsync(roots, selected);
             root = await roots.ReplaceExclusionsAsync(root.Id, root.PolicyRevision, [new("junction", true)], DateTimeOffset.UtcNow);
             removable = await EnrollAsync(roots, removableFolder);
+            await PipeAuthorizationFixture.SeedCredentialAsync(seed, IpcEndpoint.Control);
         }
 
         TaskCompletionSource<SqliteConnectionFactory> opened = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        TaskCompletionSource<Action> refresh = new(TaskCreationOptions.RunContinuationsAsynchronously);
         Channel<ReconcileEnqueueOutcome> admissions = Channel.CreateUnbounded<ReconcileEnqueueOutcome>();
         TaskCompletionSource rejected = new(TaskCreationOptions.RunContinuationsAsynchronously);
         WatchingProbe probe = new();
@@ -55,11 +60,16 @@ public sealed partial class WorkerHostTests
         const string sentinelKey = @"nested\sentinel.txt";
         const string rejectedName = @"..\synthetic-rejected-marker.txt";
         WindowsEnrolledTreeReaderTests.CreateFixtureJunction(Fixture, relativeJunction, "outside");
+        Guid instance = Guid.NewGuid();
+        using Process self = Process.GetCurrentProcess();
+        SecurityIdentifier owner = new(WindowsServiceTokenFactsReader.ReadPrimaryUserSid());
+        RootManagementClient client = new(() => new(owner, IpcEndpoint.Control, instance, self.SafeHandle, ReadFixtureCapability));
         Task<int> run = RunForegroundAsync(Data, output, error, stop.Token, new(
             BeforeMigration: (factory, _) => { opened.SetResult(factory); return Task.CompletedTask; },
             DecorateReader: _ => new WindowsEnrolledTreeReader(WindowsDirectoryCursor.QueryPage, readBasicInfo: snapshots.Read),
             Reconciliation: new(Disabled: true),
-            Watching: new(DecorateFactory: probe.Decorate, CaptureRefresh: refresh.SetResult, RootMarkersOnly: true,
+            Ipc: new(NameSuffix: instance),
+            Watching: new(DecorateFactory: probe.Decorate, RootMarkersOnly: true,
                 DecorateScheduler: inner => new WatchScheduler(async (id, policy, utc, token) =>
                 {
                     ReconcileEnqueueOutcome outcome = await inner.TryEnqueueAsync(id, policy, utc, token);
@@ -120,13 +130,12 @@ public sealed partial class WorkerHostTests
             Assert.Equal(before, await entries.GetByPathAsync(root.Id, sentinelKey));
             Assert.Equal(beforeChange, await current.GetByIdAsync(root.Id));
 
-            await current.UpdateStateAsync(root.Id, false, IndexRootStatus.Ready, DateTimeOffset.UtcNow);
+            Assert.False(Success(await client.SetEnabledAsync(new() { RootId = root.Id, Enabled = false }, stop.Token)).Enabled);
             await SeedUnseenContentAsync(factory, removable.Id, retained, DateTimeOffset.UtcNow);
             Assert.Equal(1, await SyntheticFtsCountAsync(factory));
-            Assert.True(await current.RemoveAsync(removable.Id));
+            Assert.Equal(removable.Id, Success(await client.RemoveAsync(new() { RootId = removable.Id }, stop.Token)).RootId);
             Assert.Equal(0, await SyntheticFtsCountAsync(factory));
             Assert.Equal("synthetic to keep", await File.ReadAllTextAsync(retainedPath));
-            (await refresh.Task.WaitAsync(TestTimeout))();
             await Task.WhenAll(watch.Drained.Task, second.Drained.Task).WaitAsync(TestTimeout);
         }
         finally

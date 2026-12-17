@@ -17,7 +17,8 @@ public sealed class RootReconciliationProcessor(
     IScanRunRepository scans, RootScanRunner runner, Func<IndexRoot, bool> overlapsStorage,
     Func<Exception, PathJobOutcome?> classifyStorageFailure, TimeProvider clock,
     IReadOnlyCollection<long> deferredStartupRoots, Action<RootReconciliationObservation> observe,
-    Action requestWatchRefresh, Func<ScanRun, CancellationToken, Task>? beforeWalk = null)
+    Action requestWatchRefresh, Func<ScanRun, CancellationToken, Task>? beforeWalk = null,
+    RootScanCancellation? scanCancellation = null)
 {
     private static readonly TimeSpan Interval = TimeSpan.FromMinutes(30);
     private static readonly TimeSpan RefreshInterval = TimeSpan.FromSeconds(30);
@@ -223,14 +224,16 @@ public sealed class RootReconciliationProcessor(
         else
         {
             ObserveVerifiedAccess(root);
-            if (await jobs.TryStartRootScanAsync(request, candidate.Expedite, token)
-                .ConfigureAwait(false) is not { } run)
+            using RootScanCancellation.Lease? activeScan = scanCancellation?.BeginScan(
+                root.Id, root.PolicyRevision, token);
+            if (activeScan?.Token.IsCancellationRequested == true
+                || await jobs.TryStartRootScanAsync(request, candidate.Expedite, token).ConfigureAwait(false) is not { } run)
             {
                 return false;
             }
 
             ChargeExpedite(candidate);
-            await RunScanAsync(candidate, run, token).ConfigureAwait(false);
+            await RunScanAsync(candidate, run, activeScan?.Token ?? token).ConfigureAwait(false);
         }
 
         _nextCheck = Now;

@@ -7,7 +7,7 @@ namespace LocalFileIntelligence.Storage;
 
 public sealed partial class SqliteConnectionFactory : IDisposable
 {
-    private const int BusyTimeoutMilliseconds = 5000;
+    internal const int BusyTimeoutMilliseconds = 5000;
     private const int HealthBusyTimeoutMilliseconds = 1000;
     private const int WalReopenMaxRetries = 60;
     private const int WalReopenRetryDelayMilliseconds = 50;

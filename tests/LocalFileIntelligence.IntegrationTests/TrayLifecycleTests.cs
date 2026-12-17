@@ -368,9 +368,10 @@ public sealed class TrayLifecycleTests
     [Fact]
     public async Task UnexpectedPollFaultStillClosesWithRedactedFailure()
     {
-        await using Harness harness = new();
+        await using Harness harness = new(ignoreCancellation: true);
         harness.Lifecycle.Start();
         (await harness.NextReadAsync()).Reply.SetException(new TimeoutException("private synthetic exception"));
+        await Assert.ThrowsAsync<TimeoutException>(() => harness.Dashboard.DisposeAsync().AsTask());
 
         _ = harness.Lifecycle.ExitAsync();
         DesktopExitResult result = await harness.CompleteExitAsync();

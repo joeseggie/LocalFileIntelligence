@@ -187,7 +187,8 @@ internal readonly record struct WorkerDiagnosticEvent(
         DiagnosticCode.Ipc when Pipe is { Event: PipeEvent.Unavailable } => ("IPC_ENDPOINT_UNAVAILABLE", DiagnosticLevel.Warning),
         DiagnosticCode.Ipc when Pipe is { Event: PipeEvent.Available } => ("IPC_ENDPOINT_AVAILABLE", DiagnosticLevel.Info),
         DiagnosticCode.Ipc when Pipe is { Event: PipeEvent.RequestFailed } pipe =>
-            ("IPC_REQUEST_FAILED", pipe.Reason is PipeReason.AuthenticationUnavailable or PipeReason.AuthenticationFailed or PipeReason.GrantRevoked
+            ("IPC_REQUEST_FAILED", pipe.Reason is PipeReason.AuthenticationUnavailable or PipeReason.AuthenticationFailed
+                or PipeReason.GrantRevoked or PipeReason.RootSettlementBusy
                 ? DiagnosticLevel.Info : DiagnosticLevel.Warning),
         _ => (null, default),
     };
@@ -419,6 +420,7 @@ internal readonly record struct WorkerDiagnosticEvent(
         PipeReason.HandshakeTimeout => "handshake_timeout",
         PipeReason.IdleTimeout => "idle_timeout",
         PipeReason.RequestDeadline => "request_deadline",
+        PipeReason.RootSettlementBusy => "root_settlement_busy",
         _ => null,
     };
 

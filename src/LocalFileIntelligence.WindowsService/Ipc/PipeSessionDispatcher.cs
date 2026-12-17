@@ -12,7 +12,9 @@ internal sealed record PipeSession(IpcEndpoint Endpoint, Guid Id, VerifiedPipeCl
 internal sealed record PipeDispatch(
     Func<PipeRequestContext, IpcRequest, CancellationToken, ValueTask<PipeReply>>? Query = null,
     Func<PipeRequestContext, IpcRequest, CancellationToken, ValueTask<PipeReply>>? Control = null,
-    Func<PipeRequestContext, IpcRequest, CancellationToken, ValueTask<PipeReply>>? Dashboard = null);
+    Func<PipeRequestContext, IpcRequest, CancellationToken, ValueTask<PipeReply>>? Dashboard = null,
+    Func<PipeRequestContext, IpcRequest, CancellationToken, ValueTask<PipeReply>>? Roots = null,
+    Func<RootSettlementTicket>? RegisterRootSettlement = null);
 
 internal sealed record PipeCodecHooks(
     Func<ReadOnlyMemory<byte>, IpcEndpoint, IpcProtocolVersion?, Guid, IpcVersionPolicy, IpcDecodedRequest>? ReadRequest = null,
@@ -68,7 +70,9 @@ internal sealed class PipeSessionDispatcher(
             using CancellationTokenSource idle = CancellationTokenSource.CreateLinkedTokenSource(connection.Token, idleBudget.Token);
             using CancellationTokenSource peerLost = new();
             CancellationTokenSource? deadline = null;
+            long frameStarted = 0;
             CancellationTokenSource? request = null;
+            RootSettlementTicket? frameSettlement = null;
             Task<PreparedReply>? outstanding = null;
             Task? peerCancellation = null;
             try
@@ -132,7 +136,8 @@ internal sealed class PipeSessionDispatcher(
                 PreparedReply? prepared = null;
                 if (read is IpcRequestReadResult.Accepted entry && !token.IsCancellationRequested)
                 {
-                    outstanding = PrepareAsync(stream, endpoint, session, entry.Request, correlationId, replyVersion, token);
+                    outstanding = PrepareAsync(stream, endpoint, session, entry.Request, correlationId, replyVersion,
+                        frameStarted, frameSettlement, token);
                     using CancellationTokenSource probeStop = CancellationTokenSource.CreateLinkedTokenSource(token);
                     Task<PeerFailure?> probe = WatchPeerAsync(stream, probeStop.Token);
                     await Task.WhenAny(outstanding, probe).ConfigureAwait(false);
@@ -272,14 +277,22 @@ internal sealed class PipeSessionDispatcher(
                 {
                     request?.Dispose();
                     deadline?.Dispose();
+                    frameSettlement?.Dispose();
                 }
             }
 
             CancellationToken BeginFrame()
             {
+                frameStarted = clock.GetTimestamp();
                 deadline = new(endpoint == IpcEndpoint.Query ? timing.Query : timing.Control, clock);
                 request = CancellationTokenSource.CreateLinkedTokenSource(connection.Token, deadline.Token, peerLost.Token,
                     session is null ? idleBudget.Token : CancellationToken.None);
+                if (session is not null && endpoint == IpcEndpoint.Control
+                    && dispatch is { Control: null, Roots: not null, RegisterRootSettlement: { } registerRootSettlement })
+                {
+                    frameSettlement = registerRootSettlement();
+                }
+
                 return request.Token;
             }
 
@@ -404,12 +417,35 @@ internal sealed class PipeSessionDispatcher(
     private sealed record PeerFailure(int? NativeError);
 
     private async Task<PreparedReply> PrepareAsync(NamedPipeServerStream stream, IpcEndpoint endpoint,
-        PipeSession? session, IpcRequest request, Guid correlationId, IpcProtocolVersion version, CancellationToken token)
+        PipeSession? session, IpcRequest request, Guid correlationId, IpcProtocolVersion version,
+        long frameStarted, RootSettlementTicket? frameSettlement, CancellationToken token)
     {
         byte[]? body = null;
         bool committed = false;
+        IDisposable? rootSettlement = null;
         try
         {
+            bool rootSettlementBusy = false;
+            if (session is not null && endpoint == IpcEndpoint.Control
+                && IsRootManagementRequest(request.Operation)
+                && dispatch is { Control: null, Roots: not null }
+                && frameSettlement is not null)
+            {
+                rootSettlementBusy = !await frameSettlement.EnterAsync(AdmissionBudget, token).ConfigureAwait(false);
+                if (!rootSettlementBusy)
+                {
+                    rootSettlement = frameSettlement;
+                }
+                else
+                {
+                    frameSettlement.Dispose();
+                }
+            }
+            else
+            {
+                frameSettlement?.Dispose();
+            }
+
             // SQLite can complete its async calls synchronously; keep the deadline waiter independent.
             await Task.CompletedTask.ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
             token.ThrowIfCancellationRequested();
@@ -450,14 +486,25 @@ internal sealed class PipeSessionDispatcher(
                     return Rejected(PipeRejection.Denied(PipeReason.AuthenticationFailed));
                 }
 
-                var handler = endpoint == IpcEndpoint.Query ? dispatch?.Query : dispatch?.Control
-                    ?? (request.Operation == ControlOperations.GetDashboardStatus ? dispatch?.Dashboard : null);
+                if (rootSettlementBusy)
+                {
+                    return Rejected(new(PipeReason.RootSettlementBusy, IpcErrorCodes.IndexBusy, Retryable: true));
+                }
+
+                var handler = endpoint == IpcEndpoint.Query ? dispatch?.Query : request.Operation switch
+                {
+                    ControlOperations.GetDashboardStatus => dispatch?.Dashboard,
+                    ControlOperations.ListManagedRoots or ControlOperations.EnrollRoot or ControlOperations.SetRootEnabled
+                        or ControlOperations.RemoveRoot or ControlOperations.ReindexRoot => dispatch?.Control ?? dispatch?.Roots,
+                    _ => dispatch?.Control,
+                };
                 if (handler is null)
                 {
                     return Rejected(PipeRejection.Unavailable(PipeReason.HandlerFailed));
                 }
 
-                reply = await handler(new(session.Id, session.Client.Credential.Id, session.Endpoint, admitted), request, token).ConfigureAwait(false);
+                reply = await handler(new(session.Id, session.Client.Credential, session.Endpoint, admitted, AdmissionBudget,
+                    () => committed = endpoint == IpcEndpoint.Control), request, token).ConfigureAwait(false);
             }
 
             token.ThrowIfCancellationRequested();
@@ -466,7 +513,7 @@ internal sealed class PipeSessionDispatcher(
                 return Rejected(PipeRejection.Unavailable(PipeReason.InvalidReply));
             }
 
-            committed = endpoint == IpcEndpoint.Control && reply.Committed;
+            committed |= endpoint == IpcEndpoint.Control && reply.Committed;
             try
             {
                 body = reply.Encode(endpoint, request, correlationId, version, _versionPolicy);
@@ -525,6 +572,7 @@ internal sealed class PipeSessionDispatcher(
         }
         finally
         {
+            rootSettlement?.Dispose();
             if (body is not null)
             {
                 CryptographicOperations.ZeroMemory(body);
@@ -532,7 +580,13 @@ internal sealed class PipeSessionDispatcher(
         }
 
         PreparedReply Rejected(PipeRejection rejection) => new(Rejection: rejection, Committed: committed);
+
+        TimeSpan AdmissionBudget() => TimeSpan.FromTicks(Math.Max(0, (timing.Control - clock.GetElapsedTime(frameStarted)).Ticks / 2));
     }
+
+    private static bool IsRootManagementRequest(string operation) =>
+        operation is ControlOperations.ListManagedRoots or ControlOperations.EnrollRoot or ControlOperations.SetRootEnabled
+            or ControlOperations.RemoveRoot or ControlOperations.ReindexRoot;
 
     private static bool HasRequiredQueryFailureScope(string code, PipeReplyScope scope) => code switch
     {

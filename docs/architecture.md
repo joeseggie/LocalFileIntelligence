@@ -140,9 +140,10 @@ retires the pair and triggers bounded retries without stopping indexing.
 - [ADR-024](decisions/024-ipc-identity-and-authorization.md) verifies the connected
   Windows peer and server and adds separate query and control credentials. Only the
   service reads their digests and grants from SQLite; the client must verify the server
-  before loading a capability. Provisioning and DPAPI are deferred. Only the
-  read-only [owner dashboard](decisions/026-owner-dashboard-status.md) is wired;
-  index queries and root management remain unwired.
+  before loading a capability. Provisioning and DPAPI are deferred. The
+  read-only [owner dashboard](decisions/026-owner-dashboard-status.md) and
+  [owner root controls](decisions/027-owner-root-management.md) are wired;
+  pause and production query handlers remain unwired.
 - Frame: 4-byte little-endian length followed by UTF-8 JSON. Check length before
   allocation; maximum 1 MiB/frame and 64 KiB/request payload.
 - Request envelope: `protocolVersion`, `requestId` (UUID), `operation`, `payload`.
@@ -159,10 +160,11 @@ LFI-052 provides a Windows-only async Infrastructure client with a fixed endpoin
 bounded deadlines and explicit reconnect, plus opt-in foreground instance routing.
 Installed verification checks the handle's descriptor and read-only SCM identity;
 foreground verification also needs a trusted live process handle and is test-only.
-The Desktop dashboard reader uses the installed control endpoint. Its headless
-controller uses a short-lived connection per refresh and cancels local work on
-hide or close without sending a service command. Rendering and actual window
-integration depend on LFI-060; deployed access depends on LFI-083.
+The Desktop dashboard reader and root-management client use the installed
+control endpoint. Their headless controllers use short-lived connections and
+cancel local work on close without stopping the worker. The dashboard also
+cancels local reads when hidden. Rendering and actual window integration depend
+on LFI-060; deployed access depends on LFI-083.
 LFI-065 adds [headless tray and instance policy](decisions/030-desktop-tray-lifecycle.md)
 on top of the controller. Status reads pause while hidden; Exit drains only the
 Desktop client. Native activation, tray registration and interactive checks remain
