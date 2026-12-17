@@ -25,5 +25,7 @@
     <Compile Include="..\..\tools\LocalFileIntelligence.ServiceAdmin\ServiceLifecycle.cs" Link="ServiceAdmin\ServiceLifecycle.cs" />
     <Compile Include="..\..\src\LocalFileIntelligence.Desktop\Dashboard\DashboardState.cs" Link="Dashboard\DashboardState.cs" />
     <Compile Include="..\..\src\LocalFileIntelligence.Desktop\Dashboard\DashboardRefreshController.cs" Link="Dashboard\DashboardRefreshController.cs" />
+    <Compile Include="..\..\src\LocalFileIntelligence.Desktop\OwnerControlAdmission.cs" Link="OwnerControlAdmission.cs" />
+    <Compile Include="..\..\src\LocalFileIntelligence.Desktop\RootManagement\*.cs" Link="RootManagement\%(Filename)%(Extension)" />
   </ItemGroup>
 </Project>

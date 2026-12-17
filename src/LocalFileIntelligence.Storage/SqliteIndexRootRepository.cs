@@ -6,6 +6,10 @@ using Microsoft.Data.Sqlite;
 
 namespace LocalFileIntelligence.Storage;
 
+internal enum RootSelectionFailure { DifferentIdentity, Overlap, Limit }
+
+internal readonly record struct RootSelection(IndexRoot? Existing = null, RootSelectionFailure? Failure = null);
+
 public sealed class SqliteIndexRootRepository : IIndexRootRepository
 {
     private static readonly UTF8Encoding StrictUtf8 = new(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
@@ -29,33 +33,44 @@ public sealed class SqliteIndexRootRepository : IIndexRootRepository
     {
         ArgumentNullException.ThrowIfNull(registration);
         cancellationToken.ThrowIfCancellationRequested();
-        string path = SelectedFolderPath.Normalize(registration.Path);
-        string pathKey = SelectedFolderPath.NormalizeKey(registration.Path);
-        ValidateText(registration.DisplayName, nameof(registration.DisplayName), 256);
-        ValidateText(registration.VolumeIdentity, nameof(registration.VolumeIdentity), 1024);
-        ValidateText(registration.DirectoryIdentity, nameof(registration.DirectoryIdentity), 1024);
-        string createdAt = UtcTimestamp.Format(registration.CreatedAt);
+        registration = NormalizeRegistration(registration);
 
         await using SqliteConnectionLease lease = await _connectionFactory.OpenWriterAsync(cancellationToken)
             .ConfigureAwait(false);
         SqliteConnection connection = lease.Connection;
         await using SqliteTransaction transaction = connection.BeginTransaction(deferred: false);
 
-        IndexRoot? existing = await GetByPathKeyAsync(connection, transaction, pathKey, cancellationToken)
+        RootSelection selection = await CheckSelectionAsync(transaction, registration, cancellationToken)
             .ConfigureAwait(false);
-        if (existing is not null)
+        if (selection.Failure is { } failure)
         {
-            if (!string.Equals(existing.VolumeIdentity, registration.VolumeIdentity, StringComparison.Ordinal)
-                || !string.Equals(existing.DirectoryIdentity, registration.DirectoryIdentity, StringComparison.Ordinal))
+            throw new InvalidOperationException(failure switch
             {
-                throw new InvalidOperationException("The normalized root path is already associated with another directory identity.");
-            }
-
-            await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
-            return existing;
+                RootSelectionFailure.DifferentIdentity => "The normalized root path is already associated with another directory identity.",
+                RootSelectionFailure.Overlap => "The selected directory overlaps an existing root.",
+                RootSelectionFailure.Limit => $"At most {IndexingConfiguration.MaximumSelectedFolders} folders may be registered.",
+                _ => throw new InvalidOperationException("Unexpected root selection result."),
+            });
         }
 
-        await CheckSelectionAsync(connection, transaction, pathKey, registration, cancellationToken).ConfigureAwait(false);
+        IndexRoot root = selection.Existing ?? await InsertAsync(transaction, registration, cancellationToken).ConfigureAwait(false);
+        await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+        return root;
+    }
+
+    internal static IndexRootRegistration NormalizeRegistration(IndexRootRegistration registration)
+    {
+        string path = SelectedFolderPath.Normalize(registration.Path);
+        ValidateText(registration.DisplayName, nameof(registration.DisplayName), 256);
+        ValidateText(registration.VolumeIdentity, nameof(registration.VolumeIdentity), 1024);
+        ValidateText(registration.DirectoryIdentity, nameof(registration.DirectoryIdentity), 1024);
+        return registration with { Path = path };
+    }
+
+    internal static async Task<IndexRoot> InsertAsync(
+        SqliteTransaction transaction, IndexRootRegistration registration, CancellationToken cancellationToken)
+    {
+        SqliteConnection connection = transaction.Connection ?? throw new InvalidOperationException("The writer is not open.");
         await using SqliteCommand insert = connection.CreateCommand();
         insert.Transaction = transaction;
         insert.CommandText =
@@ -68,19 +83,17 @@ public sealed class SqliteIndexRootRepository : IIndexRootRepository
                 1, 0, $created_at, $created_at);
             SELECT last_insert_rowid();
             """;
-        insert.Parameters.AddWithValue("$path", path);
-        insert.Parameters.AddWithValue("$path_key", pathKey);
+        insert.Parameters.AddWithValue("$path", registration.Path);
+        insert.Parameters.AddWithValue("$path_key", SelectedFolderPath.NormalizeKey(registration.Path));
         insert.Parameters.AddWithValue("$display_name", registration.DisplayName);
         insert.Parameters.AddWithValue("$volume_identity", registration.VolumeIdentity);
         insert.Parameters.AddWithValue("$directory_identity", registration.DirectoryIdentity);
-        insert.Parameters.AddWithValue("$created_at", createdAt);
+        insert.Parameters.AddWithValue("$created_at", UtcTimestamp.Format(registration.CreatedAt));
         long id = Convert.ToInt64(await insert.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false),
             System.Globalization.CultureInfo.InvariantCulture);
 
-        IndexRoot root = await GetByIdAsync(connection, transaction, id, cancellationToken).ConfigureAwait(false)
+        return await GetByIdAsync(connection, transaction, id, cancellationToken).ConfigureAwait(false)
             ?? throw new InvalidOperationException("The inserted root could not be read back.");
-        await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
-        return root;
     }
 
     public async Task<IndexRoot?> GetByIdAsync(long id, CancellationToken cancellationToken = default)
@@ -292,9 +305,8 @@ public sealed class SqliteIndexRootRepository : IIndexRootRepository
         CancellationToken cancellationToken = default)
     {
         ValidateId(id);
-        string databaseStatus = ToDatabaseStatus(status);
+        _ = ToDatabaseStatus(status);
         cancellationToken.ThrowIfCancellationRequested();
-        string timestamp = UtcTimestamp.Format(updatedAt);
 
         await using SqliteConnectionLease lease = await _connectionFactory.OpenWriterAsync(cancellationToken)
             .ConfigureAwait(false);
@@ -313,11 +325,21 @@ public sealed class SqliteIndexRootRepository : IIndexRootRepository
             return current;
         }
 
+        IndexRoot root = await WriteStateAsync(transaction, id, enabled, status, updatedAt, cancellationToken).ConfigureAwait(false);
+        await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+        return root;
+    }
+
+    internal static async Task<IndexRoot> WriteStateAsync(
+        SqliteTransaction transaction, long id, bool enabled, IndexRootStatus status, DateTimeOffset updatedAt, CancellationToken cancellationToken)
+    {
         if (status == IndexRootStatus.Scanning)
         {
             throw new InvalidOperationException("Only a new scan run can put the root into the scanning state.");
         }
 
+        SqliteConnection connection = transaction.Connection ?? throw new InvalidOperationException("The writer is not open.");
+        string timestamp = UtcTimestamp.Format(updatedAt);
         await using SqliteCommand update = connection.CreateCommand();
         update.Transaction = transaction;
         update.CommandText =
@@ -329,7 +351,7 @@ public sealed class SqliteIndexRootRepository : IIndexRootRepository
             WHERE id = $id;
             """;
         update.Parameters.AddWithValue("$enabled", enabled ? 1 : 0);
-        update.Parameters.AddWithValue("$status", databaseStatus);
+        update.Parameters.AddWithValue("$status", ToDatabaseStatus(status));
         update.Parameters.AddWithValue("$updated_at", timestamp);
         update.Parameters.AddWithValue("$id", id);
         await update.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
@@ -349,10 +371,8 @@ public sealed class SqliteIndexRootRepository : IIndexRootRepository
             await cancelJobs.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
         }
 
-        IndexRoot root = await GetByIdAsync(connection, transaction, id, cancellationToken).ConfigureAwait(false)
+        return await GetByIdAsync(connection, transaction, id, cancellationToken).ConfigureAwait(false)
             ?? throw new InvalidOperationException("The updated root could not be read back.");
-        await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
-        return root;
     }
 
     public async Task<bool> RemoveAsync(long id, CancellationToken cancellationToken = default)
@@ -362,7 +382,14 @@ public sealed class SqliteIndexRootRepository : IIndexRootRepository
 
         await using SqliteConnectionLease lease = await _connectionFactory.OpenWriterAsync(cancellationToken)
             .ConfigureAwait(false);
-        await using SqliteCommand delete = lease.Connection.CreateCommand();
+        return await DeleteAsync(lease.Connection, null, id, cancellationToken).ConfigureAwait(false);
+    }
+
+    internal static async Task<bool> DeleteAsync(
+        SqliteConnection connection, SqliteTransaction? transaction, long id, CancellationToken cancellationToken)
+    {
+        await using SqliteCommand delete = connection.CreateCommand();
+        delete.Transaction = transaction;
         delete.CommandText = "DELETE FROM index_roots WHERE id = $id;";
         delete.Parameters.AddWithValue("$id", id);
         return await delete.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false) == 1;
@@ -530,9 +557,17 @@ public sealed class SqliteIndexRootRepository : IIndexRootRepository
         return await reader.ReadAsync(cancellationToken).ConfigureAwait(false) ? ReadRoot(reader) : null;
     }
 
-    private static async Task CheckSelectionAsync(SqliteConnection connection, SqliteTransaction transaction,
-        string pathKey, IndexRootRegistration registration, CancellationToken cancellationToken)
+    internal static async Task<RootSelection> CheckSelectionAsync(
+        SqliteTransaction transaction, IndexRootRegistration registration, CancellationToken cancellationToken)
     {
+        SqliteConnection connection = transaction.Connection ?? throw new InvalidOperationException("The writer is not open.");
+        string pathKey = SelectedFolderPath.NormalizeKey(registration.Path);
+        if (await GetByPathKeyAsync(connection, transaction, pathKey, cancellationToken).ConfigureAwait(false) is { } existing)
+        {
+            return existing.VolumeIdentity == registration.VolumeIdentity && existing.DirectoryIdentity == registration.DirectoryIdentity
+                ? new(Existing: existing) : new(Failure: RootSelectionFailure.DifferentIdentity);
+        }
+
         await using SqliteCommand command = connection.CreateCommand();
         command.Transaction = transaction;
         command.CommandText = "SELECT path_key, volume_identity, directory_identity FROM index_roots;";
@@ -546,14 +581,16 @@ public sealed class SqliteIndexRootRepository : IIndexRootRepository
                 || (sameVolume && (reader.GetString(2) == registration.DirectoryIdentity
                     || SelectedFolderPath.Overlaps(existingKey[2..], pathKey[2..]))))
             {
-                throw new InvalidOperationException("The selected directory overlaps an existing root.");
+                return new(Failure: RootSelectionFailure.Overlap);
             }
 
             if (++count == IndexingConfiguration.MaximumSelectedFolders)
             {
-                throw new InvalidOperationException($"At most {IndexingConfiguration.MaximumSelectedFolders} folders may be registered.");
+                return new(Failure: RootSelectionFailure.Limit);
             }
         }
+
+        return default;
     }
 
     private static IndexRoot ReadRoot(SqliteDataReader reader)

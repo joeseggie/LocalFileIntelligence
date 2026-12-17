@@ -66,6 +66,30 @@ public sealed partial class SqliteIndexJobRepository
         AND {alias}.file_id IS NULL AND {alias}.expected_file_revision IS NULL
         """;
 
+    internal static async Task<bool> HasActiveMarkerAsync(
+        SqliteTransaction tx, IndexRoot root, CancellationToken token)
+    {
+        await using SqliteCommand command = PathCommand(tx,
+            $"""
+            SELECT 1 FROM index_jobs j
+            WHERE j.root_id = $root AND j.status IN ('queued', 'running')
+              AND {IsRootMarker("j")} AND NOT {HasPathPayload("j")} AND j.expected_policy_revision = $policy;
+            """, ("$root", root.Id), ("$policy", root.PolicyRevision));
+        return await command.ExecuteScalarAsync(token).ConfigureAwait(false) is not null;
+    }
+
+    internal static async Task QueueOwnerMarkerAsync(
+        SqliteTransaction tx, IndexRoot root, DateTimeOffset now, CancellationToken token)
+    {
+        SqliteConnection connection = tx.Connection ?? throw new InvalidOperationException("The writer is not open.");
+        if (await EnqueueCoreAsync(connection, tx, new(root.Id, null, IndexJobType.Reconcile,
+                IRootReconciliationScheduler.DedupeKey, RootPriority, now, now, null, root.PolicyRevision),
+                forRootReconciliation: true, token).ConfigureAwait(false) is not { IsRunning: false })
+        {
+            throw new InvalidOperationException("The verified root marker could not be admitted.");
+        }
+    }
+
     public async Task<IReadOnlyList<RootReconciliationState>> ReadRootWorkAsync(
         IReadOnlyCollection<long> eligibleRoots, CancellationToken cancellationToken)
     {

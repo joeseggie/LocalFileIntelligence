@@ -252,7 +252,7 @@ public sealed partial class NamedPipeClientTests
     public async Task DashboardReaderDistinguishesControlErrors(string code, bool retryable, DashboardReadState expected, bool transient)
     {
         using CancellationTokenSource test = new(Limit);
-        await using Fixture fixture = new(new(Control: (_, _, _) => ValueTask.FromResult<PipeReply>(new PipeReply.Failure(code, retryable))));
+        await using Fixture fixture = new(new(Dashboard: (_, _, _) => ValueTask.FromResult<PipeReply>(new PipeReply.Failure(code, retryable))));
         DashboardStatusReader reader = new(() => NewAdapter(fixture, IpcEndpoint.Control));
 
         DashboardReadOutcome outcome = await reader.ReadAsync(test.Token);
@@ -363,7 +363,7 @@ public sealed partial class NamedPipeClientTests
         TaskCompletionSource release = new(TaskCreationOptions.RunContinuationsAsynchronously);
         TaskCompletionSource<IpcError> wire = new(TaskCreationOptions.RunContinuationsAsynchronously);
         PipeServerTiming timing = PipeServerTiming.Default with { Control = TimeSpan.FromSeconds(4) };
-        await using Fixture fixture = new(new(Control: SlowAsync), timing, serverClock,
+        await using Fixture fixture = new(new(Dashboard: SlowAsync), timing, serverClock,
             codec: new(WriteRejection: (rejection, endpoint, correlation, version, policy) =>
             {
                 byte[] encoded = IpcJson.WriteRejection(rejection, endpoint, correlation, version, policy);
@@ -532,6 +532,151 @@ public sealed partial class NamedPipeClientTests
             return endpoint == IpcEndpoint.Query ? QueryResult()
                 : new PipeReply.Result<RemoveRootResult>(new() { RootId = 1 }) { Committed = true };
         }
+    }
+
+    [WindowsFact]
+    public async Task RootManagementClientPreservesLocalPayloadProtocolCode()
+    {
+        using CancellationTokenSource test = new(Limit);
+        using Peer peer = new(IpcEndpoint.Control);
+        RootManagementClient client = new(() => peer.CreateClient(Verified));
+        Task accept = peer.Pipe.WaitForConnectionAsync(test.Token);
+        Task<RootControlOutcome<ManagedRoot>> pending = client.EnrollAsync(
+            new() { SelectedPath = new string('\u4e00', 24_000) }, test.Token);
+        await accept;
+        IpcRequest handshake = await peer.ReadAsync(hasSession: false, test.Token);
+        await peer.ReplyToHandshakeAsync(handshake, test.Token);
+
+        RootControlOutcome<ManagedRoot> outcome = await pending.WaitAsync(test.Token);
+
+        Assert.Equal(RootControlState.Rejected, outcome.State);
+        Assert.Equal(IpcErrorCodes.SizeLimitExceeded, outcome.Code);
+        Assert.Null(outcome.CorrelationId);
+        Assert.True(outcome.Authenticated);
+    }
+
+    [WindowsFact]
+    public async Task RootManagementClientMapsListControlTimeoutToTimedOut()
+    {
+        using Peer peer = new(IpcEndpoint.Control);
+        RootControlOutcome<ListManagedRootsResult> outcome = await CompleteRootControlCallAsync(peer,
+            (client, token) => client.ListAsync(new(), token), ControlOperations.ListManagedRoots,
+            new PipeReply.Failure(IpcErrorCodes.ControlTimeout));
+
+        Assert.Equal(RootControlState.TimedOut, outcome.State);
+        Assert.NotNull(outcome.CorrelationId);
+        Assert.True(outcome.Authenticated);
+    }
+
+    [WindowsFact]
+    public async Task RootManagementClientMapsMutationControlTimeoutToUncertain()
+    {
+        using Peer peer = new(IpcEndpoint.Control);
+        RootControlOutcome<RemoveRootResult> outcome = await CompleteRootControlCallAsync(peer,
+            (client, token) => client.RemoveAsync(new() { RootId = 7 }, token), ControlOperations.RemoveRoot,
+            new PipeReply.Failure(IpcErrorCodes.ControlTimeout));
+
+        Assert.Equal(RootControlState.Uncertain, outcome.State);
+        Assert.NotNull(outcome.CorrelationId);
+        Assert.True(outcome.Authenticated);
+    }
+
+    [WindowsFact]
+    public async Task RootManagementClientMapsHandshakeVersionMismatchToIncompatible()
+    {
+        using CancellationTokenSource test = new(Limit);
+        using Peer peer = new(IpcEndpoint.Control);
+        RootManagementClient client = new(() => peer.CreateClient(Verified));
+        Task accept = peer.Pipe.WaitForConnectionAsync(test.Token);
+        Task<RootControlOutcome<ListManagedRootsResult>> pending = client.ListAsync(new(), test.Token);
+        await accept;
+        IpcRequest handshake = await peer.ReadAsync(hasSession: false, test.Token);
+        await peer.ReplyAsync(handshake, new PipeReply.Failure(IpcErrorCodes.ProtocolVersionMismatch), test.Token);
+
+        RootControlOutcome<ListManagedRootsResult> outcome = await pending.WaitAsync(test.Token);
+
+        Assert.Equal(RootControlState.Incompatible, outcome.State);
+        Assert.NotNull(outcome.CorrelationId);
+        Assert.False(outcome.Authenticated);
+    }
+
+    [WindowsFact]
+    public async Task RootManagementClientMapsUnavailableConnectionToOffline()
+    {
+        using Peer peer = new(IpcEndpoint.Control);
+        RootManagementClient client = new(() => peer.CreateClient(Verified with
+        {
+            ConnectPipe = static (_, _) => Task.FromException(new IOException("synthetic connection failure")),
+        }));
+
+        RootControlOutcome<ListManagedRootsResult> outcome = await client.ListAsync(new(), CancellationToken.None);
+
+        Assert.Equal(RootControlState.Offline, outcome.State);
+        Assert.False(outcome.Authenticated);
+    }
+
+    [WindowsFact]
+    public async Task RootManagementClientMapsCancellationAfterMutationIssueToUncertain()
+    {
+        using CancellationTokenSource test = new(Limit);
+        using CancellationTokenSource caller = new();
+        using Peer peer = new(IpcEndpoint.Control);
+        RootManagementClient client = new(() => peer.CreateClient(Verified));
+        Task accept = peer.Pipe.WaitForConnectionAsync(test.Token);
+        Task<RootControlOutcome<RemoveRootResult>> pending =
+            client.RemoveAsync(new() { RootId = 7 }, caller.Token);
+        await accept;
+        IpcRequest handshake = await peer.ReadAsync(hasSession: false, test.Token);
+        await peer.ReplyToHandshakeAsync(handshake, test.Token);
+        IpcRequest mutation = await peer.ReadAsync(hasSession: true, test.Token);
+        Assert.Equal(ControlOperations.RemoveRoot, mutation.Operation);
+
+        caller.Cancel();
+        RootControlOutcome<RemoveRootResult> outcome = await pending.WaitAsync(test.Token);
+
+        Assert.Equal(RootControlState.Uncertain, outcome.State);
+        Assert.True(outcome.Authenticated);
+    }
+
+    [WindowsFact]
+    public async Task RootManagementClientMapsUnknownMutationOutcomeToUncertain()
+    {
+        using CancellationTokenSource test = new(Limit);
+        using Peer peer = new(IpcEndpoint.Control);
+        RootManagementClient client = new(() => peer.CreateClient(Verified));
+        Task accept = peer.Pipe.WaitForConnectionAsync(test.Token);
+        Task<RootControlOutcome<RemoveRootResult>> pending =
+            client.RemoveAsync(new() { RootId = 7 }, test.Token);
+        await accept;
+        IpcRequest handshake = await peer.ReadAsync(hasSession: false, test.Token);
+        await peer.ReplyToHandshakeAsync(handshake, test.Token);
+        IpcRequest mutation = await peer.ReadAsync(hasSession: true, test.Token);
+        Assert.Equal(ControlOperations.RemoveRoot, mutation.Operation);
+        peer.Pipe.Dispose();
+
+        RootControlOutcome<RemoveRootResult> outcome = await pending.WaitAsync(test.Token);
+
+        Assert.Equal(RootControlState.Uncertain, outcome.State);
+        Assert.True(outcome.Authenticated);
+    }
+
+    private static async Task<RootControlOutcome<TResult>> CompleteRootControlCallAsync<TResult>(
+        Peer peer,
+        Func<RootManagementClient, CancellationToken, Task<RootControlOutcome<TResult>>> invoke,
+        string expectedOperation, PipeReply reply)
+        where TResult : class
+    {
+        using CancellationTokenSource test = new(Limit);
+        RootManagementClient client = new(() => peer.CreateClient(Verified));
+        Task accept = peer.Pipe.WaitForConnectionAsync(test.Token);
+        Task<RootControlOutcome<TResult>> pending = invoke(client, test.Token);
+        await accept;
+        IpcRequest handshake = await peer.ReadAsync(hasSession: false, test.Token);
+        await peer.ReplyToHandshakeAsync(handshake, test.Token);
+        IpcRequest request = await peer.ReadAsync(hasSession: true, test.Token);
+        Assert.Equal(expectedOperation, request.Operation);
+        await peer.ReplyAsync(request, reply, test.Token);
+        return await pending.WaitAsync(test.Token);
     }
 
     private static async Task ConnectToPeerAsync(Peer peer, NamedPipeClient client, CancellationToken token)

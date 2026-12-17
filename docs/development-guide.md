@@ -27,9 +27,9 @@ until Phase 8. Follow `docs/backlog.json` for scope and dependencies.
 Use the [README smoke command](../README.md#build-and-run) with a new, empty, owner-restricted
 directory under LocalAppData. Supply an absolute local path and launch from a directory
 that does not contain it (for example, the repository root, not the user profile).
-Storage must not be synchronized. No validation command enrolls folders; the real
-NTFS integration tests seed synthetic registrations via the enrollment and root-state
-repositories before starting the worker. There is no enrollment CLI.
+Storage must not be synchronized. Configuration validation does not enroll folders.
+The NTFS integration tests exercise authenticated control IPC and seed only
+synthetic registrations. There is no enrollment CLI.
 
 The worker migrates, recovers, scans at most one eligible root at a time, and then
 watches eligible persisted roots and dispatches one durable file recheck or root scan at a time.
@@ -52,20 +52,22 @@ and denial pacing under queue pressure. `WorkerHostTests.Reconciliation` cases
 compare missed changes and downtime with a fresh synthetic scan and check that
 failed, partial, or cancelled attempts preserve unseen rows and FTS. See
 [runtime reconciliation](technical-specification.md#runtime-root-reconciliation)
-for remaining limitations. Run the opt-in 100,000-file status and reconciliation
-measurements with `LFI_RUN_PERFORMANCE=1` in the test process:
+for remaining limitations. Run the opt-in 100,000-file status, reconciliation and
+owner revocation measurements with `LFI_RUN_PERFORMANCE=1` in the test process:
 
 ```powershell
 $env:LFI_RUN_PERFORMANCE = '1'
 try {
-    dotnet test tests\LocalFileIntelligence.IntegrationTests --configuration Release --no-build --filter 'FullyQualifiedName~MeasureIndexStatusOnSyntheticStore|FullyQualifiedName~MeasureNoChangePeriodicReconciliation' --logger 'console;verbosity=detailed'
+    dotnet test tests\LocalFileIntelligence.IntegrationTests --configuration Release --no-build --filter 'FullyQualifiedName~MeasureIndexStatusOnSyntheticStore|FullyQualifiedName~MeasureNoChangePeriodicReconciliation|FullyQualifiedName~MeasureRootRevocationOnSyntheticStore' --logger 'console;verbosity=detailed'
 } finally {
     Remove-Item Env:\LFI_RUN_PERFORMANCE
 }
 ```
 
-Run the measurements on fixed NTFS. Do not use personal folders, a physical
-device disconnect, or a live SCM registration for routine tests.
+The revocation measurement times the writer through commit for disable and remove,
+then verifies activity on another synthetic root. Run the measurements on fixed NTFS.
+Do not use personal folders, a physical device disconnect, or a live SCM registration
+for routine tests.
 
 Ctrl+C is a cooperative stop (`0`); window close and OS shutdown can cut off managed
 cleanup. The worker process-kill test exercises recovery from abrupt exit, not Windows

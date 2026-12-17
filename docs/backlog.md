@@ -60,6 +60,10 @@ the full history read, define bounded retention or a different projection.
 Inventory still scales with stored rows; follow up with cached per-root counts
 whose invalidation is verified across index/policy revisions and cache
 fence/floor transitions. See [index status snapshots](database-design.md#index-status-snapshots).
+LFI-062 provides authenticated root controls and a headless Desktop workflow.
+The native picker, rendered consent and cleanup copy, accessibility checks and
+manual Windows acceptance remain open behind LFI-060. The Phase 6 independence
+gate is not established by same-user foreground tests.
 LFI-084/086 should measure repeat observation writes and revision churn before
 relying on Phase 8 pagination stability during no-change reconciliation. LFI-094
 should measure no-change scan throughput and repeated-deadline duty cycle on

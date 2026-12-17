@@ -3,7 +3,8 @@ using LocalFileIntelligence.Infrastructure.Ipc;
 namespace LocalFileIntelligence.Desktop.Dashboard;
 
 internal sealed class DashboardRefreshController(
-    Func<CancellationToken, Task<DashboardReadOutcome>> read, TimeProvider clock, Func<Action, bool> tryPost) : IAsyncDisposable
+    Func<CancellationToken, Task<DashboardReadOutcome>> read, TimeProvider clock, Func<Action, bool> tryPost,
+    OwnerControlAdmission admission) : IAsyncDisposable
 {
     private static readonly TimeSpan Interval = TimeSpan.FromSeconds(10);
     private const int RetryLimit = 3;
@@ -115,6 +116,11 @@ internal sealed class DashboardRefreshController(
 
                 wake = _wake.Task;
                 delay = _visible ? _nextDelay : null;
+                if (delay == TimeSpan.Zero && !admission.TryAdmitDashboardPoll())
+                {
+                    delay = _nextDelay = Interval;
+                }
+
                 if (delay == TimeSpan.Zero)
                 {
                     _attempt = attempt = new();
