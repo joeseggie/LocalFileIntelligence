@@ -2,7 +2,7 @@ namespace LocalFileIntelligence.Contracts.V1;
 
 public readonly record struct IpcProtocolVersion(int Major, int Minor)
 {
-    public static IpcProtocolVersion Current => new(1, 1);
+    public static IpcProtocolVersion Current => new(1, 2);
 
     internal bool IsValid => Major > 0 && Minor >= 0;
 }

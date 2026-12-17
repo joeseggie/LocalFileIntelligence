@@ -24,6 +24,7 @@ public static class ControlOperations
 {
     public const string OpenSession = "open_control_session";
     public const string GetDashboardStatus = "get_dashboard_status";
+    public const string GetOwnerActivity = "get_owner_activity";
     public const string ListManagedRoots = "list_managed_roots";
     public const string EnrollRoot = "enroll_root";
     public const string SetRootEnabled = "set_root_enabled";
@@ -57,6 +58,8 @@ internal sealed record IpcOperation(
             [ControlOperations.OpenSession] = Define<OpenSessionRequest, OpenControlSessionResult>(IpcEndpoint.Control),
             [ControlOperations.GetDashboardStatus] = Define<GetDashboardStatusRequest, GetDashboardStatusResult>(
                 IpcEndpoint.Control, minimumMinor: 1, isReadOnly: true),
+            [ControlOperations.GetOwnerActivity] = Define<GetOwnerActivityRequest, GetOwnerActivityResult>(
+                IpcEndpoint.Control, minimumMinor: 2, isReadOnly: true),
             [ControlOperations.ListManagedRoots] = Define<ListManagedRootsRequest, ListManagedRootsResult>(IpcEndpoint.Control, isReadOnly: true),
             [ControlOperations.EnrollRoot] = Define<EnrollRootRequest, ManagedRoot>(IpcEndpoint.Control),
             [ControlOperations.SetRootEnabled] = Define<SetRootEnabledRequest, ManagedRoot>(IpcEndpoint.Control),

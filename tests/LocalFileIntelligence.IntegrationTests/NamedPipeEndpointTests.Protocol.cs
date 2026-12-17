@@ -18,8 +18,8 @@ public sealed partial class NamedPipeEndpointTests
     [WindowsTheory]
     [InlineData(IpcEndpoint.Query, 1, 0, false)]
     [InlineData(IpcEndpoint.Control, 1, 0, false)]
-    [InlineData(IpcEndpoint.Query, 1, 2, true)]
-    [InlineData(IpcEndpoint.Control, 1, 2, true)]
+    [InlineData(IpcEndpoint.Query, 1, 3, true)]
+    [InlineData(IpcEndpoint.Control, 1, 3, true)]
     [InlineData(IpcEndpoint.Query, 2, 0, false)]
     [InlineData(IpcEndpoint.Control, 2, 0, false)]
     public async Task AuthenticatedHandshakeSelectsCurrentAndRejectsDriftBeforeDispatch(
@@ -218,9 +218,12 @@ public sealed partial class NamedPipeEndpointTests
     }
 
     [WindowsTheory]
-    [InlineData(IpcEndpoint.Query, 1)]
-    [InlineData(IpcEndpoint.Control, 0)]
-    public async Task DashboardIsUnavailableOnQueryOrBelowMinorOneAfterHandshake(IpcEndpoint endpoint, int minor)
+    [InlineData(IpcEndpoint.Query, 1, ControlOperations.GetDashboardStatus, "{}")]
+    [InlineData(IpcEndpoint.Control, 0, ControlOperations.GetDashboardStatus, "{}")]
+    [InlineData(IpcEndpoint.Query, 2, ControlOperations.GetOwnerActivity, """{"view":"scans","filter":"all"}""")]
+    [InlineData(IpcEndpoint.Control, 1, ControlOperations.GetOwnerActivity, """{"view":"scans","filter":"all"}""")]
+    [InlineData(IpcEndpoint.Control, 0, ControlOperations.GetOwnerActivity, """{"view":"scans","filter":"all"}""")]
+    public async Task OwnerReadsRequireTheControlEndpointAndTheirMinimumPin(IpcEndpoint endpoint, int minor, string operation, string payload)
     {
         FixturePipeAuthorizationReader reader = new();
         await using Fixture fixture = new(Authenticated, reader: reader);
@@ -228,7 +231,7 @@ public sealed partial class NamedPipeEndpointTests
         using NamedPipeClientStream client = await fixture.ConnectAsync(endpoint, test.Token);
         IpcProtocolVersion pin = new(1, minor);
         await OpenAsync(client, endpoint, test.Token, pin, pin);
-        Guid id = await SendRawAsync(client, pin, ControlOperations.GetDashboardStatus, "{}", test.Token);
+        Guid id = await SendRawAsync(client, pin, operation, payload, test.Token);
         (IpcProtocolVersion version, IpcError? error) = await ReadListReplyAsync(client, endpoint, id, test.Token);
         Assert.Equal(pin, version);
         Assert.Equal(IpcErrorCodes.UnknownOperation, Assert.IsType<IpcError>(error).Code);

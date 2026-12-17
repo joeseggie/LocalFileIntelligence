@@ -57,17 +57,21 @@ or send a worker command on hide/close. Use the normal 10-second cadence after a
 valid snapshot or authenticated `not_ready`; retry other transient failures after
 10, 20 and 30 seconds, then pause. Label any retained snapshot stale at its
 original evaluation time. Clear counts for terminal failures and require manual
-Refresh or reopen. Visibility resume can restart transient polling. A reader
-that throws `InvalidOperationException` or cancels without a canceled attempt
-reports a terminal client-state error without exception details. Bind lifecycle
+Refresh or reopen. Visibility resume resets transient polling and its retry
+budget. A reader that throws `InvalidOperationException` or cancels without a
+canceled attempt reports a terminal client-state error without exception details. Bind lifecycle
 calls and notifications to the same serialized UI dispatcher. Notifications
 check the current state when dequeued and invoke subscribers outside the
 controller lock. If the dispatcher rejects work, the client-state error is
 available in controller state, but it cannot be delivered through that dispatcher.
 
-Once Desktop has another control consumer, share a process-wide gate: owner
-mutations go first; skip a poll if a mutation is active or waiting. Do not
-reserve a slot between polls.
+[ADR-029](029-owner-activity.md) adds a shared read slot and separate mutation
+reservation. A timer poll skips contention without recording an attempt or
+consuming a retry, and schedules the next poll one base interval later. First
+load and Refresh instead wait up to two seconds for the slot, cancellably. If
+it stays busy, show a local retry notice without recording a service attempt.
+If the dashboard has just become visible again after transient failures,
+schedule the next poll one base interval later even when that read is busy.
 
 ## Evidence and limits
 

@@ -15,6 +15,8 @@ internal sealed record DashboardState
     internal DashboardSnapshot? Snapshot { get; init; }
     internal bool IsStale { get; init; }
     internal bool IsRefreshing { get; init; }
+    internal bool IsRefreshBusy { get; init; }
+    internal string? RefreshNotice => IsRefreshBusy ? "Another owner read is in progress. Select Refresh to try again." : null;
     internal DateTimeOffset? LastAttemptAt { get; init; }
     internal DashboardPauseReason? PauseReason { get; init; }
 }

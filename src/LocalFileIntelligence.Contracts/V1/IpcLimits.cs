@@ -10,6 +10,7 @@ public static class IpcLimits
     public const int MaxMcpResponseBytes = 256 * 1024;
     public const int QueryDeadlineSeconds = 10;
     public const int ControlDeadlineSeconds = 10;
+    public const int MaxOwnerActivityRows = 50;
 
     internal const int MaxJsonDepth = 16;
 }

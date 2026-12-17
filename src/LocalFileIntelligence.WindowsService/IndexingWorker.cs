@@ -305,6 +305,8 @@ internal sealed class IndexingWorker(
         {
             Query = ipc?.Dispatch?.Query ?? browse.ReadAsync,
             Dashboard = new DashboardStatusHandler(health).ReadAsync,
+            Activity = new OwnerActivityHandler(health, new SqliteWorkerActivityReader(storage.Factory, ipc?.ActivityReadCheckpoint),
+                clock, Observe).ReadAsync,
             Roots = managedRoots.HandleAsync,
             RegisterRootSettlement = managedRoots.RegisterSettlement,
         };

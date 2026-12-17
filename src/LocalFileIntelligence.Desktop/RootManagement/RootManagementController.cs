@@ -5,7 +5,8 @@ using LocalFileIntelligence.Infrastructure.Ipc;
 namespace LocalFileIntelligence.Desktop.RootManagement;
 
 internal sealed class RootManagementController(IRootManagementClient client, IRootFolderPicker picker,
-    IRootConfirmation confirmation, Func<Action, bool> tryPost, OwnerControlAdmission admission) : IAsyncDisposable
+    IRootConfirmation confirmation, Func<Action, bool> tryPost, OwnerControlAdmission admission,
+    TimeProvider? clock = null) : IAsyncDisposable
 {
     private const int MaximumRoots = 32;
     private readonly object _gate = new();
@@ -42,13 +43,13 @@ internal sealed class RootManagementController(IRootManagementClient client, IRo
 
     internal Task<bool> RegisterAsync() => StartAsync(mutation: true, needsSelection: false, async (_, token) =>
     {
+        using IDisposable reservation = admission.BeginMutation();
         string? path = await picker.PickAsync(token).ConfigureAwait(false);
         if (path is null || !await ConfirmAsync(RootAction.Register, path, token).ConfigureAwait(false))
         {
             return;
         }
 
-        using IDisposable reservation = admission.BeginMutation();
         var outcome = await client.EnrollAsync(new() { SelectedPath = path }, token).ConfigureAwait(false);
         if (outcome is { State: RootControlState.Succeeded, Result: { } registered })
         {
@@ -63,12 +64,12 @@ internal sealed class RootManagementController(IRootManagementClient client, IRo
 
     internal Task<bool> SetEnabledAsync(bool enabled) => WithSelectionAsync(async (root, token) =>
     {
+        using IDisposable reservation = admission.BeginMutation();
         if (!await ConfirmAsync(enabled ? RootAction.Enable : RootAction.Disable, root.CanonicalPath, token).ConfigureAwait(false))
         {
             return;
         }
 
-        using IDisposable reservation = admission.BeginMutation();
         var outcome = await client.SetEnabledAsync(new() { RootId = root.RootId, Enabled = enabled }, token).ConfigureAwait(false);
         if (outcome is { State: RootControlState.Succeeded, Result: { } managed }
             && managed.RootId == root.RootId && managed.Enabled == enabled)
@@ -83,12 +84,12 @@ internal sealed class RootManagementController(IRootManagementClient client, IRo
 
     internal Task<bool> RemoveAsync() => WithSelectionAsync(async (root, token) =>
     {
+        using IDisposable reservation = admission.BeginMutation();
         if (!await ConfirmAsync(RootAction.Remove, root.CanonicalPath, token).ConfigureAwait(false))
         {
             return;
         }
 
-        using IDisposable reservation = admission.BeginMutation();
         var outcome = await client.RemoveAsync(new() { RootId = root.RootId }, token).ConfigureAwait(false);
         if (outcome is { State: RootControlState.Succeeded, Result: { } removed } && removed.RootId == root.RootId)
         {
@@ -175,6 +176,15 @@ internal sealed class RootManagementController(IRootManagementClient client, IRo
         long after = 0;
         for (int pageIndex = 0; pageIndex <= MaximumRoots; pageIndex++)
         {
+            using IDisposable? read = await admission.WaitForReadAsync(clock ?? TimeProvider.System, token).ConfigureAwait(false);
+            if (read is null)
+            {
+                RootManagementNotice failure = new(RootControlState.Busy,
+                    "Another owner read is in progress. Refresh the registrations to try again.");
+                Update(state => FailedRefresh(state, failure, previous));
+                return;
+            }
+
             var outcome = await client.ListAsync(new() { AfterRootId = after, Limit = MaximumRoots }, token).ConfigureAwait(false);
             if (outcome is not { State: RootControlState.Succeeded, Result: { } page })
             {

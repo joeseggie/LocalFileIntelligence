@@ -10,7 +10,7 @@ and [ADR-022](022-stale-record-retirement.md).
 
 Wire `list_index_roots` (`includeDisabled=false`), `list_directory`,
 `get_directory_tree`, and `get_file_metadata` on authenticated query only, at
-both IPC 1.0 and 1.1. The picker intersects enabled grants at admission with
+IPC 1.0 and later in major 1. The picker intersects enabled grants at admission with
 enabled registrations at the read and uses admitted content permission. It
 reports stored status even for offline roots. It does not open directories.
 The six other query operations and `includeDisabled=true` stay unwired.

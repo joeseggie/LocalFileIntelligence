@@ -416,6 +416,7 @@ internal readonly record struct WorkerDiagnosticEvent(
         PipeReason.GrantRevoked => "grant_revoked",
         PipeReason.CodecFailed => "codec_failed",
         PipeReason.HandlerFailed => "handler_failed",
+        PipeReason.OwnerActivityUnreadable => "owner_activity_unreadable",
         PipeReason.InvalidReply => "invalid_reply",
         PipeReason.HandshakeTimeout => "handshake_timeout",
         PipeReason.IdleTimeout => "idle_timeout",

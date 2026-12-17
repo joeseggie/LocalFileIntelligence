@@ -9,6 +9,7 @@ using LocalFileIntelligence.Application.Health;
 using LocalFileIntelligence.Application.Persistence;
 using LocalFileIntelligence.Indexer;
 using LocalFileIntelligence.Infrastructure.Enrollment;
+using LocalFileIntelligence.Infrastructure.Ipc;
 using LocalFileIntelligence.Storage;
 using LocalFileIntelligence.WindowsService;
 using static LocalFileIntelligence.IntegrationTests.SqliteConnectionFactoryTests;
@@ -454,6 +455,36 @@ public sealed partial class WorkerHostTests
         Assert.Equal(50, result.ServiceStatusAtResult);
         Assert.Equal("HOST_ACCOUNT_UNSUPPORTED", result.Event[1]);
         Assert.False(Directory.Exists(Data));
+    }
+
+    [WindowsFact]
+    public async Task InstalledMigrationFailureRequestsSchemaExitStatusBeforeBindingPipes()
+    {
+        using InstalledStorageFixture fixture = new();
+        using (WorkerStorageOwner seed = await fixture.OpenWorkerAsync())
+        {
+            await ExecuteAsync(seed.Factory, "CREATE TABLE synthetic_unmigrated_table(value TEXT);");
+        }
+
+        Guid instance = Guid.NewGuid();
+        List<int> statuses = [];
+        using StringWriter output = new(CultureInfo.InvariantCulture);
+        using StringWriter error = new(CultureInfo.InvariantCulture);
+        using CancellationTokenSource test = new(TestTimeout);
+        int exit = await WorkerCommand.RunServiceAsync(ServiceArguments(fixture.Data, ServiceTokenFactsFixture.OwnerSid),
+            output, error, test.Token, new(ExpectedUserSid: UnexpectedForegroundIdentity, Installed: SimulatedOwner(fixture) with
+            {
+                IsServiceContext = () => true,
+                SetServiceExitCode = statuses.Add,
+            }, Ipc: new(NameSuffix: instance, Transport: new(Bound: _ => Assert.Fail("Migration must finish before the pipes bind.")))))
+            .WaitAsync(test.Token);
+
+        Assert.Equal(7, exit);
+        Assert.Equal(13, Assert.Single(statuses));
+        Assert.StartsWith("MIGRATION_FAILED:", Assert.Single(Lines(error.ToString())), StringComparison.Ordinal);
+        AssertRedacted(error.ToString(), "synthetic_unmigrated_table");
+        Assert.Empty(output.ToString());
+        await AssertNoPipePairAsync(PipeNames.For(fixture.User.Value, instance));
     }
 
     [WindowsFact]

@@ -1,5 +1,6 @@
 using System.Threading.Channels;
 using LocalFileIntelligence.Contracts.V1;
+using LocalFileIntelligence.Desktop;
 using LocalFileIntelligence.Desktop.Dashboard;
 using LocalFileIntelligence.Infrastructure.Ipc;
 using static LocalFileIntelligence.IntegrationTests.RootTreeEnumeratorTests;
@@ -207,6 +208,214 @@ public sealed class DashboardRefreshControllerTests
     }
 
     [Fact]
+    public async Task InitialLoadAndRefreshIgnoreMutationReservation()
+    {
+        OwnerControlAdmission admission = new();
+        await using Harness harness = new(admission: admission);
+        using IDisposable mutation = admission.BeginMutation();
+        Assert.Null(admission.TryReserveDashboardPoll());
+
+        harness.Controller.SetVisible(true);
+        DashboardReadOutcome ready = new(DashboardReadState.Ready, Snapshot: Empty(harness.Clock.GetUtcNow()));
+        await harness.CompleteAsync(await harness.StartAsync(), ready);
+        harness.Controller.Refresh();
+        await harness.CompleteAsync(await harness.StartAsync(), ready);
+    }
+
+    [Theory]
+    [InlineData(2)]
+    [InlineData(4)]
+    public async Task VisibilityResetsTransientBackoffEvenWhenTheFirstReadCannotBeAdmitted(int failuresBeforeHide)
+    {
+        OwnerControlAdmission admission = new();
+        await using Harness harness = new(admission: admission);
+        DashboardRefreshController controller = harness.Controller;
+        DashboardReadOutcome offline = new(DashboardReadState.ServiceNotReachable);
+        controller.SetVisible(true);
+        for (int attempt = 1; attempt <= failuresBeforeHide; attempt++)
+        {
+            await harness.CompleteAsync(await harness.StartAsync(), offline);
+            if (attempt < failuresBeforeHide)
+            {
+                await harness.TickAsync(attempt * 10);
+            }
+        }
+
+        DashboardState beforeHide = controller.State;
+        if (failuresBeforeHide == 2)
+        {
+            await harness.ExpectTimerAsync(20);
+        }
+        else
+        {
+            Assert.Equal(DashboardPauseReason.RetryExhausted, beforeHide.PauseReason);
+        }
+
+        controller.SetVisible(false);
+        await harness.DeliverAsync();
+        using IDisposable held = Assert.IsAssignableFrom<IDisposable>(admission.TryReserveDashboardPoll());
+        controller.SetVisible(true);
+        Assert.True((await harness.DeliverAsync()).IsRefreshing);
+        await harness.TickAsync(2);
+        DashboardState busy = await harness.DeliverAsync();
+        Assert.NotNull(busy.RefreshNotice);
+        Assert.Equal(beforeHide.LastAttemptAt, busy.LastAttemptAt);
+        Assert.Null(busy.PauseReason);
+        Assert.False(harness.HasWaitingAttempt);
+
+        held.Dispose();
+        await harness.TickAsync(10);
+        DashboardState failed = await harness.CompleteAsync(await harness.StartAsync(), offline);
+        Assert.Null(failed.PauseReason);
+        await harness.ExpectTimerAsync(10);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task UserReadStartsWhenThePriorReaderReleasesItsSlot(bool initialLoad)
+    {
+        OwnerControlAdmission admission = new();
+        await using Harness harness = new(admission: admission);
+        DashboardRefreshController controller = harness.Controller;
+        if (!initialLoad)
+        {
+            controller.SetVisible(true);
+            await harness.CompleteAsync(await harness.StartAsync(), new(DashboardReadState.Ready, Snapshot: Empty(harness.Clock.GetUtcNow())));
+            await harness.ExpectTimerAsync(10);
+        }
+
+        using IDisposable held = Assert.IsAssignableFrom<IDisposable>(admission.TryReserveDashboardPoll());
+        DateTimeOffset? previousAttempt = controller.State.LastAttemptAt;
+        if (initialLoad)
+        {
+            controller.SetVisible(true);
+        }
+        else
+        {
+            controller.Refresh();
+        }
+
+        await harness.ExpectTimerAsync(2);
+        DashboardState waiting = await harness.DeliverAsync();
+        Assert.True(waiting.IsRefreshing);
+        Assert.Equal(previousAttempt, waiting.LastAttemptAt);
+        Assert.False(harness.HasWaitingAttempt);
+
+        harness.Clock.Advance(TimeSpan.FromSeconds(1));
+        held.Dispose();
+        Attempt admitted = await harness.StartAsync();
+        Assert.Equal(harness.Clock.GetUtcNow(), controller.State.LastAttemptAt);
+        await harness.CompleteAsync(admitted, new(DashboardReadState.Ready, Snapshot: Empty(harness.Clock.GetUtcNow())));
+    }
+
+    [Fact]
+    public async Task RefreshAdmissionTimeoutPreservesSnapshotAndOffersImmediateRetry()
+    {
+        OwnerControlAdmission admission = new();
+        await using Harness harness = new(admission: admission);
+        DashboardRefreshController controller = harness.Controller;
+        controller.SetVisible(true);
+        DashboardReadOutcome ready = new(DashboardReadState.Ready, Snapshot: Empty(harness.Clock.GetUtcNow()));
+        await harness.CompleteAsync(await harness.StartAsync(), ready);
+        await harness.TickAsync(10);
+        DashboardState stale = await harness.CompleteAsync(await harness.StartAsync(), new(DashboardReadState.ServiceNotReachable));
+        await harness.ExpectTimerAsync(10);
+
+        using IDisposable held = Assert.IsAssignableFrom<IDisposable>(admission.TryReserveDashboardPoll());
+        controller.Refresh();
+        Assert.True((await harness.DeliverAsync()).IsRefreshing);
+        await harness.TickAsync(2);
+        DashboardState busy = await harness.DeliverAsync();
+        Assert.False(busy.IsRefreshing);
+        Assert.Contains("Select Refresh", busy.RefreshNotice, StringComparison.Ordinal);
+        Assert.Same(stale.Snapshot, busy.Snapshot);
+        Assert.Same(stale.Outcome, busy.Outcome);
+        Assert.True(busy.IsStale);
+        Assert.Equal(stale.LastAttemptAt, busy.LastAttemptAt);
+        Assert.Equal(stale.PauseReason, busy.PauseReason);
+        Assert.False(harness.HasWaitingAttempt);
+
+        held.Dispose();
+        controller.Refresh();
+        Attempt retry = await harness.StartAsync();
+        Assert.Null(controller.State.RefreshNotice);
+        await harness.CompleteAsync(retry, ready);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task HideOrCloseCancelsAnAdmissionWaitWithoutLeakingTheReadSlot(bool close)
+    {
+        OwnerControlAdmission admission = new();
+        await using Harness harness = new(admission: admission);
+        DashboardRefreshController controller = harness.Controller;
+        using IDisposable held = Assert.IsAssignableFrom<IDisposable>(admission.TryReserveDashboardPoll());
+        controller.SetVisible(true);
+        await harness.ExpectTimerAsync(2);
+        Assert.True((await harness.DeliverAsync()).IsRefreshing);
+        if (close)
+        {
+            await controller.DisposeAsync().AsTask().WaitAsync(harness.TimeoutToken);
+            held.Dispose();
+            Assert.False(harness.HasWaitingPost);
+        }
+        else
+        {
+            controller.SetVisible(false);
+            Assert.False((await harness.DeliverAsync()).IsRefreshing);
+            controller.SetVisible(true);
+            await harness.ExpectTimerAsync(2);
+            Assert.True((await harness.DeliverAsync()).IsRefreshing);
+            held.Dispose();
+            await harness.CompleteAsync(await harness.StartAsync(), new(DashboardReadState.Ready, Snapshot: Empty(harness.Clock.GetUtcNow())));
+        }
+
+        Assert.False(harness.HasWaitingAttempt);
+        using IDisposable released = Assert.IsAssignableFrom<IDisposable>(admission.TryReserveDashboardPoll());
+    }
+
+    [Fact]
+    public async Task SkippedPollsPreserveSnapshotRetryStateAndCadence()
+    {
+        OwnerControlAdmission admission = new();
+        await using Harness harness = new(admission: admission);
+        harness.Controller.SetVisible(true);
+        DashboardSnapshot snapshot = Empty(harness.Clock.GetUtcNow());
+        await harness.CompleteAsync(await harness.StartAsync(), new(DashboardReadState.Ready, Snapshot: snapshot));
+        await harness.TickAsync(10);
+        DashboardState stale = await harness.CompleteAsync(await harness.StartAsync(), new(DashboardReadState.ServiceNotReachable));
+
+        using (admission.BeginMutation())
+        {
+            for (int skipped = 0; skipped < 5; skipped++)
+            {
+                await harness.TickAsync(10);
+            }
+
+            Assert.False(harness.HasWaitingAttempt);
+            Assert.False(harness.HasWaitingPost);
+            Assert.Same(stale, harness.Controller.State);
+        }
+
+        await harness.TickAsync(10);
+        Attempt admitted = await harness.StartAsync();
+        Assert.True(harness.Controller.State.LastAttemptAt > stale.LastAttemptAt);
+        Assert.Same(snapshot, harness.Controller.State.Snapshot);
+        Assert.Null(admission.TryReserveDashboardPoll());
+        await harness.CompleteAsync(admitted, new(DashboardReadState.ServiceNotReachable));
+        await harness.TickAsync(20);
+        Attempt pending = await harness.StartAsync();
+        harness.Controller.SetVisible(false);
+        Assert.True(pending.Token.IsCancellationRequested);
+        Assert.Null(admission.TryReserveDashboardPoll());
+        pending.Reply.SetResult(new(DashboardReadState.ServiceNotReachable));
+        await harness.Controller.DisposeAsync();
+        using IDisposable released = Assert.IsAssignableFrom<IDisposable>(admission.TryReserveDashboardPoll());
+    }
+
+    [Fact]
     public async Task HideCancelsAndDrainsBeforeResumingAndCloseSuppressesQueuedPosts()
     {
         await using Harness harness = new();
@@ -268,13 +477,14 @@ public sealed class DashboardRefreshControllerTests
         private readonly CancellationTokenSource _timeout = new(TimeSpan.FromSeconds(15));
         private DashboardState? _notified;
 
-        internal Harness(Func<bool>? dispatcherAvailable = null)
+        internal Harness(Func<bool>? dispatcherAvailable = null, OwnerControlAdmission? admission = null)
         {
             Clock = new(new DateTimeOffset(2026, 1, 1, 0, 0, 0, TimeSpan.Zero))
             {
                 TimerCreated = due => _timers.Writer.TryWrite(due),
             };
-            Controller = new(ReadAsync, Clock, action => (dispatcherAvailable?.Invoke() ?? true) && _posts.Writer.TryWrite(action), new());
+            Controller = new(ReadAsync, Clock, action => (dispatcherAvailable?.Invoke() ?? true) && _posts.Writer.TryWrite(action),
+                admission ?? new());
             Controller.StateChanged += state =>
             {
                 Notifications++;
@@ -307,10 +517,12 @@ public sealed class DashboardRefreshControllerTests
 
         internal async Task TickAsync(int seconds)
         {
-            TimeSpan expected = TimeSpan.FromSeconds(seconds);
-            Assert.Equal(expected, await _timers.Reader.ReadAsync(TimeoutToken));
-            Clock.Advance(expected);
+            await ExpectTimerAsync(seconds);
+            Clock.Advance(TimeSpan.FromSeconds(seconds));
         }
+
+        internal async Task ExpectTimerAsync(int seconds) =>
+            Assert.Equal(TimeSpan.FromSeconds(seconds), await _timers.Reader.ReadAsync(TimeoutToken));
 
         internal async Task<DashboardState> DeliverAsync()
         {

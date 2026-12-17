@@ -13,12 +13,13 @@ namespace LocalFileIntelligence.WindowsService.Ipc;
 internal sealed record VerifiedPipeClient(IpcCredential Credential, DeclaredLocality Locality);
 
 internal sealed class PipeRequestContext(Guid sessionId, IpcCredential credential, IpcEndpoint endpoint,
-    IReadOnlyList<IpcRootGrant> grants, Func<TimeSpan> admissionBudget, Action enteringCommit)
+    IReadOnlyList<IpcRootGrant> grants, Guid correlationId, Func<TimeSpan> admissionBudget, Action enteringCommit)
 {
     internal Guid SessionId { get; } = sessionId;
     internal long ClientId => credential.Id;
     internal IReadOnlyList<IpcRootGrant> Grants { get; } = grants;
     internal IpcEndpoint Endpoint { get; } = endpoint;
+    internal Guid CorrelationId { get; } = correlationId;
     internal IpcCredential ControlCredential => Endpoint == IpcEndpoint.Control
         ? credential : throw new InvalidOperationException("The session is not an owner control session.");
     internal Func<TimeSpan> AdmissionBudget { get; } = admissionBudget;

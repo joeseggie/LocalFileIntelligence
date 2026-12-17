@@ -73,6 +73,7 @@ internal sealed record WorkerPipeHooks(
     PipeDispatch? Dispatch = null,
     Action<PipeObservation>? Observe = null,
     Func<IIpcAuthorizationReader, IIpcAuthorizationReader>? DecorateAuthorization = null,
+    Func<CancellationToken, ValueTask>? ActivityReadCheckpoint = null,
     TimeSpan? BrowseReadBudget = null,
     Func<BrowseNativeProbe, BrowseNativeProbe>? DecorateBrowseProbe = null,
     WorkerRootControlHooks? Roots = null);

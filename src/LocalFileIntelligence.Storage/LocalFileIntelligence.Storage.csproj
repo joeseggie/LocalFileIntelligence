@@ -20,5 +20,6 @@
     <EmbeddedResource Include="Migrations\0011_root_cache_fence.sql" LogicalName="LocalFileIntelligence.Storage.Migrations.0011_root_cache_fence.sql" />
     <EmbeddedResource Include="Migrations\0012_ipc_authorization.sql" LogicalName="LocalFileIntelligence.Storage.Migrations.0012_ipc_authorization.sql" />
     <EmbeddedResource Include="Migrations\0013_dashboard_status_indexes.sql" LogicalName="LocalFileIntelligence.Storage.Migrations.0013_dashboard_status_indexes.sql" />
+    <EmbeddedResource Include="Migrations\0014_owner_activity_indexes.sql" LogicalName="LocalFileIntelligence.Storage.Migrations.0014_owner_activity_indexes.sql" />
   </ItemGroup>
 </Project>

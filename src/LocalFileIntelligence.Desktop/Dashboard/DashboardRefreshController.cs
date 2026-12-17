@@ -4,11 +4,12 @@ namespace LocalFileIntelligence.Desktop.Dashboard;
 
 internal sealed class DashboardRefreshController(
     Func<CancellationToken, Task<DashboardReadOutcome>> read, TimeProvider clock, Func<Action, bool> tryPost,
-    OwnerControlAdmission admission) : IAsyncDisposable
+    OwnerControlAdmission? admission = null) : IAsyncDisposable
 {
     private static readonly TimeSpan Interval = TimeSpan.FromSeconds(10);
     private const int RetryLimit = 3;
     private readonly object _gate = new();
+    private readonly OwnerControlAdmission _admission = admission ?? OwnerControlAdmission.Shared;
     private DashboardState _state = new();
     private TaskCompletionSource _wake = NewSignal();
     private Task? _poll;
@@ -16,6 +17,7 @@ internal sealed class DashboardRefreshController(
     private Task? _attemptCancellation;
     private TimeSpan? _nextDelay;
     private int _failures;
+    private bool _userRequested;
     private bool _visible;
     private bool _closed;
 
@@ -46,13 +48,16 @@ internal sealed class DashboardRefreshController(
             if (!visible)
             {
                 CancelAttempt();
+                _userRequested = false;
                 _nextDelay = null;
-                changed = _state = _state with { IsRefreshing = false };
+                changed = _state = _state with { IsRefreshing = false, IsRefreshBusy = false };
             }
             else if (_state.PauseReason != DashboardPauseReason.TerminalFailure)
             {
                 _failures = 0;
-                _nextDelay = TimeSpan.Zero;
+                _userRequested = true;
+                _nextDelay = Interval;
+                _state = _state with { PauseReason = null };
                 _poll ??= Task.Run(PollAsync);
             }
 
@@ -74,12 +79,14 @@ internal sealed class DashboardRefreshController(
                 return;
             }
 
-            _failures = 0;
-            if (!_state.IsRefreshing)
+            if (_state.IsRefreshing)
             {
-                _nextDelay = TimeSpan.Zero;
-                Wake();
+                _failures = 0;
+                return;
             }
+
+            _userRequested = true;
+            Wake();
         }
     }
 
@@ -90,7 +97,7 @@ internal sealed class DashboardRefreshController(
             if (!_closed)
             {
                 _closed = true;
-                _state = _state with { IsRefreshing = false };
+                _state = _state with { IsRefreshing = false, IsRefreshBusy = false };
                 CancelAttempt();
                 Wake();
             }
@@ -105,6 +112,7 @@ internal sealed class DashboardRefreshController(
         {
             Task wake;
             TimeSpan? delay;
+            IDisposable? slot = null;
             CancellationTokenSource? attempt = null;
             DashboardState? refreshing = null;
             lock (_gate)
@@ -115,27 +123,24 @@ internal sealed class DashboardRefreshController(
                 }
 
                 wake = _wake.Task;
-                delay = _visible ? _nextDelay : null;
-                if (delay == TimeSpan.Zero && !admission.TryAdmitDashboardPoll())
+                bool userRequested = _visible && _userRequested;
+                delay = userRequested ? TimeSpan.Zero : _visible ? _nextDelay : null;
+                if (delay == TimeSpan.Zero && !userRequested && (slot = _admission.TryReserveDashboardPoll()) is null)
                 {
                     delay = _nextDelay = Interval;
                 }
 
                 if (delay == TimeSpan.Zero)
                 {
+                    _userRequested = false;
                     _attempt = attempt = new();
-                    refreshing = _state = _state with
-                    {
-                        IsRefreshing = true,
-                        LastAttemptAt = clock.GetUtcNow(),
-                        PauseReason = null,
-                    };
+                    refreshing = _state = _state with { IsRefreshing = true, IsRefreshBusy = false };
                 }
             }
 
             if (attempt is not null && refreshing is not null)
             {
-                await ReadOnceAsync(attempt, refreshing).ConfigureAwait(false);
+                await ReadOnceAsync(attempt, refreshing, slot).ConfigureAwait(false);
             }
             else if (delay is { } interval)
             {
@@ -163,23 +168,50 @@ internal sealed class DashboardRefreshController(
         }
     }
 
-    private async Task ReadOnceAsync(CancellationTokenSource attempt, DashboardState refreshing)
+    private async Task ReadOnceAsync(CancellationTokenSource attempt, DashboardState refreshing, IDisposable? slot)
     {
         DashboardState? changed = null;
         try
         {
-            if (!Publish(refreshing))
+            bool userRequested = slot is null;
+            if (userRequested)
             {
-                return;
+                slot = await AdmitUserReadAsync(attempt, refreshing).ConfigureAwait(false);
             }
 
-            attempt.Token.ThrowIfCancellationRequested();
-            DashboardReadOutcome outcome = await ReadOutcomeAsync(attempt.Token).ConfigureAwait(false);
             lock (_gate)
             {
-                if (!attempt.IsCancellationRequested)
+                attempt.Token.ThrowIfCancellationRequested();
+                if (slot is null)
                 {
-                    changed = Complete(outcome);
+                    if (_nextDelay == TimeSpan.Zero)
+                    {
+                        _nextDelay = Interval;
+                    }
+
+                    changed = _state = _state with { IsRefreshing = false, IsRefreshBusy = true };
+                }
+                else
+                {
+                    if (userRequested)
+                    {
+                        _failures = 0;
+                    }
+
+                    refreshing = _state = _state with { LastAttemptAt = clock.GetUtcNow(), PauseReason = null };
+                }
+            }
+
+            if (slot is not null && Publish(refreshing))
+            {
+                attempt.Token.ThrowIfCancellationRequested();
+                DashboardReadOutcome outcome = await ReadOutcomeAsync(attempt.Token).ConfigureAwait(false);
+                lock (_gate)
+                {
+                    if (!attempt.IsCancellationRequested)
+                    {
+                        changed = Complete(outcome);
+                    }
                 }
             }
         }
@@ -203,12 +235,42 @@ internal sealed class DashboardRefreshController(
             finally
             {
                 attempt.Dispose();
+                slot?.Dispose();
             }
         }
 
         if (changed is not null)
         {
             Publish(changed);
+        }
+    }
+
+    private async Task<IDisposable?> AdmitUserReadAsync(CancellationTokenSource attempt, DashboardState refreshing)
+    {
+        Task<IDisposable?> waiting = _admission.WaitForReadAsync(clock, attempt.Token);
+        bool proceed = false;
+        try
+        {
+            proceed = waiting.IsCompleted || Publish(refreshing);
+            return proceed ? await waiting.ConfigureAwait(false) : null;
+        }
+        finally
+        {
+            if (!proceed)
+            {
+                lock (_gate)
+                {
+                    CancelAttempt();
+                }
+
+                try
+                {
+                    (await waiting.ConfigureAwait(false))?.Dispose();
+                }
+                catch (OperationCanceledException) when (attempt.IsCancellationRequested)
+                {
+                }
+            }
         }
     }
 

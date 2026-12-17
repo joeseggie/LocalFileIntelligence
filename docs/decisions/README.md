@@ -34,6 +34,7 @@ requirements have been implemented or verified.
 | [ADR-026](026-owner-dashboard-status.md) | Serve bounded dashboard status only over authenticated owner control |
 | [ADR-027](027-owner-root-management.md) | Verify roots and settle owner-control writes in the worker |
 | [ADR-028](028-grant-scoped-directory-browse.md) | Browse indexed directory metadata through verified, grant-scoped query IPC |
+| [ADR-029](029-owner-activity.md) | Serve bounded redacted owner activity without exposing raw diagnostics |
 
 New decisions should describe context, alternatives, consequences, compatibility,
 and required validation. Never overwrite a shipped migration or silently widen a
