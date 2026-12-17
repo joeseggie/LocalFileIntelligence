@@ -14,6 +14,15 @@ public sealed class SqliteWorkerActivityReaderTests
     private static readonly Guid ScanCorrelation = new("d90f0a2b-2974-496f-8692-a785f8d360ca");
 
     [Theory]
+    [InlineData(RootEnumerationGap.ChildBusy, RootEnumerationGap.FileVanished)]
+    [InlineData(RootEnumerationGap.FileVanished, RootEnumerationGap.ChildBusy)]
+    public void ScanGapGuidanceIsIndependentOfInputOrder(RootEnumerationGap first, RootEnumerationGap second)
+    {
+        Assert.Equal((ActivityReason.ItemInUse, true),
+            WorkerActivityClassifier.Scan(ScanStatus.Incomplete, ScanTerminalReason.CoverageGaps, [first, second]));
+    }
+
+    [Theory]
     [InlineData(ActivityView.Scans)]
     [InlineData(ActivityView.Jobs)]
     public async Task EvaluationTimeIncludesChangesCommittedDuringReaderAdmission(ActivityView view)

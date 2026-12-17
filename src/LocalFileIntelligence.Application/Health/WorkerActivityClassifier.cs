@@ -22,7 +22,7 @@ public static class WorkerActivityClassifier
         bool degrading = false;
         if (reason is ScanTerminalReason.CoverageGaps)
         {
-            foreach (RootEnumerationGap gap in gaps)
+            foreach (RootEnumerationGap gap in gaps.Order())
             {
                 ActivityReason gapCategory = Gap(gap);
                 bool degrades = ScanHealthClassifier.IsDegradingGap(gap);
