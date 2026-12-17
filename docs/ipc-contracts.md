@@ -6,8 +6,10 @@ supplies the Windows client, LFI-053 enforces identity and authorization, and
 LFI-054 completes version negotiation and request lifecycle handling.
 LFI-061 wires the read-only owner dashboard, and LFI-064 wires paged owner activity.
 LFI-062 wires the v1.0 owner list, enroll, enable/disable, remove and reindex
-operations. Pause and production query handlers remain unwired. See
+operations. LFI-063 adds four [directory-browse query operations](#directory-browse).
+Pause, search, content reads and other query handlers remain unwired. See
 [ADR-029](decisions/029-owner-activity.md),
+[ADR-028](decisions/028-grant-scoped-directory-browse.md),
 [ADR-027](decisions/027-owner-root-management.md),
 [ADR-026](decisions/026-owner-dashboard-status.md),
 [ADR-025](decisions/025-ipc-negotiation-and-request-lifecycle.md),
@@ -335,6 +337,26 @@ digests and duplicate groups require content consent.
 
 `get_index_status` remains unwired. Any future query projection must be
 grant-scoped and bound its history reads as required by the [backlog](backlog.md).
+
+### Directory browse
+
+At IPC 1.0 and later in major 1, the authenticated query endpoint serves enabled granted roots
+with `list_index_roots` (`includeDisabled=false`), `list_directory`,
+`get_directory_tree`, and `get_file_metadata`. The last three expose verified,
+root-relative metadata only. Digests are always null in this slice. No unused
+operation falls back to owner controls, the filesystem, or the database from
+Desktop.
+
+Use `""` to browse the root and a normalized relative path for a subdirectory.
+Directory pages use offsets, a maximum of 100 results and optional literal
+extension filters. A supplied `expectedIndexRevision` must match the initial
+read; otherwise the operation returns retryable `INDEX_BUSY`. Without that field
+the offset is best effort. A page may be `partial` when a candidate was no
+longer accessible or visible. Trees are breadth first and `truncated` when
+limits or omissions make the result incomplete. Missing, offline and ungranted
+objects do not appear as successful empty folders. See
+[ADR-028](decisions/028-grant-scoped-directory-browse.md) for precise limits,
+failure scopes and the headless client's refresh behavior.
 
 ## Owner controls
 

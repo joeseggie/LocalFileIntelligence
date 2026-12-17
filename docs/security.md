@@ -98,10 +98,15 @@ After an installed connect-unavailable error, the activity client can query
 the fixed service name with read-only `SERVICE_QUERY_STATUS` and report a
 last-observed category. It neither probes arbitrary services nor authenticates
 a pipe by this observation. LFI-062 also wires owner control operations to list,
-enroll, enable/disable, remove, and reindex roots. Pause and production query
-handlers remain unwired, and normal deployments cannot provision credentials yet.
+enroll, enable/disable, remove, and reindex roots.
 See [ADR-029](decisions/029-owner-activity.md) and
 [ADR-027](decisions/027-owner-root-management.md).
+The [directory browse queries](decisions/028-grant-scoped-directory-browse.md)
+use admitted root grants, indexed visibility, and fresh bound NTFS handles before
+releasing metadata. They do not enumerate live children, read bytes, or disclose
+absolute paths, physical identifiers or digests. Pause, search, content reads
+and other query handlers remain unwired, and normal deployments cannot
+provision credentials yet.
 See [ADR-024](decisions/024-ipc-identity-and-authorization.md) for trust limits and
 non-disclosing failures. Same-user tests do not prove installed SCM, cross-user,
 remote, or lookalike rejection; the [approved VM gate](development-guide.md#approved-ipc-identity-vm-checks)

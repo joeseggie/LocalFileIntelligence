@@ -1,9 +1,11 @@
 using System.ComponentModel;
 using System.Runtime.Versioning;
 using LocalFileIntelligence.Application.Enumeration;
+using LocalFileIntelligence.Application.Explorer;
 using LocalFileIntelligence.Application.Health;
 using LocalFileIntelligence.Application.Persistence;
 using LocalFileIntelligence.Application.Watching;
+using LocalFileIntelligence.Contracts.V1;
 using LocalFileIntelligence.Indexer;
 using LocalFileIntelligence.Infrastructure.Enrollment;
 using LocalFileIntelligence.Infrastructure.Enumeration;
@@ -281,12 +283,27 @@ internal sealed class IndexingWorker(
         WorkerPipeDiagnostics pipeDiagnostics = new(diagnostics, clock, timing.DiagnosticRepeat);
         IIpcAuthorizationReader authorization = new SqliteIpcAuthorizationReader(storage.Factory);
         authorization = ipc?.DecorateAuthorization?.Invoke(authorization) ?? authorization;
+        TimeSpan availableForBrowse = timing.Query - timing.TerminalWrite;
+        long defaultBrowseTicks = Math.Min(availableForBrowse.Ticks, Math.Min(TimeSpan.FromSeconds(5).Ticks, timing.Query.Ticks / 2));
+        TimeSpan browseBudget = ipc?.BrowseReadBudget ?? TimeSpan.FromTicks(defaultBrowseTicks);
+        if (browseBudget <= TimeSpan.Zero || browseBudget > availableForBrowse || browseBudget >= timing.Query)
+        {
+            throw new InvalidOperationException("The browse read budget must leave time for IPC reply preparation.");
+        }
+
+        using CancellationTokenSource serviceStop = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
+        var verifier = new WindowsBrowsePathVerifier(
+            ipc?.DecorateBrowseProbe?.Invoke(WindowsBrowsePathVerifier.Verify) ?? WindowsBrowsePathVerifier.Verify,
+            serviceStop.Token, () => Observe(new(PipeEvent.RequestFailed, PipeReason.HandlerFailed, IpcEndpoint.Query, Guid.NewGuid())));
+        var browse = new DirectoryBrowseHandler(new DirectoryBrowseQueries(new SqliteDirectoryBrowseReader(storage.Factory),
+            verifier, storage.Overlaps, clock, browseBudget));
         RootManagementWake wake = new();
         RootScanCancellation scanCancellation = new();
         using RootManagementHandler managedRoots = new(storage, health, wake, clock,
             hooks?.IndexingClock ?? TimeProvider.System, ipc?.Roots, scanCancellation);
         PipeDispatch dispatch = (ipc?.Dispatch ?? new()) with
         {
+            Query = ipc?.Dispatch?.Query ?? browse.ReadAsync,
             Dashboard = new DashboardStatusHandler(health).ReadAsync,
             Activity = new OwnerActivityHandler(health, new SqliteWorkerActivityReader(storage.Factory, ipc?.ActivityReadCheckpoint),
                 clock, Observe).ReadAsync,
@@ -296,7 +313,6 @@ internal sealed class IndexingWorker(
         PipeSessionDispatcher dispatcher = new(timing, clock, Observe, new(ownerSid, authorization), dispatch);
         NamedPipeEndpoint endpoint = new(ownerSid, PipeNames.For(ownerSid, instance), timing, clock, Observe, ipc?.Transport);
 
-        using CancellationTokenSource serviceStop = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
         Task transport = endpoint.RunAsync(dispatcher.RunAsync, serviceStop.Token);
         Task indexing = RunIndexingLoopsAsync(storage, diagnostics, wake, scanCancellation, serviceStop.Token);
         try

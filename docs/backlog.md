@@ -79,7 +79,9 @@ LFI-062 provides authenticated root controls and a headless Desktop workflow.
 The native picker, rendered consent and cleanup copy, accessibility checks and
 manual Windows acceptance remain open behind LFI-060. The Phase 6 independence
 gate is not established by same-user foreground tests.
-
+LFI-063's headless slice reads grant-scoped, bounded directories and metadata
+over authenticated IPC. Rendered explorer acceptance remains open until the
+LFI-060 shell is available; installed credential provisioning remains LFI-083.
 LFI-084/086 should measure repeat observation writes and revision churn before
 relying on Phase 8 pagination stability during no-change reconciliation. LFI-094
 should measure no-change scan throughput and repeated-deadline duty cycle on

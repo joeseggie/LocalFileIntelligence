@@ -109,10 +109,14 @@ are last-reported SCM categories, not diagnoses; extraction failures are
 fixture-only. LFI-062 adds authenticated [owner root controls](docs/ipc-contracts.md#owner-controls)
 for listing, verified disabled-by-default registration, enable/disable, removal,
 and reindex admission. Disable and removal revoke work and indexed access at
-commit without changing source files. Pause and production query handlers
-remain unwired. Desktop has headless workflow controllers, not rendered pages,
-a native picker, or window lifecycle integration. Installed reads fail closed
-without supported control credential provisioning.
+commit without changing source files. The headless LFI-063 slice adds
+[grant-scoped directory browse](docs/ipc-contracts.md#directory-browse): enabled
+root summaries, paged indexed children, bounded trees and entry metadata. The
+worker verifies names and identities without reading file contents. Pause,
+search, content reads and other query handlers remain unwired. Desktop has
+headless workflow controllers, not rendered pages, a native picker, or window
+lifecycle integration. Installed clients fail closed without supported
+credential provisioning.
 
 `McpServer` fails explicitly until Phase 8; Desktop is still a library.
 
@@ -155,7 +159,7 @@ failure codes `4`-`9` are listed in the [CLI specification](docs/technical-speci
 | --- | --- |
 | [Technical specification](docs/technical-specification.md) | User-supplied baseline, scope, limits, and working-index acceptance criteria |
 | [Architecture](docs/architecture.md) | Components, project references, identity, IPC, and pipeline |
-| [Architecture decisions](docs/decisions/README.md) | Decision index (through ADR-029) |
+| [Architecture decisions](docs/decisions/README.md) | ADRs for the architecture and implemented boundaries (through ADR-029) |
 | [Database design](docs/database-design.md) | Initial tables, ISO 8601 timestamps, FTS5, and migration rules |
 | [IPC contracts](docs/ipc-contracts.md) | Internal v1 wire protocol, session handshakes, operations, and errors |
 | [MCP contracts](docs/mcp-contracts.md) | Nine read-only tools, three resources, three prompts, and privacy boundaries |
