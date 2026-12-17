@@ -298,8 +298,12 @@ scan and per-file eligibility read failures return `ScanContextReadFailed`.
 LFI-066 exposes owner-only settings and exclusion edits over IPC 1.2. Configuration,
 CLI and startup do not set these values. Synthetic fixed-NTFS tests use seeded
 credentials and the live foreground transport; test-only credential composition
-must not ship as a production fallback. The headless settings controller reloads
-uncertain writes and yields the dashboard pipe slot to mutations. In LFI-060,
+must not ship as a production fallback. The headless settings controller does not
+automatically reload after an uncertain write or revision conflict. The page must
+call `LoadIntervalAsync` or `LoadExclusionsAsync` for the affected state, then
+let the owner review the retained draft before saving again; until a successful
+reload, the controller blocks another save. Do not replay an uncertain write.
+The controller yields the dashboard pipe slot to mutations. In LFI-060,
 disable and guard load/save commands and draft inputs while the controller's
 `State.Busy` is true, including keyboard shortcuts and repeated activation.
 Rendered-page interaction, accessibility/DPI checks and XAML architecture
