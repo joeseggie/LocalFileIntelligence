@@ -61,14 +61,13 @@ public sealed class SqliteWorkerActivityReader(
         };
     }
 
-    public async Task<ActivityPage> ReadAsync(ActivityQuery query, DateTimeOffset evaluatedAt, CancellationToken cancellationToken)
+    public async Task<ActivityPage> ReadAsync(ActivityQuery query, TimeProvider clock, CancellationToken cancellationToken)
     {
         if (!query.IsValid)
         {
             throw new ArgumentOutOfRangeException(nameof(query));
         }
 
-        evaluatedAt = UtcTimestamp.Parse(UtcTimestamp.Format(evaluatedAt));
         await using SqliteConnectionLease lease = await factory.OpenHealthReaderAsync(cancellationToken).ConfigureAwait(false);
         if (checkpoint is not null)
         {
@@ -93,7 +92,9 @@ public sealed class SqliteWorkerActivityReader(
         long lastExamined = 0;
         bool more = false;
         await using SqliteDataReader reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
-        for (int examined = 0; await reader.ReadAsync(cancellationToken).ConfigureAwait(false); examined++)
+        bool hasRow = await reader.ReadAsync(cancellationToken).ConfigureAwait(false);
+        DateTimeOffset evaluatedAt = UtcTimestamp.Parse(UtcTimestamp.Format(clock.GetUtcNow()));
+        for (int examined = 0; hasRow; examined++, hasRow = await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
         {
             cancellationToken.ThrowIfCancellationRequested();
             if (examined == window || entries.Count == query.Limit)

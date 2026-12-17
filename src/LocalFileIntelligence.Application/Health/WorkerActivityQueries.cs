@@ -4,7 +4,7 @@ namespace LocalFileIntelligence.Application.Health;
 
 public interface IWorkerActivityQueries
 {
-    Task<ActivityPage> ReadAsync(ActivityQuery query, DateTimeOffset evaluatedAt, CancellationToken cancellationToken);
+    Task<ActivityPage> ReadAsync(ActivityQuery query, TimeProvider clock, CancellationToken cancellationToken);
 }
 
 public readonly record struct ActivityQuery(ActivityView View, ActivityFilter Filter, long BeforeId, int Limit)

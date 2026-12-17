@@ -41,7 +41,7 @@ internal sealed class OwnerActivityHandler(
             try
             {
                 linked.Token.ThrowIfCancellationRequested();
-                ActivityPage page = await activity.ReadAsync(ToQuery(selection), clock.GetUtcNow(), linked.Token).ConfigureAwait(false);
+                ActivityPage page = await activity.ReadAsync(ToQuery(selection), clock, linked.Token).ConfigureAwait(false);
                 token.ThrowIfCancellationRequested();
                 lifecycle = health.GetLifecycle();
                 if (!lifecycle.IsReady)

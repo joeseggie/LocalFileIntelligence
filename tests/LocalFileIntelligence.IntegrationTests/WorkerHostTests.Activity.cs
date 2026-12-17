@@ -49,7 +49,7 @@ public sealed partial class WorkerHostTests
 
     private sealed class UnavailableActivityStore : IWorkerActivityQueries
     {
-        public Task<ActivityPage> ReadAsync(ActivityQuery query, DateTimeOffset evaluatedAt, CancellationToken cancellationToken) =>
+        public Task<ActivityPage> ReadAsync(ActivityQuery query, TimeProvider clock, CancellationToken cancellationToken) =>
             throw new InvalidOperationException("The activity store must not be read outside readiness.");
     }
 

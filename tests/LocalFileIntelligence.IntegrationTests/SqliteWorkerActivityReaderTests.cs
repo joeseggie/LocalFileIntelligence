@@ -3,6 +3,7 @@ using LocalFileIntelligence.Application.Health;
 using LocalFileIntelligence.Application.Persistence;
 using LocalFileIntelligence.Storage;
 using Microsoft.Data.Sqlite;
+using static LocalFileIntelligence.IntegrationTests.RootTreeEnumeratorTests;
 using static LocalFileIntelligence.IntegrationTests.ScanAndJobRepositoryTests;
 
 namespace LocalFileIntelligence.IntegrationTests;
@@ -11,6 +12,44 @@ public sealed class SqliteWorkerActivityReaderTests
 {
     private static readonly DateTimeOffset Now = UtcTimestamp.Parse("2026-01-01T00:00:00.000Z");
     private static readonly Guid ScanCorrelation = new("d90f0a2b-2974-496f-8692-a785f8d360ca");
+
+    [Theory]
+    [InlineData(ActivityView.Scans)]
+    [InlineData(ActivityView.Jobs)]
+    public async Task EvaluationTimeIncludesChangesCommittedDuringReaderAdmission(ActivityView view)
+    {
+        await using DatabaseFixture database = await DatabaseFixture.CreateAsync();
+        using CancellationTokenSource test = new(TimeSpan.FromSeconds(10));
+        SqliteConnectionFactory factory = database.Factory;
+        await using SqliteConnectionLease one = await factory.OpenReaderAsync(test.Token);
+        await using SqliteConnectionLease two = await factory.OpenReaderAsync(test.Token);
+        await using SqliteConnectionLease three = await factory.OpenReaderAsync(test.Token);
+        await using SqliteConnectionLease four = await factory.OpenReaderAsync(test.Token);
+        TestClock clock = new(Now);
+        SqliteWorkerActivityReader reader = new(factory);
+        Task<ActivityPage> pending = reader.ReadAsync(new(view, ActivityFilter.All, 0, 25), clock, test.Token);
+        Assert.False(pending.IsCompleted);
+
+        clock.Advance(TimeSpan.FromSeconds(1));
+        await ExecuteActivitySqlAsync(factory, """
+            INSERT INTO scan_runs (id, root_id, generation, scan_type, status, started_at)
+            VALUES (1, 1, 1, 'manual', 'running', $now);
+            INSERT INTO index_jobs (id, root_id, job_type, dedupe_key, status, attempts, created_at, next_attempt_at, expected_policy_revision)
+            VALUES (1, 1, 'scan', 'synthetic', 'queued', 1, $now, $now, 1);
+            """, ("$now", UtcTimestamp.Format(clock.GetUtcNow())));
+        await four.DisposeAsync();
+
+        ActivityPage page = await pending.WaitAsync(test.Token);
+        Assert.Equal(clock.GetUtcNow(), page.EvaluatedAt);
+        if (view == ActivityView.Scans)
+        {
+            Assert.False(Assert.IsType<ScanActivity>(Assert.Single(page.Entries)).ClockSkew);
+        }
+        else
+        {
+            Assert.Equal(ActivityJobState.RetryDue, Assert.IsType<JobActivity>(Assert.Single(page.Entries)).State);
+        }
+    }
 
     [Fact]
     public async Task ScanHistoryDistinguishesCoverageAndFailuresAfterAVerifiedScan()
@@ -39,7 +78,7 @@ public sealed class SqliteWorkerActivityReaderTests
             ("$correlation", ScanCorrelation.ToString("D")));
 
         SqliteWorkerActivityReader reader = new(factory);
-        ActivityPage all = await reader.ReadAsync(new(ActivityView.Scans, ActivityFilter.All, 0, 25), Now, default);
+        ActivityPage all = await reader.ReadAsync(new(ActivityView.Scans, ActivityFilter.All, 0, 25), new TestClock(Now), default);
         ScanActivity[] rows = all.Entries.Cast<ScanActivity>().OrderBy(row => row.Id).ToArray();
         Assert.Equal(new[]
         {
@@ -52,7 +91,7 @@ public sealed class SqliteWorkerActivityReaderTests
         Assert.True(rows[8].ClockSkew);
         Assert.Null(all.NextBeforeId);
 
-        ActivityPage failures = await reader.ReadAsync(new(ActivityView.Scans, ActivityFilter.RecordedFailures, 0, 25), Now, default);
+        ActivityPage failures = await reader.ReadAsync(new(ActivityView.Scans, ActivityFilter.RecordedFailures, 0, 25), new TestClock(Now), default);
         Assert.Equal(new long[] { 6, 4, 3, 2, 1 }, failures.Entries.Select(row => row.Id));
     }
 
@@ -115,7 +154,7 @@ public sealed class SqliteWorkerActivityReaderTests
             ("$correlation", ScanCorrelation.ToString("D")));
 
         SqliteWorkerActivityReader reader = new(factory);
-        ActivityPage all = await reader.ReadAsync(new(ActivityView.Jobs, ActivityFilter.All, 0, 50), Now, default);
+        ActivityPage all = await reader.ReadAsync(new(ActivityView.Jobs, ActivityFilter.All, 0, 50), new TestClock(Now), default);
         Assert.Collection(all.Entries.Cast<JobActivity>().Reverse(),
             row => AssertJob(row, ActivityJobState.Queued),
             row => AssertJob(row, ActivityJobState.RetryWaiting, ActivityReason.ItemInUse, Now.AddMinutes(1)),
@@ -148,13 +187,13 @@ public sealed class SqliteWorkerActivityReaderTests
             row => AssertJob(row, ActivityJobState.Resolved, ActivityReason.Unknown),
             row => AssertJob(row, ActivityJobState.Failed, ActivityReason.Unknown));
 
-        ActivityPage failures = await reader.ReadAsync(new(ActivityView.Jobs, ActivityFilter.RecordedFailures, 0, 50), Now, default);
+        ActivityPage failures = await reader.ReadAsync(new(ActivityView.Jobs, ActivityFilter.RecordedFailures, 0, 50), new TestClock(Now), default);
         Assert.Equal(new long[] { 26, 21, 20, 19, 18, 17, 16, 14, 11, 10 }, failures.Entries.Select(row => row.Id));
 
         await ExecuteActivitySqlAsync(factory, """
             UPDATE index_jobs SET error_message = 'reconcile_failed:root_access_denied' WHERE id = 24;
             """);
-        ActivityPage queued = await reader.ReadAsync(new(ActivityView.Jobs, ActivityFilter.All, 25, 1), Now, default);
+        ActivityPage queued = await reader.ReadAsync(new(ActivityView.Jobs, ActivityFilter.All, 25, 1), new TestClock(Now), default);
         JobActivity malformedRetry = Assert.IsType<JobActivity>(Assert.Single(queued.Entries));
         Assert.Equal(24, malformedRetry.Id);
         AssertJob(malformedRetry, ActivityJobState.RetryWaiting, ActivityReason.Unknown, Now.AddMinutes(1));
@@ -191,7 +230,7 @@ public sealed class SqliteWorkerActivityReaderTests
 
         SqliteWorkerActivityReader reader = new(database.Factory);
         ActivityQuery query = new(ActivityView.Jobs, ActivityFilter.All, 0, 25);
-        ActivityPage all = await reader.ReadAsync(query, Now, default);
+        ActivityPage all = await reader.ReadAsync(query, new TestClock(Now), default);
         JobActivity[] rows = all.Entries.Cast<JobActivity>().Reverse().ToArray();
         Assert.Equal(new[]
         {
@@ -204,7 +243,7 @@ public sealed class SqliteWorkerActivityReaderTests
             Assert.Equal(ActivityReason.None, row.Reason);
             Assert.Null(row.NextRetryAt);
         });
-        Assert.Empty((await reader.ReadAsync(query with { Filter = ActivityFilter.RecordedFailures }, Now, default)).Entries);
+        Assert.Empty((await reader.ReadAsync(query with { Filter = ActivityFilter.RecordedFailures }, new TestClock(Now), default)).Entries);
     }
 
     [Fact]
@@ -218,7 +257,7 @@ public sealed class SqliteWorkerActivityReaderTests
 
         SqliteWorkerActivityReader reader = new(database.Factory);
         await Assert.ThrowsAsync<InvalidDataException>(() =>
-            reader.ReadAsync(new(ActivityView.Jobs, ActivityFilter.RecordedFailures, 0, 25), Now, default));
+            reader.ReadAsync(new(ActivityView.Jobs, ActivityFilter.RecordedFailures, 0, 25), new TestClock(Now), default));
     }
 
     [Fact]
@@ -238,7 +277,7 @@ public sealed class SqliteWorkerActivityReaderTests
 
         SqliteWorkerActivityReader reader = new(factory);
         ActivityQuery query = new(ActivityView.Scans, ActivityFilter.RecordedFailures, 0, 2);
-        ActivityPage empty = await reader.ReadAsync(query, Now, default);
+        ActivityPage empty = await reader.ReadAsync(query, new TestClock(Now), default);
         Assert.Empty(empty.Entries);
         Assert.Equal(203, empty.NextBeforeId);
 
@@ -248,18 +287,18 @@ public sealed class SqliteWorkerActivityReaderTests
             INSERT INTO scan_runs (id, root_id, generation, scan_type, status, started_at, completed_at, reason_code)
             VALUES (211, 1, 211, 'manual', 'failed', $now, $now, 'root_missing');
             """, ("$now", UtcTimestamp.Format(Now)));
-        ActivityPage shortPage = await reader.ReadAsync(query with { BeforeId = 203 }, Now, default);
+        ActivityPage shortPage = await reader.ReadAsync(query with { BeforeId = 203 }, new TestClock(Now), default);
         Assert.Equal(200, Assert.Single(shortPage.Entries).Id);
         Assert.Equal(195, shortPage.NextBeforeId);
-        Assert.Equal(211, Assert.Single((await reader.ReadAsync(query with { Limit = 1 }, Now, default)).Entries).Id);
+        Assert.Equal(211, Assert.Single((await reader.ReadAsync(query with { Limit = 1 }, new TestClock(Now), default)).Entries).Id);
 
         ActivityQuery jobs = new(ActivityView.Jobs, ActivityFilter.All, 0, 50);
-        ActivityPage first = await reader.ReadAsync(jobs, Now, default);
+        ActivityPage first = await reader.ReadAsync(jobs, new TestClock(Now), default);
         Assert.Equal(Enumerable.Range(131, 50).Reverse().Select(id => (long)id), first.Entries.Select(row => row.Id));
         Assert.Equal(131, first.NextBeforeId);
-        ActivityPage second = await reader.ReadAsync(jobs with { BeforeId = 131 }, Now, default);
+        ActivityPage second = await reader.ReadAsync(jobs with { BeforeId = 131 }, new TestClock(Now), default);
         Assert.Equal(130, second.Entries[0].Id);
-        ActivityPage failedJobs = await reader.ReadAsync(jobs with { Filter = ActivityFilter.RecordedFailures }, Now, default);
+        ActivityPage failedJobs = await reader.ReadAsync(jobs with { Filter = ActivityFilter.RecordedFailures }, new TestClock(Now), default);
         Assert.Equal(first.Entries, failedJobs.Entries);
 
         await using SqliteConnectionLease lease = await factory.OpenReaderAsync();
