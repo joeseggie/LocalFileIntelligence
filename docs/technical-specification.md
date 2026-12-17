@@ -458,7 +458,7 @@ Other fields are allowlisted counts, phases, hash coverage, IPC endpoint and rea
 or a fixed failure category with numeric Win32, HRESULT, or SQLite extended codes
 when available. The typed event shape accepts no paths, contents, raw queries,
 credentials, protocol payloads, or exception messages. Outside watcher, path,
-reconciliation and IPC rate limits, repeated failures are distinct records,
+reconciliation, settings-read and IPC rate limits, repeated failures are distinct records,
 including across worker starts.
 
 | Level | Codes | Sinks |
@@ -470,6 +470,7 @@ including across worker starts.
 | `warning` | `ROOT_WATCH_SUSPENDED`, `ROOT_WATCH_OVERFLOW`, `ROOT_WATCH_HINT_REJECTED`, `ROOT_RECONCILE_SCHEDULE_FAILED`, `WATCH_ROOT_SNAPSHOT_FAILED` | JSONL |
 | `info` / `warning` | `PATH_JOB_RESULT` with optional numeric `root_id` and `job_id`, an allowlisted `job_result` (including `path_tombstoned` and `path_absent`), and optional `job_disposition` | JSONL |
 | `warning` | `INDEX_MAINTENANCE_BUSY`, `INDEX_MAINTENANCE_UNAVAILABLE`, `INDEX_MAINTENANCE_DEADLINE` | JSONL |
+| `warning` | `SETTINGS_READ_BUSY`, `SETTINGS_READ_UNAVAILABLE`, `SETTINGS_INVALID`, `SETTINGS_VERSION_UNSUPPORTED` | JSONL |
 | `info` / `warning` | `ROOT_RECONCILE_RESULT`, `ROOT_RECONCILE_PROBE_FAILED`, `ROOT_RECONCILE_UNCOMMITTED` with fixed reasons and dispositions | JSONL |
 | `warning` / `info` | `IPC_ENDPOINT_UNAVAILABLE` / `IPC_ENDPOINT_AVAILABLE` with fixed bind, retry or recovery reasons | JSONL |
 | `warning` / `info` | `IPC_REQUEST_FAILED` with a fixed transport, protocol, authorization or dispatch reason (see below) | JSONL |
@@ -479,6 +480,11 @@ including across worker starts.
 | `error` | `HOST_OWNER_MISMATCH`, `HOST_LOGON_UNSUPPORTED`, `HOST_ACCOUNT_UNSUPPORTED`, `HOST_PRIVILEGE_UNSUPPORTED`, `HOST_IDENTITY_UNAVAILABLE`, `DATA_ACL_UNSAFE`, `DATA_ACCESS_DENIED` | Normal SCM startup fallback before JSONL; stderr also reports the selected failure |
 | `info` | `InstallationResult`, with the [preflight result and finding codes](#installed-worker-validation) | SCM ETW only; no JSONL |
 | `warning` / `info` | `DIAGNOSTICS_WRITE_FAILED` / `DIAGNOSTICS_WRITE_RECOVERED` | Foreground stderr or SCM ETW; JSONL only carries the pending loss count |
+
+Settings-read warnings are limited to once per status per five minutes. Busy or
+unavailable reads retain the last valid cadence when available; malformed or
+unsupported settings use the degraded cadence. Only a known malformed v1 value
+can be explicitly reset; an unsupported format must not be reset by this worker.
 
 Watcher records use the worker correlation ID. Snapshot failures omit `root_id`;
 other watcher records may carry an opaque root ID and allowlisted `watch_reason`
