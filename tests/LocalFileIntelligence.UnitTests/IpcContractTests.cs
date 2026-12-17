@@ -381,6 +381,11 @@ public sealed class IpcContractTests
     [InlineData(IpcErrorCodes.RootVerificationFailed)]
     [InlineData(IpcErrorCodes.RootStateConflict)]
     [InlineData(IpcErrorCodes.ControlTimeout)]
+    [InlineData(IpcErrorCodes.SettingsRevisionConflict)]
+    [InlineData(IpcErrorCodes.SettingsInvalid)]
+    [InlineData(IpcErrorCodes.SettingsVersionUnsupported)]
+    [InlineData(IpcErrorCodes.ExclusionPolicyConflict)]
+    [InlineData(IpcErrorCodes.ExclusionPolicyInvalid)]
     public void OwnerOnlyErrorsAreNotExposedToQueryClients(string code)
     {
         IpcResponse<ReadFileResult> response = IpcResponse<ReadFileResult>.Failure(
@@ -395,6 +400,24 @@ public sealed class IpcContractTests
         Assert.Equal("The local indexing service is unavailable.", error.Message);
         Assert.Equal(CorrelationId, error.CorrelationId);
         Assert.False(error.Retryable);
+    }
+
+    [Fact]
+    public void QueryClientRejectsOwnerOnlyExclusionErrorDetails()
+    {
+        IpcError error = IpcError.Create(IpcErrorCodes.ExclusionPathUnverified, CorrelationId, retryable: false,
+            new ExclusionRuleError { Index = 0, Reason = ExclusionRuleFailure.Missing });
+        IpcResponse<ReadFileResult> response = IpcResponse<ReadFileResult>.Failure(CurrentVersion, RequestId, error);
+        Assert.Equal(IpcErrorCodes.InvalidRequest, Assert.Throws<IpcProtocolException>(() =>
+            IpcJson.WriteResponse(response, IpcEndpoint.Query, QueryOperations.ReadFile, CorrelationId)).Code);
+
+        byte[] body = Encoding.UTF8.GetBytes($$"""
+            {"protocolVersion":{"major":1,"minor":2},"requestId":"{{RequestId:D}}",
+             "error":{"code":"EXCLUSION_PATH_UNVERIFIED","message":"untrusted detail",
+             "retryable":false,"correlationId":"{{CorrelationId:D}}",
+             "exclusionRule":{"index":0,"reason":"missing"} } }
+            """);
+        AssertReadError<ReadFileResult>(body, IpcErrorCodes.InvalidRequest, QueryOperations.ReadFile);
     }
 
     [Fact]

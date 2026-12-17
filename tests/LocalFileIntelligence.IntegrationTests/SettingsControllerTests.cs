@@ -272,6 +272,80 @@ public sealed class SettingsControllerTests
         }
     }
 
+    [Theory]
+    [InlineData(false, 0)]
+    [InlineData(false, 255)]
+    [InlineData(true, 1)]
+    [InlineData(true, 255)]
+    public async Task InvalidAndDuplicateDraftsIdentifyTheInputRowWithoutSending(bool duplicate, int invalidIndex)
+    {
+        Client client = new();
+        await using SettingsController controller = new(client, new());
+        await controller.LoadExclusionsAsync(1);
+        ExclusionRule[] draft = Enumerable.Range(0, invalidIndex + 1)
+            .Select(i => new ExclusionRule { RelativePath = $"entry{i}", Recursive = false }).ToArray();
+        draft[invalidIndex] = new()
+        {
+            RelativePath = duplicate ? "ENTRY0" : @"..\invalid",
+            Recursive = true,
+        };
+        controller.SetExclusionDraft(draft);
+
+        ExclusionDraftPreview preview = Assert.IsType<ExclusionDraftPreview>(controller.PreviewExclusions());
+        Assert.Equal(duplicate ? ExclusionDraftIssue.DuplicatePath : ExclusionDraftIssue.InvalidPath, preview.Issue);
+        Assert.Equal(invalidIndex, preview.RuleIndex);
+        await controller.SaveExclusionsAsync(true);
+        Assert.Equal(invalidIndex, controller.State.PolicyNotice?.RuleIndex);
+        Assert.Equal(draft, controller.State.DraftRules);
+        Assert.Empty(client.Edits);
+    }
+
+    [Theory]
+    [InlineData(128, false)]
+    [InlineData(129, true)]
+    public async Task NewDeepDraftIdentifiesItsInputRowOnlyBeyondTheDepthLimit(int components, bool invalid)
+    {
+        Client client = new();
+        await using SettingsController controller = new(client, new());
+        await controller.LoadExclusionsAsync(1);
+        ExclusionRule[] draft =
+        [
+            new() { RelativePath = "Cache", Recursive = true },
+            new() { RelativePath = string.Join('\\', Enumerable.Repeat("x", components)), Recursive = false },
+        ];
+        controller.SetExclusionDraft(draft);
+
+        ExclusionDraftPreview preview = Assert.IsType<ExclusionDraftPreview>(controller.PreviewExclusions());
+        Assert.Equal(invalid ? ExclusionDraftIssue.InvalidPath : null, preview.Issue);
+        Assert.Equal(invalid ? 1 : null, preview.RuleIndex);
+        if (invalid)
+        {
+            await controller.SaveExclusionsAsync(true);
+            Assert.Equal(1, controller.State.PolicyNotice?.RuleIndex);
+            Assert.Equal(draft, controller.State.DraftRules);
+            Assert.Empty(client.Edits);
+        }
+    }
+
+    [Fact]
+    public async Task TooManyDraftRulesHaveNoMisleadingRowAndAreNotSent()
+    {
+        Client client = new();
+        await using SettingsController controller = new(client, new());
+        await controller.LoadExclusionsAsync(1);
+        ExclusionRule[] draft = Enumerable.Range(0, 257)
+            .Select(i => new ExclusionRule { RelativePath = $"entry{i}", Recursive = false }).ToArray();
+        controller.SetExclusionDraft(draft);
+
+        ExclusionDraftPreview preview = Assert.IsType<ExclusionDraftPreview>(controller.PreviewExclusions());
+        Assert.Equal(ExclusionDraftIssue.TooLarge, preview.Issue);
+        Assert.Null(preview.RuleIndex);
+        await controller.SaveExclusionsAsync(true);
+        Assert.Null(controller.State.PolicyNotice?.RuleIndex);
+        Assert.Equal(draft, controller.State.DraftRules);
+        Assert.Empty(client.Edits);
+    }
+
     [Fact]
     public async Task ActiveAndPendingMutationsSkipDashboardPollingWithoutMarkingTheReadFailed()
     {
