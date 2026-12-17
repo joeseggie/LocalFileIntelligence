@@ -112,8 +112,10 @@ retirement and cache fencing.
 
 Selected roots do not automatically grant an agent access. Query credentials have
 per-root metadata/content grants resolved by the service. LFI-053 checks those at
-admission and before releasing a declared reply scope; real query handlers and their
-object-specific checks are not yet wired.
+admission and before releasing a declared reply scope. LFI-063 uses those grants
+for [indexed directory browse](decisions/028-grant-scoped-directory-browse.md).
+Application resolves and rechecks indexed visibility in short SQLite snapshots;
+Infrastructure verifies the indexed names through native handles between reads.
 
 Content search, excerpts, raw supported-text reads, hashes, and duplicate groups require
 content consent because even matching without an excerpt can disclose source content.
@@ -142,8 +144,9 @@ retires the pair and triggers bounded retries without stopping indexing.
   service reads their digests and grants from SQLite; the client must verify the server
   before loading a capability. Provisioning and DPAPI are deferred. The
   read-only [owner dashboard](decisions/026-owner-dashboard-status.md) and
-  [owner root controls](decisions/027-owner-root-management.md) are wired;
-  pause and production query handlers remain unwired.
+  [owner root controls](decisions/027-owner-root-management.md) and four
+  [directory-browse operations](ipc-contracts.md#directory-browse) are wired;
+  pause, search and content reads remain unwired.
 - Frame: 4-byte little-endian length followed by UTF-8 JSON. Check length before
   allocation; maximum 1 MiB/frame and 64 KiB/request payload.
 - Request envelope: `protocolVersion`, `requestId` (UUID), `operation`, `payload`.

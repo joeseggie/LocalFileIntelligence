@@ -11,7 +11,7 @@ using static LocalFileIntelligence.IntegrationTests.ScanAndJobRepositoryTests;
 
 namespace LocalFileIntelligence.IntegrationTests;
 
-public sealed class SqliteFileEntryRepositoryTests
+public sealed partial class SqliteFileEntryRepositoryTests
 {
     private static readonly DateTimeOffset Timestamp =
         DateTimeOffset.Parse("2026-01-01T00:00:00.000Z", CultureInfo.InvariantCulture);

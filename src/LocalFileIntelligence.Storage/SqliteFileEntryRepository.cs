@@ -900,7 +900,7 @@ public sealed class SqliteFileEntryRepository : IFileEntryRepository, IScanFileE
             reader.IsDBNull(21) ? null : reader.GetInt64(21));
     }
 
-    private static IndexEntryType ParseEntryType(string value)
+    internal static IndexEntryType ParseEntryType(string value)
     {
         return value switch
         {
