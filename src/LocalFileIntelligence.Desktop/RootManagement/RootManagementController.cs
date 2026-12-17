@@ -5,7 +5,8 @@ using LocalFileIntelligence.Infrastructure.Ipc;
 namespace LocalFileIntelligence.Desktop.RootManagement;
 
 internal sealed class RootManagementController(IRootManagementClient client, IRootFolderPicker picker,
-    IRootConfirmation confirmation, Func<Action, bool> tryPost, OwnerControlAdmission admission) : IAsyncDisposable
+    IRootConfirmation confirmation, Func<Action, bool> tryPost, OwnerControlAdmission admission,
+    TimeProvider? clock = null) : IAsyncDisposable
 {
     private const int MaximumRoots = 32;
     private readonly object _gate = new();
@@ -175,7 +176,7 @@ internal sealed class RootManagementController(IRootManagementClient client, IRo
         long after = 0;
         for (int pageIndex = 0; pageIndex <= MaximumRoots; pageIndex++)
         {
-            using IDisposable? read = await admission.WaitForReadAsync(TimeProvider.System, token).ConfigureAwait(false);
+            using IDisposable? read = await admission.WaitForReadAsync(clock ?? TimeProvider.System, token).ConfigureAwait(false);
             if (read is null)
             {
                 RootManagementNotice failure = new(RootControlState.Busy,

@@ -115,6 +115,54 @@ public sealed class RootManagementControllerTests
     }
 
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task HeldReadSlotPreservesRosterAndUncertainNoticeOnRefreshTimeout(bool uncertain)
+    {
+        using CancellationTokenSource test = new(TimeSpan.FromSeconds(10));
+        TaskCompletionSource timerCreated = NewSignal();
+        TestClock clock = new() { TimerCreated = _ => timerCreated.TrySetResult() };
+        OwnerControlAdmission admission = new();
+        ManagedRoot root = Root(4, @"C:\Synthetic\First");
+        Guid correlation = Guid.NewGuid();
+        FakeClient client = new()
+        {
+            Enrollment = new(RootControlState.Uncertain, CorrelationId: correlation, Authenticated: true),
+        };
+        client.Pages.Enqueue(Page([root]));
+        await using RootManagementController controller = new(client, new Picker { Path = @"C:\Synthetic\New" },
+            new Confirmations(), PostInline, admission, clock);
+        Assert.True(await controller.RefreshAsync());
+        Assert.True(controller.Select(root.RootId));
+        using IDisposable held = Assert.IsAssignableFrom<IDisposable>(admission.TryReserveDashboardPoll());
+
+        Task<bool> pending = uncertain ? controller.RegisterAsync() : controller.RefreshAsync();
+        await timerCreated.Task.WaitAsync(test.Token);
+        RootManagementNotice? prior = controller.State.Notice;
+        if (uncertain)
+        {
+            Assert.Equal(RootControlState.Uncertain, prior?.Status);
+            Assert.Equal(correlation, prior?.CorrelationId);
+            Assert.True(controller.State.RequiresRefresh);
+        }
+
+        Assert.Equal(new long[] { 0 }, client.Cursors);
+        clock.Advance(TimeSpan.FromSeconds(2));
+        Assert.True(await pending.WaitAsync(test.Token));
+        Assert.Equal(new long[] { 0 }, client.Cursors);
+        Assert.Equal(root, Assert.Single(controller.State.Roots));
+        Assert.Equal(root.RootId, controller.State.SelectedRootId);
+        Assert.True(controller.State.HasSnapshot);
+        Assert.Equal(RootControlState.Busy, controller.State.RefreshIssue?.Status);
+        Assert.Equal(uncertain, controller.State.RequiresRefresh);
+        if (uncertain)
+        {
+            Assert.Equal(prior, controller.State.Notice);
+            Assert.False(await controller.RegisterAsync());
+        }
+    }
+
+    [Theory]
     [InlineData(RootControlState.Busy, null, "busy")]
     [InlineData(RootControlState.Rejected, IpcErrorCodes.RootPathUnsupported, "unsupported")]
     public async Task KnownFailuresRemainVisibleAfterTheReadOnlyRefresh(RootControlState failure, string? code, string message)
