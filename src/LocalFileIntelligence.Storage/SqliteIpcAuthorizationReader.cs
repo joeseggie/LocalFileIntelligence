@@ -1,9 +1,16 @@
 using LocalFileIntelligence.Application.Persistence;
+using Microsoft.Data.Sqlite;
 
 namespace LocalFileIntelligence.Storage;
 
 internal sealed class SqliteIpcAuthorizationReader(SqliteConnectionFactory factory) : IIpcAuthorizationReader
 {
+    private const string CurrentCredential =
+        """
+        c.id = $id AND c.ipc_endpoint = $endpoint AND c.enabled = 1
+            AND c.credential_generation = $generation AND c.capability_sha256 = $digest
+        """;
+
     public async Task<IpcCredential?> FindCredentialAsync(string profileId, CancellationToken cancellationToken)
     {
         await using SqliteConnectionLease lease = await OpenReaderAsync(cancellationToken).ConfigureAwait(false);
@@ -42,25 +49,16 @@ internal sealed class SqliteIpcAuthorizationReader(SqliteConnectionFactory facto
         await using var command = lease.Connection.CreateCommand();
         // One statement observes the credential and its grants in the same SQLite snapshot.
         command.CommandText =
-            """
+            $"""
             SELECT g.root_id, g.allow_content, r.enabled
             FROM mcp_clients c
             LEFT JOIN client_root_grants g ON c.ipc_endpoint = 'query' AND g.client_id = c.id AND g.allow_metadata = 1
             LEFT JOIN index_roots r ON r.id = g.root_id
-            WHERE c.id = $id AND c.ipc_endpoint = $endpoint AND c.enabled = 1
-                AND c.credential_generation = $generation AND c.capability_sha256 = $digest
+            WHERE {CurrentCredential}
             ORDER BY g.root_id
             LIMIT $limit;
             """;
-        command.Parameters.AddWithValue("$id", credential.Id);
-        command.Parameters.AddWithValue("$endpoint", credential.Kind switch
-        {
-            IpcCredentialKind.Query => "query",
-            IpcCredentialKind.Control => "control",
-            _ => throw new ArgumentOutOfRangeException(nameof(credential)),
-        });
-        command.Parameters.AddWithValue("$generation", credential.Generation);
-        command.Parameters.AddWithValue("$digest", credential.Digest);
+        BindCredential(command, credential);
         command.Parameters.AddWithValue("$limit", IpcRootGrant.MaximumPerClient + 1);
 
         await using var rows = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
@@ -87,6 +85,35 @@ internal sealed class SqliteIpcAuthorizationReader(SqliteConnectionFactory facto
         while (await rows.ReadAsync(cancellationToken).ConfigureAwait(false));
 
         return grants.AsReadOnly();
+    }
+
+    internal static async Task<bool> IsCurrentControlAsync(SqliteTransaction transaction,
+        IpcCredential credential, CancellationToken cancellationToken)
+    {
+        if (credential.Kind != IpcCredentialKind.Control)
+        {
+            return false;
+        }
+
+        SqliteConnection connection = transaction.Connection ?? throw new InvalidOperationException("The writer is not open.");
+        await using SqliteCommand command = connection.CreateCommand();
+        command.Transaction = transaction;
+        command.CommandText = $"SELECT 1 FROM mcp_clients c WHERE {CurrentCredential};";
+        BindCredential(command, credential);
+        return await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is not null;
+    }
+
+    private static void BindCredential(SqliteCommand command, IpcCredential credential)
+    {
+        command.Parameters.AddWithValue("$id", credential.Id);
+        command.Parameters.AddWithValue("$endpoint", credential.Kind switch
+        {
+            IpcCredentialKind.Query => "query",
+            IpcCredentialKind.Control => "control",
+            _ => throw new ArgumentOutOfRangeException(nameof(credential)),
+        });
+        command.Parameters.AddWithValue("$generation", credential.Generation);
+        command.Parameters.AddWithValue("$digest", credential.Digest);
     }
 
     private async Task<SqliteConnectionLease> OpenReaderAsync(CancellationToken cancellationToken)

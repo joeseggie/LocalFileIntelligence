@@ -60,6 +60,10 @@ the full history read, define bounded retention or a different projection.
 Inventory still scales with stored rows; follow up with cached per-root counts
 whose invalidation is verified across index/policy revisions and cache
 fence/floor transitions. See [index status snapshots](database-design.md#index-status-snapshots).
+LFI-062 provides authenticated root controls and a headless Desktop workflow.
+The native picker, rendered consent and cleanup copy, accessibility checks and
+manual Windows acceptance remain open behind LFI-060. The Phase 6 independence
+gate is not established by same-user foreground tests.
 LFI-063's headless slice reads grant-scoped, bounded directories and metadata
 over authenticated IPC. Rendered explorer acceptance remains open until the
 LFI-060 shell is available; installed credential provisioning remains LFI-083.
@@ -87,8 +91,9 @@ unregistration.
 
 ## Working-index acceptance gate
 
-Track this across dependent issues; do not close it just because Phase 0 or LFI-010
-passes:
+Track this across dependent issues using the
+[working-index acceptance runbook](working-index-acceptance.md). Do not close it
+just because Phase 0 or LFI-010 passes:
 
 - Install the service under a supported least-privileged account in an isolated VM.
 - Launch WinUI, select a synthetic root, and index its files and directories into SQLite.

@@ -102,13 +102,17 @@ authenticated clients. Credentials cannot yet be provisioned in normal deploymen
 and [approved VM evidence](docs/development-guide.md#approved-ipc-identity-vm-checks)
 is still pending. LFI-061 adds an authenticated, read-only
 [owner dashboard operation](docs/ipc-contracts.md#dashboard-status) at IPC 1.1.
-Synthetic foreground tests read live counts and committed progress. The headless
-LFI-063 slice adds [grant-scoped directory browse](docs/ipc-contracts.md#directory-browse):
-enabled root summaries, paged indexed children, bounded trees and entry metadata.
-The worker verifies names and identities without reading file contents. Other
-query and control handlers remain unwired. Desktop has a dashboard controller
-and an explorer view model, not rendered pages or window lifecycle integration.
-Installed readers fail closed without supported credential provisioning.
+Synthetic foreground tests read live counts and committed progress. LFI-062
+adds authenticated [owner root controls](docs/ipc-contracts.md#owner-controls)
+for listing, verified disabled-by-default registration, enable/disable, removal,
+and reindex admission. Disable and removal revoke work and indexed access at
+commit without changing source files. The headless LFI-063 slice adds
+[grant-scoped directory browse](docs/ipc-contracts.md#directory-browse): enabled
+root summaries, paged indexed children, bounded trees and entry metadata. The
+worker verifies names and identities without reading file contents. Pause and
+other query handlers remain unwired. Desktop has headless workflow controllers,
+not rendered pages, a native picker, or window lifecycle integration. Installed
+clients fail closed without supported credential provisioning.
 
 `McpServer` fails explicitly until Phase 8; Desktop is still a library.
 
@@ -159,6 +163,7 @@ failure codes `4`-`9` are listed in the [CLI specification](docs/technical-speci
 | [Backlog](docs/backlog.md) | Phases 0-10 and LFI-001 through LFI-105 |
 | [Development guide](docs/development-guide.md) | Build, tests, Copilot CLI, and issue-to-PR workflow |
 | [Windows Service runbook](docs/windows-service.md) | Gated SCM installation, lifecycle operations, and VM release checks |
+| [Working-index acceptance runbook](docs/working-index-acceptance.md) | Prerequisites, approved VM procedure, and evidence checklist for the first milestone |
 
 The initial bootstrap establishes `main`. Subsequent work follows **issue -> small
 plan -> feature branch -> implementation -> tests -> review -> PR -> merge**.

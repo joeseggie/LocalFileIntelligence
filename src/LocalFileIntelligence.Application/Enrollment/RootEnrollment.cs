@@ -21,11 +21,11 @@ public sealed class RootEnrollment(IRootDirectoryVerifier verifier, IIndexRootRe
         cancellationToken.ThrowIfCancellationRequested();
         using IVerifiedRootDirectory directory = verifier.Open(selectedPath, cancellationToken);
         cancellationToken.ThrowIfCancellationRequested();
-        return await roots.AddAsync(new IndexRootRegistration(
-            directory.Path,
-            directory.Path[(directory.Path.LastIndexOf('\\') + 1)..],
-            directory.VolumeIdentity,
-            directory.DirectoryIdentity,
-            DateTimeOffset.UtcNow), cancellationToken).ConfigureAwait(false);
+        return await roots.AddAsync(PrepareRegistration(directory, DateTimeOffset.UtcNow), cancellationToken)
+            .ConfigureAwait(false);
     }
+
+    public static IndexRootRegistration PrepareRegistration(IVerifiedRootDirectory directory, DateTimeOffset now) =>
+        new(directory.Path, directory.Path[(directory.Path.LastIndexOf('\\') + 1)..],
+            directory.VolumeIdentity, directory.DirectoryIdentity, now);
 }
