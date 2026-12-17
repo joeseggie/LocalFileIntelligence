@@ -156,6 +156,7 @@ failure codes `4`-`9` are listed in the [CLI specification](docs/technical-speci
 | [Backlog](docs/backlog.md) | Phases 0-10 and LFI-001 through LFI-105 |
 | [Development guide](docs/development-guide.md) | Build, tests, Copilot CLI, and issue-to-PR workflow |
 | [Windows Service runbook](docs/windows-service.md) | Gated SCM installation, lifecycle operations, and VM release checks |
+| [Working-index acceptance runbook](docs/working-index-acceptance.md) | Prerequisites, approved VM procedure, and evidence checklist for the first milestone |
 
 The initial bootstrap establishes `main`. Subsequent work follows **issue -> small
 plan -> feature branch -> implementation -> tests -> review -> PR -> merge**.

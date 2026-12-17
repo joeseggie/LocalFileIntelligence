@@ -84,8 +84,9 @@ unregistration.
 
 ## Working-index acceptance gate
 
-Track this across dependent issues; do not close it just because Phase 0 or LFI-010
-passes:
+Track this across dependent issues using the
+[working-index acceptance runbook](working-index-acceptance.md). Do not close it
+just because Phase 0 or LFI-010 passes:
 
 - Install the service under a supported least-privileged account in an isolated VM.
 - Launch WinUI, select a synthetic root, and index its files and directories into SQLite.

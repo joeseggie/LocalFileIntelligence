@@ -256,7 +256,9 @@ identity/service/ACL and clean-install tests are opt-in in disposable Windows VM
 
 The working-index milestone needs actual service install, WinUI, folder selection,
 SQLite counts, UI-closed change detection, restart recovery, and no-cloud evidence.
-Phase 0 passing does not complete that milestone.
+Use the [working-index acceptance runbook](working-index-acceptance.md) for the
+approved VM procedure and evidence checklist. Phase 0 passing does not complete
+that milestone.
 
 ## Conventions
 
