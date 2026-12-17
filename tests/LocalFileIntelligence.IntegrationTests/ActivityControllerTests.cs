@@ -217,11 +217,11 @@ public sealed class ActivityControllerTests
         using CancellationTokenSource test = new(TimeSpan.FromSeconds(10));
         OwnerControlAdmission admission = new();
         TestClock clock = new();
-        IDisposable poll = Assert.IsAssignableFrom<IDisposable>(admission.TryAdmitDashboardPoll());
+        IDisposable poll = Assert.IsAssignableFrom<IDisposable>(admission.TryReserveDashboardPoll());
         Task<IDisposable?> waiting = admission.WaitForReadAsync(clock, test.Token);
         Assert.False(waiting.IsCompleted);
         poll.Dispose();
-        Assert.Null(admission.TryAdmitDashboardPoll());
+        Assert.Null(admission.TryReserveDashboardPoll());
         using (IDisposable manual = Assert.IsAssignableFrom<IDisposable>(await waiting.WaitAsync(test.Token)))
         {
             using CancellationTokenSource cancel = CancellationTokenSource.CreateLinkedTokenSource(test.Token);
@@ -236,12 +236,12 @@ public sealed class ActivityControllerTests
 
         using (admission.BeginMutation())
         {
-            Assert.Null(admission.TryAdmitDashboardPoll());
+            Assert.Null(admission.TryReserveDashboardPoll());
             using IDisposable read = Assert.IsAssignableFrom<IDisposable>(
                 await admission.WaitForReadAsync(clock, test.Token).WaitAsync(test.Token));
         }
 
-        using IDisposable admittedAgain = Assert.IsAssignableFrom<IDisposable>(admission.TryAdmitDashboardPoll());
+        using IDisposable admittedAgain = Assert.IsAssignableFrom<IDisposable>(admission.TryReserveDashboardPoll());
     }
 
     [Fact]

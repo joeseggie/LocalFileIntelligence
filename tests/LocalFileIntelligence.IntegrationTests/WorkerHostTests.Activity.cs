@@ -5,6 +5,7 @@ using System.Security.Principal;
 using System.Text;
 using System.Text.Json;
 using LocalFileIntelligence.Application.Health;
+using LocalFileIntelligence.Application.Persistence;
 using LocalFileIntelligence.Contracts.V1;
 using LocalFileIntelligence.Infrastructure.Identity;
 using LocalFileIntelligence.Infrastructure.Ipc;
@@ -38,7 +39,9 @@ public sealed partial class WorkerHostTests
             static _ => throw new InvalidOperationException("The read did not fail."));
         IpcRequest<GetOwnerActivityRequest> request = new(IpcProtocolVersion.Current, Guid.NewGuid(), ControlOperations.GetOwnerActivity,
             new() { View = OwnerActivityView.Scans, Filter = OwnerActivityFilter.All });
-        PipeReply reply = await handler.ReadAsync(new(Guid.NewGuid(), 1, IpcEndpoint.Control, [], Guid.NewGuid()), request, default);
+        PipeReply reply = await handler.ReadAsync(new(Guid.NewGuid(),
+            new IpcCredential(1, IpcCredentialKind.Control, [], 1, true, "local"),
+            IpcEndpoint.Control, [], Guid.NewGuid(), static () => TimeSpan.FromSeconds(1), static () => { }), request, default);
         GetOwnerActivityResult result = Assert.IsType<PipeReply.Result<GetOwnerActivityResult>>(reply).Value;
         Assert.Equal(issue, result.Unavailable);
         Assert.Null(result.Page);

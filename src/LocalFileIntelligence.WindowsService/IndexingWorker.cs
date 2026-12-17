@@ -281,18 +281,24 @@ internal sealed class IndexingWorker(
         WorkerPipeDiagnostics pipeDiagnostics = new(diagnostics, clock, timing.DiagnosticRepeat);
         IIpcAuthorizationReader authorization = new SqliteIpcAuthorizationReader(storage.Factory);
         authorization = ipc?.DecorateAuthorization?.Invoke(authorization) ?? authorization;
+        RootManagementWake wake = new();
+        RootScanCancellation scanCancellation = new();
+        using RootManagementHandler managedRoots = new(storage, health, wake, clock,
+            hooks?.IndexingClock ?? TimeProvider.System, ipc?.Roots, scanCancellation);
         PipeDispatch dispatch = (ipc?.Dispatch ?? new()) with
         {
             Dashboard = new DashboardStatusHandler(health).ReadAsync,
             Activity = new OwnerActivityHandler(health, new SqliteWorkerActivityReader(storage.Factory, ipc?.ActivityReadCheckpoint),
                 clock, Observe).ReadAsync,
+            Roots = managedRoots.HandleAsync,
+            RegisterRootSettlement = managedRoots.RegisterSettlement,
         };
         PipeSessionDispatcher dispatcher = new(timing, clock, Observe, new(ownerSid, authorization), dispatch);
         NamedPipeEndpoint endpoint = new(ownerSid, PipeNames.For(ownerSid, instance), timing, clock, Observe, ipc?.Transport);
 
         using CancellationTokenSource serviceStop = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
         Task transport = endpoint.RunAsync(dispatcher.RunAsync, serviceStop.Token);
-        Task indexing = RunIndexingLoopsAsync(storage, diagnostics, serviceStop.Token);
+        Task indexing = RunIndexingLoopsAsync(storage, diagnostics, wake, scanCancellation, serviceStop.Token);
         try
         {
             await Task.WhenAny(transport, indexing);
@@ -319,8 +325,14 @@ internal sealed class IndexingWorker(
         }
     }
 
-    private async Task RunIndexingLoopsAsync(WorkerStorageOwner storage, WorkerDiagnostics diagnostics, CancellationToken stoppingToken)
+    private async Task RunIndexingLoopsAsync(WorkerStorageOwner storage, WorkerDiagnostics diagnostics, RootManagementWake wake,
+        RootScanCancellation scanCancellation, CancellationToken stoppingToken)
     {
+        if (hooks?.Ipc?.Roots?.BeforeRecovery is { } beforeRecovery)
+        {
+            await beforeRecovery(stoppingToken);
+        }
+
         SqliteIndexRootRepository roots = new(storage.Factory);
         SqliteScanRunRepository scans = new(storage.Factory);
         WorkerPathJobHooks? pathHooks = hooks?.PathJobs;
@@ -336,7 +348,7 @@ internal sealed class IndexingWorker(
         RootScanRunner runner = new(scans, new(new(roots, reader, clock, WindowsRootDirectoryVerifier.ProbeBinding), entries, clock), clock);
         WorkerReconciliationDiagnostics reconciliationDiagnostics = new(diagnostics, clock);
         StartupIndexingPass pass = new(roots, scans, jobs, runner, clock, storage.Overlaps,
-            error => installed is not null && error is InstalledStorageGuardException, ResetStartupPacingAsync);
+            error => installed is not null && error is InstalledStorageGuardException, ResetStartupPacingAsync, scanCancellation);
         Guid correlationId = Guid.NewGuid();
         StartupObserver startup = new(health, diagnostics, correlationId);
         StartupIndexingSummary summary = await pass.RunAsync(
@@ -360,7 +372,7 @@ internal sealed class IndexingWorker(
                 health.RuntimeObserved(observation);
                 reconciliationDiagnostics.Observe(observation);
                 rootHooks?.Observe?.Invoke(observation);
-            }, () => coordinator?.RequestRefresh(), rootHooks?.BeforeWalk);
+            }, () => coordinator?.RequestRefresh(), rootHooks?.BeforeWalk, scanCancellation);
         BackgroundJobProcessor processor = new(jobs, roots, pathHooks?.DecorateReader?.Invoke(pathReader) ?? pathReader,
             storage.Overlaps, startup.DeferredRoots, ClassifyDispatchFailure,
             observation =>
@@ -378,6 +390,7 @@ internal sealed class IndexingWorker(
             reconciliation is null ? null : reconciliation.NotifyRearmed);
         watchHooks?.CaptureRefresh?.Invoke(coordinator.RequestRefresh);
         rootHooks?.CaptureWake?.Invoke(processor.SignalWork);
+        wake.Attach(coordinator.RequestRefresh, processor.SignalWork);
 
         using CancellationTokenSource peers = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
         Task watches = coordinator.RunAsync(peers.Token, peers.CancelAsync);
@@ -445,6 +458,8 @@ internal sealed class IndexingWorker(
     private sealed class StartupObserver(WorkerHealthQueries health, WorkerDiagnostics diagnostics, Guid passId) : IStartupPassObserver
     {
         internal HashSet<long> DeferredRoots { get; } = [];
+
+        public void RootsRead(IReadOnlyList<IndexRoot> roots) => health.RootsRead(roots);
 
         public void RecoveryCompleted()
         {

@@ -5,9 +5,10 @@ LFI-050 supplies the transport-only DTOs and UTF-8 JSON codec in
 supplies the Windows client, LFI-053 enforces identity and authorization, and
 LFI-054 completes version negotiation and request lifecycle handling.
 LFI-061 wires the read-only owner dashboard, and LFI-064 wires paged owner activity.
-The other query and control operations below are wire contracts, not wired
-service capabilities. See
+LFI-062 wires the v1.0 owner list, enroll, enable/disable, remove and reindex
+operations. Pause and production query handlers remain unwired. See
 [ADR-029](decisions/029-owner-activity.md),
+[ADR-027](decisions/027-owner-root-management.md),
 [ADR-026](decisions/026-owner-dashboard-status.md),
 [ADR-025](decisions/025-ipc-negotiation-and-request-lifecycle.md),
 [ADR-024](decisions/024-ipc-identity-and-authorization.md),
@@ -277,14 +278,22 @@ Missing or unencodable handler replies become correlated non-retryable
 without a substitute. Disconnect affected clients without waiting for pending
 work, but drain it before the slot accepts again or the worker releases storage.
 
-A control deadline or disconnect cancels work before its commit region. Once a
-bounded commit starts, let it finish without sending a late success reply. A
-committed reply withheld by the authorization fence also closes without a
-definitive reply. `list_managed_roots` and `get_dashboard_status` are read-only
+A control deadline or disconnect cancels work before the last check immediately
+before the first mutating SQL statement. After that check, let DML, triggers,
+cascades and commit/rollback settle without request cancellation. Commit entry
+is tracked separately: a commit failure or an unencodable or withheld reply
+after commit entry closes without a definitive substitute. The deadline bounds
+reply wait, not settlement. `list_managed_roots` and `get_dashboard_status` are read-only
 and have ordinary `Disconnected` on stop; only a possibly issued mutation has
 an unknown outcome without a trustworthy reply. The dashboard reader treats
 `CONTROL_TIMEOUT` as a transient read failure without changing the wire error.
-Refresh `list_managed_roots` before acting again; do not replay an uncertain write.
+Refresh every `list_managed_roots` page from cursor zero before acting again;
+do not replay an uncertain write.
+The service registers decoded root-control requests before authorization work
+and holds that settlement barrier through handler completion. This orders only
+requests already consumed and decoded by the service; a list cannot establish
+the outcome of a mutation frame on another connection that has not yet been
+observed.
 There is no cancel message or cancellation reply in v1. The control response
 reader treats `SERVICE_UNAVAILABLE` as non-retryable even if the peer marks it
 retryable.
@@ -367,6 +376,16 @@ change that enables or resumes work or admits reindex. Unchanged state does not
 attest live access; disabling or removing does not require opening the folder.
 No control directly sets `scanning`. A reindex during a scan can queue one
 successor; `error` roots admit only guarded root reconciliation (ADR-021).
+Reindex does not expedite the existing policy retry interval (up to 30 minutes
+after limited coverage or terminal failure); other work can delay dispatch.
+
+During startup recovery, root operations return retryable `INDEX_BUSY`. After
+recovery a list waits for admitted root mutations to settle or returns busy.
+Each page is its own bounded snapshot; pagination is not a snapshot across
+sessions. Credential and policy checks for a mutation run in the serialized
+writer transaction. Expired settle/writer admission waits before DML return
+retryable `INDEX_BUSY` while the request is live. See ADR-027 for the complete
+verification error mapping and cleanup limits.
 
 ### Dashboard status
 

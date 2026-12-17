@@ -13,6 +13,13 @@ internal static class WindowsDirectoryErrors
     internal static bool IsExactOpenMiss(DirectoryNativeException error) => error.IsNtStatus
         && unchecked((NtStatus)error.Code) is NtStatus.NoSuchFile or NtStatus.ObjectNameNotFound;
 
+    internal static bool IsUnsupportedSelection(DirectoryNativeException error, bool enrolling) => Classify(error) switch
+    {
+        ErrorKind.Offline or ErrorKind.Unsupported => true,
+        ErrorKind.NotDirectory => enrolling,
+        _ => false,
+    };
+
     internal static RootEnumerationFailure ForRoot(Exception error) => error switch
     {
         DirectoryNativeException native => Classify(native) switch
@@ -26,9 +33,9 @@ internal static class WindowsDirectoryErrors
         },
         DirectoryVerificationException verification => verification.Issue switch
         {
-            DirectoryVerificationIssue.Unavailable => RootEnumerationFailure.VolumeUnavailable,
+            DirectoryVerificationIssue.Unavailable or DirectoryVerificationIssue.OfflinePlaceholder => RootEnumerationFailure.VolumeUnavailable,
             DirectoryVerificationIssue.UnsupportedVolume => RootEnumerationFailure.UnsupportedFileSystem,
-            DirectoryVerificationIssue.Replaced => RootEnumerationFailure.RootReplaced,
+            DirectoryVerificationIssue.Replaced or DirectoryVerificationIssue.NotDirectory => RootEnumerationFailure.RootReplaced,
             DirectoryVerificationIssue.Malformed => RootEnumerationFailure.NativeProtocolError,
             _ => RootEnumerationFailure.RootUnsafe,
         },
@@ -61,8 +68,8 @@ internal static class WindowsDirectoryErrors
         DirectoryVerificationException verification => verification.Issue switch
         {
             DirectoryVerificationIssue.Malformed => PathJobOutcome.NativeProtocolError,
-            DirectoryVerificationIssue.Unavailable => PathJobOutcome.RootUnavailable,
-            DirectoryVerificationIssue.Replaced => PathJobOutcome.RootRecheckRequired,
+            DirectoryVerificationIssue.Unavailable or DirectoryVerificationIssue.OfflinePlaceholder => PathJobOutcome.RootUnavailable,
+            DirectoryVerificationIssue.Replaced or DirectoryVerificationIssue.NotDirectory => PathJobOutcome.RootRecheckRequired,
             _ => PathJobOutcome.PathUnsafe,
         },
         UnauthorizedAccessException => PathJobOutcome.PathAccessDenied,

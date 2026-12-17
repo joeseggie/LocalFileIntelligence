@@ -28,5 +28,6 @@
     <Compile Include="..\..\src\LocalFileIntelligence.Desktop\OwnerControlAdmission.cs" Link="OwnerControlAdmission.cs" />
     <Compile Include="..\..\src\LocalFileIntelligence.Desktop\Activity\ActivityController.cs" Link="Activity\ActivityController.cs" />
     <Compile Include="..\..\src\LocalFileIntelligence.Desktop\Activity\ActivityState.cs" Link="Activity\ActivityState.cs" />
+    <Compile Include="..\..\src\LocalFileIntelligence.Desktop\RootManagement\*.cs" Link="RootManagement\%(Filename)%(Extension)" />
   </ItemGroup>
 </Project>

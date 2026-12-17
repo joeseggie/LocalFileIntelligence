@@ -213,7 +213,7 @@ public sealed class DashboardRefreshControllerTests
         OwnerControlAdmission admission = new();
         await using Harness harness = new(admission: admission);
         using IDisposable mutation = admission.BeginMutation();
-        Assert.Null(admission.TryAdmitDashboardPoll());
+        Assert.Null(admission.TryReserveDashboardPoll());
 
         harness.Controller.SetVisible(true);
         DashboardReadOutcome ready = new(DashboardReadState.Ready, Snapshot: Empty(harness.Clock.GetUtcNow()));
@@ -253,7 +253,7 @@ public sealed class DashboardRefreshControllerTests
 
         controller.SetVisible(false);
         await harness.DeliverAsync();
-        using IDisposable held = Assert.IsAssignableFrom<IDisposable>(admission.TryAdmitDashboardPoll());
+        using IDisposable held = Assert.IsAssignableFrom<IDisposable>(admission.TryReserveDashboardPoll());
         controller.SetVisible(true);
         Assert.True((await harness.DeliverAsync()).IsRefreshing);
         await harness.TickAsync(2);
@@ -285,7 +285,7 @@ public sealed class DashboardRefreshControllerTests
             await harness.ExpectTimerAsync(10);
         }
 
-        using IDisposable held = Assert.IsAssignableFrom<IDisposable>(admission.TryAdmitDashboardPoll());
+        using IDisposable held = Assert.IsAssignableFrom<IDisposable>(admission.TryReserveDashboardPoll());
         DateTimeOffset? previousAttempt = controller.State.LastAttemptAt;
         if (initialLoad)
         {
@@ -322,7 +322,7 @@ public sealed class DashboardRefreshControllerTests
         DashboardState stale = await harness.CompleteAsync(await harness.StartAsync(), new(DashboardReadState.ServiceNotReachable));
         await harness.ExpectTimerAsync(10);
 
-        using IDisposable held = Assert.IsAssignableFrom<IDisposable>(admission.TryAdmitDashboardPoll());
+        using IDisposable held = Assert.IsAssignableFrom<IDisposable>(admission.TryReserveDashboardPoll());
         controller.Refresh();
         Assert.True((await harness.DeliverAsync()).IsRefreshing);
         await harness.TickAsync(2);
@@ -351,7 +351,7 @@ public sealed class DashboardRefreshControllerTests
         OwnerControlAdmission admission = new();
         await using Harness harness = new(admission: admission);
         DashboardRefreshController controller = harness.Controller;
-        using IDisposable held = Assert.IsAssignableFrom<IDisposable>(admission.TryAdmitDashboardPoll());
+        using IDisposable held = Assert.IsAssignableFrom<IDisposable>(admission.TryReserveDashboardPoll());
         controller.SetVisible(true);
         await harness.ExpectTimerAsync(2);
         Assert.True((await harness.DeliverAsync()).IsRefreshing);
@@ -373,7 +373,7 @@ public sealed class DashboardRefreshControllerTests
         }
 
         Assert.False(harness.HasWaitingAttempt);
-        using IDisposable released = Assert.IsAssignableFrom<IDisposable>(admission.TryAdmitDashboardPoll());
+        using IDisposable released = Assert.IsAssignableFrom<IDisposable>(admission.TryReserveDashboardPoll());
     }
 
     [Fact]
@@ -403,16 +403,16 @@ public sealed class DashboardRefreshControllerTests
         Attempt admitted = await harness.StartAsync();
         Assert.True(harness.Controller.State.LastAttemptAt > stale.LastAttemptAt);
         Assert.Same(snapshot, harness.Controller.State.Snapshot);
-        Assert.Null(admission.TryAdmitDashboardPoll());
+        Assert.Null(admission.TryReserveDashboardPoll());
         await harness.CompleteAsync(admitted, new(DashboardReadState.ServiceNotReachable));
         await harness.TickAsync(20);
         Attempt pending = await harness.StartAsync();
         harness.Controller.SetVisible(false);
         Assert.True(pending.Token.IsCancellationRequested);
-        Assert.Null(admission.TryAdmitDashboardPoll());
+        Assert.Null(admission.TryReserveDashboardPoll());
         pending.Reply.SetResult(new(DashboardReadState.ServiceNotReachable));
         await harness.Controller.DisposeAsync();
-        using IDisposable released = Assert.IsAssignableFrom<IDisposable>(admission.TryAdmitDashboardPoll());
+        using IDisposable released = Assert.IsAssignableFrom<IDisposable>(admission.TryReserveDashboardPoll());
     }
 
     [Fact]

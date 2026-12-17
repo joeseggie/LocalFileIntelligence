@@ -788,6 +788,7 @@ public sealed partial class NamedPipeClientTests
             typeof(NamedPipeClient), typeof(IpcClientException), typeof(IpcControlCanceledException), typeof(IpcClientFailureKind),
             typeof(DashboardStatusReader), typeof(DashboardReadOutcome), typeof(DashboardReadState),
             typeof(OwnerActivityReader), typeof(OwnerActivityReadOutcome), typeof(OwnerActivityReadState),
+            typeof(RootManagementClient), typeof(IRootManagementClient), typeof(RootControlOutcome<>), typeof(RootControlState),
         ];
         Type[] actual = typeof(NamedPipeClient).Assembly.GetExportedTypes()
             .Where(type => type.Namespace == typeof(NamedPipeClient).Namespace).ToArray();
@@ -796,6 +797,7 @@ public sealed partial class NamedPipeClientTests
             Assert.Single(typeof(NamedPipeClient).GetConstructors()).GetParameters().Select(parameter => parameter.ParameterType));
         Assert.Empty(Assert.Single(typeof(DashboardStatusReader).GetConstructors()).GetParameters());
         Assert.Empty(Assert.Single(typeof(OwnerActivityReader).GetConstructors()).GetParameters());
+        Assert.Empty(Assert.Single(typeof(RootManagementClient).GetConstructors()).GetParameters());
     }
 
     private static NamedPipeClient NewAdapter(Fixture fixture, IpcEndpoint endpoint, PipeClientHooks? hooks = null) =>

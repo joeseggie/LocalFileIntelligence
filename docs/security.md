@@ -97,8 +97,11 @@ text cannot become a wire reason without an exact allowlist match.
 After an installed connect-unavailable error, the activity client can query
 the fixed service name with read-only `SERVICE_QUERY_STATUS` and report a
 last-observed category. It neither probes arbitrary services nor authenticates
-a pipe by this observation. No other handlers are wired, and normal deployments
-cannot provision credentials yet. See [ADR-029](decisions/029-owner-activity.md).
+a pipe by this observation. LFI-062 also wires owner control operations to list,
+enroll, enable/disable, remove, and reindex roots. Pause and production query
+handlers remain unwired, and normal deployments cannot provision credentials yet.
+See [ADR-029](decisions/029-owner-activity.md) and
+[ADR-027](decisions/027-owner-root-management.md).
 See [ADR-024](decisions/024-ipc-identity-and-authorization.md) for trust limits and
 non-disclosing failures. Same-user tests do not prove installed SCM, cross-user,
 remote, or lookalike rejection; the [approved VM gate](development-guide.md#approved-ipc-identity-vm-checks)
@@ -216,7 +219,7 @@ logical, not secure erasure. Names and keys stay out of diagnostics, status, IPC
 No notification authorizes inventory changes or byte reads on its own.
 
 Disable/removal and access drift stop observation on detection, not instantaneously.
-Future root controls should signal a post-commit refresh; the enqueue transaction
+Owner root controls signal a post-commit refresh; the enqueue transaction
 independently rejects revoked state or stale policy even before a watch drains.
 Fresh verification before enqueue is a point-in-time check. An ineligible,
 replaced, or disconnected binding is not re-enrolled, and watcher failure does not
@@ -244,6 +247,10 @@ content or digests simply because indexing used to be allowed. Disabling a root
 or marking it offline or access denied clears cached digests and extracted content.
 Root removal gates queries and cascades dependent records in one transaction.
 Revocation is not delayed until the next scan.
+The first mutating statement is the cancellation cutoff for owner control
+transactions; a timed-out cleanup may still settle. Verify the registration
+state over authenticated control before issuing another command. See
+[ADR-027](decisions/027-owner-root-management.md).
 
 A non-success scan diagnosis (including `root_access_denied`) does not itself
 purge cached rows or authorize their use. Independently proven loss of the

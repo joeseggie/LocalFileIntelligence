@@ -32,6 +32,7 @@ requirements have been implemented or verified.
 | [ADR-024](024-ipc-identity-and-authorization.md) | Verify named-pipe peers, separate capabilities, and recheck authorization before replies |
 | [ADR-025](025-ipc-negotiation-and-request-lifecycle.md) | Pin the negotiated IPC version and bound request termination |
 | [ADR-026](026-owner-dashboard-status.md) | Serve bounded dashboard status only over authenticated owner control |
+| [ADR-027](027-owner-root-management.md) | Verify roots and settle owner-control writes in the worker |
 | [ADR-029](029-owner-activity.md) | Serve bounded redacted owner activity without exposing raw diagnostics |
 
 New decisions should describe context, alternatives, consequences, compatibility,

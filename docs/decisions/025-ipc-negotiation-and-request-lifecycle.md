@@ -33,7 +33,8 @@ request ID. It has one 250 ms write/read-grace window; retirement can interrupt 
 and later stop cannot renew it or append a second frame. Close before draining
 outstanding work, but retain the slot until the work settles and drain before
 disposing storage. Future mutating handlers must fence authorization and
-cancellation before a bounded commit, then let an entered commit settle. A lost
+cancellation before their first mutating statement, then let the transaction
+settle (see [ADR-027](027-owner-root-management.md)). A lost
 reply is not proof that the mutation did not commit. Reconnect explicitly; do
 not replay.
 

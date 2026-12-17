@@ -125,7 +125,7 @@ internal sealed class DashboardRefreshController(
                 wake = _wake.Task;
                 bool userRequested = _visible && _userRequested;
                 delay = userRequested ? TimeSpan.Zero : _visible ? _nextDelay : null;
-                if (delay == TimeSpan.Zero && !userRequested && (slot = _admission.TryAdmitDashboardPoll()) is null)
+                if (delay == TimeSpan.Zero && !userRequested && (slot = _admission.TryReserveDashboardPoll()) is null)
                 {
                     delay = _nextDelay = Interval;
                 }

@@ -26,7 +26,7 @@ internal sealed class OwnerControlAdmission
         });
     }
 
-    internal IDisposable? TryAdmitDashboardPoll()
+    internal IDisposable? TryReserveDashboardPoll()
     {
         lock (_gate)
         {

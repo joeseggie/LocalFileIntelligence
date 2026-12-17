@@ -106,9 +106,13 @@ and LFI-064 adds [owner activity](docs/ipc-contracts.md#owner-activity) at IPC 1
 The headless controllers report live counts and committed progress separately
 from paged scan/job history, recorded failures and retry state. Startup hints
 are last-reported SCM categories, not diagnoses; extraction failures are
-fixture-only. Other query and control handlers remain unwired. Rendering and
-window integration depend on #37. Installed reads fail closed without supported
-owner credential provisioning.
+fixture-only. LFI-062 adds authenticated [owner root controls](docs/ipc-contracts.md#owner-controls)
+for listing, verified disabled-by-default registration, enable/disable, removal,
+and reindex admission. Disable and removal revoke work and indexed access at
+commit without changing source files. Pause and production query handlers
+remain unwired. Desktop has headless workflow controllers, not rendered pages,
+a native picker, or window lifecycle integration. Installed reads fail closed
+without supported control credential provisioning.
 
 `McpServer` fails explicitly until Phase 8; Desktop is still a library.
 
@@ -159,6 +163,7 @@ failure codes `4`-`9` are listed in the [CLI specification](docs/technical-speci
 | [Backlog](docs/backlog.md) | Phases 0-10 and LFI-001 through LFI-105 |
 | [Development guide](docs/development-guide.md) | Build, tests, Copilot CLI, and issue-to-PR workflow |
 | [Windows Service runbook](docs/windows-service.md) | Gated SCM installation, lifecycle operations, and VM release checks |
+| [Working-index acceptance runbook](docs/working-index-acceptance.md) | Prerequisites, approved VM procedure, and evidence checklist for the first milestone |
 
 The initial bootstrap establishes `main`. Subsequent work follows **issue -> small
 plan -> feature branch -> implementation -> tests -> review -> PR -> merge**.

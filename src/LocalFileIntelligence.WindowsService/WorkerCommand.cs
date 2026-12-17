@@ -2,6 +2,7 @@ using System.ComponentModel;
 using System.Globalization;
 using System.Runtime.Versioning;
 using System.Security;
+using LocalFileIntelligence.Application.Enrollment;
 using LocalFileIntelligence.Application.Enumeration;
 using LocalFileIntelligence.Application.Health;
 using LocalFileIntelligence.Application.Persistence;
@@ -71,7 +72,13 @@ internal sealed record WorkerPipeHooks(
     PipeDispatch? Dispatch = null,
     Action<PipeObservation>? Observe = null,
     Func<IIpcAuthorizationReader, IIpcAuthorizationReader>? DecorateAuthorization = null,
-    Func<CancellationToken, ValueTask>? ActivityReadCheckpoint = null);
+    Func<CancellationToken, ValueTask>? ActivityReadCheckpoint = null,
+    WorkerRootControlHooks? Roots = null);
+
+internal sealed record WorkerRootControlHooks(
+    Func<RootWriteStage, CancellationToken, Task>? WriteCheckpoint = null,
+    Func<string, IndexRoot?, CancellationToken, IVerifiedRootDirectory>? Verify = null,
+    Func<CancellationToken, Task>? BeforeRecovery = null);
 
 internal sealed record WorkerWatchHooks(
     Func<IRootWatcherFactory, IRootWatcherFactory>? DecorateFactory = null,
