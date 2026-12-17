@@ -297,7 +297,7 @@ public sealed partial class WorkerHostTests(Xunit.Abstractions.ITestOutputHelper
         Assert.Empty(idleError);
 
         using WorkerStorageOwner next = await SqliteConnectionFactory.CreateForWorkerAsync(Data);
-        Assert.Equal(13L, await ScalarAsync<long>(next.Factory, "SELECT count(*) FROM schema_migrations;"));
+        Assert.Equal(14L, await ScalarAsync<long>(next.Factory, "SELECT count(*) FROM schema_migrations;"));
     }
 
     [WindowsFact]

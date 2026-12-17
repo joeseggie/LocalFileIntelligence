@@ -101,15 +101,22 @@ without replaying uncertain controls. Synthetic Windows pipe tests exercise conc
 authenticated clients. Credentials cannot yet be provisioned in normal deployments,
 and [approved VM evidence](docs/development-guide.md#approved-ipc-identity-vm-checks)
 is still pending. LFI-061 adds an authenticated, read-only
-[owner dashboard operation](docs/ipc-contracts.md#dashboard-status) at IPC 1.1.
-Synthetic foreground tests read live counts and committed progress. LFI-062
-adds authenticated [owner root controls](docs/ipc-contracts.md#owner-controls)
+[owner dashboard operation](docs/ipc-contracts.md#dashboard-status) at IPC 1.1,
+and LFI-064 adds [owner activity](docs/ipc-contracts.md#owner-activity) at IPC 1.2.
+The headless controllers report live counts and committed progress separately
+from paged scan/job history, recorded failures and retry state. Startup hints
+are last-reported SCM categories, not diagnoses; extraction failures are
+fixture-only. LFI-062 adds authenticated [owner root controls](docs/ipc-contracts.md#owner-controls)
 for listing, verified disabled-by-default registration, enable/disable, removal,
 and reindex admission. Disable and removal revoke work and indexed access at
-commit without changing source files. Pause and production query handlers
-remain unwired. Desktop has headless workflow controllers, not rendered pages,
-a native picker, or window lifecycle integration. Installed clients fail
-closed without supported control credential provisioning.
+commit without changing source files. The headless LFI-063 slice adds
+[grant-scoped directory browse](docs/ipc-contracts.md#directory-browse): enabled
+root summaries, paged indexed children, bounded trees and entry metadata. The
+worker verifies names and identities without reading file contents. Pause,
+search, content reads and other query handlers remain unwired. Desktop has
+headless workflow controllers, not rendered pages, a native picker, or window
+lifecycle integration. Installed clients fail closed without supported
+credential provisioning.
 
 LFI-065 adds a headless [Desktop tray policy](docs/decisions/030-desktop-tray-lifecycle.md)
 for Open, hide, redacted status, UI-only Exit, and duplicate launches. Synthetic foreground

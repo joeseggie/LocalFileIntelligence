@@ -265,13 +265,7 @@ public sealed class SqliteScanRunRepository : IScanRunRepository
             ? reader.GetBoolean(13) ? ScanTerminalReason.Legacy : null
             : ScanDiagnostics.ParseTerminalCode(reader.GetString(12))
                 ?? throw new InvalidDataException("The scan contains an unknown terminal code.");
-        ScanType type = reader.GetString(2) switch
-        {
-            "initial" => ScanType.Initial,
-            "manual" => ScanType.Manual,
-            "reconciliation" => ScanType.Reconciliation,
-            _ => throw new InvalidDataException("The scan contains an unknown type."),
-        };
+        ScanType type = ParseScanType(reader.GetString(2));
         bool verifiedEnd = reader.GetInt64(11) switch
         {
             0 => false,
@@ -292,6 +286,14 @@ public sealed class SqliteScanRunRepository : IScanRunRepository
             GapCounts = await ReadGapsAsync(connection, transaction, snapshot.Id, cancellationToken).ConfigureAwait(false),
         };
     }
+
+    internal static ScanType ParseScanType(string type) => type switch
+    {
+        "initial" => ScanType.Initial,
+        "manual" => ScanType.Manual,
+        "reconciliation" => ScanType.Reconciliation,
+        _ => throw new InvalidDataException("The scan contains an unknown type."),
+    };
 
     internal static ScanStatus ParseScanStatus(string status) => status switch
     {
@@ -482,7 +484,7 @@ public sealed class SqliteScanRunRepository : IScanRunRepository
         }
     }
 
-    private static async Task<FrozenDictionary<RootEnumerationGap, long>> ReadGapsAsync(
+    internal static async Task<FrozenDictionary<RootEnumerationGap, long>> ReadGapsAsync(
         SqliteConnection connection, SqliteTransaction transaction, long id, CancellationToken cancellationToken)
     {
         await using SqliteCommand command = connection.CreateCommand();
@@ -623,7 +625,7 @@ public sealed class SqliteScanRunRepository : IScanRunRepository
         return recorded.Count == gaps.Count && recorded.All(pair => gaps.TryGetValue(pair.Key, out long count) && pair.Value == count);
     }
 
-    private static Guid ParseCorrelationId(string value)
+    internal static Guid ParseCorrelationId(string value)
     {
         if (!Guid.TryParseExact(value, "D", out Guid id) || id == Guid.Empty || id.ToString("D") != value)
         {

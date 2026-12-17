@@ -196,8 +196,10 @@ public sealed partial class WorkerHostTests
         Assert.Empty(error.ToString());
     }
 
-    [WindowsFact]
-    public async Task DashboardChecksControlCredentialAgainAtReleaseAndPauseRemainsUnwired()
+    [WindowsTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task OwnerReadsCheckControlCredentialAgainAtReleaseAndPauseRemainsUnwired(bool activity)
     {
         using (SqliteConnectionFactory seed = await CreateMigratedAsync(Data))
         {
@@ -235,14 +237,18 @@ public sealed partial class WorkerHostTests
             {
                 await client.ConnectAsync(stop.Token);
                 await OpenAsync(client, IpcEndpoint.Control, stop.Token);
-                const string operation = ControlOperations.GetDashboardStatus;
-                Guid id = await SendAsync(client, operation, new GetDashboardStatusRequest(), stop.Token);
+                Guid id = activity
+                    ? await SendAsync(client, ControlOperations.GetOwnerActivity, new GetOwnerActivityRequest
+                    {
+                        View = OwnerActivityView.Scans,
+                        Filter = OwnerActivityFilter.All,
+                    }, stop.Token)
+                    : await SendAsync(client, ControlOperations.GetDashboardStatus, new GetDashboardStatusRequest(), stop.Token);
                 await releasing.Task.WaitAsync(stop.Token);
                 await ExecuteAsync(factory, "UPDATE mcp_clients SET enabled = 0 WHERE profile_id = $id;", ("$id", ControlProfile));
                 revoked.SetResult();
-                var denied = await ReplyAsync<GetDashboardStatusResult>(client, IpcEndpoint.Control, operation, id, stop.Token);
-                Assert.Null(denied.Result);
-                Assert.Equal(IpcErrorCodes.AccessDenied, Assert.IsType<IpcError>(denied.Error).Code);
+                IpcError denied = await ErrorAsync(client, IpcEndpoint.Control, id, stop.Token);
+                Assert.Equal(IpcErrorCodes.AccessDenied, denied.Code);
             }
 
             await ExecuteAsync(factory, "UPDATE mcp_clients SET enabled = 1 WHERE profile_id = $id;", ("$id", ControlProfile));

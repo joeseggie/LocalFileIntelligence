@@ -787,6 +787,8 @@ public sealed partial class NamedPipeClientTests
         [
             typeof(NamedPipeClient), typeof(IpcClientException), typeof(IpcControlCanceledException), typeof(IpcClientFailureKind),
             typeof(DashboardStatusReader), typeof(DashboardReadOutcome), typeof(DashboardReadState),
+            typeof(OwnerActivityReader), typeof(OwnerActivityReadOutcome), typeof(OwnerActivityReadState),
+            typeof(DirectoryExplorerReader), typeof(IDirectoryExplorerReader), typeof(ExplorerReadResult<>), typeof(ExplorerReadState),
             typeof(RootManagementClient), typeof(IRootManagementClient), typeof(RootControlOutcome<>), typeof(RootControlState),
         ];
         Type[] actual = typeof(NamedPipeClient).Assembly.GetExportedTypes()
@@ -795,6 +797,8 @@ public sealed partial class NamedPipeClientTests
         Assert.Equal(new[] { typeof(SecurityIdentifier), typeof(IpcEndpoint), typeof(Guid?) },
             Assert.Single(typeof(NamedPipeClient).GetConstructors()).GetParameters().Select(parameter => parameter.ParameterType));
         Assert.Empty(Assert.Single(typeof(DashboardStatusReader).GetConstructors()).GetParameters());
+        Assert.Empty(Assert.Single(typeof(OwnerActivityReader).GetConstructors()).GetParameters());
+        Assert.Empty(Assert.Single(typeof(DirectoryExplorerReader).GetConstructors()).GetParameters());
         Assert.Empty(Assert.Single(typeof(RootManagementClient).GetConstructors()).GetParameters());
     }
 
@@ -819,12 +823,14 @@ public sealed partial class NamedPipeClientTests
 
     private sealed class Peer : IDisposable
     {
-        private readonly Guid _instance = Guid.NewGuid();
+        private readonly Guid? _instance;
         private readonly IpcEndpoint _endpoint;
 
-        internal Peer(IpcEndpoint endpoint, bool expectedDescriptor = false)
+        internal Peer(IpcEndpoint endpoint, bool expectedDescriptor = false, SecurityIdentifier? syntheticInstalledOwner = null)
         {
             _endpoint = endpoint;
+            _instance = syntheticInstalledOwner is null ? Guid.NewGuid() : null;
+            Owner = syntheticInstalledOwner ?? CurrentOwner();
             PipeNames names = PipeNames.For(Owner.Value, _instance);
             string name = endpoint == IpcEndpoint.Query ? names.Query : names.Control;
             Pipe = expectedDescriptor
@@ -833,8 +839,8 @@ public sealed partial class NamedPipeClientTests
                 : new(name, PipeDirection.InOut, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
         }
 
-        internal SecurityIdentifier Owner { get; } = CurrentOwner();
-        internal Guid Instance => _instance;
+        internal SecurityIdentifier Owner { get; }
+        internal Guid Instance => _instance ?? throw new InvalidOperationException("The peer has no foreground instance.");
         internal NamedPipeServerStream Pipe { get; }
 
         internal NamedPipeClient CreateClient(PipeClientHooks? hooks) => new(Owner, _endpoint, _instance, hooks);

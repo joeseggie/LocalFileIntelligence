@@ -42,11 +42,15 @@ public sealed class NamedPipeClient : IAsyncDisposable
     private IpcClientFailureKind _retiredReason = IpcClientFailureKind.NotConnected;
     private bool _disposed;
 
-    internal static NamedPipeClient? CreateInstalledControl()
+    internal bool IsForeground => _foreground;
+
+    internal static NamedPipeClient? CreateInstalledControlForCurrentUser()
     {
         using WindowsIdentity identity = WindowsIdentity.GetCurrent();
         return identity.User is { } owner ? new(owner, IpcEndpoint.Control) : null;
     }
+
+    internal static NamedPipeClient? CreateInstalledControl() => CreateInstalledControlForCurrentUser();
 
     public NamedPipeClient(SecurityIdentifier expectedOwner, IpcEndpoint endpoint, Guid? foregroundInstance = null)
         : this(expectedOwner, endpoint, foregroundInstance, hooks: null)

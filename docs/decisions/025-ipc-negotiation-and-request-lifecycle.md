@@ -43,8 +43,9 @@ not replay.
 An extra version round trip would change the v1.0 handshake. Treating every
 same-major frame as compatible after opening would permit version drift. Keep
 major-1 envelope and handshake shapes fixed; gate new operations and request
-fields by the selected minor. The current offer is still 1.0 and all existing
-operations are available at minor 0. Public codec signatures and rejection DTO
+fields by the selected minor. This decision originally shipped at 1.0; see
+[ADR-026](026-owner-dashboard-status.md) and [ADR-029](029-owner-activity.md)
+for the additive owner reads at 1.1 and 1.2. Public codec signatures and rejection DTO
 shape stay unchanged; live transport uses internal version-aware overloads.
 Contracts shares those overloads and the immutable version policy with
 Infrastructure, WindowsService and the two test assemblies through friend

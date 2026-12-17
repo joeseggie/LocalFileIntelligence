@@ -8,6 +8,14 @@ namespace LocalFileIntelligence.UnitTests;
 public sealed class IpcContractTests
 {
     private const string DashboardOperation = ControlOperations.GetDashboardStatus;
+    private const string OwnerActivityOperation = ControlOperations.GetOwnerActivity;
+    private const string OwnerActivityResultJson = """
+        {"view":"jobs","filter":"all","unavailable":null,"page":{
+          "evaluatedAt":"2026-01-01T00:00:00.000Z","nextBeforeId":8,"scans":null,
+          "jobs":[{"id":8,"rootId":2,"kind":"reconcile","state":"retry_due","attempts":2,
+                   "createdAt":"2026-01-01T00:00:00.000Z","completedAt":null,
+                   "nextRetryAt":"2026-01-01T00:00:00.000Z","reason":"item_in_use"}]}}
+        """;
     private const string DashboardResultJson =
         """
         {"phase":"idle","snapshotUnavailable":null,"snapshot":{
@@ -27,9 +35,9 @@ public sealed class IpcContractTests
     [Fact]
     public void DashboardRoundTripsOnlyTheRedactedProjection()
     {
-        Assert.Equal(new IpcProtocolVersion(1, 1), CurrentVersion);
+        Assert.Equal(new IpcProtocolVersion(1, 2), CurrentVersion);
         Assert.IsType<GetDashboardStatusRequest>(RoundTripRequest(DashboardOperation, new GetDashboardStatusRequest()));
-        byte[] body = SuccessBody(DashboardOperation, DashboardResultJson, minor: 1);
+        byte[] body = SuccessBody(DashboardOperation, DashboardResultJson, minor: 2);
         var parsed = IpcJson.ReadResponse<GetDashboardStatusResult>(body, IpcEndpoint.Control, DashboardOperation, RequestId);
         Assert.Equal(CurrentVersion, parsed.ProtocolVersion);
         Assert.Equal(DashboardHealth.Degraded, Assert.IsType<GetDashboardStatusResult>(parsed.Result).Snapshot?.Health);
@@ -100,13 +108,97 @@ public sealed class IpcContractTests
     }
 
     [Fact]
-    public void OnlyTheDashboardAndManagedRootListOptIntoReadOnlyControlSemantics()
+    public void OnlyOwnerReadsOptIntoReadOnlyControlSemantics()
     {
         string[] readOnly = typeof(ControlOperations).GetFields()
             .Select(field => Assert.IsType<string>(field.GetRawConstantValue()))
             .Where(name => Assert.IsType<IpcOperation>(IpcOperation.Find(name)).IsReadOnly)
             .Order(StringComparer.Ordinal).ToArray();
-        Assert.Equal(new[] { DashboardOperation, ControlOperations.ListManagedRoots }, readOnly);
+        Assert.Equal(new[] { DashboardOperation, ControlOperations.GetOwnerActivity, ControlOperations.ListManagedRoots }, readOnly);
+    }
+
+    [Theory]
+    [InlineData("""{"view":"scans","filter":"all"}""", 25, 0)]
+    [InlineData("""{"view":"jobs","filter":"recorded_failures","beforeId":9223372036854775807,"limit":50}""", 50, long.MaxValue)]
+    [InlineData("""{"view":"jobs","filter":"all","limit":51}""", 0, 0)]
+    [InlineData("""{"view":"jobs","filter":"all","limit":0}""", 0, 0)]
+    [InlineData("""{"view":"jobs","filter":"all","beforeId":-1}""", 0, 0)]
+    [InlineData("""{"view":"jobs","filter":"all","beforeId":"8"}""", 0, 0)]
+    [InlineData("""{"view":"jobs","filter":"failures"}""", 0, 0)]
+    [InlineData("""{"view":"jobs"}""", 0, 0)]
+    [InlineData("""{"view":"jobs","filter":"all","rootId":1}""", 0, 0)]
+    public void OwnerActivityRequestRequiresATypedSelectionAndBoundedPage(string json, int limit, long cursor)
+    {
+        byte[] body = RequestBody(OwnerActivityOperation, json, minor: 2);
+        if (limit == 0)
+        {
+            Reject(body, IpcErrorCodes.InvalidRequest, IpcEndpoint.Control);
+        }
+        else
+        {
+            GetOwnerActivityRequest request = Accept<GetOwnerActivityRequest>(body, IpcEndpoint.Control).Payload;
+            Assert.Equal((limit, cursor), (request.Limit, request.BeforeId));
+        }
+    }
+
+    [Fact]
+    public void OwnerActivityRoundTripsThePersistedRetryAndContinuation()
+    {
+        var response = IpcJson.ReadResponse<GetOwnerActivityResult>(SuccessBody(OwnerActivityOperation, OwnerActivityResultJson, minor: 2),
+            IpcEndpoint.Control, OwnerActivityOperation, RequestId);
+        GetOwnerActivityResult result = Assert.IsType<GetOwnerActivityResult>(response.Result);
+        OwnerActivityPage page = Assert.IsType<OwnerActivityPage>(result.Page);
+        OwnerJobActivity job = Assert.Single(Assert.IsAssignableFrom<IReadOnlyList<OwnerJobActivity>>(page.Jobs));
+        Assert.Equal(OwnerJobState.RetryDue, job.State);
+        Assert.Equal(job.NextRetryAt, page.EvaluatedAt);
+        Assert.Equal(8, page.NextBeforeId);
+        Assert.True(IpcPayloadValidation.MatchesOwnerActivityRequest(new()
+        {
+            View = OwnerActivityView.Jobs,
+            Filter = OwnerActivityFilter.All,
+            Limit = 1,
+            BeforeId = 9,
+        }, result));
+        using JsonDocument expected = JsonDocument.Parse(OwnerActivityResultJson);
+        using JsonDocument encoded = JsonDocument.Parse(IpcJson.WriteResponse(response, IpcEndpoint.Control, OwnerActivityOperation, CorrelationId));
+        Assert.True(JsonElement.DeepEquals(expected.RootElement, encoded.RootElement.GetProperty("result")));
+    }
+
+    [Theory]
+    [InlineData("\"nextBeforeId\":8", "\"nextBeforeId\":9")]
+    [InlineData("\"id\":8", "\"id\":0")]
+    [InlineData("\"scans\":null", "\"scans\":[]")]
+    [InlineData("\"unavailable\":null", "\"unavailable\":\"busy\"")]
+    [InlineData("\"filter\":\"all\"", "\"filter\":\"recorded_failures\"")]
+    [InlineData("\"reason\":\"item_in_use\"", "\"reason\":\"synthetic_detail\"")]
+    [InlineData("\"attempts\":2", "\"attempts\":0")]
+    [InlineData("\"state\":\"retry_due\"", "\"state\":\"retry_waiting\"")]
+    [InlineData("2026-01-01T00:00:00.000Z", "2026-01-01T01:00:00.000+01:00")]
+    public void OwnerActivityRejectsInconsistentAndUnrecognizedResults(string from, string to)
+    {
+        string json = OwnerActivityResultJson.Replace(from, to, StringComparison.Ordinal);
+        AssertReadError<GetOwnerActivityResult>(SuccessBody(OwnerActivityOperation, json, minor: 2),
+            IpcErrorCodes.InvalidRequest, OwnerActivityOperation, IpcEndpoint.Control);
+    }
+
+    [Fact]
+    public void OwnerActivityRejectsOversizeOrUnorderedPages()
+    {
+        const string page = """
+            {"view":"jobs","filter":"all","unavailable":null,"page":{
+              "evaluatedAt":"2026-01-01T00:00:00.000Z","nextBeforeId":null,"scans":null,"jobs":[
+            """;
+        const string row = """
+            {"id":8,"rootId":2,"kind":"extract","state":"failed","attempts":1,
+             "createdAt":"2026-01-01T00:00:00.000Z","completedAt":null,"nextRetryAt":null,"reason":"extraction"}
+            """;
+        string oversize = string.Join(',', Enumerable.Range(1, 51).Reverse().Select(
+            id => row.Replace("\"id\":8", FormattableString.Invariant($"\"id\":{id}"), StringComparison.Ordinal)));
+        foreach (string rows in new[] { $"{row},{row}", oversize })
+        {
+            AssertReadError<GetOwnerActivityResult>(SuccessBody(OwnerActivityOperation, page + rows + "]}}", minor: 2),
+                IpcErrorCodes.InvalidRequest, OwnerActivityOperation, IpcEndpoint.Control);
+        }
     }
 
     [Theory]
@@ -424,6 +516,7 @@ public sealed class IpcContractTests
 
     [Theory]
     [InlineData(1, 0)]
+    [InlineData(1, 1)]
     [InlineData(2, 0)]
     public void ResponseWriterRequiresTheServersCurrentVersion(int major, int minor)
     {
@@ -689,7 +782,7 @@ public sealed class IpcContractTests
     public void PinnedRequestRejectsVersionDriftBeforeBindingAnUnknownPayloadField()
     {
         var decoded = IpcJson.ReadRequest(RequestBody(QueryOperations.SearchFiles, """{"query":"synthetic","future":true}""", minor: 2),
-            IpcEndpoint.Query, CurrentVersion, CorrelationId, new(new(1, 2)));
+            IpcEndpoint.Query, new(1, 1), CorrelationId, new(new(1, 2)));
         Assert.Equal(new IpcProtocolVersion(1, 2), decoded.OfferedVersion);
         var rejected = Assert.IsType<IpcRequestReadResult.Rejected>(decoded.Outcome);
         Assert.Equal(RequestId, rejected.RequestId);

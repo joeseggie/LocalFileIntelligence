@@ -13,6 +13,7 @@ internal sealed record PipeDispatch(
     Func<PipeRequestContext, IpcRequest, CancellationToken, ValueTask<PipeReply>>? Query = null,
     Func<PipeRequestContext, IpcRequest, CancellationToken, ValueTask<PipeReply>>? Control = null,
     Func<PipeRequestContext, IpcRequest, CancellationToken, ValueTask<PipeReply>>? Dashboard = null,
+    Func<PipeRequestContext, IpcRequest, CancellationToken, ValueTask<PipeReply>>? Activity = null,
     Func<PipeRequestContext, IpcRequest, CancellationToken, ValueTask<PipeReply>>? Roots = null,
     Func<RootSettlementTicket>? RegisterRootSettlement = null);
 
@@ -494,6 +495,7 @@ internal sealed class PipeSessionDispatcher(
                 var handler = endpoint == IpcEndpoint.Query ? dispatch?.Query : request.Operation switch
                 {
                     ControlOperations.GetDashboardStatus => dispatch?.Dashboard,
+                    ControlOperations.GetOwnerActivity => dispatch?.Activity,
                     ControlOperations.ListManagedRoots or ControlOperations.EnrollRoot or ControlOperations.SetRootEnabled
                         or ControlOperations.RemoveRoot or ControlOperations.ReindexRoot => dispatch?.Control ?? dispatch?.Roots,
                     _ => dispatch?.Control,
@@ -503,8 +505,8 @@ internal sealed class PipeSessionDispatcher(
                     return Rejected(PipeRejection.Unavailable(PipeReason.HandlerFailed));
                 }
 
-                reply = await handler(new(session.Id, session.Client.Credential, session.Endpoint, admitted, AdmissionBudget,
-                    () => committed = endpoint == IpcEndpoint.Control), request, token).ConfigureAwait(false);
+                reply = await handler(new(session.Id, session.Client.Credential, session.Endpoint, admitted, correlationId,
+                    AdmissionBudget, () => committed = endpoint == IpcEndpoint.Control), request, token).ConfigureAwait(false);
             }
 
             token.ThrowIfCancellationRequested();
