@@ -51,17 +51,7 @@ internal sealed class DashboardStatusHandler(IServiceHealthQueries health)
     {
         RootId = root.RootId,
         Enabled = root.Enabled,
-        Status = root.Status switch
-        {
-            IndexRootStatus.Pending => RootStatus.Pending,
-            IndexRootStatus.Scanning => RootStatus.Scanning,
-            IndexRootStatus.Ready => RootStatus.Ready,
-            IndexRootStatus.Paused => RootStatus.Paused,
-            IndexRootStatus.Offline => RootStatus.Offline,
-            IndexRootStatus.AccessDenied => RootStatus.AccessDenied,
-            IndexRootStatus.Error => RootStatus.Error,
-            _ => throw new InvalidOperationException("Invalid dashboard root status."),
-        },
+        Status = RootStatusMapping.FromDomain(root.Status),
         Health = Grade(root.Health),
         Inventory = root.Inventory is RootInventory.Counted inventory ? Inventory(inventory) : null,
         InventoryOmission = root.Inventory is RootInventory.NotCounted omitted ? Omission(omitted.Reason) : null,

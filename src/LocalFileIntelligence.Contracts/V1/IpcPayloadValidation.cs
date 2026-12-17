@@ -12,7 +12,8 @@ internal static class IpcPayloadValidation
     internal static bool IsRequest(object? value) => value switch
     {
         OpenSessionRequest request => IsProfile(request.ProfileId) && IsCapability(request.Capability),
-        GetIndexStatusRequest or ListIndexRootsRequest or GetRecentActivityRequest or GetDashboardStatusRequest => true,
+        GetIndexStatusRequest or ListIndexRootsRequest or GetRecentActivityRequest or GetDashboardStatusRequest
+            or GetLocalSettingsRequest => true,
         SearchFilesRequest request => Query(request.Query) && RootIds(request.RootIds) && Extensions(request.Extensions)
             && Page(request.Limit, request.Offset, request.ExpectedIndexRevision),
         SearchContentRequest request => Query(request.Query) && RootIds(request.RootIds)
@@ -32,6 +33,11 @@ internal static class IpcPayloadValidation
         SetRootEnabledRequest request => request.RootId > 0,
         SetRootPausedRequest request => request.RootId > 0,
         RootIdRequest request => request.RootId > 0,
+        UpdateLocalSettingsRequest request => request is
+        { ResetMalformed: true, ExpectedRevision: null, IntervalMinutes: null } or
+        { ResetMalformed: null, ExpectedRevision: not null, IntervalMinutes: >= 30 and <= 120 },
+        ReplaceRootExclusionsRequest request => request.RootId > 0 && request.ExpectedPolicyRevision > 0
+            && List(request.Rules, 256, static rule => rule.RelativePath is not null),
         _ => false,
     };
 
@@ -73,8 +79,17 @@ internal static class IpcPayloadValidation
         ManagedRoot result => Managed(result),
         RemoveRootResult result => result.RootId > 0,
         ReindexRootResult result => result.RootId > 0 && Enum.IsDefined(result.Disposition),
+        LocalSettingsSnapshot result => result.IntervalMinutes is >= 30 and <= 120
+            && (result.Revision != Guid.Empty || result.IntervalMinutes == 30),
+        RootExclusionsSnapshot result => Exclusions(result),
+        ReplaceRootExclusionsResult result => result.Snapshot is { } snapshot && Exclusions(snapshot)
+            && Enum.IsDefined(result.Reconciliation),
         _ => false,
     };
+
+    private static bool Exclusions(RootExclusionsSnapshot snapshot) => snapshot.RootId > 0 && snapshot.PolicyRevision > 0
+        && List(snapshot.Rules, 256, static rule => Text(rule.RelativePath, 1, MaxPathLength))
+        && snapshot.Rules.Sum(static rule => rule.RelativePath.Length) <= 32_768;
 
     internal static bool HasResultMarkers(object result, JsonElement json) => result switch
     {

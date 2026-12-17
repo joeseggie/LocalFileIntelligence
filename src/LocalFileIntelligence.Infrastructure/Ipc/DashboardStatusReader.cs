@@ -1,7 +1,6 @@
 using System.ComponentModel;
 using System.Runtime.Versioning;
 using System.Security;
-using System.Security.Principal;
 using LocalFileIntelligence.Contracts.V1;
 
 namespace LocalFileIntelligence.Infrastructure.Ipc;
@@ -42,7 +41,7 @@ public sealed class DashboardStatusReader
 {
     private readonly Func<NamedPipeClient?> _createClient;
 
-    public DashboardStatusReader() : this(CreateInstalledClient) { }
+    public DashboardStatusReader() : this(OwnerSettingsClient.CreateInstalledControlClient) { }
 
     internal DashboardStatusReader(Func<NamedPipeClient?> createClient) => _createClient = createClient;
 
@@ -103,12 +102,6 @@ public sealed class DashboardStatusReader
                 });
             }
         }
-    }
-
-    private static NamedPipeClient? CreateInstalledClient()
-    {
-        using WindowsIdentity identity = WindowsIdentity.GetCurrent();
-        return identity.User is { } owner ? new(owner, IpcEndpoint.Control, foregroundInstance: null) : null;
     }
 
     private static DashboardReadOutcome FromResult(GetDashboardStatusResult? result) => result switch

@@ -92,7 +92,8 @@ public static class IpcJson
 
             IpcOperation? definition = IpcOperation.Find(operation);
             if (definition is null || definition.Endpoint != endpoint
-                || (policy is not null && !policy.SupportsOperation(operation, definition, pinned ?? policy.SelectReplyVersion(version))))
+                || (policy is not null ? !policy.SupportsOperation(operation, definition, pinned ?? policy.SelectReplyVersion(version))
+                    : version.Minor < definition.MinimumMinor))
             {
                 return Reject(IpcErrorCodes.UnknownOperation);
             }
@@ -194,6 +195,11 @@ public static class IpcJson
             if (hasError)
             {
                 IpcError ipcError = Bind<IpcError>(error, ResponseOptions);
+                if (ipcError.ExclusionRule is not null && !AllowsRuleError(endpoint, expectedOperation, version))
+                {
+                    throw new JsonException();
+                }
+
                 if (endpoint == IpcEndpoint.Query && IpcErrorCodes.IsControlOnly(ipcError.Code))
                 {
                     ipcError = IpcError.Create(IpcErrorCodes.ServiceUnavailable, ipcError.CorrelationId);
@@ -241,7 +247,7 @@ public static class IpcJson
 
         if (response.Error is { } error)
         {
-            return EncodeError(response.ProtocolVersion, response.RequestId, error, endpoint, correlationId);
+            return EncodeError(response.ProtocolVersion, response.RequestId, error, endpoint, correlationId, operation);
         }
 
         if (!IpcPayloadValidation.IsResult(response.Result, writing: true))
@@ -407,12 +413,25 @@ public static class IpcJson
         writer.WriteString("requestId", id);
     }
 
-    private static byte[] EncodeError(IpcProtocolVersion version, Guid id, IpcError error, IpcEndpoint endpoint, Guid correlationId)
+    internal static byte[] WriteOperationError(IpcProtocolVersion version, Guid id, IpcError error, IpcEndpoint endpoint,
+        string operation, Guid correlationId, IpcVersionPolicy policy)
+    {
+        ValidateWriteHeader(version, id, policy);
+        return EncodeError(version, id, error, endpoint, correlationId, operation);
+    }
+
+    private static bool AllowsRuleError(IpcEndpoint endpoint, string? operation, IpcProtocolVersion version) =>
+        version.Major == IpcProtocolVersion.Current.Major && version.Minor >= ControlOperations.SettingsMinimumMinor
+        && endpoint == IpcEndpoint.Control && operation == ControlOperations.ReplaceRootExclusions;
+
+    private static byte[] EncodeError(IpcProtocolVersion version, Guid id, IpcError error, IpcEndpoint endpoint, Guid correlationId,
+        string? operation = null)
     {
         ArgumentNullException.ThrowIfNull(error);
         if (error.CorrelationId != correlationId || IpcErrorCodes.KnownMessage(error.Code) is null
             || (endpoint == IpcEndpoint.Query && IpcErrorCodes.IsControlOnly(error.Code))
-            || (error.Retryable && !IpcErrorCodes.CanRetry(error.Code, endpoint)))
+            || (error.Retryable && !IpcErrorCodes.CanRetry(error.Code, endpoint))
+            || (error.ExclusionRule is not null && !AllowsRuleError(endpoint, operation, version)))
         {
             throw new IpcProtocolException(IpcErrorCodes.InvalidRequest);
         }

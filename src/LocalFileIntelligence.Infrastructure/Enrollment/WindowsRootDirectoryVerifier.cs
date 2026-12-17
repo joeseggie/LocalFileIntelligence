@@ -42,6 +42,23 @@ public sealed class WindowsRootDirectoryVerifier : IRootDirectoryVerifier
         return directory.DetachRoot();
     }
 
+    internal static VerifiedDirectory OpenForExclusions(IndexRoot root, CancellationToken token)
+    {
+        VerifiedDirectory directory = OpenVerified(root.Path, forScan: true, token);
+        try
+        {
+            RequireMatchingRegistration(root, directory.Path, directory.VolumeIdentity, directory.Identity);
+            token.ThrowIfCancellationRequested();
+            CheckNotDeletePending(directory.Handle);
+            return directory;
+        }
+        catch
+        {
+            directory.Dispose();
+            throw;
+        }
+    }
+
     internal static SafeFileHandle OpenForWatch(IndexRoot root, out ulong volumeSerial, CancellationToken cancellationToken)
     {
         using VerifiedDirectory directory = OpenVerified(root.Path, forScan: true, cancellationToken, forWatch: true);
@@ -122,11 +139,11 @@ public sealed class WindowsRootDirectoryVerifier : IRootDirectoryVerifier
         IndexRoot root, SafeFileHandle handle, ulong volumeSerial, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        CheckWatchDirectory(handle);
+        CheckNotDeletePending(handle);
         RecheckForScan(root, handle, volumeSerial, cancellationToken);
     }
 
-    private static void CheckWatchDirectory(SafeFileHandle handle)
+    private static void CheckNotDeletePending(SafeFileHandle handle)
     {
         if (RootDirectoryHandles.GetStandardInfo(handle).DeletePending != 0)
         {
@@ -209,7 +226,7 @@ public sealed class WindowsRootDirectoryVerifier : IRootDirectoryVerifier
                 RootDirectoryHandles.CheckDirectory(current);
                 if (leaf && forWatch)
                 {
-                    CheckWatchDirectory(current);
+                    CheckNotDeletePending(current);
                 }
             }
 
@@ -274,7 +291,7 @@ public sealed class WindowsRootDirectoryVerifier : IRootDirectoryVerifier
         }
     }
 
-    private sealed class VerifiedDirectory(
+    internal sealed class VerifiedDirectory(
         string path, string volume, RootDirectoryHandles.FileIdentity identity, List<SafeFileHandle> handles)
         : IVerifiedRootDirectory
     {
@@ -282,6 +299,8 @@ public sealed class WindowsRootDirectoryVerifier : IRootDirectoryVerifier
         public string VolumeIdentity => volume;
         public string DirectoryIdentity => RootDirectoryHandles.FormatFileId(Identity.Id);
         public RootDirectoryHandles.FileIdentity Identity { get; } = identity;
+
+        internal SafeFileHandle Handle => handles[^1];
 
         internal SafeFileHandle DetachRoot()
         {

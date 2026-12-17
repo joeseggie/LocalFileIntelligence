@@ -1,0 +1,322 @@
+using System.Diagnostics;
+using System.Globalization;
+using System.Security.Principal;
+using LocalFileIntelligence.Application.Persistence;
+using LocalFileIntelligence.Contracts.V1;
+using LocalFileIntelligence.Core.Configuration;
+using LocalFileIntelligence.Indexer;
+using LocalFileIntelligence.Infrastructure.Identity;
+using LocalFileIntelligence.Infrastructure.Ipc;
+using LocalFileIntelligence.Storage;
+using LocalFileIntelligence.WindowsService;
+using static LocalFileIntelligence.IntegrationTests.PipeAuthorizationFixture;
+using static LocalFileIntelligence.IntegrationTests.RootTreeEnumeratorTests;
+using static LocalFileIntelligence.IntegrationTests.SqliteConnectionFactoryTests;
+
+namespace LocalFileIntelligence.IntegrationTests;
+
+public sealed partial class WorkerHostTests
+{
+    [WindowsFact]
+    public async Task OwnerEditsPersistThroughForegroundPipesEvenBeforeARegistrationIsEnabled()
+    {
+        string selected = CreateDirectory("synthetic-exclusions");
+        string another = CreateDirectory("synthetic-second-registration");
+        Directory.CreateDirectory(Path.Combine(selected, "Mixed", "Folder"));
+        IndexRoot root;
+        IndexRoot second;
+        using (SqliteConnectionFactory seed = await CreateMigratedAsync(Data))
+        {
+            root = await EnrollAsync(new(seed), selected, enabled: false);
+            second = await EnrollAsync(new(seed), another, enabled: false);
+            await SeedCredentialAsync(seed, IpcEndpoint.Control);
+        }
+
+        using Process self = Process.GetCurrentProcess();
+        Guid instance = Guid.NewGuid();
+        SecurityIdentifier owner = new(WindowsServiceTokenFactsReader.ReadPrimaryUserSid());
+        using CancellationTokenSource stop = new(TestTimeout);
+        TaskCompletionSource idle = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        using StartupOutput output = new(() => idle.TrySetResult());
+        using StringWriter error = new(CultureInfo.InvariantCulture);
+        Task<int> host = RunForegroundAsync(Data, output, error, stop.Token, new(Ipc: new(NameSuffix: instance)));
+        OwnerSettingsClient client = new(() => new(owner, IpcEndpoint.Control, instance, self.SafeHandle, ReadFixtureCapability));
+        try
+        {
+            await idle.Task.WaitAsync(stop.Token);
+            var listed = Assert.IsType<ListManagedRootsResult>((await client.ListRootsAsync(0, stop.Token)).Value);
+            Assert.Collection(listed.Roots,
+                first => { Assert.Equal(root.Id, first.RootId); Assert.False(first.Enabled); },
+                last => Assert.Equal(second.Id, last.RootId));
+            await using (NamedPipeClient paging = new(owner, IpcEndpoint.Control, instance, self.SafeHandle, ReadFixtureCapability))
+            {
+                await paging.ConnectAsync(stop.Token);
+                Assert.NotNull((await paging.OpenControlSessionAsync(stop.Token)).Result);
+                var page = Assert.IsType<ListManagedRootsResult>((await paging.SendAsync<ListManagedRootsRequest, ListManagedRootsResult>(
+                    ControlOperations.ListManagedRoots, new() { Limit = 1 }, stop.Token)).Result);
+                Assert.Equal(root.Id, Assert.Single(page.Roots).RootId);
+                Assert.Equal(root.Id, page.NextAfterRootId);
+                var continuation = Assert.IsType<ListManagedRootsResult>((await client.ListRootsAsync(root.Id, stop.Token)).Value);
+                Assert.Equal(second.Id, Assert.Single(continuation.Roots).RootId);
+                Assert.Null(continuation.NextAfterRootId);
+            }
+
+            var initial = Assert.IsType<LocalSettingsSnapshot>((await client.ReadAsync(stop.Token)).Value);
+            Assert.Equal(30, initial.IntervalMinutes);
+            LocalSettingsSnapshot saved = Assert.IsType<LocalSettingsSnapshot>((await client.SaveAsync(new()
+            {
+                IntervalMinutes = 75,
+                ExpectedRevision = initial.Revision,
+            }, stop.Token)).Value);
+            Assert.Equal(75, saved.IntervalMinutes);
+            Assert.NotEqual(initial.Revision, saved.Revision);
+
+            var changed = Assert.IsType<ReplaceRootExclusionsResult>((await SaveAsync(root.PolicyRevision,
+                [new() { RelativePath = "mixed/folder", Recursive = true }])).Value);
+            Assert.Equal(ExclusionReconciliation.Deferred, changed.Reconciliation);
+            Assert.Equal(@"Mixed\Folder", Assert.Single(changed.Snapshot.Rules).RelativePath);
+            var loaded = Assert.IsType<RootExclusionsSnapshot>((await client.ReadExclusionsAsync(root.Id, stop.Token)).Value);
+            Assert.True(loaded.PolicyRevision > listed.Roots[0].PolicyRevision);
+            Assert.Equal(@"Mixed\Folder", Assert.Single(loaded.Rules).RelativePath);
+
+            const string missing = "private-synthetic-not-present.txt";
+            var unverified = await SaveAsync(loaded.PolicyRevision, [.. loaded.Rules, new() { RelativePath = missing, Recursive = false }]);
+            Assert.Equal(OwnerSettingsStatus.RuleUnverified, unverified.Status);
+            var detail = Assert.IsType<ExclusionRuleError>(unverified.Error?.ExclusionRule);
+            Assert.Equal((1, ExclusionRuleFailure.Missing), (detail.Index, detail.Reason));
+            Assert.DoesNotContain(missing, unverified.Error?.Message);
+
+            Directory.Move(selected, selected + "-old");
+            Directory.CreateDirectory(selected);
+            File.WriteAllText(Path.Combine(selected, "replacement.txt"), "synthetic");
+            Assert.Equal(OwnerSettingsStatus.BindingUnverified,
+                (await SaveAsync(loaded.PolicyRevision, [.. loaded.Rules, new() { RelativePath = "replacement.txt", Recursive = false }])).Status);
+            Assert.Equal(OwnerSettingsStatus.InvalidMessage, (await SaveAsync(loaded.PolicyRevision, [])).Status);
+            var cleared = Assert.IsType<ReplaceRootExclusionsResult>((await SaveAsync(loaded.PolicyRevision, [], confirm: true)).Value);
+            Assert.Equal(ExclusionReconciliation.Deferred, cleared.Reconciliation);
+            Assert.Empty(cleared.Snapshot.Rules);
+            Assert.False(host.IsCompleted);
+        }
+        finally
+        {
+            await stop.CancelAsync();
+            Assert.Equal(0, await host.WaitAsync(TestTimeout));
+        }
+        Assert.Empty(error.ToString());
+        using SqliteConnectionFactory reopened = await CreateMigratedAsync(Data);
+        Assert.Equal(75, (await new SqliteLocalSettingsRepository(reopened).ReadAsync(default)).Settings?.IntervalMinutes);
+        OwnerPolicyRead current = await new SqliteIndexRootRepository(reopened).ReadOwnerPolicyAsync(root.Id, default);
+        Assert.False(Assert.IsType<IndexRoot>(current.Root).Enabled);
+        Assert.Empty(Assert.IsType<RootExclusionRules>(current.Rules).Rules);
+
+        Task<OwnerSettingsOutcome<ReplaceRootExclusionsResult>> SaveAsync(long revision, IReadOnlyList<ExclusionRule> rules,
+            bool confirm = false) => client.ReplaceExclusionsAsync(new()
+            {
+                RootId = root.Id,
+                ExpectedPolicyRevision = revision,
+                Rules = rules,
+                ConfirmScopeExpansion = confirm,
+            }, stop.Token);
+    }
+
+    [WindowsFact]
+    public async Task AnEnabledRegistrationOverlappingStorageOnlyAllowsConfirmedRemoval()
+    {
+        string selected = Directory.CreateDirectory(Data).FullName;
+        IndexRoot root;
+        using (SqliteConnectionFactory seed = await CreateMigratedAsync(Data))
+        {
+            SqliteIndexRootRepository roots = new(seed);
+            root = await EnrollAsync(roots, selected);
+            root = await roots.ReplaceExclusionsAsync(root.Id, root.PolicyRevision, [new("old.txt", false)], root.UpdatedAt);
+            await SeedCredentialAsync(seed, IpcEndpoint.Control);
+        }
+
+        using Process self = Process.GetCurrentProcess();
+        Guid instance = Guid.NewGuid();
+        SecurityIdentifier owner = new(WindowsServiceTokenFactsReader.ReadPrimaryUserSid());
+        using CancellationTokenSource stop = new(TestTimeout);
+        TaskCompletionSource idle = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        using StartupOutput output = new(() => idle.TrySetResult());
+        using StringWriter error = new(CultureInfo.InvariantCulture);
+        Task<int> host = RunForegroundAsync(Data, output, error, stop.Token, new(Ipc: new(NameSuffix: instance)));
+        OwnerSettingsClient client = new(() => new(owner, IpcEndpoint.Control, instance, self.SafeHandle, ReadFixtureCapability));
+        try
+        {
+            await idle.Task.WaitAsync(stop.Token);
+            var stored = Assert.IsType<RootExclusionsSnapshot>((await client.ReadExclusionsAsync(root.Id, stop.Token)).Value);
+            Assert.Equal(OwnerSettingsStatus.StorageOverlap, (await ReplaceAsync(
+                [.. stored.Rules, new() { RelativePath = "unverified.txt", Recursive = false }])).Status);
+            Assert.Equal(OwnerSettingsStatus.InvalidMessage, (await ReplaceAsync([])).Status);
+            var removed = Assert.IsType<ReplaceRootExclusionsResult>((await ReplaceAsync([], confirm: true)).Value);
+            Assert.Empty(removed.Snapshot.Rules);
+            Assert.Equal(ExclusionReconciliation.Deferred, removed.Reconciliation);
+        }
+        finally
+        {
+            await stop.CancelAsync();
+            Assert.Equal(0, await host.WaitAsync(TestTimeout));
+        }
+        Assert.Empty(error.ToString());
+        using SqliteConnectionFactory reopened = await CreateMigratedAsync(Data);
+        Assert.Equal(0, await ScalarAsync<long>(reopened, "SELECT count(*) FROM index_jobs;"));
+        Assert.True(Assert.IsType<IndexRoot>(await new SqliteIndexRootRepository(reopened).GetByIdAsync(root.Id)).Enabled);
+
+        Task<OwnerSettingsOutcome<ReplaceRootExclusionsResult>> ReplaceAsync(IReadOnlyList<ExclusionRule> rules, bool confirm = false) =>
+            client.ReplaceExclusionsAsync(new()
+            {
+                RootId = root.Id,
+                ExpectedPolicyRevision = root.PolicyRevision,
+                Rules = rules,
+                ConfirmScopeExpansion = confirm,
+            }, stop.Token);
+    }
+
+    [WindowsFact]
+    public async Task EditAdmittedDuringStartupReconcilesAfterTheOldScanLosesItsPolicy()
+    {
+        string selected = CreateDirectory("synthetic-startup-settings");
+        Directory.CreateDirectory(Path.Combine(selected, "Opaque"));
+        IndexRoot root;
+        using (SqliteConnectionFactory seed = await CreateMigratedAsync(Data))
+        {
+            root = await EnrollAsync(new(seed), selected);
+            await SeedCredentialAsync(seed, IpcEndpoint.Control);
+        }
+
+        TaskCompletionSource startup = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource<RootReconciliationObservation> reconciled = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        using ManualResetEventSlim releaseStartup = new();
+        int walks = 0;
+        Guid instance = Guid.NewGuid();
+        using Process self = Process.GetCurrentProcess();
+        SecurityIdentifier owner = new(WindowsServiceTokenFactsReader.ReadPrimaryUserSid());
+        using CancellationTokenSource stop = new(TestTimeout);
+        using StartupOutput output = new();
+        using StringWriter error = new(CultureInfo.InvariantCulture);
+        Task<int> host = RunForegroundAsync(Data, output, error, stop.Token, new(
+            DecorateReader: inner => new ObservedReader(inner, (_, token) =>
+            {
+                if (Interlocked.Increment(ref walks) == 1)
+                {
+                    startup.SetResult();
+                    Assert.True(releaseStartup.Wait(TestTimeout, token));
+                }
+            }),
+            Reconciliation: new(Observe: observation =>
+            {
+                if (observation is { Event: RootReconciliationEvent.Result, Status: ScanStatus.Completed })
+                {
+                    reconciled.TrySetResult(observation);
+                }
+            }),
+            Ipc: new(NameSuffix: instance)));
+        OwnerSettingsClient client = new(() => new(owner, IpcEndpoint.Control, instance, self.SafeHandle, ReadFixtureCapability));
+        try
+        {
+            await startup.Task.WaitAsync(stop.Token);
+            var edit = Assert.IsType<ReplaceRootExclusionsResult>((await client.ReplaceExclusionsAsync(new()
+            {
+                RootId = root.Id,
+                ExpectedPolicyRevision = root.PolicyRevision,
+                Rules = [new() { RelativePath = "opaque", Recursive = true }],
+            }, stop.Token)).Value);
+            Assert.Equal(ExclusionReconciliation.Queued, edit.Reconciliation);
+            releaseStartup.Set();
+            var completed = await reconciled.Task.WaitAsync(stop.Token);
+            Assert.Equal(edit.Snapshot.PolicyRevision, completed.PolicyRevision);
+        }
+        finally
+        {
+            releaseStartup.Set();
+            await stop.CancelAsync();
+            Assert.Equal(0, await host.WaitAsync(TestTimeout));
+        }
+        Assert.Empty(error.ToString());
+    }
+
+    [WindowsTheory]
+    [InlineData("before")]
+    [InlineData("deadline-before")]
+    [InlineData("cancel-after")]
+    [InlineData("after")]
+    [InlineData("deadline")]
+    public async Task SettingsMutationIsFencedByRevocationAndDeadlines(string checkpoint)
+    {
+        using (SqliteConnectionFactory seed = await CreateMigratedAsync(Data))
+        {
+            await SeedCredentialAsync(seed, IpcEndpoint.Control);
+        }
+        bool before = checkpoint is "before" or "deadline-before";
+        int reads = 0;
+        TaskCompletionSource<SqliteConnectionFactory> opened = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource held = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        PipeServerTiming timing = checkpoint is "deadline" or "deadline-before"
+            ? PipeServerTiming.Default with { Control = TimeSpan.FromSeconds(3) }
+            : PipeServerTiming.Default;
+        Guid instance = Guid.NewGuid();
+        using Process self = Process.GetCurrentProcess();
+        SecurityIdentifier owner = new(WindowsServiceTokenFactsReader.ReadPrimaryUserSid());
+        using CancellationTokenSource stop = new(TestTimeout);
+        using CancellationTokenSource request = CancellationTokenSource.CreateLinkedTokenSource(stop.Token);
+        TaskCompletionSource idle = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        using StartupOutput output = new(() => idle.TrySetResult());
+        using StringWriter error = new(CultureInfo.InvariantCulture);
+        Task<int> host = RunForegroundAsync(Data, output, error, stop.Token, new(
+            BeforeMigration: (factory, _) => { opened.SetResult(factory); return Task.CompletedTask; },
+            Ipc: new(NameSuffix: instance, Timing: timing, DecorateAuthorization: inner => new FixturePipeAuthorizationReader(
+                find: inner.FindCredentialAsync,
+                read: async (credential, token) =>
+                {
+                    if (Interlocked.Increment(ref reads) == (before ? 1 : 2))
+                    {
+                        if (before)
+                        {
+                            var admitted = await inner.ReadCurrentGrantsAsync(credential, token);
+                            held.SetResult();
+                            await release.Task.WaitAsync(token);
+                            return admitted;
+                        }
+                        held.SetResult();
+                        await release.Task.WaitAsync(token);
+                    }
+                    return await inner.ReadCurrentGrantsAsync(credential, token);
+                }))));
+        OwnerSettingsClient client = new(() => new(owner, IpcEndpoint.Control, instance, self.SafeHandle, ReadFixtureCapability));
+        try
+        {
+            await idle.Task.WaitAsync(stop.Token);
+            var pending = client.SaveAsync(new() { IntervalMinutes = 70, ExpectedRevision = Guid.Empty }, request.Token);
+            await held.Task.WaitAsync(stop.Token);
+            SqliteConnectionFactory factory = await opened.Task.WaitAsync(stop.Token);
+            if (checkpoint == "cancel-after")
+            {
+                await request.CancelAsync();
+            }
+            else if (checkpoint is "before" or "after")
+            {
+                await ExecuteAsync(factory, "UPDATE mcp_clients SET credential_generation = credential_generation + 1;");
+                release.TrySetResult();
+            }
+            var result = await pending.WaitAsync(stop.Token);
+            Assert.Equal(checkpoint == "before" ? OwnerSettingsStatus.Denied : OwnerSettingsStatus.OutcomeUnknown, result.Status);
+            if (checkpoint is "deadline" or "deadline-before")
+            {
+                Assert.Equal(IpcErrorCodes.ControlTimeout, result.Error?.Code);
+            }
+            release.TrySetResult();
+
+            var reloaded = Assert.IsType<LocalSettingsSnapshot>((await client.ReadAsync(stop.Token)).Value);
+            Assert.Equal(before ? 30 : 70, reloaded.IntervalMinutes);
+            Assert.Equal(before, reloaded.Revision == Guid.Empty);
+        }
+        finally
+        {
+            release.TrySetResult();
+            await stop.CancelAsync();
+            Assert.Equal(0, await host.WaitAsync(TestTimeout));
+        }
+        Assert.Empty(error.ToString());
+    }
+}

@@ -43,6 +43,15 @@ public sealed partial class SqliteIndexJobRepository : IIndexJobRepository, IRoo
         return ReconcileOutcome(job);
     }
 
+    internal static bool CanAdmitRootMarker(IndexRoot root) =>
+        root.Enabled && root.Status is IndexRootStatus.Pending or IndexRootStatus.Scanning or IndexRootStatus.Ready or IndexRootStatus.Error;
+
+    internal static async Task<ReconcileEnqueueOutcome> AdmitRootMarkerAsync(
+        SqliteTransaction tx, long rootId, long expectedPolicyRevision, DateTimeOffset now, CancellationToken token) =>
+        ReconcileOutcome(await EnqueueCoreAsync(PathConnection(tx), tx, new(rootId, null, IndexJobType.Reconcile,
+            IRootReconciliationScheduler.DedupeKey, RootPriority, now, now, null, expectedPolicyRevision),
+            forRootReconciliation: true, token).ConfigureAwait(false));
+
     private static ReconcileEnqueueOutcome ReconcileOutcome(EnqueuedJob? job) =>
         job is null ? ReconcileEnqueueOutcome.NotAdmitted
             : job.Value.IsRunning ? ReconcileEnqueueOutcome.AlreadyRunning : ReconcileEnqueueOutcome.Queued;
@@ -106,7 +115,7 @@ public sealed partial class SqliteIndexJobRepository : IIndexJobRepository, IRoo
             FROM index_roots AS r
             WHERE r.id = $root_id
               AND r.enabled = 1
-              AND (r.status IN ('pending', 'scanning', 'ready')
+              AND (r.status IN ({ClaimableRootStatuses})
                    OR ($root_reconciliation AND r.status = 'error' AND $job_type = 'reconcile' AND $file_id IS NULL))
               AND (r.cache_state <> 'pending' OR $root_reconciliation)
               AND r.policy_revision = $policy_revision

@@ -83,7 +83,8 @@ public sealed partial class NamedPipeClientTests
     {
         using CancellationTokenSource test = new(Limit);
         using Peer peer = new(IpcEndpoint.Query);
-        IpcVersionPolicy policy = new(new(1, 2), new Dictionary<string, int> { [QueryOperations.SearchFiles] = 2 });
+        IpcProtocolVersion future = IpcProtocolVersion.Current with { Minor = IpcProtocolVersion.Current.Minor + 1 };
+        IpcVersionPolicy policy = new(future, new Dictionary<string, int> { [QueryOperations.SearchFiles] = future.Minor });
         await using NamedPipeClient client = peer.CreateClient(Verified with { VersionPolicy = policy });
         await peer.ConnectSessionAsync(client, test.Token);
 
@@ -152,11 +153,26 @@ public sealed partial class NamedPipeClientTests
         Task<DashboardReadOutcome> pending = reader.ReadAsync(test.Token);
         await accepting;
         IpcRequest opening = await peer.ReadAsync(hasSession: false, test.Token);
-        Assert.Equal(new IpcProtocolVersion(1, 1), opening.ProtocolVersion);
+        Assert.Equal(IpcProtocolVersion.Current, opening.ProtocolVersion);
         await peer.ReplyToHandshakeAsync(opening, test.Token, new(1, 0));
         DashboardReadOutcome outcome = await pending.WaitAsync(test.Token);
         Assert.Equal(DashboardReadState.Incompatible, outcome.State);
         Assert.False(outcome.IsTransient);
+        await AssertClosedAsync(peer.Pipe, test.Token);
+    }
+
+    [WindowsFact]
+    public async Task OwnerSettingsClientClosesAnOlderPinWithoutIssuingASave()
+    {
+        using CancellationTokenSource test = new(Limit);
+        using Peer peer = new(IpcEndpoint.Control);
+        OwnerSettingsClient reader = new(() => peer.CreateClient(Verified));
+        Task accepting = peer.Pipe.WaitForConnectionAsync(test.Token);
+        var saving = reader.SaveAsync(new() { IntervalMinutes = 90, ExpectedRevision = Guid.Empty }, test.Token);
+        await accepting;
+        IpcRequest opening = await peer.ReadAsync(hasSession: false, test.Token);
+        await peer.ReplyToHandshakeAsync(opening, test.Token, new(1, 1));
+        Assert.Equal(OwnerSettingsStatus.Incompatible, (await saving).Status);
         await AssertClosedAsync(peer.Pipe, test.Token);
     }
 

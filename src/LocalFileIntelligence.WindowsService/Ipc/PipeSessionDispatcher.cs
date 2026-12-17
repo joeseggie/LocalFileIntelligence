@@ -12,7 +12,9 @@ internal sealed record PipeSession(IpcEndpoint Endpoint, Guid Id, VerifiedPipeCl
 internal sealed record PipeDispatch(
     Func<PipeRequestContext, IpcRequest, CancellationToken, ValueTask<PipeReply>>? Query = null,
     Func<PipeRequestContext, IpcRequest, CancellationToken, ValueTask<PipeReply>>? Control = null,
-    Func<PipeRequestContext, IpcRequest, CancellationToken, ValueTask<PipeReply>>? Dashboard = null);
+    Func<PipeRequestContext, IpcRequest, CancellationToken, ValueTask<PipeReply>>? Dashboard = null,
+    Func<PipeRequestContext, IpcRequest, CancellationToken, ValueTask<PipeReply>>? ManagedRoots = null,
+    Func<PipeRequestContext, IpcRequest, CancellationToken, ValueTask<PipeReply>>? Settings = null);
 
 internal sealed record PipeCodecHooks(
     Func<ReadOnlyMemory<byte>, IpcEndpoint, IpcProtocolVersion?, Guid, IpcVersionPolicy, IpcDecodedRequest>? ReadRequest = null,
@@ -35,12 +37,12 @@ internal abstract record PipeReply
                 endpoint, request.Operation, correlationId, policy, allowSizeFallback: !Committed || endpoint != IpcEndpoint.Control);
     }
 
-    internal sealed record Failure(string Code, bool Retryable = false) : PipeReply
+    internal sealed record Failure(string Code, bool Retryable = false, ExclusionRuleError? Rule = null) : PipeReply
     {
         internal override byte[] Encode(IpcEndpoint endpoint, IpcRequest request, Guid correlationId,
             IpcProtocolVersion version, IpcVersionPolicy policy) =>
-            IpcJson.WriteRejection(new(request.RequestId, IpcError.Create(Code, correlationId, Retryable)),
-                endpoint, correlationId, version, policy);
+            IpcJson.WriteOperationError(version, request.RequestId, IpcError.Create(Code, correlationId, Retryable, Rule),
+                endpoint, request.Operation, correlationId, policy);
     }
 }
 
@@ -450,23 +452,30 @@ internal sealed class PipeSessionDispatcher(
                     return Rejected(PipeRejection.Denied(PipeReason.AuthenticationFailed));
                 }
 
-                var handler = endpoint == IpcEndpoint.Query ? dispatch?.Query : dispatch?.Control
-                    ?? (request.Operation == ControlOperations.GetDashboardStatus ? dispatch?.Dashboard : null);
+                var handler = endpoint == IpcEndpoint.Query ? dispatch?.Query : request.Operation switch
+                {
+                    ControlOperations.GetDashboardStatus => dispatch?.Dashboard ?? dispatch?.Control,
+                    ControlOperations.ListManagedRoots => dispatch?.ManagedRoots ?? dispatch?.Control,
+                    ControlOperations.GetLocalSettings or ControlOperations.UpdateLocalSettings or
+                        ControlOperations.GetRootExclusions or ControlOperations.ReplaceRootExclusions => dispatch?.Settings,
+                    _ => dispatch?.Control,
+                };
                 if (handler is null)
                 {
                     return Rejected(PipeRejection.Unavailable(PipeReason.HandlerFailed));
                 }
 
-                reply = await handler(new(session.Id, session.Client.Credential.Id, session.Endpoint, admitted), request, token).ConfigureAwait(false);
+                IpcCredential credential = session.Client.Credential;
+                reply = await handler(new(session.Id, credential.Id, session.Endpoint, admitted, credential), request, token).ConfigureAwait(false);
             }
 
+            committed = endpoint == IpcEndpoint.Control && reply?.Committed == true;
             token.ThrowIfCancellationRequested();
             if (reply is null)
             {
                 return Rejected(PipeRejection.Unavailable(PipeReason.InvalidReply));
             }
 
-            committed = endpoint == IpcEndpoint.Control && reply.Committed;
             try
             {
                 body = reply.Encode(endpoint, request, correlationId, version, _versionPolicy);

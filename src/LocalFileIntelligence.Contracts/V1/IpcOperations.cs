@@ -30,6 +30,12 @@ public static class ControlOperations
     public const string SetRootPaused = "set_root_paused";
     public const string RemoveRoot = "remove_root";
     public const string ReindexRoot = "reindex_root";
+    public const string GetLocalSettings = "get_local_settings";
+    public const string UpdateLocalSettings = "update_local_settings";
+    public const string GetRootExclusions = "get_root_exclusions";
+    public const string ReplaceRootExclusions = "replace_root_exclusions";
+
+    internal const int SettingsMinimumMinor = 2;
 }
 
 internal sealed record IpcOperation(
@@ -63,6 +69,14 @@ internal sealed record IpcOperation(
             [ControlOperations.SetRootPaused] = Define<SetRootPausedRequest, ManagedRoot>(IpcEndpoint.Control),
             [ControlOperations.RemoveRoot] = Define<RootIdRequest, RemoveRootResult>(IpcEndpoint.Control),
             [ControlOperations.ReindexRoot] = Define<RootIdRequest, ReindexRootResult>(IpcEndpoint.Control),
+            [ControlOperations.GetLocalSettings] = Define<GetLocalSettingsRequest, LocalSettingsSnapshot>(
+                IpcEndpoint.Control, ControlOperations.SettingsMinimumMinor, isReadOnly: true),
+            [ControlOperations.UpdateLocalSettings] = Define<UpdateLocalSettingsRequest, LocalSettingsSnapshot>(
+                IpcEndpoint.Control, ControlOperations.SettingsMinimumMinor),
+            [ControlOperations.GetRootExclusions] = Define<RootIdRequest, RootExclusionsSnapshot>(
+                IpcEndpoint.Control, ControlOperations.SettingsMinimumMinor, isReadOnly: true),
+            [ControlOperations.ReplaceRootExclusions] = Define<ReplaceRootExclusionsRequest, ReplaceRootExclusionsResult>(
+                IpcEndpoint.Control, ControlOperations.SettingsMinimumMinor),
         }.ToFrozenDictionary(StringComparer.Ordinal);
 
     internal static IpcOperation? Find(string? operation) =>

@@ -1,0 +1,74 @@
+# ADR-027: Owner settings and verified exclusions
+
+Status: LFI-066 (#43). Extends ADR-024 through ADR-026; supersedes ADR-023's
+exclusion-edit deferral and ADR-021's fixed periodic interval.
+
+## Decision
+
+Allow only authenticated owner control to read and save the local reconciliation
+interval and per-root exclusions. The interval defaults to 30 minutes and accepts
+30-120 whole minutes. Store a versioned, revision-checked JSON value in the service's
+existing `settings` table. Unreadable state is visible: a transient failure can
+retain the last valid cadence, otherwise use a degraded 120-minute cadence without
+claiming a valid saved setting. A confirmed reset repairs only a known malformed
+v1 setting, never an unknown or newer schema. Retry floors and already queued work
+do not change.
+
+| Registered binding | Add/change a rule | Pure removal/clear |
+| --- | --- | --- |
+| Verified, not overlapping service storage | Verify named components only, even before first enable or while paused. Do not change root state. | No filesystem access; require explicit expansion confirmation. |
+| Offline, denied, replaced, unsafe or overlapping storage | Reject; do not rebind. | No filesystem access; require explicit expansion confirmation. No marker for known ineligible/overlapping roots. |
+| Missing root or stale write revision | Reject. | Reject. |
+
+This narrow disabled-root exception allows an explicit owner to verify metadata
+for specified names before enabling; it permits no enumeration of unrelated
+names, content reads, hydration or watch/scan admission by the verifier. Require
+unique on-disk long-name matches through the leaf, using the index's invariant
+key, without guessing aliases or Unicode equivalence. An opaque leaf can be
+excluded using only its name record. Save and return the verified spelling.
+An enabled root that is temporarily unverified can resume under its *saved*
+rules; no failed draft protects a name. Keep a root disabled before editing
+when separate root controls are available and that protection is needed.
+
+Perform named verification before acquiring the writer and keep verification
+pins through commit. Recheck the bound control credential, registration and
+revision in the writer transaction. Removal or recursive-to-exact edits need
+explicit confirmation checked against current rules. Commit the new policy,
+revision, marks, digest/text/FTS invalidation, stale path-job cancellation and
+eligible reconciliation marker together. Cancellation before commit rolls back;
+let an entered commit settle. Mark actual writes as committed before reply
+processing; a lost reply requires reloading affected state, not replay.
+
+Effective policy edits create fresh demand (prior-policy floors do not transfer).
+Paused or disabled roots can catch up when eligible: a terminal scan under an
+older policy makes the next turn immediately due, including after re-enable.
+Keep existing eligibility, verified preflight, pacing and sweep guards and
+coalesce pending first-attachment demand with pending policy work.
+
+## Compatibility, limits and evidence
+
+IPC 1.2 adds four owner operations; existing 1.0/1.1 wire shapes, negotiated
+pins and query operations remain unchanged. As with 1.1, public non-negotiated
+writers require/emit `Current`; negotiated writers use their selected minor.
+An optional fixed reason and bounded input-rule index is carried only by the
+new exclusion write's rule failure. The MCP schemas and SQLite schema do not
+change. Desktop uses only IPC; the rendered page, accessibility checks and
+XAML boundary guard depend on LFI-060. Production credential provisioning
+remains deferred.
+
+Rules retain their existing count and path limits plus the encoded request
+budget. Named lookups have a cooperative time/work cap. Bound one atomic edit
+to 50,000 live rows that actually change exclusion status. For larger edits,
+use smaller independent changes only if they preserve the intended policy;
+single oversized changes are not supported. This does not guarantee latency
+under contention or for large stored text.
+
+The opt-in Release fixture used fixed NTFS and 50,003 synthetic indexed rows
+with short stored text. `EXPLAIN QUERY PLAN` used the `(root_id, path_key)` index
+for both owner transition point and subtree queries. One run took 1,240.1 ms
+to verify and add a recursive exclusion affecting 50,000 rows, 654.1 ms for
+confirmed removal resetting those rows, and 1,244.6 ms for the separate
+50,001-row unseen sweep. The cap-plus-one tests verify that rejected edits
+leave rules, rows and queue unchanged. These measurements and same-user
+foreground pipe tests do not prove installed identity enforcement or rendered
+WinUI interaction.

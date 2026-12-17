@@ -15,11 +15,11 @@ public readonly record struct RootReconciliationObservation(
 public sealed class RootReconciliationProcessor(
     IIndexRootRepository roots, IRootReconciliationJobs jobs, IRootReconciliationScheduler scheduler,
     IScanRunRepository scans, RootScanRunner runner, Func<IndexRoot, bool> overlapsStorage,
-    Func<Exception, PathJobOutcome?> classifyStorageFailure, TimeProvider clock,
+    Func<Exception, PathJobOutcome?> classifyStorageFailure, TimeProvider clock, ILocalSettingsReader settings,
     IReadOnlyCollection<long> deferredStartupRoots, Action<RootReconciliationObservation> observe,
-    Action requestWatchRefresh, Func<ScanRun, CancellationToken, Task>? beforeWalk = null)
+    Action requestWatchRefresh, Func<ScanRun, CancellationToken, Task>? beforeWalk = null,
+    Action<LocalSettingsStatus>? observeSettingsFault = null)
 {
-    private static readonly TimeSpan Interval = TimeSpan.FromMinutes(30);
     private static readonly TimeSpan RefreshInterval = TimeSpan.FromSeconds(30);
     private static readonly TimeSpan CleanupBudget = TimeSpan.FromSeconds(5);
     private readonly long _origin = clock.GetTimestamp();
@@ -29,6 +29,8 @@ public sealed class RootReconciliationProcessor(
     private readonly Dictionary<long, long> _rearmed = [];
     private readonly Dictionary<long, long> _expedited = [];
     private readonly Dictionary<long, Cadence> _cadence = [];
+    private readonly Dictionary<LocalSettingsStatus, TimeSpan> _settingsNotices = [];
+    private LocalIndexSettings? _lastSettings;
     private TimeSpan _nextCheck;
 
     private TimeSpan Now => clock.GetElapsedTime(_origin);
@@ -100,6 +102,8 @@ public sealed class RootReconciliationProcessor(
             ScheduleCheck(recovery.Due);
         }
 
+        LocalIndexSettings? effective = await ReadEffectiveSettingsAsync(token).ConfigureAwait(false);
+        TimeSpan interval = TimeSpan.FromMinutes(effective?.IntervalMinutes ?? LocalIndexSettings.MaximumInterval);
         IReadOnlyList<RootReconciliationState> states = await jobs.ReadRootWorkAsync(eligible.Keys, token)
             .ConfigureAwait(false);
         bool admitted = false;
@@ -113,11 +117,13 @@ public sealed class RootReconciliationProcessor(
             DateTimeOffset utc = clock.GetUtcNow();
             TimeSpan now = Now;
             if (!_cadence.TryGetValue(state.RootId, out Cadence cadence) || cadence.Policy != state.PolicyRevision
-                || cadence.Generation != state.Generation || cadence.Finish != state.FinishedAt)
+                || cadence.Generation != state.Generation || cadence.Finish != state.FinishedAt
+                || cadence.SettingsRevision != effective?.Revision || cadence.Interval != interval)
             {
-                DateTimeOffset due = (state.FinishedAt ?? utc) + Interval;
+                bool policyChanged = state.FinishedAt.HasValue && state.ScanPolicyRevision < state.PolicyRevision;
+                DateTimeOffset due = policyChanged ? utc : (state.FinishedAt ?? utc) + interval;
                 cadence = new(state.PolicyRevision, state.Generation, state.FinishedAt, due,
-                    now + BoundInterval(due - utc));
+                    now + BoundInterval(due - utc, interval), effective?.Revision, interval);
                 _cadence[state.RootId] = cadence;
             }
 
@@ -444,8 +450,29 @@ public sealed class RootReconciliationProcessor(
 
     private void ScheduleCheck(TimeSpan due) => _nextCheck = Min(_nextCheck, due);
 
-    private static TimeSpan BoundInterval(TimeSpan wait) =>
-        wait < TimeSpan.Zero ? TimeSpan.Zero : Min(wait, Interval);
+    private async Task<LocalIndexSettings?> ReadEffectiveSettingsAsync(CancellationToken token)
+    {
+        LocalSettingsRead read = await settings.ReadAsync(token).ConfigureAwait(false);
+        if (read is { Status: LocalSettingsStatus.Current, Settings: { } valid })
+        {
+            return _lastSettings = valid;
+        }
+
+        TimeSpan now = Now;
+        if (!_settingsNotices.TryGetValue(read.Status, out TimeSpan nextNotice) || now >= nextNotice)
+        {
+            _settingsNotices[read.Status] = now + TimeSpan.FromMinutes(5);
+            observeSettingsFault?.Invoke(read.Status);
+        }
+        if (read.Status != LocalSettingsStatus.Busy)
+        {
+            _lastSettings = null;
+        }
+        return _lastSettings;
+    }
+
+    private static TimeSpan BoundInterval(TimeSpan wait, TimeSpan interval) =>
+        wait < TimeSpan.Zero ? TimeSpan.Zero : Min(wait, interval);
 
     private static TimeSpan Min(TimeSpan a, TimeSpan b) => a <= b ? a : b;
 
@@ -460,7 +487,7 @@ public sealed class RootReconciliationProcessor(
     private sealed record Candidate(RootMarker Marker, DateTimeOffset Due, bool Expedite);
 
     private readonly record struct Cadence(long Policy, long? Generation, DateTimeOffset? Finish,
-        DateTimeOffset UtcDue, TimeSpan ElapsedDue);
+        DateTimeOffset UtcDue, TimeSpan ElapsedDue, Guid? SettingsRevision, TimeSpan Interval);
 
     private sealed record Recovery(TimeSpan Due, Candidate? Candidate = null, ScanRun? Run = null,
         RootReconciliationIssue? Issue = null, ScanTerminalReason? Reason = null);

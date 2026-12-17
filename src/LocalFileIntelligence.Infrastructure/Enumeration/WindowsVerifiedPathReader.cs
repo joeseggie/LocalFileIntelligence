@@ -1,4 +1,5 @@
 using System.Runtime.Versioning;
+using LocalFileIntelligence.Application.Enrollment;
 using LocalFileIntelligence.Application.Enumeration;
 using LocalFileIntelligence.Application.Persistence;
 using LocalFileIntelligence.Core.Configuration;
@@ -8,7 +9,7 @@ using Microsoft.Win32.SafeHandles;
 namespace LocalFileIntelligence.Infrastructure.Enumeration;
 
 [SupportedOSPlatform("windows")]
-public sealed class WindowsVerifiedPathReader : IVerifiedPathReader
+public sealed partial class WindowsVerifiedPathReader : IVerifiedPathReader, IExclusionNameVerifier
 {
     private readonly NamedDirectoryPageQuery _query;
     private readonly Func<SafeFileHandle, string, SafeFileHandle> _openFile;
@@ -238,7 +239,7 @@ public sealed class WindowsVerifiedPathReader : IVerifiedPathReader
         }
     }
 
-    private enum NamedMatch { Missing, Ambiguous, Unique }
+    private enum NamedMatch { Missing, Ambiguous, KeyMismatch, Unique }
 
     private NamedMatch FindUnique(SafeFileHandle parent, string name, string key, CancellationToken token,
         out WindowsDirectoryRecord found)
@@ -259,10 +260,15 @@ public sealed class WindowsVerifiedPathReader : IVerifiedPathReader
             return NamedMatch.Missing;
         }
 
-        return !found.Name.AsSpan().ContainsAny('\\', '/')
-            && IndexEntryPath.IsValid(found.Name)
-            && found.Name.ToUpperInvariant() == key && !cursor.TryReadNext(out _, token)
-            ? NamedMatch.Unique : NamedMatch.Ambiguous;
+        if (found.Name.AsSpan().ContainsAny('\\', '/') || !IndexEntryPath.IsValid(found.Name))
+        {
+            return NamedMatch.Ambiguous;
+        }
+        if (found.Name.ToUpperInvariant() != key)
+        {
+            return NamedMatch.KeyMismatch;
+        }
+        return cursor.TryReadNext(out _, token) ? NamedMatch.Ambiguous : NamedMatch.Unique;
 
         int Query(SafeFileHandle handle, Span<byte> buffer, out nuint bytes)
         {

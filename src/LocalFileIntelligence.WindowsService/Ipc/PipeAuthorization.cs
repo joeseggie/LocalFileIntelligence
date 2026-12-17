@@ -11,7 +11,8 @@ using Microsoft.Data.Sqlite;
 namespace LocalFileIntelligence.WindowsService.Ipc;
 
 internal sealed record VerifiedPipeClient(IpcCredential Credential, DeclaredLocality Locality);
-internal sealed record PipeRequestContext(Guid SessionId, long ClientId, IpcEndpoint Endpoint, IReadOnlyList<IpcRootGrant> Grants);
+internal sealed record PipeRequestContext(Guid SessionId, long ClientId, IpcEndpoint Endpoint,
+    IReadOnlyList<IpcRootGrant> Grants, IpcCredential Credential);
 
 internal enum PipeScopeKind { Root, File, Aggregate }
 internal readonly record struct PipeRootAccess(long RootId, bool Content = false);

@@ -744,7 +744,7 @@ public sealed partial class NamedPipeClientTests
             peer.Pipe.Dispose();
             IpcClientException failure = await FailsAsync(IpcClientFailureKind.Disconnected, () => pending);
             Assert.True(failure.OutcomeUnknown);
-            Assert.Contains("Refresh the managed roots", failure.Message);
+            Assert.Contains("Reload the affected state", failure.Message);
         }
         else
         {
@@ -754,7 +754,7 @@ public sealed partial class NamedPipeClientTests
             if (scenario == "after-write")
             {
                 Assert.True(Assert.IsType<IpcControlCanceledException>(failure).OutcomeUnknown);
-                Assert.Contains("Refresh the managed roots", failure.Message);
+                Assert.Contains("Reload the affected state", failure.Message);
             }
             else
             {
@@ -787,6 +787,8 @@ public sealed partial class NamedPipeClientTests
         [
             typeof(NamedPipeClient), typeof(IpcClientException), typeof(IpcControlCanceledException), typeof(IpcClientFailureKind),
             typeof(DashboardStatusReader), typeof(DashboardReadOutcome), typeof(DashboardReadState),
+            typeof(OwnerSettingsClient), typeof(IOwnerSettingsClient), typeof(OwnerSettingsOutcome<>), typeof(OwnerSettingsStatus),
+            typeof(ExclusionEdits), typeof(ExclusionDraftIssue), typeof(ExclusionDraftPreview),
         ];
         Type[] actual = typeof(NamedPipeClient).Assembly.GetExportedTypes()
             .Where(type => type.Namespace == typeof(NamedPipeClient).Namespace).ToArray();
@@ -794,6 +796,7 @@ public sealed partial class NamedPipeClientTests
         Assert.Equal(new[] { typeof(SecurityIdentifier), typeof(IpcEndpoint), typeof(Guid?) },
             Assert.Single(typeof(NamedPipeClient).GetConstructors()).GetParameters().Select(parameter => parameter.ParameterType));
         Assert.Empty(Assert.Single(typeof(DashboardStatusReader).GetConstructors()).GetParameters());
+        Assert.Empty(Assert.Single(typeof(OwnerSettingsClient).GetConstructors()).GetParameters());
     }
 
     private static NamedPipeClient NewAdapter(Fixture fixture, IpcEndpoint endpoint, PipeClientHooks? hooks = null) =>

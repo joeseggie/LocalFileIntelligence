@@ -9,7 +9,7 @@ using static LocalFileIntelligence.IntegrationTests.FtsAssertions;
 
 namespace LocalFileIntelligence.IntegrationTests;
 
-public sealed class SqliteIndexRootRepositoryTests
+public sealed partial class SqliteIndexRootRepositoryTests
 {
     private const string FixtureProfileId = "33333333-3333-4333-8333-333333333333";
     private const string FixtureSessionId = "synthetic-session";
@@ -252,6 +252,7 @@ public sealed class SqliteIndexRootRepositoryTests
         await Assert.ThrowsAsync<InvalidOperationException>(() =>
             roots.ReplaceExclusionsAsync(root.Id, root.PolicyRevision - 1, [new("new.txt", false)], root.CreatedAt));
         await Assert.ThrowsAsync<IndexRootReadException>(() => roots.GetExclusionsAsync(root.Id, root.PolicyRevision));
+        Assert.Equal(new OwnerPolicyRead(OwnerPolicyStatus.Malformed), await roots.ReadOwnerPolicyAsync(root.Id, default));
 
         IndexRoot repaired = await roots.ReplaceExclusionsAsync(root.Id, root.PolicyRevision, [new("new.txt", false)],
             root.UpdatedAt.AddSeconds(1));

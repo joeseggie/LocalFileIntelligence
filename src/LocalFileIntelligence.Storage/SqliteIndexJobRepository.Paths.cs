@@ -58,11 +58,7 @@ public sealed partial class SqliteIndexJobRepository
         await using SqliteConnectionLease writer = await _connectionFactory.OpenWriterAsync(token).ConfigureAwait(false);
         await using SqliteTransaction tx = writer.Connection.BeginTransaction(deferred: false);
         IndexRoot? root = await SqliteIndexRootRepository.GetByIdAsync(writer.Connection, tx, rootId, token).ConfigureAwait(false);
-        if (root is not
-            {
-                Enabled: true, Status: IndexRootStatus.Pending or IndexRootStatus.Ready
-            or IndexRootStatus.Scanning or IndexRootStatus.Error
-            } || root.PolicyRevision != policyRevision)
+        if (root is null || !CanAdmitRootMarker(root) || root.PolicyRevision != policyRevision)
         {
             return PathBatchOutcome.NotAdmitted;
         }
@@ -72,7 +68,7 @@ public sealed partial class SqliteIndexJobRepository
         if (root.Status == IndexRootStatus.Error || root.CacheState != RootCacheState.Current || distinct.Any(key =>
             IndexEntryPath.HasShortAliasComponent(key) || rules.MatchKey(key) != ExclusionMatch.None))
         {
-            ReconcileEnqueueOutcome rootOutcome = await EnqueueRootMarkerAsync(tx, rootId, policyRevision, requestedAt, token)
+            ReconcileEnqueueOutcome rootOutcome = await AdmitRootMarkerAsync(tx, rootId, policyRevision, requestedAt, token)
                 .ConfigureAwait(false);
             if (rootOutcome != ReconcileEnqueueOutcome.NotAdmitted)
             {
@@ -308,7 +304,7 @@ public sealed partial class SqliteIndexJobRepository
         {
             const string marker = "path_root_marker";
             tx.Save(marker);
-            if (await EnqueueRootMarkerAsync(tx, slot.RootId, slot.Policy, _clock.GetUtcNow(), token).ConfigureAwait(false)
+            if (await AdmitRootMarkerAsync(tx, slot.RootId, slot.Policy, _clock.GetUtcNow(), token).ConfigureAwait(false)
                 != ReconcileEnqueueOutcome.Queued)
             {
                 tx.Rollback(marker);
@@ -636,12 +632,6 @@ public sealed partial class SqliteIndexJobRepository
 
         return expired.Count;
     }
-
-    private static async Task<ReconcileEnqueueOutcome> EnqueueRootMarkerAsync(
-        SqliteTransaction tx, long rootId, long policy, DateTimeOffset now, CancellationToken token) =>
-        ReconcileOutcome(await EnqueueCoreAsync(PathConnection(tx), tx,
-            new(rootId, null, IndexJobType.Reconcile, IRootReconciliationScheduler.DedupeKey, PathPriority, now, now, null, policy),
-            forRootReconciliation: true, token).ConfigureAwait(false));
 
     private static async Task InsertPathAsync(SqliteTransaction tx, long rootId, long policy, string key, string now,
         string due, int cooldown, bool automatic, bool pacingOnly, CancellationToken token, int attempts = 0, string? error = null)

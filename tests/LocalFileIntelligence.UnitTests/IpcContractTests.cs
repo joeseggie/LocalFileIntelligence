@@ -27,14 +27,15 @@ public sealed class IpcContractTests
     [Fact]
     public void DashboardRoundTripsOnlyTheRedactedProjection()
     {
-        Assert.Equal(new IpcProtocolVersion(1, 1), CurrentVersion);
+        Assert.Equal(new IpcProtocolVersion(1, 2), CurrentVersion);
         Assert.IsType<GetDashboardStatusRequest>(RoundTripRequest(DashboardOperation, new GetDashboardStatusRequest()));
         byte[] body = SuccessBody(DashboardOperation, DashboardResultJson, minor: 1);
         var parsed = IpcJson.ReadResponse<GetDashboardStatusResult>(body, IpcEndpoint.Control, DashboardOperation, RequestId);
-        Assert.Equal(CurrentVersion, parsed.ProtocolVersion);
-        Assert.Equal(DashboardHealth.Degraded, Assert.IsType<GetDashboardStatusResult>(parsed.Result).Snapshot?.Health);
+        Assert.Equal(new IpcProtocolVersion(1, 1), parsed.ProtocolVersion);
+        var result = Assert.IsType<GetDashboardStatusResult>(parsed.Result);
+        Assert.Equal(DashboardHealth.Degraded, result.Snapshot?.Health);
         using JsonDocument expected = JsonDocument.Parse(DashboardResultJson);
-        using JsonDocument encoded = JsonDocument.Parse(IpcJson.WriteResponse(parsed, IpcEndpoint.Control, DashboardOperation, CorrelationId));
+        using JsonDocument encoded = JsonDocument.Parse(IpcJson.WriteResponse(Success(result), IpcEndpoint.Control, DashboardOperation, CorrelationId));
         Assert.True(JsonElement.DeepEquals(expected.RootElement, encoded.RootElement.GetProperty("result")));
     }
 
@@ -100,13 +101,14 @@ public sealed class IpcContractTests
     }
 
     [Fact]
-    public void OnlyTheDashboardAndManagedRootListOptIntoReadOnlyControlSemantics()
+    public void OnlyOwnerReadsOptIntoReadOnlyControlSemantics()
     {
         string[] readOnly = typeof(ControlOperations).GetFields()
             .Select(field => Assert.IsType<string>(field.GetRawConstantValue()))
             .Where(name => Assert.IsType<IpcOperation>(IpcOperation.Find(name)).IsReadOnly)
             .Order(StringComparer.Ordinal).ToArray();
-        Assert.Equal(new[] { DashboardOperation, ControlOperations.ListManagedRoots }, readOnly);
+        Assert.Equal(new[] { DashboardOperation, ControlOperations.GetLocalSettings, ControlOperations.GetRootExclusions,
+            ControlOperations.ListManagedRoots }, readOnly);
     }
 
     [Theory]
@@ -688,9 +690,10 @@ public sealed class IpcContractTests
     [Fact]
     public void PinnedRequestRejectsVersionDriftBeforeBindingAnUnknownPayloadField()
     {
-        var decoded = IpcJson.ReadRequest(RequestBody(QueryOperations.SearchFiles, """{"query":"synthetic","future":true}""", minor: 2),
-            IpcEndpoint.Query, CurrentVersion, CorrelationId, new(new(1, 2)));
-        Assert.Equal(new IpcProtocolVersion(1, 2), decoded.OfferedVersion);
+        IpcProtocolVersion future = CurrentVersion with { Minor = CurrentVersion.Minor + 1 };
+        var decoded = IpcJson.ReadRequest(RequestBody(QueryOperations.SearchFiles, """{"query":"synthetic","future":true}""", minor: future.Minor),
+            IpcEndpoint.Query, CurrentVersion, CorrelationId, new(future));
+        Assert.Equal(future, decoded.OfferedVersion);
         var rejected = Assert.IsType<IpcRequestReadResult.Rejected>(decoded.Outcome);
         Assert.Equal(RequestId, rejected.RequestId);
         Assert.Equal(IpcErrorCodes.ProtocolVersionMismatch, rejected.Error.Code);
