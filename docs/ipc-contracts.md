@@ -397,8 +397,10 @@ canonical replacement. Work is capped at 50,000 live row transitions per edit.
 The result reports `unchanged`, `queued` or `deferred`. `queued` means a marker was
 durably admitted, not that scanning or publication has finished. `deferred`
 means the rules were saved for an ineligible root without admitting a marker.
-Re-read the affected state on a new authenticated connection after an uncertain
-save. Settings do not enable a root or change its grants.
+After an uncertain save, re-read the affected state on a new authenticated
+connection rather than replaying the edit. After a revision conflict, reload
+the affected settings or policy and review the draft before saving again.
+Settings do not enable a root or change its grants.
 
 ## Dashboard status
 
@@ -463,9 +465,12 @@ Handlers must classify failures without matching exception text. Owner-only
 codes (`ROOT_PATH_UNSUPPORTED`, `ROOT_STORAGE_OVERLAP`, `ROOT_OVERLAP`,
 `ROOT_VERIFICATION_FAILED`, `ROOT_STATE_CONFLICT`, `CONTROL_TIMEOUT`, the
 settings/policy codes above and `EXCLUSION_PATH_UNVERIFIED`) cannot be
-sent on the query endpoint. If received there, the codec substitutes
-`SERVICE_UNAVAILABLE` with its standard redacted message, `retryable:false`
-and the original correlation ID before returning the error to the query client.
+sent on the query endpoint. If a well-formed owner-only error without rule
+detail is received there, the codec substitutes `SERVICE_UNAVAILABLE` with its
+standard redacted message, `retryable:false` and the original correlation ID.
+Rule detail on a query response instead makes the response invalid; it is not
+substituted. `EXCLUSION_PATH_UNVERIFIED` also requires rule detail, so omitting
+it makes that response invalid.
 Only a correlated IPC 1.2+ `replace_root_exclusions` error may include
 `exclusionRule: {index, reason}` for `EXCLUSION_PATH_UNVERIFIED`. The index is
 the zero-based input row (0-255). The fixed reason is `invalid`, `alias`, `missing`,
