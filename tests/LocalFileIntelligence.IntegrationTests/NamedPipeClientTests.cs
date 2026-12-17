@@ -788,7 +788,7 @@ public sealed partial class NamedPipeClientTests
             typeof(NamedPipeClient), typeof(IpcClientException), typeof(IpcControlCanceledException), typeof(IpcClientFailureKind),
             typeof(DashboardStatusReader), typeof(DashboardReadOutcome), typeof(DashboardReadState),
             typeof(OwnerSettingsClient), typeof(IOwnerSettingsClient), typeof(OwnerSettingsOutcome<>), typeof(OwnerSettingsStatus),
-            typeof(ExclusionEdits), typeof(ExclusionDraftIssue), typeof(ExclusionDraftPreview),
+            typeof(ExclusionEdits), typeof(ExclusionDraftIssue), typeof(ExclusionDraftPreview), typeof(LocalSettingsEdits),
         ];
         Type[] actual = typeof(NamedPipeClient).Assembly.GetExportedTypes()
             .Where(type => type.Namespace == typeof(NamedPipeClient).Namespace).ToArray();
