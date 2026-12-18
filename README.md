@@ -118,6 +118,11 @@ headless workflow controllers, not rendered pages, a native picker, or window
 lifecycle integration. Installed clients fail closed without supported
 credential provisioning.
 
+LFI-065 adds a headless [Desktop tray policy](docs/decisions/030-desktop-tray-lifecycle.md)
+for Open, hide, redacted status, UI-only Exit, and duplicate launches. Synthetic foreground
+tests exercise continued indexing and reconnect after hide and Exit. There is no rendered
+tray or activation integration yet; both #42 acceptance checks remain open pending #37.
+
 `McpServer` fails explicitly until Phase 8; Desktop is still a library.
 
 ## Build and run
@@ -159,7 +164,7 @@ failure codes `4`-`9` are listed in the [CLI specification](docs/technical-speci
 | --- | --- |
 | [Technical specification](docs/technical-specification.md) | User-supplied baseline, scope, limits, and working-index acceptance criteria |
 | [Architecture](docs/architecture.md) | Components, project references, identity, IPC, and pipeline |
-| [Architecture decisions](docs/decisions/README.md) | ADRs for the architecture and implemented boundaries (through ADR-029) |
+| [Architecture decisions](docs/decisions/README.md) | Platform, storage, IPC, and Desktop decisions |
 | [Database design](docs/database-design.md) | Initial tables, ISO 8601 timestamps, FTS5, and migration rules |
 | [IPC contracts](docs/ipc-contracts.md) | Internal v1 wire protocol, session handshakes, operations, and errors |
 | [MCP contracts](docs/mcp-contracts.md) | Nine read-only tools, three resources, three prompts, and privacy boundaries |

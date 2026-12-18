@@ -19,8 +19,31 @@ before any test runs, matching the standard service account in ADR-016. Without 
 elevated shell or CI runner creates Administrators-owned storage files that installed mode
 rejects. Production code never changes its token.
 
-Desktop is a boundary-only library until LFI-060; McpServer exits with a clear error
-until Phase 8. Follow `docs/backlog.json` for scope and dependencies.
+Desktop is a library with headless dashboard and tray policies until the LFI-060
+WinUI shell is available. McpServer exits with a clear error until Phase 8.
+Follow `docs/backlog.json` for scope and dependencies.
+
+## Pending interactive tray checks
+
+The headless LFI-065 tests cover duplicate-launch policy, shutdown, and authenticated
+status refresh against a synthetic foreground worker. After the LFI-060 shell
+is wired, exercise the native icon in an isolated standard-user Windows 11 x64
+session:
+
+- Open from Win+B, the keyboard and mouse; check the status name with Narrator,
+  tray overflow, themes, high contrast, and per-monitor DPI.
+- Close or minimize and restore the same window. Burst-launch before readiness
+  and while hidden; check single-icon recovery after Explorer restart, activation
+  during Exit, redirect failure feedback, and refusal of elevated launches. Verify
+  that redirected arguments (including `--exit`) cannot do anything other than Open.
+- Verify that Exit removes the icon and process, a relaunch restores a fresh
+  status read, and session shutdown does not hide to the tray. Test Explorer
+  restart and sign-out only in the isolated session.
+
+Close hides when the icon is available; **Exit** ends Desktop without stopping the
+worker. Installed owner credentials remain gated by LFI-083. Report native checks
+and installed-worker evidence separately from the headless test results; do not
+install a service or enable real-folder indexing for this issue.
 
 ## Foreground worker
 

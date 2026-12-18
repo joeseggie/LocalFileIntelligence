@@ -112,6 +112,9 @@ non-disclosing failures. Same-user tests do not prove installed SCM, cross-user,
 remote, or lookalike rejection; the [approved VM gate](development-guide.md#approved-ipc-identity-vm-checks)
 remains open.
 
+Desktop activation from another process of the same user is untrusted, means only
+Open, and grants nothing; see [ADR-030](decisions/030-desktop-tray-lifecycle.md).
+
 ## Root consent and revocation
 
 Consent identifies an exact root, its canonical identity, and the current policy.

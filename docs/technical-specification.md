@@ -608,6 +608,28 @@ the redacted projection or an explicit phase-only failure. The headless Desktop
 controller schedules reads off-thread and cancels and drains local work on
 close. This is not a rendered or provisioned dashboard.
 
+## Desktop tray outcomes
+
+LFI-065 implements headless lifecycle and activation policy. Native activation,
+notification-area and session callbacks are pending the LFI-060 shell. Launch
+outcomes `Primary` and `Redirected` are successful. Exit outcome `Completed`
+means the Desktop client drained; it says nothing about worker state.
+
+| Outcome | Stable code |
+| --- | --- |
+| Launch `ElevationUnsupported` | `DESKTOP_ELEVATION_UNSUPPORTED` |
+| Launch `RedirectFailed` | `DESKTOP_ACTIVATION_REDIRECT_FAILED` |
+| Launch `RedirectTimedOut` | `DESKTOP_ACTIVATION_REDIRECT_TIMEOUT` |
+| Exit `Failed` | `DESKTOP_SHUTDOWN_FAILED` |
+| Exit `TimedOut` | `DESKTOP_SHUTDOWN_TIMEOUT` |
+
+Expected tray registration or update failures report `DESKTOP_TRAY_UNAVAILABLE`.
+An activation rejected by the dispatcher reports `DESKTOP_ACTIVATION_DISPATCH_UNAVAILABLE`.
+The headless policy returns a typed result or reports the stable code to its caller,
+not to a persistent Desktop sink. The future executable returns nonzero for refused
+launch or a failed secondary redirect and uses neutral text, never exception details.
+See [ADR-030](decisions/030-desktop-tray-lifecycle.md).
+
 ## Initial engineering limits
 
 These are implementation defaults/targets to validate in the owning issues, not
@@ -645,7 +667,7 @@ by Phase 0** and must be exercised in an isolated Windows environment:
 4. Recursively index its files and directories.
 5. Persist metadata in SQLite.
 6. Show counts and state in the dashboard.
-7. Close the desktop.
+7. Exit the desktop app (Close only hides to the tray when available).
 8. Modify files and verify incremental changes with the UI closed.
 9. Restart the service and verify recovery without false deletion.
 10. Confirm no cloud service is required.

@@ -172,6 +172,11 @@ work on hide or close without sending a service command. Activity reads redacted
 history separately from live dashboard status and can provide a narrow
 last-reported SCM startup hint after an installed connection fails. Rendering
 and actual window integration depend on LFI-060; deployed access depends on LFI-083.
+LFI-065 adds [headless tray and instance policy](decisions/030-desktop-tray-lifecycle.md)
+on top of the dashboard controller. Status reads pause while hidden; Exit drains only the
+Desktop client. Native activation, tray registration and interactive checks remain
+unwired until the LFI-060 shell is available.
+
 LFI-054 cancels work on detected peer loss, bounds terminal replies and drains
 pending work before slot reuse or storage disposal. Phase 5 still needs
 [approved Windows VM evidence](development-guide.md#approved-ipc-identity-vm-checks)
