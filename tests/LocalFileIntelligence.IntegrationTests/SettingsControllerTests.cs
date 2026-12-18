@@ -365,7 +365,7 @@ public sealed class SettingsControllerTests
         {
             polled.TrySetResult();
             return Task.FromResult(new DashboardReadOutcome(DashboardReadState.Starting));
-        }, clock, action => { action(); return true; }, gate);
+        }, clock, action => { action(); return true; }, OwnerControlAdmission.Shared, gate);
         dashboard.SetVisible(true);
         await armed.Task.WaitAsync(test.Token);
         Assert.False(polled.Task.IsCompleted);

@@ -1,6 +1,6 @@
-# ADR-027: Owner settings and verified exclusions
+# ADR-031: Owner settings and verified exclusions
 
-Status: LFI-066 (#43). Extends ADR-024 through ADR-026; supersedes ADR-023's
+Status: LFI-066 (#43). Extends ADR-024 through ADR-027; supersedes ADR-023's
 exclusion-edit deferral and ADR-021's fixed periodic interval.
 
 ## Decision

@@ -24,7 +24,6 @@ internal sealed class SqliteIpcAuthorizationReader(SqliteConnectionFactory facto
         BindCredential(command, credential);
         return await command.ExecuteScalarAsync(token).ConfigureAwait(false) is 1L;
     }
-
     public async Task<IpcCredential?> FindCredentialAsync(string profileId, CancellationToken cancellationToken)
     {
         await using SqliteConnectionLease lease = await OpenReaderAsync(cancellationToken).ConfigureAwait(false);

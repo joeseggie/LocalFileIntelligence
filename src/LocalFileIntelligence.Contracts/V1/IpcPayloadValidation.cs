@@ -12,8 +12,10 @@ internal static class IpcPayloadValidation
     internal static bool IsRequest(object? value) => value switch
     {
         OpenSessionRequest request => IsProfile(request.ProfileId) && IsCapability(request.Capability),
-        GetIndexStatusRequest or ListIndexRootsRequest or GetRecentActivityRequest or GetDashboardStatusRequest
-            or GetLocalSettingsRequest => true,
+        GetIndexStatusRequest or ListIndexRootsRequest or GetRecentActivityRequest or GetDashboardStatusRequest => true,
+        GetOwnerActivityRequest request => Enum.IsDefined(request.View) && Enum.IsDefined(request.Filter)
+            && request.BeforeId >= 0 && request.Limit is >= 1 and <= IpcLimits.MaxOwnerActivityRows,
+        GetLocalSettingsRequest => true,
         SearchFilesRequest request => Query(request.Query) && RootIds(request.RootIds) && Extensions(request.Extensions)
             && Page(request.Limit, request.Offset, request.ExpectedIndexRevision),
         SearchContentRequest request => Query(request.Query) && RootIds(request.RootIds)
@@ -74,6 +76,7 @@ internal static class IpcPayloadValidation
             && group.Truncated == (group.TotalFiles > group.Files.Count)),
         GetRecentActivityResult result => List(result.Events, 100, item => Activity(item, writing)),
         GetDashboardStatusResult result => Dashboard(result),
+        GetOwnerActivityResult result => OwnerActivity(result),
         ListManagedRootsResult result => List(result.Roots, MaxRoots, Managed)
             && OrderedRootIds(result.Roots, result.NextAfterRootId),
         ManagedRoot result => Managed(result),
@@ -287,5 +290,101 @@ internal static class IpcPayloadValidation
         }
 
         return nextId is null || (last > 0 && last == nextId);
+    }
+
+    internal static bool MatchesOwnerActivityRequest(GetOwnerActivityRequest request, GetOwnerActivityResult result)
+    {
+        if (result.View != request.View || result.Filter != request.Filter)
+        {
+            return false;
+        }
+
+        if (result.Page is not { } page)
+        {
+            return true;
+        }
+
+        (int count, long? first, long? last) = page.Scans is { } scans
+            ? (scans.Count, scans.FirstOrDefault()?.Id, scans.LastOrDefault()?.Id)
+            : page.Jobs is { } jobs ? (jobs.Count, jobs.FirstOrDefault()?.Id, jobs.LastOrDefault()?.Id) : (0, null, null);
+        return count <= request.Limit && (request.BeforeId == 0 || (first < request.BeforeId || first is null)
+            && (page.NextBeforeId < request.BeforeId || page.NextBeforeId is null))
+            && (page.NextBeforeId is not { } next || (count == request.Limit ? next == last
+                : request.Filter == OwnerActivityFilter.RecordedFailures));
+    }
+
+    private static bool OwnerActivity(GetOwnerActivityResult result)
+    {
+        if (!Enum.IsDefined(result.View) || !Enum.IsDefined(result.Filter))
+        {
+            return false;
+        }
+
+        if (result.Page is not { } page)
+        {
+            return result.Unavailable is { } issue && Enum.IsDefined(issue);
+        }
+
+        if (result.Unavailable is not null)
+        {
+            return false;
+        }
+
+        bool failures = result.Filter == OwnerActivityFilter.RecordedFailures;
+        return result.View == OwnerActivityView.Scans
+            ? page.Jobs is null && page.Scans is { } scans
+                && List(scans, IpcLimits.MaxOwnerActivityRows, scan => OwnerScan(scan, page.EvaluatedAt, failures))
+                && DescendingActivityIds(scans.Select(static scan => scan.Id), page.NextBeforeId, failures)
+            : page.Scans is null && page.Jobs is { } jobs
+                && List(jobs, IpcLimits.MaxOwnerActivityRows, job => OwnerJob(job, page.EvaluatedAt, failures))
+                && DescendingActivityIds(jobs.Select(static job => job.Id), page.NextBeforeId, failures);
+    }
+
+    private static bool OwnerScan(OwnerScanActivity scan, DateTimeOffset now, bool failures) =>
+        scan.RootId > 0 && Enum.IsDefined(scan.Kind) && Enum.IsDefined(scan.Status) && Enum.IsDefined(scan.Reason)
+        && (!failures || scan.Status is OwnerScanStatus.Incomplete or OwnerScanStatus.Failed)
+        && (scan.Status == OwnerScanStatus.Running) == (scan.CompletedAt is null)
+        && (scan.CompletedAt is null || scan.CompletedAt >= scan.StartedAt)
+        && scan.ClockSkew == (scan.Status == OwnerScanStatus.Running && scan.StartedAt > now)
+        && scan.CorrelationId != Guid.Empty
+        && (!scan.VerifiedEnd || scan.Status == OwnerScanStatus.Completed && scan.CorrelationId is not null)
+        && scan.FilesDiscovered >= 0 && scan.FilesProcessed >= 0 && scan.FilesFailed >= 0;
+
+    private static bool OwnerJob(OwnerJobActivity job, DateTimeOffset now, bool failures)
+    {
+        if (job.RootId <= 0 || job.Attempts < 0 || !Enum.IsDefined(job.Kind) || !Enum.IsDefined(job.State)
+            || !Enum.IsDefined(job.Reason) || failures && job.State != OwnerJobState.Failed)
+        {
+            return false;
+        }
+
+        if (job.State is OwnerJobState.RetryWaiting or OwnerJobState.RetryDue)
+        {
+            return job.Attempts > 0 && job.CompletedAt is null && job.NextRetryAt is { } retry
+                && (retry > now) == (job.State == OwnerJobState.RetryWaiting);
+        }
+
+        return job.NextRetryAt is null && (job.State switch
+        {
+            OwnerJobState.Queued => job.CompletedAt is null && job.Attempts == 0,
+            OwnerJobState.Reserved or OwnerJobState.RunningLease or OwnerJobState.ExpiredLease => job.CompletedAt is null,
+            _ => true,
+        });
+    }
+
+    private static bool DescendingActivityIds(IEnumerable<long> ids, long? next, bool filtered)
+    {
+        long? last = null;
+        foreach (long id in ids)
+        {
+            if (id <= 0 || id >= last)
+            {
+                return false;
+            }
+
+            last = id;
+        }
+
+        return next is null || next > 0 && (filtered ? last is null || next <= last : next == last);
     }
 }

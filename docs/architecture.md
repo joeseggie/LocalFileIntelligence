@@ -112,8 +112,10 @@ retirement and cache fencing.
 
 Selected roots do not automatically grant an agent access. Query credentials have
 per-root metadata/content grants resolved by the service. LFI-053 checks those at
-admission and before releasing a declared reply scope; real query handlers and their
-object-specific checks are not yet wired.
+admission and before releasing a declared reply scope. LFI-063 uses those grants
+for [indexed directory browse](decisions/028-grant-scoped-directory-browse.md).
+Application resolves and rechecks indexed visibility in short SQLite snapshots;
+Infrastructure verifies the indexed names through native handles between reads.
 
 Content search, excerpts, raw supported-text reads, hashes, and duplicate groups require
 content consent because even matching without an excerpt can disclose source content.
@@ -140,18 +142,21 @@ retires the pair and triggers bounded retries without stopping indexing.
 - [ADR-024](decisions/024-ipc-identity-and-authorization.md) verifies the connected
   Windows peer and server and adds separate query and control credentials. Only the
   service reads their digests and grants from SQLite; the client must verify the server
-  before loading a capability. Provisioning and DPAPI are deferred. Owner control
-  serves the [dashboard](decisions/026-owner-dashboard-status.md), root listing,
-  and [local settings and exclusions](decisions/027-owner-settings-and-exclusions.md).
-  Index queries and other root controls remain unwired.
+  before loading a capability. Provisioning and DPAPI are deferred. The
+  read-only [owner dashboard](decisions/026-owner-dashboard-status.md),
+  [owner activity](decisions/029-owner-activity.md), and
+  [owner root controls](decisions/027-owner-root-management.md) are wired, as
+  are the four [directory-browse operations](ipc-contracts.md#directory-browse)
+  and [local settings and exclusions](decisions/031-owner-settings-and-exclusions.md).
+  Pause, search, content reads, and other query handlers remain unwired.
 - Frame: 4-byte little-endian length followed by UTF-8 JSON. Check length before
   allocation; maximum 1 MiB/frame and 64 KiB/request payload.
 - Request envelope: `protocolVersion`, `requestId` (UUID), `operation`, `payload`.
   Responses match the ID and echo the operation on success, or carry a stable
   error. [ADR-025](decisions/025-ipc-negotiation-and-request-lifecycle.md) pins the
   same-major handshake selection in both directions and rejects version drift.
-  IPC 1.1 adds `get_dashboard_status`; 1.2 adds local settings and exclusion
-  edits. The now-hosted root listing keeps its 1.0 contract.
+  IPC 1.1 adds `get_dashboard_status`; IPC 1.2 adds `get_owner_activity` and
+  local settings and exclusion edits without changing earlier pins and wire payloads.
 - Four query slots and two control slots, one in-flight request per connection,
   no application accept queue. Both use a 10-second request deadline and reuse
   healthy handles across disconnects. See [runtime behavior](ipc-contracts.md#hosted-transport).
@@ -161,10 +166,18 @@ LFI-052 provides a Windows-only async Infrastructure client with a fixed endpoin
 bounded deadlines and explicit reconnect, plus opt-in foreground instance routing.
 Installed verification checks the handle's descriptor and read-only SCM identity;
 foreground verification also needs a trusted live process handle and is test-only.
-The Desktop dashboard reader uses the installed control endpoint. Its headless
-controller uses a short-lived connection per refresh and cancels local work on
-hide or close without sending a service command. Rendering and actual window
-integration depend on LFI-060; deployed access depends on LFI-083.
+The headless Desktop dashboard, activity, and root-management controllers use
+short-lived connections to the installed control endpoint. Dashboard and activity
+reads share a read slot; owner mutations reserve separately. They cancel local
+work on hide or close without sending a service command. Activity reads redacted
+history separately from live dashboard status and can provide a narrow
+last-reported SCM startup hint after an installed connection fails. Rendering
+and actual window integration depend on LFI-060; deployed access depends on LFI-083.
+LFI-065 adds [headless tray and instance policy](decisions/030-desktop-tray-lifecycle.md)
+on top of the dashboard controller. Status reads pause while hidden; Exit drains only the
+Desktop client. Native activation, tray registration and interactive checks remain
+unwired until the LFI-060 shell is available.
+
 LFI-054 cancels work on detected peer loss, bounds terminal replies and drains
 pending work before slot reuse or storage disposal. Phase 5 still needs
 [approved Windows VM evidence](development-guide.md#approved-ipc-identity-vm-checks)

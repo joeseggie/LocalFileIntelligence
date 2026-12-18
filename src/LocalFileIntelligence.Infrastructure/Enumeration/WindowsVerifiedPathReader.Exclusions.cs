@@ -4,6 +4,7 @@ using LocalFileIntelligence.Application.Persistence;
 using LocalFileIntelligence.Core.Configuration;
 using LocalFileIntelligence.Infrastructure.Enrollment;
 using Microsoft.Win32.SafeHandles;
+using static LocalFileIntelligence.Infrastructure.Enumeration.WindowsNamedPath;
 using VerifiedDirectory = LocalFileIntelligence.Infrastructure.Enrollment.WindowsRootDirectoryVerifier.VerifiedDirectory;
 
 namespace LocalFileIntelligence.Infrastructure.Enumeration;

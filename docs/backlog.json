@@ -222,12 +222,12 @@
     {
       "id": "LFI-070", "phase": 7, "title": "Extractor interface", "dependsOn": ["LFI-002", "LFI-013"],
       "scope": "Define local extractor inputs/results, revision/provenance, supported types and explicit failure/budget contracts.",
-      "acceptance": ["Interfaces support cancellation, size/time limits and isolated read-only handle processing.", "No cloud, Office automation or arbitrary path access is embedded in the contract."]
+      "acceptance": ["Interfaces support cancellation, size/time limits and isolated read-only handle processing.", "No cloud, Office automation or arbitrary path access is embedded in the contract.", "Define typed settlement for real extraction failures; do not make Activity depend on raw diagnostics or file_entries.last_error (ADR-029)."]
     },
     {
       "id": "LFI-071", "phase": 7, "title": "Text, Markdown, JSON, XML and CSV extraction", "dependsOn": ["LFI-070", "LFI-023"],
       "scope": "Implement strict local text decoding and bounded isolated extraction for the specified formats.",
-      "acceptance": ["Encoding/BOM/Unicode, oversized content, invalid input and concurrent file changes are covered.", "Restricted-token/handle/network denial and Job Object budgets are tested; XML external entities are disabled."]
+      "acceptance": ["Encoding/BOM/Unicode, oversized content, invalid input and concurrent file changes are covered.", "Restricted-token/handle/network denial and Job Object budgets are tested; XML external entities are disabled.", "Persist terminal extraction failures as failed extract jobs with allowlisted tokens, or update the producer and Activity classifier together. New IPC tokens or semantics need a new minor and a compatible 1.2 fallback (ADR-029)."]
     },
     {
       "id": "LFI-072", "phase": 7, "title": "Source-code extraction", "dependsOn": ["LFI-071"],

@@ -74,10 +74,12 @@ public sealed class WorkerStorageOwner : IDisposable
 
     public SqliteConnectionFactory Factory { get; }
 
-    public bool Overlaps(IndexRoot root)
+    public bool Overlaps(IndexRoot root) => Overlaps(root.Path, root.VolumeIdentity);
+
+    internal bool Overlaps(string canonicalPath, string volumeIdentity)
     {
-        string path = SelectedFolderPath.Normalize(root.Path);
-        return SelectedFolderPath.Overlaps(_volumePath, root.VolumeIdentity + path[3..]);
+        string path = SelectedFolderPath.Normalize(canonicalPath);
+        return SelectedFolderPath.Overlaps(_volumePath, volumeIdentity + path[3..]);
     }
 
     [SupportedOSPlatform("windows")]

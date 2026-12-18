@@ -327,7 +327,7 @@ public sealed partial class BackgroundJobProcessorTests
         };
         BackgroundJobProcessor process = new(jobs, roots, reader, _ => false, new HashSet<long>(), _ => null,
             _ => order.Writer.TryWrite("path"), clock, rootJobs);
-        using CancellationTokenSource stop = new(Wait + Wait);
+        using CancellationTokenSource stop = new(TimeSpan.FromMinutes(2));
         Task running = process.RunAsync(stop.Token);
         try
         {
@@ -355,7 +355,7 @@ public sealed partial class BackgroundJobProcessorTests
             }
         }
 
-        async Task<string> NextAsync() => await order.Reader.ReadAsync(stop.Token);
+        async Task<string> NextAsync() => await order.Reader.ReadAsync(stop.Token).AsTask().WaitAsync(Wait + Wait, stop.Token);
     }
 
     [Fact]

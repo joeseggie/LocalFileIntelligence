@@ -16,6 +16,11 @@ internal readonly record struct PipeServiceStatus(uint Type, uint State, uint Pi
     internal bool IsRunningOwnProcess => Type == 0x10 && State == 4 && Pid != 0;
 }
 
+internal readonly record struct ServiceStartupStatus(uint Type, uint State, uint Win32ExitCode)
+{
+    internal bool IsStoppedOwnProcess => Type == 0x10 && State == 1;
+}
+
 [SupportedOSPlatform("windows")]
 internal static class WindowsPipeIdentity
 {
@@ -193,9 +198,27 @@ internal static class WindowsPipeIdentity
         _ => PipeProcessLiveness.Unavailable,
     };
 
-    private static unsafe PipeServiceStatus? ReadStatus(ScmHandle service) =>
+    internal static ServiceStartupStatus? ObserveStartupStatus(CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        using ScmHandle manager = OpenSCManagerW(null, null, OpenManagerConnect);
+        if (manager.IsInvalid)
+        {
+            return null;
+        }
+
+        using ScmHandle service = OpenServiceW(manager, ServiceName, ServiceQueryStatus);
+        ServiceStatusProcess? status = service.IsInvalid ? null : ReadProcessStatus(service);
+        cancellationToken.ThrowIfCancellationRequested();
+        return status is { } value ? new(value.Type, value.State, value.Win32ExitCode) : null;
+    }
+
+    private static PipeServiceStatus? ReadStatus(ScmHandle service) =>
+        ReadProcessStatus(service) is { } status ? new(status.Type, status.State, status.ProcessId) : null;
+
+    private static unsafe ServiceStatusProcess? ReadProcessStatus(ScmHandle service) =>
         QueryServiceStatusEx(service, 0, out ServiceStatusProcess status, (uint)sizeof(ServiceStatusProcess), out _)
-            ? new(status.Type, status.State, status.ProcessId) : null;
+            ? status : null;
 
     [StructLayout(LayoutKind.Sequential)]
     private unsafe struct SidAndAttributes

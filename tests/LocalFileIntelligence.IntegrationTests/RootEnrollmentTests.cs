@@ -8,6 +8,7 @@ using LocalFileIntelligence.Application.Persistence;
 using LocalFileIntelligence.Core.Configuration;
 using LocalFileIntelligence.Infrastructure.Enrollment;
 using LocalFileIntelligence.Storage;
+using static LocalFileIntelligence.Infrastructure.Enrollment.RootVerificationFailure;
 using static LocalFileIntelligence.IntegrationTests.SqliteConnectionFactoryTests;
 
 namespace LocalFileIntelligence.IntegrationTests;
@@ -112,6 +113,36 @@ public sealed class RootEnrollmentTests : IDisposable
     public void UnsupportedNamesAreRejectedBeforeOpeningAnyDirectory(string path)
     {
         Assert.Throws<FormatException>(() => new WindowsRootDirectoryVerifier().Open(path, CancellationToken.None));
+    }
+
+    [WindowsFact]
+    public void ControlVerificationDistinguishesUnsupportedSelectionsFromLostBindingsAndOwnerFailures()
+    {
+        (Exception Error, RootVerificationFailure Enrollment, RootVerificationFailure Registered)[] cases =
+        [
+            (Verification(DirectoryVerificationIssue.Unsafe), Unsupported, Unsupported),
+            (Verification(DirectoryVerificationIssue.UnsupportedVolume), Unsupported, Unsupported),
+            (Verification(DirectoryVerificationIssue.OfflinePlaceholder), Unsupported, Unsupported),
+            (Verification(DirectoryVerificationIssue.NotDirectory), Unsupported, Unverified),
+            (Verification(DirectoryVerificationIssue.Replaced), Unverified, Unverified),
+            (Verification(DirectoryVerificationIssue.Unavailable), Unverified, Unverified),
+            (Native(0xC0000267), Unsupported, Unsupported), // STATUS_FILE_IS_OFFLINE
+            (Native(0xC00000BB), Unsupported, Unsupported), // STATUS_NOT_SUPPORTED
+            (Native(0xC0000103), Unsupported, Unverified), // STATUS_NOT_A_DIRECTORY
+            (Native(0xC0000022), Unverified, Unverified), // STATUS_ACCESS_DENIED
+            (Native(0xC000000E), Unverified, Unverified), // STATUS_NO_SUCH_DEVICE
+            (Native(0xC0000034), Unverified, Unverified), // STATUS_OBJECT_NAME_NOT_FOUND
+            (new WindowsRootDirectoryVerifier.OwnerContextException(), OwnerUnavailable, OwnerUnavailable),
+            (new FormatException(), Unverified, Unverified),
+        ];
+        foreach (var (error, enrollment, registered) in cases)
+        {
+            Assert.Equal(enrollment, WindowsRootDirectoryVerifier.ClassifyControlFailure(error, enrolling: true));
+            Assert.Equal(registered, WindowsRootDirectoryVerifier.ClassifyControlFailure(error, enrolling: false));
+        }
+
+        static DirectoryVerificationException Verification(DirectoryVerificationIssue issue) => new(issue, "synthetic");
+        static DirectoryNativeException Native(uint status) => new(unchecked((int)status), isNtStatus: true);
     }
 
     [WindowsFact]

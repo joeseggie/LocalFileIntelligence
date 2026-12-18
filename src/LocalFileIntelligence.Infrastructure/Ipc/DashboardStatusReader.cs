@@ -41,7 +41,7 @@ public sealed class DashboardStatusReader
 {
     private readonly Func<NamedPipeClient?> _createClient;
 
-    public DashboardStatusReader() : this(OwnerSettingsClient.CreateInstalledControlClient) { }
+    public DashboardStatusReader() : this(NamedPipeClient.CreateInstalledControlForCurrentUser) { }
 
     internal DashboardStatusReader(Func<NamedPipeClient?> createClient) => _createClient = createClient;
 

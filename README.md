@@ -102,15 +102,29 @@ without replaying uncertain controls. Synthetic Windows pipe tests exercise conc
 authenticated clients. Credentials cannot yet be provisioned in normal deployments,
 and [approved VM evidence](docs/development-guide.md#approved-ipc-identity-vm-checks)
 is still pending. LFI-061 adds an authenticated, read-only
-[owner dashboard operation](docs/ipc-contracts.md#dashboard-status) at IPC 1.1.
-Synthetic foreground tests read live counts and committed progress. LFI-066 adds
-owner root listing and [local settings and verified exclusions](docs/ipc-contracts.md#local-settings-and-exclusions)
+[owner dashboard operation](docs/ipc-contracts.md#dashboard-status) at IPC 1.1,
+and LFI-064 adds [owner activity](docs/ipc-contracts.md#owner-activity) at IPC 1.2.
+The headless controllers report live counts and committed progress separately
+from paged scan/job history, recorded failures and retry state. Startup hints
+are last-reported SCM categories, not diagnoses; extraction failures are
+fixture-only. LFI-062 adds authenticated [owner root controls](docs/ipc-contracts.md#owner-controls)
+for listing, verified disabled-by-default registration, enable/disable, removal,
+and reindex admission. Disable and removal revoke work and indexed access at
+commit without changing source files. The headless LFI-063 slice adds
+[grant-scoped directory browse](docs/ipc-contracts.md#directory-browse): enabled
+root summaries, paged indexed children, bounded trees and entry metadata. The
+worker verifies names and identities without reading file contents. LFI-066 adds
+[local settings and verified exclusions](docs/ipc-contracts.md#local-settings-and-exclusions)
 at IPC 1.2. Exclusion edits require confirmation before expanding index scope and
-atomically invalidate newly excluded index data. Other query and control handlers
-remain unwired. Desktop has headless dashboard and settings controllers, not
-rendered pages or window lifecycle integration. WinUI, accessibility/DPI checks,
-and XAML boundary coverage await LFI-060. The installed clients fail closed
-without supported control credential provisioning.
+atomically invalidate newly excluded index data. Pause, search, content reads and
+other query handlers remain unwired. LFI-065 adds a headless
+[Desktop tray policy](docs/decisions/030-desktop-tray-lifecycle.md) for Open,
+hide, redacted status, UI-only Exit, and duplicate launches. Synthetic foreground
+tests exercise continued indexing and reconnect after hide and Exit. Desktop has
+headless workflow controllers, not rendered pages, a native picker, tray
+activation integration, or window lifecycle integration. Accessibility/DPI
+checks and XAML boundary coverage await LFI-060. Installed clients fail closed
+without supported credential provisioning.
 
 `McpServer` fails explicitly until Phase 8; Desktop is still a library.
 
@@ -153,7 +167,7 @@ failure codes `4`-`9` are listed in the [CLI specification](docs/technical-speci
 | --- | --- |
 | [Technical specification](docs/technical-specification.md) | User-supplied baseline, scope, limits, and working-index acceptance criteria |
 | [Architecture](docs/architecture.md) | Components, project references, identity, IPC, and pipeline |
-| [Architecture decisions](docs/decisions/README.md) | ADR-001 through ADR-026 |
+| [Architecture decisions](docs/decisions/README.md) | Platform, storage, IPC, and Desktop decisions |
 | [Database design](docs/database-design.md) | Initial tables, ISO 8601 timestamps, FTS5, and migration rules |
 | [IPC contracts](docs/ipc-contracts.md) | Internal v1 wire protocol, session handshakes, operations, and errors |
 | [MCP contracts](docs/mcp-contracts.md) | Nine read-only tools, three resources, three prompts, and privacy boundaries |
@@ -161,6 +175,7 @@ failure codes `4`-`9` are listed in the [CLI specification](docs/technical-speci
 | [Backlog](docs/backlog.md) | Phases 0-10 and LFI-001 through LFI-105 |
 | [Development guide](docs/development-guide.md) | Build, tests, Copilot CLI, and issue-to-PR workflow |
 | [Windows Service runbook](docs/windows-service.md) | Gated SCM installation, lifecycle operations, and VM release checks |
+| [Working-index acceptance runbook](docs/working-index-acceptance.md) | Prerequisites, approved VM procedure, and evidence checklist for the first milestone |
 
 The initial bootstrap establishes `main`. Subsequent work follows **issue -> small
 plan -> feature branch -> implementation -> tests -> review -> PR -> merge**.

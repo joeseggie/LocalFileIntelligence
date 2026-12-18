@@ -87,20 +87,38 @@ name is a credential.
 
 Each request checks the bound credential at admission and before reply release.
 Query responses also need a still-authorized declared scope. The 1.1
-`get_dashboard_status` operation is wired only on owner control and is subject
-to both credential checks; query credentials cannot read its owner totals.
-Its redacted result includes root IDs and counts but no names, paths, stored
-errors, physical identifiers or scan correlations. LFI-066 also wires owner
-root listing and settings/exclusions. The settings and exclusion writes check
-the bound control credential's ID, endpoint, enabled state, generation and
-digest again in the same writer transaction as the change. Revocation after
-commit withholds the reply; the client reloads rather than replaying the write.
-Index query and other control handlers remain unwired, and normal deployments
-cannot provision credentials yet.
+`get_dashboard_status` and 1.2 `get_owner_activity` reads are wired only on owner
+control and subject to both credential checks. The dashboard omits scan UUIDs;
+only owner activity can include a validated scan UUID to match a run with a
+redacted worker diagnostic. Neither reads raw logs or sends paths, file IDs,
+stored text/errors, credentials, or physical identifiers. Unknown legacy job
+text cannot become a wire reason without an exact allowlist match.
+
+After an installed connect-unavailable error, the activity client can query
+the fixed service name with read-only `SERVICE_QUERY_STATUS` and report a
+last-observed category. It neither probes arbitrary services nor authenticates
+a pipe by this observation. LFI-062 also wires owner control operations to list,
+enroll, enable/disable, remove, and reindex roots.
+See [ADR-029](decisions/029-owner-activity.md) and
+[ADR-027](decisions/027-owner-root-management.md).
+The [directory browse queries](decisions/028-grant-scoped-directory-browse.md)
+use admitted root grants, indexed visibility, and fresh bound NTFS handles before
+releasing metadata. They do not enumerate live children, read bytes, or disclose
+absolute paths, physical identifiers or digests. Pause, search, content reads
+and other query handlers remain unwired, and normal deployments cannot
+provision credentials yet.
+LFI-066 also wires local settings and exclusion edits on owner control. Their
+writes recheck the bound control credential's ID, endpoint, enabled state,
+generation and digest in the same writer transaction as the change. Revocation
+after commit withholds the reply; the client reloads rather than replaying the
+write. See [ADR-031](decisions/031-owner-settings-and-exclusions.md).
 See [ADR-024](decisions/024-ipc-identity-and-authorization.md) for trust limits and
 non-disclosing failures. Same-user tests do not prove installed SCM, cross-user,
 remote, or lookalike rejection; the [approved VM gate](development-guide.md#approved-ipc-identity-vm-checks)
 remains open.
+
+Desktop activation from another process of the same user is untrusted, means only
+Open, and grants nothing; see [ADR-030](decisions/030-desktop-tray-lifecycle.md).
 
 ## Root consent and revocation
 
@@ -172,7 +190,7 @@ using the index key on the original verified local fixed-NTFS binding. It does
 not guess a Unicode equivalent or use a short alias. An exact directory rule
 does not hide that component in the paths of its descendants.
 
-The [owner edit](decisions/027-owner-settings-and-exclusions.md) checks additions
+The [owner edit](decisions/031-owner-settings-and-exclusions.md) checks additions
 and changes through pinned, verified parent directories, with no content read
 or leaf open. An opaque leaf may be pruned by its name record. This metadata-only
 exception also applies to a disabled or paused registration so an owner can
@@ -224,7 +242,7 @@ logical, not secure erasure. Names and keys stay out of diagnostics, status, IPC
 No notification authorizes inventory changes or byte reads on its own.
 
 Disable/removal and access drift stop observation on detection, not instantaneously.
-Future root controls should signal a post-commit refresh; the enqueue transaction
+Owner root controls signal a post-commit refresh; the enqueue transaction
 independently rejects revoked state or stale policy even before a watch drains.
 Fresh verification before enqueue is a point-in-time check. An ineligible,
 replaced, or disconnected binding is not re-enrolled, and watcher failure does not
@@ -252,6 +270,10 @@ content or digests simply because indexing used to be allowed. Disabling a root
 or marking it offline or access denied clears cached digests and extracted content.
 Root removal gates queries and cascades dependent records in one transaction.
 Revocation is not delayed until the next scan.
+The first mutating statement is the cancellation cutoff for owner control
+transactions; a timed-out cleanup may still settle. Verify the registration
+state over authenticated control before issuing another command. See
+[ADR-027](decisions/027-owner-root-management.md).
 
 A non-success scan diagnosis (including `root_access_denied`) does not itself
 purge cached rows or authorize their use. Independently proven loss of the

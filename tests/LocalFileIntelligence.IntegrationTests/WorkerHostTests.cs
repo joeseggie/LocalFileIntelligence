@@ -27,7 +27,7 @@ public sealed class WorkerHostCollection;
 
 [Collection(nameof(WorkerHostCollection))]
 [SupportedOSPlatform("windows")]
-public sealed partial class WorkerHostTests : IDisposable
+public sealed partial class WorkerHostTests(Xunit.Abstractions.ITestOutputHelper testOutput) : IDisposable
 {
     private static readonly TimeSpan TestTimeout = TimeSpan.FromSeconds(30);
     private string? _fixture;
@@ -297,7 +297,7 @@ public sealed partial class WorkerHostTests : IDisposable
         Assert.Empty(idleError);
 
         using WorkerStorageOwner next = await SqliteConnectionFactory.CreateForWorkerAsync(Data);
-        Assert.Equal(13L, await ScalarAsync<long>(next.Factory, "SELECT count(*) FROM schema_migrations;"));
+        Assert.Equal(14L, await ScalarAsync<long>(next.Factory, "SELECT count(*) FROM schema_migrations;"));
     }
 
     [WindowsFact]
@@ -511,7 +511,24 @@ public sealed partial class WorkerHostTests : IDisposable
     {
         if (_fixture is { } fixture)
         {
-            Directory.Delete(fixture, recursive: true);
+            DeleteFixture(fixture);
+        }
+    }
+
+    // A killed child's own children can keep a handle on the fixture for a moment after it exits.
+    private static void DeleteFixture(string fixture)
+    {
+        for (int attempt = 1; ; attempt++)
+        {
+            try
+            {
+                Directory.Delete(fixture, recursive: true);
+                return;
+            }
+            catch (Exception exception) when (attempt < 20 && exception is IOException or UnauthorizedAccessException)
+            {
+                Thread.Sleep(TimeSpan.FromMilliseconds(500));
+            }
         }
     }
 

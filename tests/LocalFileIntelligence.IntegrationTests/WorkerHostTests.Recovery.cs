@@ -411,7 +411,7 @@ public sealed partial class WorkerHostTests
         start.Environment["LFI_WORKER_CRASH_FIXTURE"] = Path.GetFileName(Fixture);
         start.Environment["LFI_WORKER_CRASH_UTC"] = UtcTimestamp.Format(clock.GetUtcNow());
         using Process child = Process.Start(start) ?? throw new InvalidOperationException("The test helper did not launch.");
-        using CancellationTokenSource timeout = new(TestTimeout);
+        using CancellationTokenSource timeout = new(ChildHelperTimeout);
         Task<string> childOutput = child.StandardOutput.ReadToEndAsync(timeout.Token);
         Task<string> childError = child.StandardError.ReadToEndAsync(timeout.Token);
         Process? helper = null;
@@ -568,6 +568,9 @@ public sealed partial class WorkerHostTests
         RedirectStandardOutput = true,
         RedirectStandardError = true,
     };
+
+    // Launching a nested vstest testhost can take well over TestTimeout on a busy CI runner.
+    private static readonly TimeSpan ChildHelperTimeout = TimeSpan.FromMinutes(2);
 
     private static async Task TerminateChildAsync(Process child)
     {

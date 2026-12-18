@@ -67,8 +67,9 @@ snapshot or an invalid scope declaration is a non-retryable `SERVICE_UNAVAILABLE
 a successful or partially authorized reply. Use fixed errors, retire the connection on
 authorization denial, and clear withheld bytes. An already-committed control result
 that cannot be encoded or is withheld by the fence closes without a definitive reply;
-the client sees unknown outcome (or `CONTROL_TIMEOUT` on deadline). LFI-062/LFI-066 must still fence
-authorization before mutation and define the commit/cancellation boundary with LFI-054.
+the client sees unknown outcome (or `CONTROL_TIMEOUT` on deadline). LFI-062
+adds the in-transaction credential fence and first-DML cancellation boundary in
+[ADR-027](027-owner-root-management.md). Future controls need equivalent authorization.
 
 ## Compatibility, limits and evidence
 
@@ -76,7 +77,7 @@ No v1 IPC or MCP shape changes; the admission snapshot, reply scope and commit m
 are internal and provisional. LFI-075, LFI-084, LFI-085 and applicable Desktop work
 own explicit-root and file/relative-path resolution, disabled-root listing policy,
 content inference, totals/pagination scope, live file access, and policy/index/cache
-revision fences. No index, health or control handlers are wired. LFI-054 owns negotiation
+revision fences. No production query handler is wired. LFI-054 owns negotiation
 and complete disconnect behavior. Rechecks observe committed snapshots, not continuous
 monitoring, and cannot recall bytes admitted to the write. This is not isolation from
 administrator, SYSTEM or hostile owner code, nor an integrity-level/AppContainer policy.

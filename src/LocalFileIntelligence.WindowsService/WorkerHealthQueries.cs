@@ -1,7 +1,6 @@
 using System.Collections.Immutable;
 using LocalFileIntelligence.Application.Health;
 using LocalFileIntelligence.Application.Persistence;
-using LocalFileIntelligence.Core.Configuration;
 using LocalFileIntelligence.Indexer;
 using LocalFileIntelligence.Storage;
 using Microsoft.Data.Sqlite;
@@ -11,11 +10,11 @@ namespace LocalFileIntelligence.WindowsService;
 internal sealed class WorkerHealthQueries(TimeProvider clock, TimeSpan readBudget) : IServiceHealthQueries, IStartupPassObserver
 {
     private readonly object _gate = new();
+    private HashSet<long> _registrations = [];
     private ServiceLifecycle _lifecycle = new(ServicePhase.Starting);
     private ImmutableDictionary<long, StartupRootObservation> _observations = ImmutableDictionary<long, StartupRootObservation>.Empty;
     private ImmutableDictionary<long, RuntimeState> _runtime = ImmutableDictionary<long, RuntimeState>.Empty;
     private long _runtimeSequence;
-    private bool _observationLimitExceeded;
     private SqliteIndexStatusReader? _reader;
     private CancellationToken _hostStopping;
     private CancellationToken _readStopping;
@@ -109,18 +108,41 @@ internal sealed class WorkerHealthQueries(TimeProvider clock, TimeSpan readBudge
 
     public void ScanStarted(ScanRun run) => RootObserved(run.RootId, new(RootStartupState.ScanStarted, run.CorrelationId));
 
+    public void RootsRead(IReadOnlyList<IndexRoot> roots)
+    {
+        lock (_gate)
+        {
+            _registrations = roots.Select(static root => root.Id).ToHashSet();
+            _observations = _observations.RemoveRange(_observations.Keys.Where(id => !_registrations.Contains(id)));
+            _runtime = _runtime.RemoveRange(_runtime.Keys.Where(id => !_registrations.Contains(id)));
+        }
+    }
+
+    internal void RootAdded(long id)
+    {
+        lock (_gate)
+        {
+            _registrations.Add(id);
+        }
+    }
+
+    internal void RootRemoved(long id)
+    {
+        lock (_gate)
+        {
+            _registrations.Remove(id);
+            _observations = _observations.Remove(id);
+            _runtime = _runtime.Remove(id);
+        }
+    }
+
     public void RootObserved(long rootId, StartupRootObservation observation)
     {
         lock (_gate)
         {
-            if (CurrentLifecycle().Phase is not (ServicePhase.Recovering or ServicePhase.Indexing))
+            if (CurrentLifecycle().Phase is not (ServicePhase.Recovering or ServicePhase.Indexing)
+                || !_registrations.Contains(rootId))
             {
-                return;
-            }
-
-            if (_observations.Count == IndexingConfiguration.MaximumSelectedFolders && !_observations.ContainsKey(rootId))
-            {
-                _observationLimitExceeded = true;
                 return;
             }
 
@@ -134,7 +156,8 @@ internal sealed class WorkerHealthQueries(TimeProvider clock, TimeSpan readBudge
     {
         lock (_gate)
         {
-            if (CurrentLifecycle().Phase != ServicePhase.Idle || observation.Event == RootReconciliationEvent.OutcomeUnrecorded)
+            if (CurrentLifecycle().Phase != ServicePhase.Idle || !_registrations.Contains(observation.RootId)
+                || observation.Event == RootReconciliationEvent.OutcomeUnrecorded)
             {
                 return;
             }
@@ -158,11 +181,6 @@ internal sealed class WorkerHealthQueries(TimeProvider clock, TimeSpan readBudge
                     break;
                 default:
                     return;
-            }
-
-            if (_runtime.Count == IndexingConfiguration.MaximumSelectedFolders && !_runtime.ContainsKey(observation.RootId))
-            {
-                _runtime = _runtime.Remove(_runtime.MinBy(static pair => pair.Value.Sequence).Key);
             }
 
             _runtime = _runtime.SetItem(observation.RootId, state with { Sequence = ++_runtimeSequence });
@@ -200,6 +218,7 @@ internal sealed class WorkerHealthQueries(TimeProvider clock, TimeSpan readBudge
         {
             _reader = null;
             _readStopping = default;
+            _registrations.Clear();
             _observations = ImmutableDictionary<long, StartupRootObservation>.Empty;
             _runtime = ImmutableDictionary<long, RuntimeState>.Empty;
             _lifecycle = _lifecycle with { Phase = ServicePhase.Stopped };
@@ -255,11 +274,6 @@ internal sealed class WorkerHealthQueries(TimeProvider clock, TimeSpan readBudge
                 {
                     result = new IndexStatusResult.Failure(lifecycle, IndexStatusErrors.Deadline, correlationId);
                 }
-                else if (_observationLimitExceeded)
-                {
-                    result = new IndexStatusResult.Failure(lifecycle, IndexStatusErrors.ReadFailed, correlationId);
-                }
-
                 completion.SetResult(result);
                 ReadSlot(dashboard) = null;
             }
@@ -289,11 +303,6 @@ internal sealed class WorkerHealthQueries(TimeProvider clock, TimeSpan readBudge
             if (!lifecycle.IsReady)
             {
                 return new IndexStatusResult.Failure(lifecycle, IndexStatusErrors.Unavailable, correlationId);
-            }
-
-            if (_observationLimitExceeded)
-            {
-                return new IndexStatusResult.Failure(lifecycle, IndexStatusErrors.ReadFailed, correlationId);
             }
 
             reader = _reader ?? throw new InvalidOperationException("The ready worker has no index status reader.");

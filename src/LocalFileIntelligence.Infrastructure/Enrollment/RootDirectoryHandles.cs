@@ -144,12 +144,12 @@ internal static class RootDirectoryHandles
         FileAttributes attributes = GetAttributes(handle);
         if (IsOffline(attributes))
         {
-            throw new DirectoryVerificationException(DirectoryVerificationIssue.Unavailable, message);
+            throw new DirectoryVerificationException(DirectoryVerificationIssue.OfflinePlaceholder, message);
         }
 
         if ((attributes & FileAttributes.Directory) == 0)
         {
-            throw new DirectoryVerificationException(DirectoryVerificationIssue.Replaced, message);
+            throw new DirectoryVerificationException(DirectoryVerificationIssue.NotDirectory, message);
         }
 
         if ((attributes & FileAttributes.ReparsePoint) != 0 || IsCaseSensitive(handle))
@@ -279,8 +279,10 @@ internal sealed class DirectoryNativeException(int code, bool isNtStatus = false
 internal enum DirectoryVerificationIssue
 {
     Unavailable,
+    OfflinePlaceholder,
     UnsupportedVolume,
     Unsafe,
+    NotDirectory,
     Replaced,
     Malformed,
 }

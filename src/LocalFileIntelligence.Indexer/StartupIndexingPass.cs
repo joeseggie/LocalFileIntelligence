@@ -16,6 +16,7 @@ public readonly record struct StartupRootObservation(
 
 public interface IStartupPassObserver
 {
+    void RootsRead(IReadOnlyList<IndexRoot> roots) { }
     void RecoveryCompleted();
     void ScanStarted(ScanRun run);
     void RootObserved(long rootId, StartupRootObservation observation);
@@ -37,7 +38,8 @@ public sealed class StartupIndexingPass(
     TimeProvider clock,
     Func<IndexRoot, bool> overlapsStorage,
     Func<Exception, bool>? isRecoverableScanFailure = null,
-    Func<ScanRun, CancellationToken, Task>? resetPacing = null)
+    Func<ScanRun, CancellationToken, Task>? resetPacing = null,
+    RootScanCancellation? scanCancellation = null)
 {
     public Task<StartupIndexingSummary> RunAsync(Action<StartupIndexingEvent> report, CancellationToken cancellationToken) =>
         RunAsync(report, observer: null, cancellationToken);
@@ -61,6 +63,7 @@ public sealed class StartupIndexingPass(
         Action<StartupIndexingEvent> report, IStartupPassObserver? observer, CancellationToken cancellationToken)
     {
         IReadOnlyList<IndexRoot> registeredRoots = await roots.ListAsync(cancellationToken).ConfigureAwait(false);
+        observer?.RootsRead(registeredRoots);
         HashSet<long> deferred = [];
         int recoveredScans = 0;
         int overlappingRoots = 0;
@@ -98,6 +101,8 @@ public sealed class StartupIndexingPass(
                 continue;
             }
 
+            using RootScanCancellation.Lease? activeScan = scanCancellation?.BeginScan(
+                root.Id, root.PolicyRevision, cancellationToken);
             ScanRun run;
             try
             {
@@ -107,7 +112,7 @@ public sealed class StartupIndexingPass(
             catch (Exception error) when (error is KeyNotFoundException or InvalidOperationException)
             {
                 IndexRoot? current = await roots.GetByIdAsync(root.Id, cancellationToken).ConfigureAwait(false);
-                if (CanStartScan(current))
+                if (CanStartScan(current) && current.PolicyRevision == root.PolicyRevision)
                 {
                     throw;
                 }
@@ -124,7 +129,8 @@ public sealed class StartupIndexingPass(
             RootScanResult result;
             try
             {
-                result = await runner.RunStartedAsync(run, RootScanRunner.RootBudget, RootScanRunner.HashBudget, cancellationToken)
+                result = await runner.RunStartedAsync(run, RootScanRunner.RootBudget, RootScanRunner.HashBudget,
+                    activeScan?.Token ?? cancellationToken)
                     .ConfigureAwait(false);
             }
             catch (Exception error) when (isRecoverableScanFailure?.Invoke(error) == true)

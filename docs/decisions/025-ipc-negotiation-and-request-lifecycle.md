@@ -33,7 +33,8 @@ request ID. It has one 250 ms write/read-grace window; retirement can interrupt 
 and later stop cannot renew it or append a second frame. Close before draining
 outstanding work, but retain the slot until the work settles and drain before
 disposing storage. Future mutating handlers must fence authorization and
-cancellation before a bounded commit, then let an entered commit settle. A lost
+cancellation before their first mutating statement, then let the transaction
+settle (see [ADR-027](027-owner-root-management.md)). A lost
 reply is not proof that the mutation did not commit. Reconnect explicitly; do
 not replay.
 
@@ -42,8 +43,9 @@ not replay.
 An extra version round trip would change the v1.0 handshake. Treating every
 same-major frame as compatible after opening would permit version drift. Keep
 major-1 envelope and handshake shapes fixed; gate new operations and request
-fields by the selected minor. The current offer is still 1.0 and all existing
-operations are available at minor 0. Public codec signatures and rejection DTO
+fields by the selected minor. This decision originally shipped at 1.0; see
+[ADR-026](026-owner-dashboard-status.md) and [ADR-029](029-owner-activity.md)
+for the additive owner reads at 1.1 and 1.2. Public codec signatures and rejection DTO
 shape stay unchanged; live transport uses internal version-aware overloads.
 Contracts shares those overloads and the immutable version policy with
 Infrastructure, WindowsService and the two test assemblies through friend

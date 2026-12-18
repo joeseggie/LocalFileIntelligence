@@ -12,8 +12,8 @@ internal enum PipeReason
     FirstInstanceDenied, BindFailed, InstanceLost, FastRetriesExhausted, Recovered,
     InvalidLength, TruncatedFrame, ConnectionFailed, InvalidRequest, PayloadTooLarge, UnknownOperation,
     VersionMismatch, AccessDenied, AuthenticationUnavailable, AuthenticationFailed, PeerRejected, AuthorizationStoreFailed,
-    GrantRevoked, CodecFailed, HandlerFailed, SettingsStorageFailed, InvalidReply,
-    HandshakeTimeout, IdleTimeout, RequestDeadline,
+    GrantRevoked, CodecFailed, HandlerFailed, InvalidReply,
+    HandshakeTimeout, IdleTimeout, RequestDeadline, OwnerActivityUnreadable, RootSettlementBusy, SettingsStorageFailed,
 }
 
 internal readonly record struct PipeObservation(PipeEvent Event, PipeReason Reason, IpcEndpoint? Endpoint,

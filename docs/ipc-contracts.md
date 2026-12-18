@@ -4,10 +4,15 @@ LFI-050 supplies the transport-only DTOs and UTF-8 JSON codec in
 `LocalFileIntelligence.Contracts.V1`. LFI-051 hosts the transport, LFI-052
 supplies the Windows client, LFI-053 enforces identity and authorization, and
 LFI-054 completes version negotiation and request lifecycle handling.
-LFI-061 wires the read-only owner dashboard. LFI-066 wires owner root listing
-and local settings and exclusion edits. Other query and control operations below
-remain wire contracts, not wired service capabilities. See
-[ADR-027](decisions/027-owner-settings-and-exclusions.md),
+LFI-061 wires the read-only owner dashboard, and LFI-064 wires paged owner activity.
+LFI-062 wires the v1.0 owner list, enroll, enable/disable, remove and reindex
+operations. LFI-063 adds four [directory-browse query operations](#directory-browse).
+LFI-066 wires local settings and exclusion edits. Pause, search, content reads
+and other query handlers remain unwired. See
+[ADR-029](decisions/029-owner-activity.md),
+[ADR-028](decisions/028-grant-scoped-directory-browse.md),
+[ADR-027](decisions/027-owner-root-management.md),
+[ADR-031](decisions/031-owner-settings-and-exclusions.md),
 [ADR-026](decisions/026-owner-dashboard-status.md),
 [ADR-025](decisions/025-ipc-negotiation-and-request-lifecycle.md),
 [ADR-024](decisions/024-ipc-identity-and-authorization.md),
@@ -188,9 +193,9 @@ binding, authentication or dispatch. There is no renegotiation.
 
 Both production peers advertise 1.2. The major-1 envelope and both handshake
 shapes are fixed. Base operations still work at a 1.0 pin; `get_dashboard_status`
-requires minor 1 and the four local settings and exclusion operations require minor 2.
-Add operations or optional request fields after handshake only
-with explicit minimum-minor support; the server rejects operations below their
+requires minor 1, and `get_owner_activity` plus the four local settings and
+exclusion operations require minor 2. Add operations or optional request fields
+after handshake only with explicit minimum-minor support; the server rejects operations below their
 minimum with `UNKNOWN_OPERATION` before binding. Emit only semantics, enum
 values and error codes supported at the pin. Additional response fields are safe
 only if an older reader can ignore them without a change in meaning. Breaking
@@ -279,14 +284,25 @@ Missing or unencodable handler replies become correlated non-retryable
 without a substitute. Disconnect affected clients without waiting for pending
 work, but drain it before the slot accepts again or the worker releases storage.
 
-A control deadline or disconnect cancels work before its commit region. Once a
-bounded commit starts, let it finish without sending a late success reply. A
-committed reply withheld by the authorization fence also closes without a
-definitive reply. `list_managed_roots`, `get_dashboard_status`, `get_local_settings`
-and `get_root_exclusions` are read-only and have ordinary `Disconnected` on stop.
-Only a possibly issued mutation has an unknown outcome without a trustworthy reply.
-For reads, `CONTROL_TIMEOUT` is a transient failure; for writes, the caller must
-reload the affected state, not replay the request.
+A control deadline or disconnect cancels work before the last check immediately
+before the first mutating SQL statement. After that check, let DML, triggers,
+cascades and commit/rollback settle without request cancellation. Commit entry
+is tracked separately: a commit failure or an unencodable or withheld reply
+after commit entry closes without a definitive substitute. The deadline bounds
+reply wait, not settlement. `list_managed_roots` and `get_dashboard_status` are read-only
+and have ordinary `Disconnected` on stop; only a possibly issued mutation has
+an unknown outcome without a trustworthy reply. The dashboard reader treats
+`CONTROL_TIMEOUT` as a transient read failure without changing the wire error.
+Refresh every `list_managed_roots` page from cursor zero before acting again;
+do not replay an uncertain write.
+The service registers decoded root-control requests before authorization work
+and holds that settlement barrier through handler completion. This orders only
+requests already consumed and decoded by the service; a list cannot establish
+the outcome of a mutation frame on another connection that has not yet been
+observed. `get_local_settings` and `get_root_exclusions` are also read-only and
+have ordinary `Disconnected` on stop. For reads, `CONTROL_TIMEOUT` is transient;
+after an uncertain settings or exclusion write, reload the affected state
+instead of replaying it.
 There is no cancel message or cancellation reply in v1. The control response
 reader treats `SERVICE_UNAVAILABLE` as non-retryable even if the peer marks it
 retryable.
@@ -328,13 +344,33 @@ digests and duplicate groups require content consent.
 
 `get_index_status` remains unwired. Any future query projection must be
 grant-scoped and bound its history reads as required by the [backlog](backlog.md).
-Redacted owner activity remains a later control operation for LFI-064.
+
+### Directory browse
+
+At IPC 1.0 and later in major 1, the authenticated query endpoint serves enabled granted roots
+with `list_index_roots` (`includeDisabled=false`), `list_directory`,
+`get_directory_tree`, and `get_file_metadata`. The last three expose verified,
+root-relative metadata only. Digests are always null in this slice. No unused
+operation falls back to owner controls, the filesystem, or the database from
+Desktop.
+
+Use `""` to browse the root and a normalized relative path for a subdirectory.
+Directory pages use offsets, a maximum of 100 results and optional literal
+extension filters. A supplied `expectedIndexRevision` must match the initial
+read; otherwise the operation returns retryable `INDEX_BUSY`. Without that field
+the offset is best effort. A page may be `partial` when a candidate was no
+longer accessible or visible. Trees are breadth first and `truncated` when
+limits or omissions make the result incomplete. Missing, offline and ungranted
+objects do not appear as successful empty folders. See
+[ADR-028](decisions/028-grant-scoped-directory-browse.md) for precise limits,
+failure scopes and the headless client's refresh behavior.
 
 ## Owner controls
 
 | Operation | Request | Result |
 | --- | --- | --- |
 | `get_dashboard_status` (minor 1) | `GetDashboardStatusRequest`: `{}` | `GetDashboardStatusResult`: [phase and snapshot or typed reason](#dashboard-status) |
+| `get_owner_activity` (minor 2) | `GetOwnerActivityRequest`: view, filter, exclusive cursor, limit | `GetOwnerActivityResult`: [page or typed reason](#owner-activity) |
 | `list_managed_roots` | `ListManagedRootsRequest`: `afterRootId` (default 0), `limit` (1-32, default 8) | `ListManagedRootsResult`: `roots`, `nextAfterRootId` |
 | `get_local_settings` (minor 2) | `GetLocalSettingsRequest`: `{}` | `LocalSettingsSnapshot`: `intervalMinutes`, `revision` |
 | `update_local_settings` (minor 2) | `UpdateLocalSettingsRequest`: `intervalMinutes` and `expectedRevision`, or only `resetMalformed:true` | Saved `LocalSettingsSnapshot` |
@@ -374,6 +410,16 @@ change that enables or resumes work or admits reindex. Unchanged state does not
 attest live access; disabling or removing does not require opening the folder.
 No control directly sets `scanning`. A reindex during a scan can queue one
 successor; `error` roots admit only guarded root reconciliation (ADR-021).
+Reindex does not expedite the existing policy retry interval (up to 30 minutes
+after limited coverage or terminal failure); other work can delay dispatch.
+
+During startup recovery, root operations return retryable `INDEX_BUSY`. After
+recovery a list waits for admitted root mutations to settle or returns busy.
+Each page is its own bounded snapshot; pagination is not a snapshot across
+sessions. Credential and policy checks for a mutation run in the serialized
+writer transaction. Expired settle/writer admission waits before DML return
+retryable `INDEX_BUSY` while the request is live. See ADR-027 for the complete
+verification error mapping and cleanup limits.
 
 #### Local settings and exclusions
 
@@ -432,6 +478,45 @@ running leases, not just runnable or executing work. The latest scan provides
 `filesDiscovered`, `filesProcessed`, and `filesFailed`; no percentage is implied.
 All counts are nonnegative 64-bit integers. Root IDs are not credentials. The
 reply omits paths, names, contents, stored errors, and internal correlations.
+
+### Owner activity
+
+This read-only operation requires a 1.2 owner-control session. It does not start
+or retry jobs and is not the MCP recent-activity resource. The request requires
+`view` (`scans` or `jobs`) and `filter` (`all` or `recorded_failures`).
+`beforeId` is a nonnegative integer (default 0, newest); a positive ID excludes
+that ID and everything newer. `limit` is 1-50 (default 25). IDs are not credentials.
+
+The result echoes `view` and `filter`; exactly one of `page` or `unavailable` is
+non-null. Availability values are `not_ready`, `stopping`, `busy`, `deadline`,
+and `unreadable`. Transport stop or loss can still close the connection without a
+reply. A page contains UTC `evaluatedAt`, nullable `nextBeforeId`, and a `scans`
+or `jobs` array (the other is null). Rows descend strictly by positive `id`.
+For `all`, a continuation equals the last ID of a full page. `recorded_failures`
+examines at most four times the limit plus a lookahead and continues from the
+last examined ID, which can be older than every displayed row. A short or empty
+page with a continuation is not the end of history.
+
+An `unreadable` result contains no page or continuation. If an examined row
+is malformed, repeating that page will not help while the row is still
+examined, and normal Older navigation cannot advance past it until storage
+is repaired. LFI-093 owns the diagnostic support workflow; this operation
+does not skip or repair rows.
+
+Each row has `id`, `rootId`, `kind`, and a typed `reason`. Scans include `status`,
+`startedAt`, nullable `completedAt`, three progress counts (`filesDiscovered`,
+`filesProcessed`, `filesFailed`), nullable `correlationId`, `verifiedEnd`, and
+`clockSkew`. Jobs have `state`, `attempts`, `createdAt`, nullable `completedAt`,
+and a nullable `nextRetryAt` only for persisted `retry_waiting` or `retry_due`.
+No paths, file identifiers, names, lease owners, raw diagnostic text, or
+contents are part of the projection. Permission, root and volume availability,
+churn, item use, service/storage, expected coverage, indexing, extraction and
+unknown evidence use fixed types; see [ADR-029](decisions/029-owner-activity.md)
+for the history and policy rules. Use the dashboard for current index health.
+
+The installed client may supplement a connect-unavailable outcome with a
+last-reported schema/migration or data access/ownership startup hint from SCM.
+Those are local client outcomes, not an IPC operation or evidence of pipe identity.
 
 ## Stable errors
 
