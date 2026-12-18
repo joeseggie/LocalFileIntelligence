@@ -511,7 +511,24 @@ public sealed partial class WorkerHostTests(Xunit.Abstractions.ITestOutputHelper
     {
         if (_fixture is { } fixture)
         {
-            Directory.Delete(fixture, recursive: true);
+            DeleteFixture(fixture);
+        }
+    }
+
+    // A killed child's own children can keep a handle on the fixture for a moment after it exits.
+    private static void DeleteFixture(string fixture)
+    {
+        for (int attempt = 1; ; attempt++)
+        {
+            try
+            {
+                Directory.Delete(fixture, recursive: true);
+                return;
+            }
+            catch (Exception exception) when (attempt < 20 && exception is IOException or UnauthorizedAccessException)
+            {
+                Thread.Sleep(TimeSpan.FromMilliseconds(500));
+            }
         }
     }
 
