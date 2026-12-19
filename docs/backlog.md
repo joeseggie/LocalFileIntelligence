@@ -98,6 +98,11 @@ LFI-065 implements headless Desktop tray and instance policy. The native icon,
 WinUI integration and interactive acceptance checks remain pending on LFI-060.
 This does not satisfy the LFI-065 dependency of LFI-086.
 
+LFI-060 adds an unpackaged x64 WinUI status shell using the existing authenticated
+dashboard controller. Windows launch and packaging smoke checks and interactive
+keyboard, screen-reader, high-contrast and DPI validation remain open. The shell
+does not yet render root management, settings, activity or explorer workflows.
+
 | Phase | Deliverable | LFI issues | Done when |
 | --- | --- | --- | --- |
 | 0 | Engineering foundation | 001-006 | Clean Windows build, tests, boundaries/ADRs, Copilot instructions, working CI |

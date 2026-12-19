@@ -1,0 +1,15 @@
+<Window
+    x:Class="LocalFileIntelligence.Desktop.MainWindow"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    Title="Local File Intelligence">
+    <ScrollViewer>
+        <StackPanel Padding="24" Spacing="16">
+            <TextBlock Text="Local File Intelligence" Style="{ThemeResource TitleTextBlockStyle}" />
+            <TextBlock Text="Service status" Style="{ThemeResource SubtitleTextBlockStyle}" />
+            <TextBlock Text="{x:Bind ViewModel.Status, Mode=OneWay}" TextWrapping="Wrap"
+                       AutomationProperties.LiveSetting="Polite" />
+            <Button Content="Refresh" Command="{x:Bind ViewModel.RefreshCommand}" />
+        </StackPanel>
+    </ScrollViewer>
+</Window>
