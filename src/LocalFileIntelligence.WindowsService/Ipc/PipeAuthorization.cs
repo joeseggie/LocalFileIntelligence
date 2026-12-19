@@ -13,15 +13,28 @@ namespace LocalFileIntelligence.WindowsService.Ipc;
 internal sealed record VerifiedPipeClient(IpcCredential Credential, DeclaredLocality Locality);
 
 internal sealed class PipeRequestContext(Guid sessionId, IpcCredential credential, IpcEndpoint endpoint,
-    IReadOnlyList<IpcRootGrant> grants, Guid correlationId, Func<TimeSpan> admissionBudget, Action enteringCommit)
+    IReadOnlyList<IpcRootGrant> grants, Guid correlationId, Func<TimeSpan> admissionBudget, Action enteringCommit,
+    IpcVersionPolicy? versionPolicy = null)
 {
+    internal PipeRequestContext(Guid sessionId, long clientId, IpcEndpoint endpoint, IReadOnlyList<IpcRootGrant> grants,
+        IpcCredential credential, IpcVersionPolicy versionPolicy)
+        : this(sessionId, credential, endpoint, grants, Guid.Empty, static () => TimeSpan.Zero, static () => { }, versionPolicy)
+    {
+        if (clientId != credential.Id)
+        {
+            throw new ArgumentException("The client ID does not match the credential.", nameof(clientId));
+        }
+    }
+
     internal Guid SessionId { get; } = sessionId;
-    internal long ClientId => credential.Id;
+    internal long ClientId => Credential.Id;
     internal IReadOnlyList<IpcRootGrant> Grants { get; } = grants;
     internal IpcEndpoint Endpoint { get; } = endpoint;
+    internal IpcCredential Credential { get; } = credential;
+    internal IpcVersionPolicy VersionPolicy { get; } = versionPolicy ?? IpcVersionPolicy.Default;
     internal Guid CorrelationId { get; } = correlationId;
     internal IpcCredential ControlCredential => Endpoint == IpcEndpoint.Control
-        ? credential : throw new InvalidOperationException("The session is not an owner control session.");
+        ? Credential : throw new InvalidOperationException("The session is not an owner control session.");
     internal Func<TimeSpan> AdmissionBudget { get; } = admissionBudget;
     internal Action EnteringCommit { get; } = enteringCommit;
 }

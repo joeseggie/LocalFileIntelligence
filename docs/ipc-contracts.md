@@ -7,10 +7,12 @@ LFI-054 completes version negotiation and request lifecycle handling.
 LFI-061 wires the read-only owner dashboard, and LFI-064 wires paged owner activity.
 LFI-062 wires the v1.0 owner list, enroll, enable/disable, remove and reindex
 operations. LFI-063 adds four [directory-browse query operations](#directory-browse).
-Pause, search, content reads and other query handlers remain unwired. See
+LFI-066 wires local settings and exclusion edits. Pause, search, content reads
+and other query handlers remain unwired. See
 [ADR-029](decisions/029-owner-activity.md),
 [ADR-028](decisions/028-grant-scoped-directory-browse.md),
 [ADR-027](decisions/027-owner-root-management.md),
+[ADR-031](decisions/031-owner-settings-and-exclusions.md),
 [ADR-026](decisions/026-owner-dashboard-status.md),
 [ADR-025](decisions/025-ipc-negotiation-and-request-lifecycle.md),
 [ADR-024](decisions/024-ipc-identity-and-authorization.md),
@@ -112,8 +114,8 @@ If the body write for a mutating control may have reached the server and no
 trustworthy reply arrives, the client reports `OutcomeUnknown`. For caller
 cancellation it uses `IpcControlCanceledException`, preserving the caller's
 token. Before the body write, or for a read-only request, cancellation stays
-ordinary cancellation. After reconnecting, refresh `list_managed_roots`
-before acting again. Within an established session, a decoded correlated reply
+ordinary cancellation. After reconnecting, read the affected settings, exclusion
+policy or managed root before acting again. Within an established session, a decoded correlated reply
 survives late cancellation, disconnect, or expiry, but the connection is not
 reused in that case. The client clears its encoded request and response buffers
 after use. The codec clears its intermediate request payload and encoding
@@ -190,17 +192,19 @@ fails with `PROTOCOL_VERSION_MISMATCH` before strict envelope and payload
 binding, authentication or dispatch. There is no renegotiation.
 
 Both production peers advertise 1.2. The major-1 envelope and both handshake
-shapes are fixed. Earlier operations retain their minimum: `get_dashboard_status`
-requires minor 1 and `get_owner_activity` requires minor 2. Add operations or
-optional request fields after handshake only with explicit minimum-minor support;
-the server rejects operations below their
+shapes are fixed. Base operations still work at a 1.0 pin; `get_dashboard_status`
+requires minor 1, and `get_owner_activity` plus the four local settings and
+exclusion operations require minor 2. Add operations or optional request fields
+after handshake only with explicit minimum-minor support; the server rejects operations below their
 minimum with `UNKNOWN_OPERATION` before binding. Emit only semantics, enum
 values and error codes supported at the pin. Additional response fields are safe
 only if an older reader can ignore them without a change in meaning. Breaking
 changes need a new major. Public `IpcJson` readers do not negotiate or pin a session
-and can read the known subset of a newer same-major frame. Public request/response
-writers now require `Current` (1.2); public rejection writing emits 1.2.
-Negotiated internal writers still emit their selected version, including 1.0/1.1.
+and can read the known subset of a newer same-major frame. The public request
+decoder rejects operations below their introducing minor, including
+`get_dashboard_status` on a 1.0 frame. Public request/response writers now require
+`Current` (1.2); public rejection writing emits 1.2.
+Negotiated internal writers still emit their selected version, including 1.0 and 1.1.
 
 ## Sessions and deadlines
 
@@ -295,7 +299,10 @@ The service registers decoded root-control requests before authorization work
 and holds that settlement barrier through handler completion. This orders only
 requests already consumed and decoded by the service; a list cannot establish
 the outcome of a mutation frame on another connection that has not yet been
-observed.
+observed. `get_local_settings` and `get_root_exclusions` are also read-only and
+have ordinary `Disconnected` on stop. For reads, `CONTROL_TIMEOUT` is transient;
+after an uncertain settings or exclusion write, reload the affected state
+instead of replaying it.
 There is no cancel message or cancellation reply in v1. The control response
 reader treats `SERVICE_UNAVAILABLE` as non-retryable even if the peer marks it
 retryable.
@@ -365,6 +372,10 @@ failure scopes and the headless client's refresh behavior.
 | `get_dashboard_status` (minor 1) | `GetDashboardStatusRequest`: `{}` | `GetDashboardStatusResult`: [phase and snapshot or typed reason](#dashboard-status) |
 | `get_owner_activity` (minor 2) | `GetOwnerActivityRequest`: view, filter, exclusive cursor, limit | `GetOwnerActivityResult`: [page or typed reason](#owner-activity) |
 | `list_managed_roots` | `ListManagedRootsRequest`: `afterRootId` (default 0), `limit` (1-32, default 8) | `ListManagedRootsResult`: `roots`, `nextAfterRootId` |
+| `get_local_settings` (minor 2) | `GetLocalSettingsRequest`: `{}` | `LocalSettingsSnapshot`: `intervalMinutes`, `revision` |
+| `update_local_settings` (minor 2) | `UpdateLocalSettingsRequest`: `intervalMinutes` and `expectedRevision`, or only `resetMalformed:true` | Saved `LocalSettingsSnapshot` |
+| `get_root_exclusions` (minor 2) | `RootIdRequest`: `rootId` only | `RootExclusionsSnapshot`: `rootId`, `policyRevision`, `rules` |
+| `replace_root_exclusions` (minor 2) | `ReplaceRootExclusionsRequest`: `rootId`, `expectedPolicyRevision`, `rules`, optional `confirmScopeExpansion` | `ReplaceRootExclusionsResult`: `snapshot`, `reconciliation` |
 | `enroll_root` | `EnrollRootRequest`: selected path | `ManagedRoot` after successful verification |
 | `set_root_enabled` | `SetRootEnabledRequest`: root ID, explicit `enabled` | Committed `ManagedRoot` |
 | `set_root_paused` | `SetRootPausedRequest`: root ID, explicit `paused` | Committed `ManagedRoot` |
@@ -373,8 +384,9 @@ failure scopes and the headless client's refresh behavior.
 
 `ManagedRoot` includes `rootId`, recorded `canonicalPath`, `displayName`,
 `enabled`, `status`, `policyRevision`, `indexRevision`, and nullable
-`lastScanAt`, not physical identifiers. Page in ascending root ID; reduce the
-page to fit the frame and return the last emitted ID only if more remain.
+`lastScanAt`, not physical identifiers. Include disabled registrations. Page in
+ascending root ID; reduce the page to fit the negotiated reply frame and return
+the last emitted ID only if more remain.
 Enrollment rejects overlap with the guarded service storage in either direction.
 New registrations are disabled/pending; repeating enrollment for the same path
 and identity returns the existing registration unchanged. Removal unregisters
@@ -382,8 +394,8 @@ from any state and cascades dependent index records; a repeat is `ROOT_NOT_FOUND
 Disabling gates work and access and clears cached digests/text. An enabled pause
 stops work without itself revoking read grants or dropping caches. Disable and
 removal provide logical cleanup, not physical erasure, and never delete source
-files or the database. Standalone purge, exclusion/display-name edits and client
-or grant administration are not v1 commands.
+files or the database. Standalone purge, display-name edits and client or grant
+administration are not v1 commands.
 
 | Current state | Enable | Disable | Pause | Resume | Reindex |
 | --- | --- | --- | --- | --- | --- |
@@ -409,7 +421,34 @@ writer transaction. Expired settle/writer admission waits before DML return
 retryable `INDEX_BUSY` while the request is live. See ADR-027 for the complete
 verification error mapping and cleanup limits.
 
-### Dashboard status
+#### Local settings and exclusions
+
+The local reconciliation interval is 30-120 whole minutes. No saved row means
+30 minutes at the zero GUID revision. Writes compare the expected revision even
+when the interval is unchanged; effective writes return a fresh revision.
+`resetMalformed:true` explicitly resets a still-malformed, identifiable v1 setting
+to 30 minutes. It cannot reset a missing, valid, unsupported or unreadable format.
+
+An exclusions read returns the registered root's rules and policy revision from
+one snapshot. A replacement submits the complete list of `{relativePath, recursive}`
+rules; both rule fields are required. The server verifies added or changed names,
+returns saved long-name spellings and preserves the spelling of unmodified rules.
+Read, changed and unchanged snapshots order rules by ordinal normalized path key;
+verification errors still refer to the submitted rule order.
+Removing any rule or changing recursive to exact requires `confirmScopeExpansion:true`,
+even if another rule still covers the path. Empty `rules` clears the policy only
+with confirmation if it was nonempty. The request size cap also applies to the
+canonical replacement. Work is capped at 50,000 live row transitions per edit.
+
+The result reports `unchanged`, `queued` or `deferred`. `queued` means a marker was
+durably admitted, not that scanning or publication has finished. `deferred`
+means the rules were saved for an ineligible root without admitting a marker.
+After an uncertain save, re-read the affected state on a new authenticated
+connection rather than replaying the edit. After a revision conflict, reload
+the affected settings or policy and review the draft before saving again.
+Settings do not enable a root or change its grants.
+
+## Dashboard status
 
 The request takes no root selector. The authenticated owner sees up to 32 roots
 in ascending ID order. The response requires `phase`, `snapshot`, and
@@ -497,6 +536,11 @@ failure to the reader; do not log the unknown token or peer message.
 | Registration does not exist | `ROOT_NOT_FOUND` | No |
 | Disabled root for pause, resume or reindex | `ROOT_DISABLED` | No |
 | Ineligible enabled state | `ROOT_STATE_CONFLICT` | No |
+| Stale local settings or exclusion policy revision | `SETTINGS_REVISION_CONFLICT` / `EXCLUSION_POLICY_CONFLICT` | No |
+| Malformed v1 setting, unsupported setting format, or malformed saved exclusion policy | `SETTINGS_INVALID` / `SETTINGS_VERSION_UNSUPPORTED` / `EXCLUSION_POLICY_INVALID` | No |
+| A rule fails path or long-name verification | `EXCLUSION_PATH_UNVERIFIED` | No |
+| Scope confirmation missing, or reset fields mixed with an interval update | `INVALID_REQUEST` | No |
+| Exclusion edit exceeds a rule, encoded, verification or transition bound | `SIZE_LIMIT_EXCEEDED` | No |
 | Missing or rejected endpoint authorization | `ACCESS_DENIED` | No |
 | Confirmed admission pressure before a control write | `INDEX_BUSY` | Yes |
 | Classified service failure while serving a control request (not shutdown) | `SERVICE_UNAVAILABLE` | No |
@@ -504,10 +548,19 @@ failure to the reader; do not log the unknown token or peer message.
 
 Handlers must classify failures without matching exception text. Owner-only
 codes (`ROOT_PATH_UNSUPPORTED`, `ROOT_STORAGE_OVERLAP`, `ROOT_OVERLAP`,
-`ROOT_VERIFICATION_FAILED`, `ROOT_STATE_CONFLICT`, `CONTROL_TIMEOUT`) cannot be
-sent on the query endpoint. If received there, the codec substitutes
-`SERVICE_UNAVAILABLE` with its standard redacted message, `retryable:false`
-and the original correlation ID before returning the error to the query client.
+`ROOT_VERIFICATION_FAILED`, `ROOT_STATE_CONFLICT`, `CONTROL_TIMEOUT`, the
+settings/policy codes above and `EXCLUSION_PATH_UNVERIFIED`) cannot be
+sent on the query endpoint. If a well-formed owner-only error without rule
+detail is received there, the codec substitutes `SERVICE_UNAVAILABLE` with its
+standard redacted message, `retryable:false` and the original correlation ID.
+Rule detail on a query response instead makes the response invalid; it is not
+substituted. `EXCLUSION_PATH_UNVERIFIED` also requires rule detail, so omitting
+it makes that response invalid.
+Only a correlated IPC 1.2+ `replace_root_exclusions` error may include
+`exclusionRule: {index, reason}` for `EXCLUSION_PATH_UNVERIFIED`. The index is
+the zero-based input row (0-255). The fixed reason is `invalid`, `alias`, `missing`,
+`ambiguous` or `unsafe`. No names, paths, or native messages are echoed. The
+codec rejects this detail on other operations, old pins and the query endpoint.
 
 | IPC error received by MCP adapter (LFI-082) | MCP projection |
 | --- | --- |

@@ -63,8 +63,9 @@ a restart. Roots marked offline or access denied
 are not watched until their persisted state is eligible. The dispatcher can update
 verified file metadata and SHA-256 without running another scan. Coverage gaps
 and inconclusive outcomes queue a root marker, as do verified first attachment
-and reconnect. The dispatcher also schedules a scan every 30 minutes per eligible
-root from the last finished scan, even without a watch. Startup and path claims
+and reconnect. The dispatcher also schedules a scan per eligible root from the
+last finished scan, even without a watch (default 30 minutes, configurable 30-120).
+Startup and path claims
 recover expired leases; a runtime root scan owns its generation, not a job lease.
 
 Windows tests use synthetic NTFS roots and exercise actual notifications, filtered
@@ -321,8 +322,33 @@ to close the run before starting a new one. The worker calls the typed recovery
 variant under exclusive database ownership. A volume failure, stale scan or exclusion policy mismatch stops the
 walk. Expected snapshot read failures return `PolicyReadFailed`; expected
 scan and per-file eligibility read failures return `ScanContextReadFailed`.
-Only the opt-in repository API sets exclusion rules; configuration, CLI, and
-service startup do not call it.
+LFI-066 exposes owner-only settings and exclusion edits over IPC 1.2. Configuration,
+CLI and startup do not set these values. Synthetic fixed-NTFS tests use seeded
+credentials and the live foreground transport; test-only credential composition
+must not ship as a production fallback. The headless settings controller does not
+automatically reload after an uncertain write or revision conflict. The page must
+call `LoadIntervalAsync` or `LoadExclusionsAsync` for the affected state, then
+let the owner review the retained draft before saving again; until a successful
+reload, the controller blocks another save. Do not replay an uncertain write.
+The controller yields the dashboard pipe slot to mutations. In LFI-060,
+disable and guard load/save commands and draft inputs while the controller's
+`State.Busy` is true, including keyboard shortcuts and repeated activation.
+Rendered-page interaction, accessibility/DPI checks and XAML architecture
+coverage await LFI-060.
+
+To measure the verified recursive edit at the 50,000-live-row limit, run from
+the repository root after a Release build:
+
+```powershell
+$env:LFI_RUN_PERFORMANCE = '1'
+try {
+    dotnet test tests\LocalFileIntelligence.IntegrationTests --configuration Release --no-build --filter 'FullyQualifiedName~MeasureRecursiveExclusionReplacement' --logger 'console;verbosity=detailed'
+} finally {
+    Remove-Item Env:\LFI_RUN_PERFORMANCE
+}
+```
+
+Use the synthetic fixture's measurements as evidence, not as a latency SLA.
 
 Copy the empty example to `config/indexing.local.json` for private config experiments;
 only lexical validation is implemented. Never commit the local file, DBs, logs, dumps,

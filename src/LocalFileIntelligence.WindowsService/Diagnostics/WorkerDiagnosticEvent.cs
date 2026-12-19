@@ -40,6 +40,7 @@ internal enum DiagnosticCode
     RootReconcileProbeFailed,
     RootReconcileUncommitted,
     IndexMaintenanceDeferred,
+    SettingsReadFailed,
     Ipc,
 }
 
@@ -95,7 +96,8 @@ internal readonly record struct WorkerDiagnosticEvent(
     RootWatchFailureReason? WatchFailure = null, int SuppressedCount = 0, WatchStorageFailureReason? StorageFailure = null,
     long? JobId = null, PathJobOutcome? PathOutcome = null, PathJobDisposition? JobDisposition = null,
     RootMarkerOutcome? RootOutcome = null, RootReconciliationIssue? ReconciliationIssue = null,
-    bool OutcomeUnrecorded = false, IndexMaintenanceIssue? MaintenanceIssue = null, PipeObservation? Pipe = null)
+    bool OutcomeUnrecorded = false, IndexMaintenanceIssue? MaintenanceIssue = null, PipeObservation? Pipe = null,
+    LocalSettingsStatus? SettingsIssue = null)
 {
     internal const int Version = 1;
     internal const string SegmentCode = "DIAGNOSTICS_SEGMENT";
@@ -184,6 +186,13 @@ internal readonly record struct WorkerDiagnosticEvent(
             ("INDEX_MAINTENANCE_UNAVAILABLE", DiagnosticLevel.Warning),
         DiagnosticCode.IndexMaintenanceDeferred when MaintenanceIssue == IndexMaintenanceIssue.Deadline =>
             ("INDEX_MAINTENANCE_DEADLINE", DiagnosticLevel.Warning),
+        DiagnosticCode.SettingsReadFailed => (SettingsIssue switch
+        {
+            LocalSettingsStatus.Busy => "SETTINGS_READ_BUSY",
+            LocalSettingsStatus.Malformed => "SETTINGS_INVALID",
+            LocalSettingsStatus.Unsupported => "SETTINGS_VERSION_UNSUPPORTED",
+            _ => "SETTINGS_READ_UNAVAILABLE",
+        }, DiagnosticLevel.Warning),
         DiagnosticCode.Ipc when Pipe is { Event: PipeEvent.Unavailable } => ("IPC_ENDPOINT_UNAVAILABLE", DiagnosticLevel.Warning),
         DiagnosticCode.Ipc when Pipe is { Event: PipeEvent.Available } => ("IPC_ENDPOINT_AVAILABLE", DiagnosticLevel.Info),
         DiagnosticCode.Ipc when Pipe is { Event: PipeEvent.RequestFailed } pipe =>
@@ -417,6 +426,7 @@ internal readonly record struct WorkerDiagnosticEvent(
         PipeReason.CodecFailed => "codec_failed",
         PipeReason.HandlerFailed => "handler_failed",
         PipeReason.OwnerActivityUnreadable => "owner_activity_unreadable",
+        PipeReason.SettingsStorageFailed => "settings_storage_failed",
         PipeReason.InvalidReply => "invalid_reply",
         PipeReason.HandshakeTimeout => "handshake_timeout",
         PipeReason.IdleTimeout => "idle_timeout",

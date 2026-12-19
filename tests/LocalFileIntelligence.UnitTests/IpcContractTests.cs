@@ -37,12 +37,13 @@ public sealed class IpcContractTests
     {
         Assert.Equal(new IpcProtocolVersion(1, 2), CurrentVersion);
         Assert.IsType<GetDashboardStatusRequest>(RoundTripRequest(DashboardOperation, new GetDashboardStatusRequest()));
-        byte[] body = SuccessBody(DashboardOperation, DashboardResultJson, minor: 2);
+        byte[] body = SuccessBody(DashboardOperation, DashboardResultJson, minor: 1);
         var parsed = IpcJson.ReadResponse<GetDashboardStatusResult>(body, IpcEndpoint.Control, DashboardOperation, RequestId);
-        Assert.Equal(CurrentVersion, parsed.ProtocolVersion);
-        Assert.Equal(DashboardHealth.Degraded, Assert.IsType<GetDashboardStatusResult>(parsed.Result).Snapshot?.Health);
+        Assert.Equal(new IpcProtocolVersion(1, 1), parsed.ProtocolVersion);
+        var result = Assert.IsType<GetDashboardStatusResult>(parsed.Result);
+        Assert.Equal(DashboardHealth.Degraded, result.Snapshot?.Health);
         using JsonDocument expected = JsonDocument.Parse(DashboardResultJson);
-        using JsonDocument encoded = JsonDocument.Parse(IpcJson.WriteResponse(parsed, IpcEndpoint.Control, DashboardOperation, CorrelationId));
+        using JsonDocument encoded = JsonDocument.Parse(IpcJson.WriteResponse(Success(result), IpcEndpoint.Control, DashboardOperation, CorrelationId));
         Assert.True(JsonElement.DeepEquals(expected.RootElement, encoded.RootElement.GetProperty("result")));
     }
 
@@ -114,7 +115,8 @@ public sealed class IpcContractTests
             .Select(field => Assert.IsType<string>(field.GetRawConstantValue()))
             .Where(name => Assert.IsType<IpcOperation>(IpcOperation.Find(name)).IsReadOnly)
             .Order(StringComparer.Ordinal).ToArray();
-        Assert.Equal(new[] { DashboardOperation, ControlOperations.GetOwnerActivity, ControlOperations.ListManagedRoots }, readOnly);
+        Assert.Equal(new[] { DashboardOperation, ControlOperations.GetLocalSettings, ControlOperations.GetOwnerActivity,
+            ControlOperations.GetRootExclusions, ControlOperations.ListManagedRoots }, readOnly);
     }
 
     [Theory]
@@ -471,6 +473,11 @@ public sealed class IpcContractTests
     [InlineData(IpcErrorCodes.RootVerificationFailed)]
     [InlineData(IpcErrorCodes.RootStateConflict)]
     [InlineData(IpcErrorCodes.ControlTimeout)]
+    [InlineData(IpcErrorCodes.SettingsRevisionConflict)]
+    [InlineData(IpcErrorCodes.SettingsInvalid)]
+    [InlineData(IpcErrorCodes.SettingsVersionUnsupported)]
+    [InlineData(IpcErrorCodes.ExclusionPolicyConflict)]
+    [InlineData(IpcErrorCodes.ExclusionPolicyInvalid)]
     public void OwnerOnlyErrorsAreNotExposedToQueryClients(string code)
     {
         IpcResponse<ReadFileResult> response = IpcResponse<ReadFileResult>.Failure(
@@ -485,6 +492,24 @@ public sealed class IpcContractTests
         Assert.Equal("The local indexing service is unavailable.", error.Message);
         Assert.Equal(CorrelationId, error.CorrelationId);
         Assert.False(error.Retryable);
+    }
+
+    [Fact]
+    public void QueryClientRejectsOwnerOnlyExclusionErrorDetails()
+    {
+        IpcError error = IpcError.Create(IpcErrorCodes.ExclusionPathUnverified, CorrelationId, retryable: false,
+            new ExclusionRuleError { Index = 0, Reason = ExclusionRuleFailure.Missing });
+        IpcResponse<ReadFileResult> response = IpcResponse<ReadFileResult>.Failure(CurrentVersion, RequestId, error);
+        Assert.Equal(IpcErrorCodes.InvalidRequest, Assert.Throws<IpcProtocolException>(() =>
+            IpcJson.WriteResponse(response, IpcEndpoint.Query, QueryOperations.ReadFile, CorrelationId)).Code);
+
+        byte[] body = Encoding.UTF8.GetBytes($$"""
+            {"protocolVersion":{"major":1,"minor":2},"requestId":"{{RequestId:D}}",
+             "error":{"code":"EXCLUSION_PATH_UNVERIFIED","message":"untrusted detail",
+             "retryable":false,"correlationId":"{{CorrelationId:D}}",
+             "exclusionRule":{"index":0,"reason":"missing"} } }
+            """);
+        AssertReadError<ReadFileResult>(body, IpcErrorCodes.InvalidRequest, QueryOperations.ReadFile);
     }
 
     [Fact]
@@ -781,9 +806,23 @@ public sealed class IpcContractTests
     [Fact]
     public void PinnedRequestRejectsVersionDriftBeforeBindingAnUnknownPayloadField()
     {
-        var decoded = IpcJson.ReadRequest(RequestBody(QueryOperations.SearchFiles, """{"query":"synthetic","future":true}""", minor: 2),
-            IpcEndpoint.Query, new(1, 1), CorrelationId, new(new(1, 2)));
-        Assert.Equal(new IpcProtocolVersion(1, 2), decoded.OfferedVersion);
+        IpcProtocolVersion future = CurrentVersion with { Minor = CurrentVersion.Minor + 1 };
+        var decoded = IpcJson.ReadRequest(RequestBody(QueryOperations.SearchFiles, """{"query":"synthetic","future":true}""", minor: future.Minor),
+            IpcEndpoint.Query, CurrentVersion, CorrelationId, new(future));
+        Assert.Equal(future, decoded.OfferedVersion);
+        var rejected = Assert.IsType<IpcRequestReadResult.Rejected>(decoded.Outcome);
+        Assert.Equal(RequestId, rejected.RequestId);
+        Assert.Equal(IpcErrorCodes.ProtocolVersionMismatch, rejected.Error.Code);
+    }
+
+    [Fact]
+    public void NegotiatedPinRejectsNewerMinorBeforeBindingAnUnknownPayloadField()
+    {
+        IpcProtocolVersion current = CurrentVersion;
+        var decoded = IpcJson.ReadRequest(RequestBody(QueryOperations.SearchFiles, """{"query":"synthetic","future":true}""",
+                minor: current.Minor),
+            IpcEndpoint.Query, new(current.Major, current.Minor - 1), CorrelationId, new(current));
+        Assert.Equal(current, decoded.OfferedVersion);
         var rejected = Assert.IsType<IpcRequestReadResult.Rejected>(decoded.Outcome);
         Assert.Equal(RequestId, rejected.RequestId);
         Assert.Equal(IpcErrorCodes.ProtocolVersionMismatch, rejected.Error.Code);

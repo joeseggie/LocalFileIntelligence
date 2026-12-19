@@ -36,6 +36,7 @@ requirements have been implemented or verified.
 | [ADR-028](028-grant-scoped-directory-browse.md) | Browse indexed directory metadata through verified, grant-scoped query IPC |
 | [ADR-029](029-owner-activity.md) | Serve bounded redacted owner activity without exposing raw diagnostics |
 | [ADR-030](030-desktop-tray-lifecycle.md) | Keep Desktop tray lifecycle and activation independent of indexing |
+| [ADR-031](031-owner-settings-and-exclusions.md) | Save bounded local settings and verified exclusions through authenticated owner control |
 
 New decisions should describe context, alternatives, consequences, compatibility,
 and required validation. Never overwrite a shipped migration or silently widen a

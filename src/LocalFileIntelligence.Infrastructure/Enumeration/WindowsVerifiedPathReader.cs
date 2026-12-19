@@ -1,4 +1,5 @@
 using System.Runtime.Versioning;
+using LocalFileIntelligence.Application.Enrollment;
 using LocalFileIntelligence.Application.Enumeration;
 using LocalFileIntelligence.Application.Persistence;
 using LocalFileIntelligence.Core.Configuration;
@@ -9,7 +10,7 @@ using static LocalFileIntelligence.Infrastructure.Enumeration.WindowsNamedPath;
 namespace LocalFileIntelligence.Infrastructure.Enumeration;
 
 [SupportedOSPlatform("windows")]
-public sealed class WindowsVerifiedPathReader : IVerifiedPathReader
+public sealed partial class WindowsVerifiedPathReader : IVerifiedPathReader, IExclusionNameVerifier
 {
     private readonly NamedDirectoryPageQuery _query;
     private readonly Func<SafeFileHandle, string, SafeFileHandle> _openFile;

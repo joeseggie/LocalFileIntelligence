@@ -25,6 +25,8 @@
     <Compile Include="..\..\tools\LocalFileIntelligence.ServiceAdmin\ServiceLifecycle.cs" Link="ServiceAdmin\ServiceLifecycle.cs" />
     <Compile Include="..\..\src\LocalFileIntelligence.Desktop\Dashboard\DashboardState.cs" Link="Dashboard\DashboardState.cs" />
     <Compile Include="..\..\src\LocalFileIntelligence.Desktop\Dashboard\DashboardRefreshController.cs" Link="Dashboard\DashboardRefreshController.cs" />
+    <Compile Include="..\..\src\LocalFileIntelligence.Desktop\OwnerControlGate.cs" Link="Desktop\OwnerControlGate.cs" />
+    <Compile Include="..\..\src\LocalFileIntelligence.Desktop\Settings\*.cs" Link="Desktop\Settings\%(Filename)%(Extension)" />
     <Compile Include="..\..\src\LocalFileIntelligence.Desktop\Tray\DesktopInstanceCoordinator.cs" Link="Tray\DesktopInstanceCoordinator.cs" />
     <Compile Include="..\..\src\LocalFileIntelligence.Desktop\Tray\DesktopOperation.cs" Link="Tray\DesktopOperation.cs" />
     <Compile Include="..\..\src\LocalFileIntelligence.Desktop\Tray\TrayLifecycle.cs" Link="Tray\TrayLifecycle.cs" />

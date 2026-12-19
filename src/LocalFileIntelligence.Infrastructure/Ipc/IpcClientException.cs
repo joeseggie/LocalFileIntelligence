@@ -23,7 +23,7 @@ public enum IpcClientFailureKind
 
 public sealed class IpcClientException : Exception
 {
-    internal const string UnknownOutcomeMessage = "The control outcome is unknown. Refresh the managed roots before trying again.";
+    internal const string UnknownOutcomeMessage = "The control outcome is unknown. Reload the affected state before trying again.";
 
     internal IpcClientException(IpcClientFailureKind kind, bool outcomeUnknown = false, string? protocolCode = null)
         : base(outcomeUnknown ? $"{Describe(kind)} {UnknownOutcomeMessage}" : Describe(kind))

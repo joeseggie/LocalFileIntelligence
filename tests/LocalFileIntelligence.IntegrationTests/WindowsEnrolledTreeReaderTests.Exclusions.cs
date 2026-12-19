@@ -1,14 +1,20 @@
 using System.Buffers.Binary;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
+using LocalFileIntelligence.Application.Enrollment;
 using LocalFileIntelligence.Application.Enumeration;
 using LocalFileIntelligence.Application.Persistence;
+using LocalFileIntelligence.Contracts.V1;
+using LocalFileIntelligence.Core.Configuration;
 using LocalFileIntelligence.Indexer;
 using LocalFileIntelligence.Infrastructure.Enrollment;
 using LocalFileIntelligence.Infrastructure.Enumeration;
+using LocalFileIntelligence.Infrastructure.Ipc;
 using LocalFileIntelligence.Storage;
+using LocalFileIntelligence.WindowsService.Ipc;
 using Microsoft.Data.Sqlite;
 using Microsoft.Win32.SafeHandles;
+using static LocalFileIntelligence.IntegrationTests.PipeAuthorizationFixture;
 using static LocalFileIntelligence.IntegrationTests.RootTreeEnumeratorTests;
 using static LocalFileIntelligence.IntegrationTests.ScanAndJobRepositoryTests;
 using static LocalFileIntelligence.IntegrationTests.SqliteConnectionFactoryTests;
@@ -17,6 +23,214 @@ namespace LocalFileIntelligence.IntegrationTests;
 
 public sealed partial class WindowsEnrolledTreeReaderTests
 {
+    [WindowsFact]
+    public void ExclusionVerifierResolvesSharedParentsAndEachLeafSpellingWithoutUnicodeGuessing()
+    {
+        string folder = Path.Combine(Selected, "Mixed");
+        Directory.CreateDirectory(folder);
+        File.WriteAllText(Path.Combine(folder, "First.txt"), "synthetic");
+        File.WriteAllText(Path.Combine(folder, "Caf\u00E9.txt"), "synthetic");
+        IndexRoot root = OpenSyntheticRoot() with { Enabled = false };
+        WindowsVerifiedPathReader reader = new();
+        using (ExclusionNameVerification verified = reader.Verify(root,
+            [ExclusionName(0, @"mixed\first.txt"), ExclusionName(1, "mixed\\caf\u00E9.txt"), ExclusionName(2, "mixed")], default))
+        {
+            Assert.Equal(OwnerPolicyStatus.Current, verified.Status);
+            Assert.Equal([@"Mixed\First.txt", "Mixed\\Caf\u00E9.txt", "Mixed"], verified.Names?.Select(static r => r.RelativePath));
+        }
+        using ExclusionNameVerification missing = reader.Verify(root, [ExclusionName(4, "Mixed\\Cafe\u0301.txt")], default);
+        Assert.Equal(OwnerPolicyStatus.RuleUnverified, missing.Status);
+        Assert.Equal(4, missing.RuleIndex);
+        Assert.Equal(ExclusionNameIssue.Missing, missing.RuleIssue);
+    }
+
+    [WindowsFact]
+    public void ExclusionVerifierReportsLossOfTheRootBindingOnReopen()
+    {
+        IndexRoot root = OpenSyntheticRoot();
+        File.WriteAllText(Path.Combine(Selected, "first.txt"), "synthetic");
+        File.WriteAllText(Path.Combine(Selected, "second.txt"), "synthetic");
+        SafeFileHandle? anchor = null;
+        int opens = 0;
+
+        using ExclusionNameVerification result = new WindowsVerifiedPathReader().Verify(root,
+            [ExclusionName(0, "first.txt"), ExclusionName(1, "second.txt")], default,
+            maximumLookups: 2, TimeSpan.FromSeconds(30), OpenBinding);
+
+        Assert.Equal(2, opens);
+        Assert.Equal(OwnerPolicyStatus.BindingUnverified, result.Status);
+        Assert.Equal(-1, result.RuleIndex);
+        Assert.Null(result.RuleIssue);
+        Assert.True(Assert.IsType<SafeFileHandle>(anchor).IsClosed);
+
+        WindowsRootDirectoryVerifier.VerifiedDirectory OpenBinding(IndexRoot binding, CancellationToken token)
+        {
+            if (++opens == 2)
+            {
+                // Simulate binding loss without weakening the first handle's delete-sharing restriction.
+                throw new DirectoryVerificationException(DirectoryVerificationIssue.Replaced, "Synthetic binding loss.");
+            }
+            var opened = WindowsRootDirectoryVerifier.OpenForExclusions(binding, token);
+            anchor = opened.Handle;
+            return opened;
+        }
+    }
+
+    [WindowsTheory]
+    [InlineData(false, OwnerPolicyStatus.Current)]
+    [InlineData(true, OwnerPolicyStatus.Limit)]
+    public void ExclusionVerificationBoundsDistinctLookupsAndReleasesPins(bool overCap, OwnerPolicyStatus expected)
+    {
+        Directory.CreateDirectory(Path.Combine(Selected, "Cache"));
+        File.WriteAllText(Path.Combine(Selected, "Cache", "entry.txt"), "synthetic");
+        File.WriteAllText(Path.Combine(Selected, "extra.txt"), "synthetic");
+        IndexRoot root = OpenSyntheticRoot();
+        HashSet<SafeFileHandle> queried = [];
+        PendingExclusionName[] atCap = [ExclusionName(0, @"cache\entry.txt"), ExclusionName(1, "cache")];
+        WindowsVerifiedPathReader reader = new(Query);
+        using (ExclusionNameVerification result = reader.Verify(root, overCap ? [.. atCap, ExclusionName(2, "extra.txt")] : atCap,
+            default, maximumLookups: 2, TimeSpan.FromSeconds(30)))
+        {
+            Assert.Equal(expected, result.Status);
+            if (!overCap)
+            {
+                Assert.Equal([@"Cache\entry.txt", "Cache"], result.Names?.Select(static name => name.RelativePath));
+            }
+            else
+            {
+                Assert.Null(result.Pins);
+                Assert.All(queried, static handle => Assert.True(handle.IsClosed));
+            }
+        }
+        Assert.Equal(2, queried.Count);
+        Assert.All(queried, static handle => Assert.True(handle.IsClosed));
+
+        int Query(SafeFileHandle handle, Span<byte> page, string? filter, out nuint bytes)
+        {
+            queried.Add(handle);
+            return WindowsDirectoryCursor.QueryNamedPage(handle, page, filter, out bytes);
+        }
+    }
+
+    [WindowsFact]
+    public async Task ExpiredExclusionVerificationBudgetReportsASizeLimitUnlessTheCallerCancelled()
+    {
+        Directory.CreateDirectory(Selected);
+        File.WriteAllText(Path.Combine(Selected, "entry.txt"), "synthetic");
+        using SqliteConnectionFactory database = await CreateDatabaseAsync();
+        SqliteIndexRootRepository roots = new(database);
+        IndexRoot root = await EnrollEnabledAsync(roots);
+        await SeedCredentialAsync(database, IpcEndpoint.Control);
+        IpcCredential credential = Assert.IsType<IpcCredential>(
+            await new SqliteIpcAuthorizationReader(database).FindCredentialAsync(ControlProfile, default));
+        WindowsVerifiedPathReader reader = new();
+        ExclusionVerifierProbe verifier = new((binding, names, token) =>
+            reader.Verify(binding, names, token, maximumLookups: 1, TimeSpan.Zero));
+        PendingExclusionName[] pending = [ExclusionName(0, "entry.txt")];
+        using ExclusionNameVerification expired = verifier.Verify(root, pending, default);
+        Assert.Equal(OwnerPolicyStatus.Limit, expired.Status);
+        using CancellationTokenSource caller = new();
+        caller.Cancel();
+        Assert.ThrowsAny<OperationCanceledException>(() =>
+        {
+            using ExclusionNameVerification ignored = verifier.Verify(root, pending, caller.Token);
+        });
+
+        TestClock clock = new(Start);
+        OwnerExclusionEditor editor = new(roots, verifier, _ => false, clock);
+        OwnerSettingsHandler handler = new(new SqliteLocalSettingsRepository(database), roots, editor, clock,
+            _ => throw new InvalidOperationException("The budget expired before saving."));
+        PipeRequestContext context = new(Guid.NewGuid(), credential.Id, IpcEndpoint.Control, [], credential, IpcVersionPolicy.Default);
+        IpcRequest<ReplaceRootExclusionsRequest> request = new(IpcProtocolVersion.Current, Guid.NewGuid(), ControlOperations.ReplaceRootExclusions,
+            new() { RootId = root.Id, ExpectedPolicyRevision = root.PolicyRevision, Rules = [new() { RelativePath = "entry.txt", Recursive = false }] });
+        var failure = Assert.IsType<PipeReply.Failure>(await handler.HandleAsync(context, request, default));
+        Assert.Equal(IpcErrorCodes.SizeLimitExceeded, failure.Code);
+        Assert.False(failure.Committed);
+    }
+
+    [WindowsFact]
+    public async Task CancellingDuringExclusionVerificationReleasesPinsWithoutWriting()
+    {
+        Directory.CreateDirectory(Path.Combine(Selected, "Cache"));
+        File.WriteAllText(Path.Combine(Selected, "Cache", "entry.txt"), "synthetic");
+        using SqliteConnectionFactory database = await CreateDatabaseAsync();
+        SqliteIndexRootRepository roots = new(database);
+        IndexRoot root = await EnrollEnabledAsync(roots);
+        await SeedCredentialAsync(database, IpcEndpoint.Control);
+        IpcCredential credential = Assert.IsType<IpcCredential>(
+            await new SqliteIpcAuthorizationReader(database).FindCredentialAsync(ControlProfile, default));
+        using CancellationTokenSource caller = new();
+        HashSet<SafeFileHandle> queried = [];
+        TestClock clock = new(Start);
+        OwnerExclusionEditor editor = new(roots, new WindowsVerifiedPathReader(Query), _ => false, clock);
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => editor.ReplaceAsync(root.Id, root.PolicyRevision,
+            [new(@"cache\entry.txt", false)], false, credential, _ => true, caller.Token));
+
+        Assert.Equal(2, queried.Count);
+        Assert.All(queried, static handle => Assert.True(handle.IsClosed));
+        OwnerPolicyRead policy = await roots.ReadOwnerPolicyAsync(root.Id, default);
+        Assert.Equal(root, policy.Root);
+        Assert.Empty(Assert.IsType<RootExclusionRules>(policy.Rules).Rules);
+        Assert.Null(Assert.Single(await new SqliteIndexJobRepository(database, clock).ReadRootWorkAsync([root.Id], default)).Marker);
+
+        int Query(SafeFileHandle handle, Span<byte> page, string? filter, out nuint bytes)
+        {
+            queried.Add(handle);
+            int status = WindowsDirectoryCursor.QueryNamedPage(handle, page, filter, out bytes);
+            if (filter == "entry.txt")
+            {
+                caller.Cancel();
+            }
+            return status;
+        }
+    }
+
+    private static PendingExclusionName ExclusionName(int index, string path) => new(index, new(path, path.ToUpperInvariant(), false));
+
+    private sealed class ExclusionVerifierProbe(
+        Func<IndexRoot, IReadOnlyList<PendingExclusionName>, CancellationToken, ExclusionNameVerification> verify) : IExclusionNameVerifier
+    {
+        public ExclusionNameVerification Verify(IndexRoot root, IReadOnlyList<PendingExclusionName> names, CancellationToken token) =>
+            verify(root, names, token);
+    }
+
+    [WindowsTheory]
+    [InlineData("Opaque", "Opaque", false, null)]
+    [InlineData("OPAQUE~1", "Opaque file", false, ExclusionNameIssue.Alias)]
+    [InlineData("Requested", "DifferentName", false, ExclusionNameIssue.Ambiguous)]
+    [InlineData("Opaque", "Opaque", true, ExclusionNameIssue.Unsafe)]
+    public void ExclusionVerificationCanPruneAnOpaqueLeafButNotTraverseIt(string input, string returned, bool ancestor,
+        ExclusionNameIssue? expected)
+    {
+        IndexRoot root = OpenSyntheticRoot();
+        int names = 0;
+        WindowsVerifiedPathReader reader = new(Query, openFile: (_, _) => throw new InvalidOperationException("No leaf open is allowed."));
+        string relative = ancestor ? input + "\\leaf" : input;
+        using var result = reader.Verify(root, [new(2, new(relative, relative.ToUpperInvariant(), true))], default);
+        Assert.Equal(expected is null ? OwnerPolicyStatus.Current : OwnerPolicyStatus.RuleUnverified, result.Status);
+        Assert.Equal(expected, result.RuleIssue);
+        Assert.Equal(1, names);
+        if (expected is not null)
+        {
+            Assert.Equal(2, result.RuleIndex);
+        }
+
+        int Query(SafeFileHandle _, Span<byte> page, string? filter, out nuint bytes)
+        {
+            if (filter is null)
+            {
+                bytes = 0;
+                return unchecked((int)0x80000006);
+            }
+            Assert.Equal(input, filter);
+            names++;
+            bytes = (nuint)WriteRecord(page, returned, Guid.NewGuid(), last: true,
+                attributes: FileAttributes.Directory | FileAttributes.ReparsePoint, reparseTag: 0xA000000Cu);
+            return 0;
+        }
+    }
+
     [WindowsFact]
     public async Task DiscoveryMetadataAndHashWalksHonorExactAndRecursiveRules()
     {
@@ -87,9 +301,10 @@ public sealed partial class WindowsEnrolledTreeReaderTests
     [MetadataPerformanceFact]
     public async Task MeasureRecursiveExclusionReplacement()
     {
-        const int rowCount = 10000;
+        const int rowCount = SqliteIndexRootRepository.MaximumOwnerTransitions;
         const int smallCount = 3;
         Directory.CreateDirectory(Selected);
+        Directory.CreateDirectory(Path.Combine(Selected, "cache"));
         using SqliteConnectionFactory database = await CreateDatabaseAsync();
         SqliteIndexRootRepository roots = new(database);
         IndexRoot root = await EnrollEnabledAsync(roots);
@@ -128,13 +343,17 @@ public sealed partial class WindowsEnrolledTreeReaderTests
                 ("mark range", SqliteExclusionPolicy.MarkDescendants, "root_id=? AND path_key>? AND path_key<?"),
                 ("reset point", SqliteExclusionPolicy.ResetExact, "root_id=? AND path_key=?"),
                 ("reset range", SqliteExclusionPolicy.ResetDescendants, "root_id=? AND path_key>? AND path_key<?"),
+                ("owner point", SqliteIndexRootRepository.OwnerTransitionPoint, "root_id=? AND path_key=?"),
+                ("owner range", SqliteIndexRootRepository.OwnerTransitionRange, "root_id=? AND path_key>? AND path_key<?"),
             ];
             foreach (var (name, sql, constraint) in plans)
             {
                 await using SqliteCommand explain = reader.Connection.CreateCommand();
                 explain.CommandText = $"EXPLAIN QUERY PLAN {sql}";
                 explain.Parameters.AddWithValue("$root_id", root.Id);
+                explain.Parameters.AddWithValue("$root", root.Id);
                 explain.Parameters.AddWithValue("$key", "SMALL");
+                explain.Parameters.AddWithValue("$after", "");
                 await using SqliteDataReader plan = await explain.ExecuteReaderAsync();
                 Assert.True(await plan.ReadAsync());
                 string detail = plan.GetString(3);
@@ -151,7 +370,7 @@ public sealed partial class WindowsEnrolledTreeReaderTests
         SqliteFileEntryRepository entries = new(database);
         root = await roots.ReplaceExclusionsAsync(root.Id, root.PolicyRevision,
             [new("small", true), new(@"cache\file-1", false)], Start);
-        const string stillExcluded = @"small\file-10001";
+        string stillExcluded = $@"small\file-{rowCount + 1}";
         Stopwatch timer = Stopwatch.StartNew();
         root = await roots.ReplaceExclusionsAsync(root.Id, root.PolicyRevision, [new(stillExcluded, false)], Start);
         timer.Stop();
@@ -162,18 +381,32 @@ public sealed partial class WindowsEnrolledTreeReaderTests
             (await ReadEntryAsync(entries, root.Id, @"cache\file-1")).IndexingStatus);
         Assert.Equal(rowCount - 1, (await FtsAssertions.FtsRowIdsAsync(database, "syntheticcacheterm")).Length);
 
+        await SeedCredentialAsync(database, IpcEndpoint.Control);
+        IpcCredential credential = Assert.IsType<IpcCredential>(
+            await new SqliteIpcAuthorizationReader(database).FindCredentialAsync(ControlProfile, default));
+        OwnerExclusionEditor editor = new(roots, new WindowsVerifiedPathReader(), _ => false, new TestClock(Start));
         timer.Restart();
-        root = await roots.ReplaceExclusionsAsync(root.Id, root.PolicyRevision, [new("cache", true)], Start);
+        OwnerPolicyWrite dense = await editor.ReplaceAsync(root.Id, root.PolicyRevision,
+            [new(stillExcluded, false), new("CACHE", true)], false, credential,
+            rules => ExclusionEdits.FitsReplacement(root.Id, ExclusionEdits.ToWire(rules)), default);
         timer.Stop();
-        output.WriteLine($"Dense replacement ({rowCount:N0} matched rows): {timer.Elapsed.TotalMilliseconds:F1} ms");
+        Assert.Equal(OwnerPolicyStatus.Queued, dense.Status);
+        output.WriteLine($"Owner verified recursive addition ({rowCount:N0} rows with stored text): {timer.Elapsed.TotalMilliseconds:F1} ms");
+        root = Assert.IsType<IndexRoot>(await roots.GetByIdAsync(root.Id));
 
         Assert.Empty(await entries.ListChildrenAsync(root.Id, "cache", null, 10));
         Assert.Equal(rowCount + smallCount, await CountEntriesAsync(database, root.Id));
         Assert.Empty(await FtsAssertions.FtsRowIdsAsync(database, "syntheticcacheterm"));
         await FtsAssertions.AssertFtsIntegrityAsync(database);
 
-        root = await roots.ReplaceExclusionsAsync(root.Id, root.PolicyRevision, [new(stillExcluded, false)], Start);
-        const string ruleOnly = @"small\file-10002";
+        timer.Restart();
+        OwnerPolicyWrite undo = await editor.ReplaceAsync(root.Id, root.PolicyRevision, [new(stillExcluded, false)], true, credential,
+            rules => ExclusionEdits.FitsReplacement(root.Id, ExclusionEdits.ToWire(rules)), default);
+        timer.Stop();
+        Assert.Equal(OwnerPolicyStatus.Queued, undo.Status);
+        output.WriteLine($"Owner confirmed recursive removal ({rowCount:N0} rows reset): {timer.Elapsed.TotalMilliseconds:F1} ms");
+        root = Assert.IsType<IndexRoot>(await roots.GetByIdAsync(root.Id));
+        string ruleOnly = $@"small\file-{rowCount + 2}";
         await SqliteFileEntryRepositoryTests.InsertRawExclusionAsync(database, root.Id, ruleOnly, recursive: false);
         await using (SqliteConnectionLease writer = await database.OpenWriterAsync())
         {

@@ -36,7 +36,8 @@ public sealed partial class WindowsEnrolledTreeReaderTests
         WindowsVerifiedPathReader pathReader = new();
         RootReconciliationObservation result = default;
         RootReconciliationProcessor processor = new(roots, jobs, jobs, scans, runner, _ => false, _ => null,
-            clock, [], observation => { if (observation.Event == RootReconciliationEvent.Result) { result = observation; } },
+            clock, new SqliteLocalSettingsRepository(database), [],
+            observation => { if (observation.Event == RootReconciliationEvent.Result) { result = observation; } },
             () => { });
         string wal = database.DatabasePath + "-wal";
         long baseline = WalSize();

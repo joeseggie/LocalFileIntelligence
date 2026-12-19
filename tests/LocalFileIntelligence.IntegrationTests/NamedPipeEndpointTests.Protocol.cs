@@ -240,6 +240,26 @@ public sealed partial class NamedPipeEndpointTests
     }
 
     [WindowsTheory]
+    [InlineData(IpcEndpoint.Control, 0)]
+    [InlineData(IpcEndpoint.Control, 1)]
+    [InlineData(IpcEndpoint.Query, 2)]
+    public async Task SettingsDoNotReachAuthorizationOrDispatchOnOldPinsOrQuery(IpcEndpoint endpoint, int minor)
+    {
+        FixturePipeAuthorizationReader reader = new();
+        await using Fixture fixture = new(Authenticated, reader: reader);
+        using CancellationTokenSource test = new(Limit);
+        using NamedPipeClientStream client = await fixture.ConnectAsync(endpoint, test.Token);
+        IpcProtocolVersion pin = new(1, minor);
+        await OpenAsync(client, endpoint, test.Token, pin, pin);
+        Guid id = await SendRawAsync(client, pin, ControlOperations.GetLocalSettings, "{}", test.Token);
+        (IpcProtocolVersion version, IpcError? error) = await ReadListReplyAsync(client, endpoint, id, test.Token);
+        Assert.Equal(pin, version);
+        Assert.Equal(IpcErrorCodes.UnknownOperation, error?.Code);
+        Assert.Equal(0, reader.Reads);
+        await AssertClosedAsync(client, test.Token);
+    }
+
+    [WindowsTheory]
     [InlineData(false)]
     [InlineData(true)]
     public async Task TruncatedRequestIsConnectionScoped(bool body)

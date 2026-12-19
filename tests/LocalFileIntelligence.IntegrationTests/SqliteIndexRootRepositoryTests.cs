@@ -9,7 +9,7 @@ using static LocalFileIntelligence.IntegrationTests.FtsAssertions;
 
 namespace LocalFileIntelligence.IntegrationTests;
 
-public sealed class SqliteIndexRootRepositoryTests
+public sealed partial class SqliteIndexRootRepositoryTests
 {
     private const string FixtureProfileId = "33333333-3333-4333-8333-333333333333";
     private const string FixtureSessionId = "synthetic-session";
@@ -252,6 +252,7 @@ public sealed class SqliteIndexRootRepositoryTests
         await Assert.ThrowsAsync<InvalidOperationException>(() =>
             roots.ReplaceExclusionsAsync(root.Id, root.PolicyRevision - 1, [new("new.txt", false)], root.CreatedAt));
         await Assert.ThrowsAsync<IndexRootReadException>(() => roots.GetExclusionsAsync(root.Id, root.PolicyRevision));
+        Assert.Equal(new OwnerPolicyRead(OwnerPolicyStatus.Malformed), await roots.ReadOwnerPolicyAsync(root.Id, default));
 
         IndexRoot repaired = await roots.ReplaceExclusionsAsync(root.Id, root.PolicyRevision, [new("new.txt", false)],
             root.UpdatedAt.AddSeconds(1));
@@ -457,6 +458,7 @@ public sealed class SqliteIndexRootRepositoryTests
     [InlineData("state")]
     [InlineData("disable")]
     [InlineData("remove")]
+    [InlineData("owner-exclusions")]
     public async Task MutationWaitingForWriterLeaseHonorsCancellation(string operation)
     {
         using TemporaryDirectory directory = new();
@@ -466,6 +468,26 @@ public sealed class SqliteIndexRootRepositoryTests
         IndexRoot root = Assert.IsType<IndexRoot>(
             await repository.UpdateStateAsync(added.Id, enabled: true, IndexRootStatus.Ready, added.CreatedAt));
         DateTimeOffset changedAt = root.CreatedAt.AddMinutes(1);
+
+        const string term = "preservedownercontent";
+        const string priorRule = "previous.txt";
+        SqliteFileEntryRepository entries = new(factory);
+        IpcCredential? credential = null;
+        FileEntry? indexed = null;
+        long pathJobId = 0;
+        if (operation == "owner-exclusions")
+        {
+            credential = await SeedControlAsync(factory);
+            FileEntry file = await entries.UpsertAsync(root.Id,
+                new("record.txt", IndexEntryType.File, 1, root.CreatedAt, root.CreatedAt, root.CreatedAt));
+            await SqliteFileEntryRepositoryTests.SetCurrentContentAsync(factory, file, term);
+            indexed = Assert.IsType<FileEntry>(await entries.GetByIdAsync(root.Id, file.Id));
+            root = await repository.ReplaceExclusionsAsync(root.Id, root.PolicyRevision, [new(priorRule, false)], root.CreatedAt);
+            SqliteIndexJobRepository jobs = new(factory, new RootTreeEnumeratorTests.TestClock(root.CreatedAt));
+            Assert.Equal(PathBatchOutcome.Queued,
+                await jobs.TryEnqueuePathsAsync(root.Id, root.PolicyRevision, [indexed.PathKey], root.CreatedAt, default));
+            pathJobId = await ScalarAsync(factory, "SELECT job_id FROM path_recheck_jobs;");
+        }
 
         await using (SqliteConnectionLease writer = await factory.OpenWriterAsync())
         {
@@ -479,6 +501,8 @@ public sealed class SqliteIndexRootRepositoryTests
                 "disable" => repository.UpdateStateAsync(
                     root.Id, enabled: false, IndexRootStatus.Paused, changedAt, cancellation.Token),
                 "remove" => repository.RemoveAsync(root.Id, cancellation.Token),
+                "owner-exclusions" when credential is not null => repository.ReplaceOwnerPolicyAsync(root,
+                    new([new(priorRule, false), new("record.txt", false)]), false, credential, changedAt, _ => false, cancellation.Token),
                 _ => throw new ArgumentOutOfRangeException(nameof(operation)),
             };
 
@@ -490,6 +514,20 @@ public sealed class SqliteIndexRootRepositoryTests
 
         Assert.Equal(root, await repository.GetByIdAsync(root.Id));
         Assert.Single(await repository.ListAsync());
+        if (indexed is not null)
+        {
+            OwnerPolicyRead saved = await repository.ReadOwnerPolicyAsync(root.Id, default);
+            Assert.Equal(OwnerPolicyStatus.Current, saved.Status);
+            Assert.Equal(new RootExclusionRules.Rule(priorRule, "PREVIOUS.TXT", false),
+                Assert.Single(Assert.IsType<RootExclusionRules>(saved.Rules).Rules));
+            Assert.Equal(indexed, await entries.GetByIdAsync(root.Id, indexed.Id));
+            Assert.Equal([indexed.Id], await FtsRowIdsAsync(factory, term));
+            await AssertFtsIntegrityAsync(factory);
+            Assert.Equal("queued", await ScalarTextAsync(factory,
+                "SELECT status FROM index_jobs WHERE id = $job;", ("$job", pathJobId)));
+            Assert.Equal(pathJobId, await ScalarAsync(factory, "SELECT job_id FROM path_recheck_jobs;"));
+            Assert.Equal(0, await ScalarAsync(factory, "SELECT count(*) FROM index_jobs WHERE dedupe_key = 'root-reconcile';"));
+        }
     }
 
     [Fact]

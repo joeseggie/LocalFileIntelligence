@@ -36,6 +36,24 @@ public sealed class WorkerDiagnosticsTests
             Assert.Contains(property.Name, new[] { "v", "utc", "code", "level", "worker_id", "correlation_id" }));
     }
 
+    [Theory]
+    [InlineData(LocalSettingsStatus.Busy, "SETTINGS_READ_BUSY")]
+    [InlineData(LocalSettingsStatus.Malformed, "SETTINGS_INVALID")]
+    [InlineData(LocalSettingsStatus.Unsupported, "SETTINGS_VERSION_UNSUPPORTED")]
+    [InlineData(LocalSettingsStatus.Unavailable, "SETTINGS_READ_UNAVAILABLE")]
+    public void SettingsReadFailuresAreSerializedAsRedactedWarnings(LocalSettingsStatus issue, string code)
+    {
+        using RingFixture fixture = new();
+        using WorkerDiagnostics writer = fixture.Start();
+        writer.Write(new(DiagnosticCode.SettingsReadFailed, SettingsIssue: issue));
+
+        JsonElement record = Assert.Single(Parse(fixture.Bytes(0)), entry => Code(entry) == code);
+        Assert.Equal("warning", record.GetProperty("level").GetString());
+        Assert.Equal(record.GetProperty("worker_id").GetGuid(), record.GetProperty("correlation_id").GetGuid());
+        Assert.All(record.EnumerateObject(), property =>
+            Assert.Contains(property.Name, new[] { "v", "utc", "code", "level", "worker_id", "correlation_id" }));
+    }
+
     [Fact]
     public void IpcDenialRepeatsCarryCountsWithoutMergingEndpointsOrReasons()
     {

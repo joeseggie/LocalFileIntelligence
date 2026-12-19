@@ -4,12 +4,13 @@ namespace LocalFileIntelligence.Desktop.Dashboard;
 
 internal sealed class DashboardRefreshController(
     Func<CancellationToken, Task<DashboardReadOutcome>> read, TimeProvider clock, Func<Action, bool> tryPost,
-    OwnerControlAdmission? admission = null) : IAsyncDisposable
+    OwnerControlAdmission? admission = null, OwnerControlGate? controlGate = null) : IAsyncDisposable
 {
     private static readonly TimeSpan Interval = TimeSpan.FromSeconds(10);
     private const int RetryLimit = 3;
     private readonly object _gate = new();
     private readonly OwnerControlAdmission _admission = admission ?? OwnerControlAdmission.Shared;
+    private readonly OwnerControlGate _controlGate = controlGate ?? OwnerControlGate.Shared;
     private DashboardState _state = new();
     private TaskCompletionSource _wake = NewSignal();
     private Task? _poll;
@@ -115,6 +116,7 @@ internal sealed class DashboardRefreshController(
             IDisposable? slot = null;
             CancellationTokenSource? attempt = null;
             DashboardState? refreshing = null;
+            bool userRequested = false;
             lock (_gate)
             {
                 if (_closed)
@@ -123,14 +125,28 @@ internal sealed class DashboardRefreshController(
                 }
 
                 wake = _wake.Task;
-                bool userRequested = _visible && _userRequested;
+                userRequested = _visible && _userRequested;
                 delay = userRequested ? TimeSpan.Zero : _visible ? _nextDelay : null;
-                if (delay == TimeSpan.Zero && !userRequested && (slot = _admission.TryReserveDashboardPoll()) is null)
+                if (delay == TimeSpan.Zero && (slot = _controlGate.TryEnterPoll()) is not null && !userRequested)
+                {
+                    IDisposable? admissionSlot = _admission.TryReserveDashboardPoll();
+                    if (admissionSlot is null)
+                    {
+                        slot.Dispose();
+                        slot = null;
+                        delay = _nextDelay = Interval;
+                    }
+                    else
+                    {
+                        slot = new CombinedLease(slot, admissionSlot);
+                    }
+                }
+                else if (delay == TimeSpan.Zero && slot is null)
                 {
                     delay = _nextDelay = Interval;
                 }
 
-                if (delay == TimeSpan.Zero)
+                if (delay == TimeSpan.Zero && slot is not null)
                 {
                     _userRequested = false;
                     _attempt = attempt = new();
@@ -140,7 +156,7 @@ internal sealed class DashboardRefreshController(
 
             if (attempt is not null && refreshing is not null)
             {
-                await ReadOnceAsync(attempt, refreshing, slot).ConfigureAwait(false);
+                await ReadOnceAsync(attempt, refreshing, slot, userRequested).ConfigureAwait(false);
             }
             else if (delay is { } interval)
             {
@@ -168,15 +184,28 @@ internal sealed class DashboardRefreshController(
         }
     }
 
-    private async Task ReadOnceAsync(CancellationTokenSource attempt, DashboardState refreshing, IDisposable? slot)
+    private async Task ReadOnceAsync(CancellationTokenSource attempt, DashboardState refreshing, IDisposable? slot,
+        bool userRequested)
     {
         DashboardState? changed = null;
         try
         {
-            bool userRequested = slot is null;
             if (userRequested)
             {
-                slot = await AdmitUserReadAsync(attempt, refreshing).ConfigureAwait(false);
+                IDisposable? admissionSlot = await AdmitUserReadAsync(attempt, refreshing).ConfigureAwait(false);
+                if (admissionSlot is null)
+                {
+                    slot?.Dispose();
+                    slot = null;
+                }
+                else if (slot is { } controlSlot)
+                {
+                    slot = new CombinedLease(controlSlot, admissionSlot);
+                }
+                else
+                {
+                    slot = admissionSlot;
+                }
             }
 
             lock (_gate)
@@ -284,6 +313,18 @@ internal sealed class DashboardRefreshController(
             || (failure is OperationCanceledException && !token.IsCancellationRequested))
         {
             return new(DashboardReadState.ClientStateError);
+        }
+    }
+
+    private sealed class CombinedLease(IDisposable first, IDisposable second) : IDisposable
+    {
+        private IDisposable? _first = first;
+        private IDisposable? _second = second;
+
+        public void Dispose()
+        {
+            Interlocked.Exchange(ref _second, null)?.Dispose();
+            Interlocked.Exchange(ref _first, null)?.Dispose();
         }
     }
 

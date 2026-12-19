@@ -21,7 +21,7 @@ public readonly record struct RootMarkerPacing(DateTimeOffset? Until, DateTimeOf
 
 public sealed record RootReconciliationState(
     long RootId, long PolicyRevision, long? Generation, DateTimeOffset? FinishedAt,
-    bool Blocked, RootMarker? Marker, RootMarkerPacing Pacing);
+    bool Blocked, RootMarker? Marker, RootMarkerPacing Pacing, long? ScanPolicyRevision);
 
 public enum RootMarkerDisposition { Completed, CoverageOnly, RetryScheduled, Failed, Superseded, Stopped }
 

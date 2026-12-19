@@ -79,7 +79,8 @@ redacted diagnostics distinguish scheduled retries from terminal failures.
 Files that consistently exceed the ten-second hash budget can remain unhashed.
 LFI-044 [reconciles selected roots](docs/technical-specification.md#runtime-root-reconciliation)
 after the first verified watch attachment, reconnect, overflow, inconclusive
-lookups, and every 30 minutes per eligible root after its last finished scan.
+lookups, and periodically per eligible root after its last finished scan
+(30 minutes by default, configurable from 30 to 120).
 LFI-045 retires known missing paths after independent NTFS verification, with a
 bounded transaction for small subtrees. Only a verified, gap-free scan can sweep
 unseen entries; missed hints and oversized deletions can leave rows behind when
@@ -112,16 +113,18 @@ and reindex admission. Disable and removal revoke work and indexed access at
 commit without changing source files. The headless LFI-063 slice adds
 [grant-scoped directory browse](docs/ipc-contracts.md#directory-browse): enabled
 root summaries, paged indexed children, bounded trees and entry metadata. The
-worker verifies names and identities without reading file contents. Pause,
-search, content reads and other query handlers remain unwired. Desktop has
-headless workflow controllers, not rendered pages, a native picker, or window
-lifecycle integration. Installed clients fail closed without supported
-credential provisioning.
-
-LFI-065 adds a headless [Desktop tray policy](docs/decisions/030-desktop-tray-lifecycle.md)
-for Open, hide, redacted status, UI-only Exit, and duplicate launches. Synthetic foreground
-tests exercise continued indexing and reconnect after hide and Exit. There is no rendered
-tray or activation integration yet; both #42 acceptance checks remain open pending #37.
+worker verifies names and identities without reading file contents. LFI-066 adds
+[local settings and verified exclusions](docs/ipc-contracts.md#local-settings-and-exclusions)
+at IPC 1.2. Exclusion edits require confirmation before expanding index scope and
+atomically invalidate newly excluded index data. Pause, search, content reads and
+other query handlers remain unwired. LFI-065 adds a headless
+[Desktop tray policy](docs/decisions/030-desktop-tray-lifecycle.md) for Open,
+hide, redacted status, UI-only Exit, and duplicate launches. Synthetic foreground
+tests exercise continued indexing and reconnect after hide and Exit. Desktop has
+headless workflow controllers, not rendered pages, a native picker, tray
+activation integration, or window lifecycle integration. Accessibility/DPI
+checks and XAML boundary coverage await LFI-060. Installed clients fail closed
+without supported credential provisioning.
 
 `McpServer` fails explicitly until Phase 8; Desktop is still a library.
 

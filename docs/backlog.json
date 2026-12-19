@@ -216,7 +216,8 @@
     {
       "id": "LFI-066", "phase": 6, "title": "Settings and exclusions", "dependsOn": ["LFI-060", "LFI-024", "LFI-054"],
       "scope": "Edit bounded local settings and normalized exclusions through owner control IPC.",
-      "acceptance": ["Changes persist and safely trigger required reconciliation/policy revision.", "Invalid settings/exclusions fail visibly; no hidden scope expansion or cloud default."]
+      "acceptance": ["Changes persist and safely trigger required reconciliation/policy revision.", "Invalid settings/exclusions fail visibly; no hidden scope expansion or cloud default."],
+      "status": "Headless owner IPC and controller implemented; rendered settings, accessibility/DPI and XAML boundary checks await LFI-060."
     },
     {
       "id": "LFI-070", "phase": 7, "title": "Extractor interface", "dependsOn": ["LFI-002", "LFI-013"],

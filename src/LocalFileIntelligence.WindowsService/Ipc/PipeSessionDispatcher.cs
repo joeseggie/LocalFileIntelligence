@@ -13,6 +13,8 @@ internal sealed record PipeDispatch(
     Func<PipeRequestContext, IpcRequest, CancellationToken, ValueTask<PipeReply>>? Query = null,
     Func<PipeRequestContext, IpcRequest, CancellationToken, ValueTask<PipeReply>>? Control = null,
     Func<PipeRequestContext, IpcRequest, CancellationToken, ValueTask<PipeReply>>? Dashboard = null,
+    Func<PipeRequestContext, IpcRequest, CancellationToken, ValueTask<PipeReply>>? ManagedRoots = null,
+    Func<PipeRequestContext, IpcRequest, CancellationToken, ValueTask<PipeReply>>? Settings = null,
     Func<PipeRequestContext, IpcRequest, CancellationToken, ValueTask<PipeReply>>? Activity = null,
     Func<PipeRequestContext, IpcRequest, CancellationToken, ValueTask<PipeReply>>? Roots = null,
     Func<RootSettlementTicket>? RegisterRootSettlement = null);
@@ -38,12 +40,14 @@ internal abstract record PipeReply
                 endpoint, request.Operation, correlationId, policy, allowSizeFallback: !Committed || endpoint != IpcEndpoint.Control);
     }
 
-    internal sealed record Failure(string Code, bool Retryable = false) : PipeReply
+    internal sealed record Failure(string Code, bool Retryable = false, ExclusionRuleError? Rule = null) : PipeReply
     {
+        internal PipeReason? DiagnosticReason { get; init; }
+
         internal override byte[] Encode(IpcEndpoint endpoint, IpcRequest request, Guid correlationId,
             IpcProtocolVersion version, IpcVersionPolicy policy) =>
-            IpcJson.WriteRejection(new(request.RequestId, IpcError.Create(Code, correlationId, Retryable)),
-                endpoint, correlationId, version, policy);
+            IpcJson.WriteOperationError(version, request.RequestId, IpcError.Create(Code, correlationId, Retryable, Rule),
+                endpoint, request.Operation, correlationId, policy);
     }
 }
 
@@ -223,6 +227,11 @@ internal sealed class PipeSessionDispatcher(
                         }
 
                         return;
+                    }
+
+                    if (prepared?.DiagnosticReason is { } reason)
+                    {
+                        Report(reason);
                     }
 
                     if (!await WriteAsync(prepared?.Body ?? throw new InvalidOperationException("The IPC reply is missing."), token)
@@ -494,9 +503,12 @@ internal sealed class PipeSessionDispatcher(
 
                 var handler = endpoint == IpcEndpoint.Query ? dispatch?.Query : request.Operation switch
                 {
-                    ControlOperations.GetDashboardStatus => dispatch?.Dashboard,
+                    ControlOperations.GetDashboardStatus => dispatch?.Dashboard ?? dispatch?.Control,
                     ControlOperations.GetOwnerActivity => dispatch?.Activity,
-                    ControlOperations.ListManagedRoots or ControlOperations.EnrollRoot or ControlOperations.SetRootEnabled
+                    ControlOperations.ListManagedRoots => dispatch?.ManagedRoots ?? dispatch?.Control ?? dispatch?.Roots,
+                    ControlOperations.GetLocalSettings or ControlOperations.UpdateLocalSettings or
+                        ControlOperations.GetRootExclusions or ControlOperations.ReplaceRootExclusions => dispatch?.Settings,
+                    ControlOperations.EnrollRoot or ControlOperations.SetRootEnabled
                         or ControlOperations.RemoveRoot or ControlOperations.ReindexRoot => dispatch?.Control ?? dispatch?.Roots,
                     _ => dispatch?.Control,
                 };
@@ -506,9 +518,11 @@ internal sealed class PipeSessionDispatcher(
                 }
 
                 reply = await handler(new(session.Id, session.Client.Credential, session.Endpoint, admitted, correlationId,
-                    AdmissionBudget, () => committed = endpoint == IpcEndpoint.Control), request, token).ConfigureAwait(false);
+                    AdmissionBudget, () => committed = endpoint == IpcEndpoint.Control, _versionPolicy),
+                    request, token).ConfigureAwait(false);
             }
 
+            committed = endpoint == IpcEndpoint.Control && reply?.Committed == true;
             token.ThrowIfCancellationRequested();
             if (reply is null)
             {
@@ -556,7 +570,7 @@ internal sealed class PipeSessionDispatcher(
                 }
             }
 
-            PreparedReply prepared = new(body, opened);
+            PreparedReply prepared = new(body, opened, DiagnosticReason: (reply as PipeReply.Failure)?.DiagnosticReason);
             body = null;
             return prepared;
         }
@@ -616,7 +630,7 @@ internal sealed class PipeSessionDispatcher(
     };
 
     private sealed record PreparedReply(byte[]? Body = null, PipeSession? Session = null,
-        PipeRejection? Rejection = null, bool Committed = false) : IDisposable
+        PipeRejection? Rejection = null, bool Committed = false, PipeReason? DiagnosticReason = null) : IDisposable
     {
         public void Dispose()
         {

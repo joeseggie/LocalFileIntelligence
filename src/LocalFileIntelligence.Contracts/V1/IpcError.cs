@@ -26,6 +26,12 @@ public static class IpcErrorCodes
     public const string RootVerificationFailed = "ROOT_VERIFICATION_FAILED";
     public const string RootStateConflict = "ROOT_STATE_CONFLICT";
     public const string ControlTimeout = "CONTROL_TIMEOUT";
+    public const string SettingsRevisionConflict = "SETTINGS_REVISION_CONFLICT";
+    public const string SettingsInvalid = "SETTINGS_INVALID";
+    public const string SettingsVersionUnsupported = "SETTINGS_VERSION_UNSUPPORTED";
+    public const string ExclusionPolicyConflict = "EXCLUSION_POLICY_CONFLICT";
+    public const string ExclusionPolicyInvalid = "EXCLUSION_POLICY_INVALID";
+    public const string ExclusionPathUnverified = "EXCLUSION_PATH_UNVERIFIED";
 
     internal const string GenericMessage = "The local indexing service could not complete the request.";
 
@@ -49,12 +55,20 @@ public static class IpcErrorCodes
         RootOverlap => "The selected root conflicts with an existing registration.",
         RootVerificationFailed => "The service could not verify the selected root.",
         RootStateConflict => "The root is not in an eligible state for this operation.",
-        ControlTimeout => "The control deadline elapsed. The outcome is unknown; refresh the managed roots before trying again.",
+        ControlTimeout => "The control deadline elapsed. The outcome is unknown; reload the affected state before trying again.",
+        SettingsRevisionConflict => "Local settings changed. Reload them before saving.",
+        SettingsInvalid => "The saved local settings are malformed.",
+        SettingsVersionUnsupported => "This service cannot read the saved local settings format.",
+        ExclusionPolicyConflict => "The exclusion policy changed. Reload it before saving.",
+        ExclusionPolicyInvalid => "The saved exclusion policy is malformed. No rules were changed.",
+        ExclusionPathUnverified => "An exclusion rule could not be verified.",
         _ => null,
     };
 
     internal static bool IsControlOnly(string code) =>
-        code is RootPathUnsupported or RootStorageOverlap or RootOverlap or RootVerificationFailed or RootStateConflict or ControlTimeout;
+        code is RootPathUnsupported or RootStorageOverlap or RootOverlap or RootVerificationFailed or RootStateConflict or ControlTimeout
+            or SettingsRevisionConflict or SettingsInvalid or SettingsVersionUnsupported or ExclusionPolicyConflict
+            or ExclusionPolicyInvalid or ExclusionPathUnverified;
 
     internal static bool CanRetry(string code, IpcEndpoint? endpoint = null) =>
         code == IndexBusy || (code == ServiceUnavailable && endpoint != IpcEndpoint.Control);
@@ -63,10 +77,10 @@ public static class IpcErrorCodes
 public sealed class IpcError
 {
     [JsonConstructor]
-    internal IpcError(string code, string message, bool retryable, Guid correlationId)
+    internal IpcError(string code, string message, bool retryable, Guid correlationId, ExclusionRuleError? exclusionRule = null)
     {
         if (!IpcPayloadValidation.IsErrorCode(code) || !IpcPayloadValidation.Text(message, 1, 512)
-            || correlationId == Guid.Empty)
+            || correlationId == Guid.Empty || !ValidExclusionDetail(code, exclusionRule))
         {
             throw new JsonException();
         }
@@ -75,14 +89,20 @@ public sealed class IpcError
         Message = IpcErrorCodes.KnownMessage(code) ?? IpcErrorCodes.GenericMessage;
         Retryable = retryable && IpcErrorCodes.CanRetry(code);
         CorrelationId = correlationId;
+        ExclusionRule = exclusionRule;
     }
 
     public string Code { get; }
     public string Message { get; }
     public bool Retryable { get; }
     public Guid CorrelationId { get; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public ExclusionRuleError? ExclusionRule { get; }
 
-    public static IpcError Create(string code, Guid correlationId, bool retryable = false)
+    public static IpcError Create(string code, Guid correlationId, bool retryable = false) =>
+        Create(code, correlationId, retryable, exclusionRule: null);
+
+    public static IpcError Create(string code, Guid correlationId, bool retryable, ExclusionRuleError? exclusionRule)
     {
         string message = IpcErrorCodes.KnownMessage(code)
             ?? throw new ArgumentException("Only a known IPC error code can be sent.", nameof(code));
@@ -96,8 +116,19 @@ public sealed class IpcError
             throw new ArgumentException("This IPC error cannot be retried.", nameof(retryable));
         }
 
-        return new(code, message, retryable, correlationId);
+        if (!ValidExclusionDetail(code, exclusionRule))
+        {
+            throw new ArgumentException("Exclusion verification errors require a valid rule index and reason; other errors cannot carry rule detail.",
+                nameof(exclusionRule));
+        }
+
+        return new(code, message, retryable, correlationId, exclusionRule);
     }
+
+    private static bool ValidExclusionDetail(string code, ExclusionRuleError? exclusionRule) =>
+        code == IpcErrorCodes.ExclusionPathUnverified
+            ? exclusionRule is { Index: >= 0 and < 256 } && Enum.IsDefined(exclusionRule.Reason)
+            : exclusionRule is null;
 }
 
 public sealed class IpcProtocolException : Exception

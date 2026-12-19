@@ -10,7 +10,7 @@ internal enum RootSelectionFailure { DifferentIdentity, Overlap, Limit }
 
 internal readonly record struct RootSelection(IndexRoot? Existing = null, RootSelectionFailure? Failure = null);
 
-public sealed class SqliteIndexRootRepository : IIndexRootRepository
+public sealed partial class SqliteIndexRootRepository : IIndexRootRepository, IOwnerExclusionRepository
 {
     private static readonly UTF8Encoding StrictUtf8 = new(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
     private readonly SqliteConnectionFactory _connectionFactory;
@@ -182,12 +182,24 @@ public sealed class SqliteIndexRootRepository : IIndexRootRepository
         }
 
         cancellationToken.ThrowIfCancellationRequested();
-        if (previous is not null && previous.Rules.Count == replacement.Rules.Count && previous.Rules.All(rule =>
-            replacement.MatchOwnKey(rule.PathKey) == (rule.Recursive ? ExclusionMatch.Recursive : ExclusionMatch.Exact)))
+        if (previous is not null && replacement.IsEquivalentTo(previous))
         {
             return current;
         }
 
+        await SaveExclusionsAsync(transaction, id, timestamp, replacement, previous, transitions: null, cancellationToken)
+            .ConfigureAwait(false);
+        IndexRoot updated = await GetByIdAsync(connection, transaction, id, cancellationToken).ConfigureAwait(false)
+            ?? throw new InvalidOperationException("The updated root could not be read back.");
+        cancellationToken.ThrowIfCancellationRequested();
+        await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+        return updated;
+    }
+
+    private static async Task SaveExclusionsAsync(SqliteTransaction transaction, long id, string timestamp,
+        RootExclusionRules replacement, RootExclusionRules? previous, ExclusionTransitions? transitions, CancellationToken cancellationToken)
+    {
+        SqliteConnection connection = transaction.Connection ?? throw new InvalidOperationException("The writer is closed.");
         await using SqliteCommand command = connection.CreateCommand();
         command.Transaction = transaction;
         command.Parameters.AddWithValue("$root_id", id);
@@ -195,8 +207,14 @@ public sealed class SqliteIndexRootRepository : IIndexRootRepository
         await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
         await InsertExclusionsAsync(connection, transaction, id, timestamp, replacement, cancellationToken)
             .ConfigureAwait(false);
-        await ApplyExclusionsAsync(connection, transaction, id, replacement, previous, cancellationToken)
-            .ConfigureAwait(false);
+        if (transitions is null)
+        {
+            await ApplyExclusionsAsync(connection, transaction, id, replacement, previous, cancellationToken).ConfigureAwait(false);
+        }
+        else
+        {
+            await ApplyTransitionsAsync(transaction, transitions, cancellationToken).ConfigureAwait(false);
+        }
         command.CommandText =
             """
             UPDATE index_roots
@@ -204,7 +222,10 @@ public sealed class SqliteIndexRootRepository : IIndexRootRepository
             WHERE id = $root_id;
             """;
         command.Parameters.AddWithValue("$updated_at", timestamp);
-        await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+        if (await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false) != 1)
+        {
+            throw new InvalidDataException("The exclusion policy revision was not written.");
+        }
         command.CommandText =
             $"""
             UPDATE index_jobs SET status = 'cancelled', completed_at = $updated_at,
@@ -213,11 +234,6 @@ public sealed class SqliteIndexRootRepository : IIndexRootRepository
               AND {SqliteIndexJobRepository.HasPathPayload("index_jobs")};
             """;
         await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-        IndexRoot updated = await GetByIdAsync(connection, transaction, id, cancellationToken).ConfigureAwait(false)
-            ?? throw new InvalidOperationException("The updated root could not be read back.");
-        cancellationToken.ThrowIfCancellationRequested();
-        await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
-        return updated;
     }
 
     public async Task<IReadOnlyList<IndexRoot>> ListAsync(CancellationToken cancellationToken = default)

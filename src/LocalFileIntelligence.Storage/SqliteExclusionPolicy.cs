@@ -4,10 +4,11 @@ namespace LocalFileIntelligence.Storage;
 
 internal static class SqliteExclusionPolicy
 {
+    internal const string MarkValues =
+        "indexing_status = 'excluded', extraction_status = 'pending', sha256 = NULL, last_indexed_at = NULL";
     private const string MarkEntries =
-        """
-        UPDATE file_entries
-        SET indexing_status = 'excluded', extraction_status = 'pending', sha256 = NULL, last_indexed_at = NULL
+        $"""
+        UPDATE file_entries SET {MarkValues}
         WHERE root_id = $root_id AND is_deleted = 0 AND indexing_status <> 'excluded' AND
         """;
 

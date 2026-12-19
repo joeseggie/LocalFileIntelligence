@@ -1,5 +1,6 @@
 using System.ComponentModel;
 using System.Runtime.Versioning;
+using LocalFileIntelligence.Application.Enrollment;
 using LocalFileIntelligence.Application.Enumeration;
 using LocalFileIntelligence.Application.Explorer;
 using LocalFileIntelligence.Application.Health;
@@ -283,6 +284,12 @@ internal sealed class IndexingWorker(
         WorkerPipeDiagnostics pipeDiagnostics = new(diagnostics, clock, timing.DiagnosticRepeat);
         IIpcAuthorizationReader authorization = new SqliteIpcAuthorizationReader(storage.Factory);
         authorization = ipc?.DecorateAuthorization?.Invoke(authorization) ?? authorization;
+        SqliteIndexRootRepository roots = new(storage.Factory);
+        SqliteLocalSettingsRepository settings = new(storage.Factory);
+        WindowsVerifiedPathReader pathReader = new();
+        TimeProvider indexingClock = hooks?.IndexingClock ?? TimeProvider.System;
+        OwnerEditWake editWake = new();
+        OwnerExclusionEditor editor = new(roots, pathReader, storage.Overlaps, indexingClock);
         TimeSpan availableForBrowse = timing.Query - timing.TerminalWrite;
         long defaultBrowseTicks = Math.Min(availableForBrowse.Ticks, Math.Min(TimeSpan.FromSeconds(5).Ticks, timing.Query.Ticks / 2));
         TimeSpan browseBudget = ipc?.BrowseReadBudget ?? TimeSpan.FromTicks(defaultBrowseTicks);
@@ -297,24 +304,27 @@ internal sealed class IndexingWorker(
             serviceStop.Token, () => Observe(new(PipeEvent.RequestFailed, PipeReason.HandlerFailed, IpcEndpoint.Query, Guid.NewGuid())));
         var browse = new DirectoryBrowseHandler(new DirectoryBrowseQueries(new SqliteDirectoryBrowseReader(storage.Factory),
             verifier, storage.Overlaps, clock, browseBudget));
-        RootManagementWake wake = new();
+        RootManagementWake rootWake = new();
         RootScanCancellation scanCancellation = new();
-        using RootManagementHandler managedRoots = new(storage, health, wake, clock,
-            hooks?.IndexingClock ?? TimeProvider.System, ipc?.Roots, scanCancellation);
-        PipeDispatch dispatch = (ipc?.Dispatch ?? new()) with
+        using RootManagementHandler managedRoots = new(storage, health, rootWake, clock, indexingClock, ipc?.Roots, scanCancellation);
+        PipeDispatch overrides = ipc?.Dispatch ?? new();
+        PipeDispatch dispatch = overrides with
         {
-            Query = ipc?.Dispatch?.Query ?? browse.ReadAsync,
+            Query = overrides.Query ?? browse.ReadAsync,
             Dashboard = new DashboardStatusHandler(health).ReadAsync,
             Activity = new OwnerActivityHandler(health, new SqliteWorkerActivityReader(storage.Factory, ipc?.ActivityReadCheckpoint),
                 clock, Observe).ReadAsync,
-            Roots = managedRoots.HandleAsync,
-            RegisterRootSettlement = managedRoots.RegisterSettlement,
+            ManagedRoots = overrides.ManagedRoots ?? managedRoots.HandleAsync,
+            Settings = new OwnerSettingsHandler(settings, roots, editor, indexingClock, editWake.Signal).HandleAsync,
+            Roots = overrides.Roots ?? managedRoots.HandleAsync,
+            RegisterRootSettlement = overrides.RegisterRootSettlement ?? managedRoots.RegisterSettlement,
         };
         PipeSessionDispatcher dispatcher = new(timing, clock, Observe, new(ownerSid, authorization), dispatch);
         NamedPipeEndpoint endpoint = new(ownerSid, PipeNames.For(ownerSid, instance), timing, clock, Observe, ipc?.Transport);
 
         Task transport = endpoint.RunAsync(dispatcher.RunAsync, serviceStop.Token);
-        Task indexing = RunIndexingLoopsAsync(storage, diagnostics, wake, scanCancellation, serviceStop.Token);
+        Task indexing = RunIndexingLoopsAsync(storage, diagnostics, roots, settings, pathReader, editWake, rootWake,
+            indexingClock, scanCancellation, serviceStop.Token);
         try
         {
             await Task.WhenAny(transport, indexing);
@@ -341,18 +351,18 @@ internal sealed class IndexingWorker(
         }
     }
 
-    private async Task RunIndexingLoopsAsync(WorkerStorageOwner storage, WorkerDiagnostics diagnostics, RootManagementWake wake,
-        RootScanCancellation scanCancellation, CancellationToken stoppingToken)
+    private async Task RunIndexingLoopsAsync(WorkerStorageOwner storage, WorkerDiagnostics diagnostics,
+        SqliteIndexRootRepository roots, ILocalSettingsReader settings, IVerifiedPathReader pathReader,
+        OwnerEditWake editWake, RootManagementWake rootWake, TimeProvider clock, RootScanCancellation scanCancellation,
+        CancellationToken stoppingToken)
     {
         if (hooks?.Ipc?.Roots?.BeforeRecovery is { } beforeRecovery)
         {
             await beforeRecovery(stoppingToken);
         }
 
-        SqliteIndexRootRepository roots = new(storage.Factory);
         SqliteScanRunRepository scans = new(storage.Factory);
         WorkerPathJobHooks? pathHooks = hooks?.PathJobs;
-        TimeProvider clock = hooks?.IndexingClock ?? TimeProvider.System;
         SqliteIndexJobRepository jobs = new(storage.Factory, clock);
         SqliteFileEntryRepository entries = new(storage.Factory);
         IEnrolledTreeReader reader = new WindowsEnrolledTreeReader();
@@ -377,18 +387,18 @@ internal sealed class IndexingWorker(
         stoppingToken.ThrowIfCancellationRequested();
         WorkerWatchHooks? watchHooks = hooks?.Watching;
         IRootWatcherFactory factory = new WindowsRootWatcherFactory();
-        IVerifiedPathReader pathReader = new WindowsVerifiedPathReader();
         WorkerPathJobDiagnostics pathDiagnostics = new(diagnostics, clock);
         WorkerReconciliationHooks? rootHooks = hooks?.Reconciliation;
         RootWatchCoordinator? coordinator = null;
         RootReconciliationProcessor? reconciliation = rootHooks?.Disabled == true ? null : new(
-            roots, jobs, jobs, scans, runner, storage.Overlaps, ClassifyDispatchFailure, clock, startup.DeferredRoots,
+            roots, jobs, jobs, scans, runner, storage.Overlaps, ClassifyDispatchFailure, clock, settings, startup.DeferredRoots,
             observation =>
             {
                 health.RuntimeObserved(observation);
                 reconciliationDiagnostics.Observe(observation);
                 rootHooks?.Observe?.Invoke(observation);
-            }, () => coordinator?.RequestRefresh(), rootHooks?.BeforeWalk, scanCancellation);
+            }, () => coordinator?.RequestRefresh(), rootHooks?.BeforeWalk,
+            status => diagnostics.Write(new(DiagnosticCode.SettingsReadFailed, SettingsIssue: status)), scanCancellation);
         BackgroundJobProcessor processor = new(jobs, roots, pathHooks?.DecorateReader?.Invoke(pathReader) ?? pathReader,
             storage.Overlaps, startup.DeferredRoots, ClassifyDispatchFailure,
             observation =>
@@ -406,7 +416,8 @@ internal sealed class IndexingWorker(
             reconciliation is null ? null : reconciliation.NotifyRearmed);
         watchHooks?.CaptureRefresh?.Invoke(coordinator.RequestRefresh);
         rootHooks?.CaptureWake?.Invoke(processor.SignalWork);
-        wake.Attach(coordinator.RequestRefresh, processor.SignalWork);
+        editWake.Attach(coordinator.RequestRefresh, processor.SignalWork);
+        rootWake.Attach(coordinator.RequestRefresh, processor.SignalWork);
 
         using CancellationTokenSource peers = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
         Task watches = coordinator.RunAsync(peers.Token, peers.CancelAsync);
@@ -455,6 +466,49 @@ internal sealed class IndexingWorker(
         }
         catch (OperationCanceledException error) when (token.IsCancellationRequested && error.CancellationToken == token)
         {
+        }
+    }
+
+    private sealed class OwnerEditWake
+    {
+        private readonly object _gate = new();
+        private Action? _refresh;
+        private Action? _dispatch;
+        private bool _refreshPending;
+        private bool _dispatchPending;
+
+        internal void Signal(bool policyChanged)
+        {
+            lock (_gate)
+            {
+                _refreshPending |= policyChanged;
+                _dispatchPending = true;
+                Flush();
+            }
+        }
+
+        internal void Attach(Action refresh, Action dispatch)
+        {
+            lock (_gate)
+            {
+                _refresh = refresh;
+                _dispatch = dispatch;
+                Flush();
+            }
+        }
+
+        private void Flush()
+        {
+            if (_refreshPending && _refresh is { } refresh)
+            {
+                _refreshPending = false;
+                refresh();
+            }
+            if (_dispatchPending && _dispatch is { } dispatch)
+            {
+                _dispatchPending = false;
+                dispatch();
+            }
         }
     }
 

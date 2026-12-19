@@ -87,8 +87,8 @@ public sealed partial class NamedPipeClientTests
     {
         using CancellationTokenSource test = new(Limit);
         using Peer peer = new(IpcEndpoint.Query);
-        int nextMinor = IpcProtocolVersion.Current.Minor + 1;
-        IpcVersionPolicy policy = new(new(1, nextMinor), new Dictionary<string, int> { [QueryOperations.SearchFiles] = nextMinor });
+        IpcProtocolVersion future = IpcProtocolVersion.Current with { Minor = IpcProtocolVersion.Current.Minor + 1 };
+        IpcVersionPolicy policy = new(future, new Dictionary<string, int> { [QueryOperations.SearchFiles] = future.Minor });
         await using NamedPipeClient client = peer.CreateClient(Verified with { VersionPolicy = policy });
         await peer.ConnectSessionAsync(client, test.Token);
 
@@ -172,6 +172,113 @@ public sealed partial class NamedPipeClientTests
         DashboardReadOutcome outcome = await pending.WaitAsync(test.Token);
         Assert.Equal(DashboardReadState.Incompatible, outcome.State);
         Assert.False(outcome.IsTransient);
+        await AssertClosedAsync(peer.Pipe, test.Token);
+    }
+
+    [WindowsFact]
+    public async Task OwnerSettingsClientClosesAnOlderPinWithoutIssuingASave()
+    {
+        using CancellationTokenSource test = new(Limit);
+        using Peer peer = new(IpcEndpoint.Control);
+        OwnerSettingsClient reader = new(() => peer.CreateClient(Verified));
+        Task accepting = peer.Pipe.WaitForConnectionAsync(test.Token);
+        var saving = reader.SaveAsync(new() { IntervalMinutes = 90, ExpectedRevision = Guid.Empty }, test.Token);
+        await accepting;
+        IpcRequest opening = await peer.ReadAsync(hasSession: false, test.Token);
+        await peer.ReplyToHandshakeAsync(opening, test.Token, new(1, 1));
+        Assert.Equal(OwnerSettingsStatus.Incompatible, (await saving).Status);
+        await AssertClosedAsync(peer.Pipe, test.Token);
+    }
+
+    [WindowsTheory]
+    [InlineData(60, true, 75, false, OwnerSettingsStatus.OutcomeUnknown)]
+    [InlineData(30, false, 30, true, OwnerSettingsStatus.OutcomeUnknown)]
+    [InlineData(null, false, 30, true, OwnerSettingsStatus.OutcomeUnknown)]
+    [InlineData(null, false, 60, false, OwnerSettingsStatus.OutcomeUnknown)]
+    [InlineData(30, true, 30, true, OwnerSettingsStatus.Ready)]
+    [InlineData(null, false, 30, false, OwnerSettingsStatus.Ready)]
+    public async Task OwnerSettingsClientRequiresAReplyConsistentWithTheSave(int? requestedMinutes, bool expectDefaultRevision,
+        int replyMinutes, bool replyHasDefaultRevision, OwnerSettingsStatus expected)
+    {
+        using CancellationTokenSource test = new(Limit);
+        using Peer peer = new(IpcEndpoint.Control);
+        OwnerSettingsClient client = new(() => peer.CreateClient(Verified));
+        Task accepting = peer.Pipe.WaitForConnectionAsync(test.Token);
+        UpdateLocalSettingsRequest edit = requestedMinutes.HasValue
+            ? new() { IntervalMinutes = requestedMinutes, ExpectedRevision = expectDefaultRevision ? Guid.Empty : Guid.NewGuid() }
+            : new() { ResetMalformed = true };
+        var saving = client.SaveAsync(edit, test.Token);
+        await accepting;
+        IpcRequest opening = await peer.ReadAsync(hasSession: false, test.Token);
+        await peer.ReplyToHandshakeAsync(opening, test.Token);
+        IpcRequest request = await peer.ReadAsync(hasSession: true, test.Token);
+        Assert.Equal(ControlOperations.UpdateLocalSettings, request.Operation);
+        Guid revision = replyHasDefaultRevision ? Guid.Empty : Guid.NewGuid();
+        await peer.ReplyAsync(request, new PipeReply.Result<LocalSettingsSnapshot>(new()
+        {
+            IntervalMinutes = replyMinutes,
+            Revision = revision,
+        }), test.Token);
+
+        var outcome = await saving.WaitAsync(test.Token);
+        Assert.Equal(expected, outcome.Status);
+        if (expected == OwnerSettingsStatus.Ready)
+        {
+            var snapshot = Assert.IsType<LocalSettingsSnapshot>(outcome.Value);
+            Assert.Equal((replyMinutes, revision), (snapshot.IntervalMinutes, snapshot.Revision));
+        }
+        else
+        {
+            Assert.Null(outcome.Value);
+        }
+        await AssertClosedAsync(peer.Pipe, test.Token);
+    }
+
+    [WindowsTheory]
+    [InlineData(null, OwnerSettingsStatus.OutcomeUnknown)]
+    [InlineData("other", OwnerSettingsStatus.OutcomeUnknown)]
+    [InlineData("FOLDER\\FILE", OwnerSettingsStatus.Ready)]
+    public async Task OwnerSettingsClientRequiresExclusionSaveReplyToMatchRequestedRules(string? replyRule,
+        OwnerSettingsStatus expected)
+    {
+        using CancellationTokenSource test = new(Limit);
+        using Peer peer = new(IpcEndpoint.Control);
+        OwnerSettingsClient client = new(() => peer.CreateClient(Verified));
+        Task accepting = peer.Pipe.WaitForConnectionAsync(test.Token);
+        ReplaceRootExclusionsRequest edit = new()
+        {
+            RootId = 9,
+            ExpectedPolicyRevision = 5,
+            Rules = [new() { RelativePath = "folder/file", Recursive = true }],
+        };
+        var saving = client.ReplaceExclusionsAsync(edit, test.Token);
+        await accepting;
+        IpcRequest opening = await peer.ReadAsync(hasSession: false, test.Token);
+        await peer.ReplyToHandshakeAsync(opening, test.Token);
+        IpcRequest request = await peer.ReadAsync(hasSession: true, test.Token);
+        Assert.Equal(ControlOperations.ReplaceRootExclusions, request.Operation);
+
+        await peer.ReplyAsync(request, new PipeReply.Result<ReplaceRootExclusionsResult>(new()
+        {
+            Snapshot = new()
+            {
+                RootId = edit.RootId,
+                PolicyRevision = edit.ExpectedPolicyRevision + 1,
+                Rules = replyRule is null ? [] : [new() { RelativePath = replyRule, Recursive = true }],
+            },
+            Reconciliation = ExclusionReconciliation.Queued,
+        }), test.Token);
+
+        var outcome = await saving.WaitAsync(test.Token);
+        Assert.Equal(expected, outcome.Status);
+        if (expected == OwnerSettingsStatus.Ready)
+        {
+            Assert.NotNull(outcome.Value);
+        }
+        else
+        {
+            Assert.Null(outcome.Value);
+        }
         await AssertClosedAsync(peer.Pipe, test.Token);
     }
 

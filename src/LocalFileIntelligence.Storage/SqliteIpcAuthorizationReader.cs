@@ -8,9 +8,22 @@ internal sealed class SqliteIpcAuthorizationReader(SqliteConnectionFactory facto
     private const string CurrentCredential =
         """
         c.id = $id AND c.ipc_endpoint = $endpoint AND c.enabled = 1
-            AND c.credential_generation = $generation AND c.capability_sha256 = $digest
+        AND c.credential_generation = $generation AND c.capability_sha256 = $digest
         """;
 
+    internal static async Task<bool> IsCurrentControlAsync(SqliteTransaction tx, IpcCredential credential, CancellationToken token)
+    {
+        if (credential.Kind != IpcCredentialKind.Control)
+        {
+            return false;
+        }
+
+        await using SqliteCommand command = (tx.Connection ?? throw new InvalidOperationException("The writer is closed.")).CreateCommand();
+        command.Transaction = tx;
+        command.CommandText = $"SELECT 1 FROM mcp_clients c WHERE {CurrentCredential};";
+        BindCredential(command, credential);
+        return await command.ExecuteScalarAsync(token).ConfigureAwait(false) is 1L;
+    }
     public async Task<IpcCredential?> FindCredentialAsync(string profileId, CancellationToken cancellationToken)
     {
         await using SqliteConnectionLease lease = await OpenReaderAsync(cancellationToken).ConfigureAwait(false);
@@ -85,22 +98,6 @@ internal sealed class SqliteIpcAuthorizationReader(SqliteConnectionFactory facto
         while (await rows.ReadAsync(cancellationToken).ConfigureAwait(false));
 
         return grants.AsReadOnly();
-    }
-
-    internal static async Task<bool> IsCurrentControlAsync(SqliteTransaction transaction,
-        IpcCredential credential, CancellationToken cancellationToken)
-    {
-        if (credential.Kind != IpcCredentialKind.Control)
-        {
-            return false;
-        }
-
-        SqliteConnection connection = transaction.Connection ?? throw new InvalidOperationException("The writer is not open.");
-        await using SqliteCommand command = connection.CreateCommand();
-        command.Transaction = transaction;
-        command.CommandText = $"SELECT 1 FROM mcp_clients c WHERE {CurrentCredential};";
-        BindCredential(command, credential);
-        return await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is not null;
     }
 
     private static void BindCredential(SqliteCommand command, IpcCredential credential)

@@ -13,7 +13,7 @@ internal enum PipeReason
     InvalidLength, TruncatedFrame, ConnectionFailed, InvalidRequest, PayloadTooLarge, UnknownOperation,
     VersionMismatch, AccessDenied, AuthenticationUnavailable, AuthenticationFailed, PeerRejected, AuthorizationStoreFailed,
     GrantRevoked, CodecFailed, HandlerFailed, InvalidReply,
-    HandshakeTimeout, IdleTimeout, RequestDeadline, OwnerActivityUnreadable, RootSettlementBusy,
+    HandshakeTimeout, IdleTimeout, RequestDeadline, OwnerActivityUnreadable, RootSettlementBusy, SettingsStorageFailed,
 }
 
 internal readonly record struct PipeObservation(PipeEvent Event, PipeReason Reason, IpcEndpoint? Endpoint,

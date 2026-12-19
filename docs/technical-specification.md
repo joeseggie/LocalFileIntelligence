@@ -33,6 +33,9 @@ history projection are not exposed. The headless LFI-063 slice also wires
 grant-scoped [indexed directory browse](ipc-contracts.md#directory-browse) at
 1.0 and later in major 1. It serves verified metadata and does not read file contents; the
 rendered explorer still depends on the WinUI shell.
+LFI-066 adds local settings/exclusion edits at IPC 1.2.
+Index queries, the full health history projection, and other owner controls are
+not exposed. The rendered settings page still depends on the WinUI shell.
 
 The architecture decisions are indexed in `decisions/README.md`. They cover native
 UI, runtime, service identity, SQLite/FTS5, IPC, MCP stdio/process isolation, selected
@@ -278,11 +281,23 @@ still need reconciliation unless a later targeted check resolves them.
 LFI-044 shares one dispatcher between file rechecks and root scans while watches
 run independently. A verified first attach, reconnect, overflow, policy change,
 or inconclusive file check can request root work. Each eligible root also gets a
-30-minute interval from its last committed finish, or first eligibility if no
-run exists. Periodic scheduling works without a watch and does not replay missed
-intervals. A shared UTC clock stamps jobs, scans and admission; an elapsed-time
-projection keeps a backward step from extending a periodic interval. Durable
-retry and pacing deadlines still use UTC.
+periodic interval (default 30 minutes, locally configurable from 30 to 120) from
+its last committed finish, or first eligibility if no run exists. Periodic
+scheduling works without a watch and does not replay missed intervals. If the
+latest terminal scan used an older policy, the next eligible turn can reconcile
+immediately, including after a paused edit or disable/re-enable. A queued
+first-attachment request can coalesce with policy work; a real gap after a scan
+starts can still require a successor.
+
+A shared UTC clock stamps jobs, scans and admission; an elapsed-time projection
+uses the same effective interval after a backward step. Settings changes apply
+on the next turn without cancelling admitted markers. If no scan has finished,
+measure the new interval from the same UTC and elapsed-time anchors, not from
+the settings read. On settings contention or an unavailable read, retain the
+last valid cadence if available. Without one, or for malformed or unsupported
+settings, use a non-persisted 120-minute cadence. Report read failures with
+rate-limited, redacted diagnostics. Durable retry and pacing deadlines still use
+UTC and are not changed by the interval setting.
 
 Due roots run in effective due-time order, tie by root ID. A turn gives due file
 rechecks the next 60 seconds or 32 jobs, stopping early when none are due. A turn
@@ -450,7 +465,7 @@ Other fields are allowlisted counts, phases, hash coverage, IPC endpoint and rea
 or a fixed failure category with numeric Win32, HRESULT, or SQLite extended codes
 when available. The typed event shape accepts no paths, contents, raw queries,
 credentials, protocol payloads, or exception messages. Outside watcher, path,
-reconciliation and IPC rate limits, repeated failures are distinct records,
+reconciliation, settings-read and IPC rate limits, repeated failures are distinct records,
 including across worker starts.
 
 | Level | Codes | Sinks |
@@ -462,6 +477,7 @@ including across worker starts.
 | `warning` | `ROOT_WATCH_SUSPENDED`, `ROOT_WATCH_OVERFLOW`, `ROOT_WATCH_HINT_REJECTED`, `ROOT_RECONCILE_SCHEDULE_FAILED`, `WATCH_ROOT_SNAPSHOT_FAILED` | JSONL |
 | `info` / `warning` | `PATH_JOB_RESULT` with optional numeric `root_id` and `job_id`, an allowlisted `job_result` (including `path_tombstoned` and `path_absent`), and optional `job_disposition` | JSONL |
 | `warning` | `INDEX_MAINTENANCE_BUSY`, `INDEX_MAINTENANCE_UNAVAILABLE`, `INDEX_MAINTENANCE_DEADLINE` | JSONL |
+| `warning` | `SETTINGS_READ_BUSY`, `SETTINGS_READ_UNAVAILABLE`, `SETTINGS_INVALID`, `SETTINGS_VERSION_UNSUPPORTED` | JSONL |
 | `info` / `warning` | `ROOT_RECONCILE_RESULT`, `ROOT_RECONCILE_PROBE_FAILED`, `ROOT_RECONCILE_UNCOMMITTED` with fixed reasons and dispositions | JSONL |
 | `warning` / `info` | `IPC_ENDPOINT_UNAVAILABLE` / `IPC_ENDPOINT_AVAILABLE` with fixed bind, retry or recovery reasons | JSONL |
 | `warning` / `info` | `IPC_REQUEST_FAILED` with a fixed transport, protocol, authorization or dispatch reason (see below) | JSONL |
@@ -471,6 +487,11 @@ including across worker starts.
 | `error` | `HOST_OWNER_MISMATCH`, `HOST_LOGON_UNSUPPORTED`, `HOST_ACCOUNT_UNSUPPORTED`, `HOST_PRIVILEGE_UNSUPPORTED`, `HOST_IDENTITY_UNAVAILABLE`, `DATA_ACL_UNSAFE`, `DATA_ACCESS_DENIED` | Normal SCM startup fallback before JSONL; stderr also reports the selected failure |
 | `info` | `InstallationResult`, with the [preflight result and finding codes](#installed-worker-validation) | SCM ETW only; no JSONL |
 | `warning` / `info` | `DIAGNOSTICS_WRITE_FAILED` / `DIAGNOSTICS_WRITE_RECOVERED` | Foreground stderr or SCM ETW; JSONL only carries the pending loss count |
+
+Settings-read warnings are limited to once per status per five minutes. Busy or
+unavailable reads retain the last valid cadence when available; malformed or
+unsupported settings use the degraded cadence. Only a known malformed v1 value
+can be explicitly reset; an unsupported format must not be reset by this worker.
 
 Watcher records use the worker correlation ID. Snapshot failures omit `root_id`;
 other watcher records may carry an opaque root ID and allowlisted `watch_reason`
@@ -639,7 +660,7 @@ measured product guarantees from Phase 0.
 | --- | --- |
 | Roots / crawl depth | 32 selected roots; depth 128, with visible incomplete-scan status at the limit |
 | Work ingestion | Queue 1,024; one extraction worker; 500 ms event debounce |
-| Reconciliation | Startup, overflow, reconnect, and every 30 minutes |
+| Reconciliation | Startup, overflow, reconnect, and periodically (default 30 minutes, configurable 30-120) |
 | Retries (other job types) | Finite attempts, explicit terminal failure, and no hot loop on permanent denial; delays defined by the owning issue |
 | Path recheck retries | Three attempts total; 30 and 60 seconds between attempts, or the existing cooldown if longer; terminal dispatch failures impose a 60-second floor, with cooldown up to 300 seconds |
 | Extraction | 16 MiB source; 2 Mi UTF-16 text units; 10 seconds; 256 MiB worker budget |

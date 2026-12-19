@@ -146,7 +146,8 @@ retires the pair and triggers bounded retries without stopping indexing.
   read-only [owner dashboard](decisions/026-owner-dashboard-status.md),
   [owner activity](decisions/029-owner-activity.md), and
   [owner root controls](decisions/027-owner-root-management.md) are wired, as
-  are the four [directory-browse operations](ipc-contracts.md#directory-browse).
+  are the four [directory-browse operations](ipc-contracts.md#directory-browse)
+  and [local settings and exclusions](decisions/031-owner-settings-and-exclusions.md).
   Pause, search, content reads, and other query handlers remain unwired.
 - Frame: 4-byte little-endian length followed by UTF-8 JSON. Check length before
   allocation; maximum 1 MiB/frame and 64 KiB/request payload.
@@ -154,8 +155,8 @@ retires the pair and triggers bounded retries without stopping indexing.
   Responses match the ID and echo the operation on success, or carry a stable
   error. [ADR-025](decisions/025-ipc-negotiation-and-request-lifecycle.md) pins the
   same-major handshake selection in both directions and rejects version drift.
-  IPC 1.1 adds `get_dashboard_status` and IPC 1.2 adds `get_owner_activity`
-  without changing earlier pins and wire payloads.
+  IPC 1.1 adds `get_dashboard_status`; IPC 1.2 adds `get_owner_activity` and
+  local settings and exclusion edits without changing earlier pins and wire payloads.
 - Four query slots and two control slots, one in-flight request per connection,
   no application accept queue. Both use a 10-second request deadline and reuse
   healthy handles across disconnects. See [runtime behavior](ipc-contracts.md#hosted-transport).

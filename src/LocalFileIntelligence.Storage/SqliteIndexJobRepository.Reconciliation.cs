@@ -31,7 +31,7 @@ public sealed partial class SqliteIndexJobRepository
     internal static readonly string RootWorkQuery =
         $"""
         SELECT r.policy_revision, s.generation, s.completed_at, s.status, j.id, j.status,
-               j.attempts, j.next_attempt_at
+               j.attempts, j.next_attempt_at, s.expected_policy_revision
         FROM index_roots r
         LEFT JOIN scan_runs s ON s.id = (
             SELECT id FROM scan_runs WHERE root_id = r.id ORDER BY generation DESC LIMIT 1
@@ -323,6 +323,7 @@ public sealed partial class SqliteIndexJobRepository
         await using SqliteCommand select = PathCommand(tx, RootWorkQuery, ("$root", rootId));
         long policy;
         long? generation;
+        long? scanPolicy;
         DateTimeOffset? finish;
         bool blocked;
         RootMarker? marker = null;
@@ -335,6 +336,7 @@ public sealed partial class SqliteIndexJobRepository
 
             policy = reader.GetInt64(0);
             generation = reader.IsDBNull(1) ? null : reader.GetInt64(1);
+            scanPolicy = reader.IsDBNull(8) ? null : reader.GetInt64(8);
             finish = ReadOptionalTimestamp(reader, 2);
             blocked = (!reader.IsDBNull(3) && reader.GetString(3) == "running")
                 || (!reader.IsDBNull(5) && reader.GetString(5) == "running");
@@ -346,7 +348,7 @@ public sealed partial class SqliteIndexJobRepository
 
         RootMarkerPacing pacing = blocked ? default
             : await ReadRootPacingAsync(tx, rootId, policy, now, token).ConfigureAwait(false);
-        return new(rootId, policy, generation, finish, blocked, marker, pacing);
+        return new(rootId, policy, generation, finish, blocked, marker, pacing, scanPolicy);
     }
 
     private static async Task<RootMarkerPacing> ReadRootPacingAsync(

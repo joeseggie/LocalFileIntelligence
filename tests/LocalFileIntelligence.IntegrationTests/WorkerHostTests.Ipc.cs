@@ -252,7 +252,8 @@ public sealed partial class WorkerHostTests
             }
 
             await ExecuteAsync(factory, "UPDATE mcp_clients SET enabled = 1 WHERE profile_id = $id;", ("$id", ControlProfile));
-            await AssertUnsupportedAsync(ControlOperations.SetRootPaused, new SetRootPausedRequest { RootId = 1, Paused = true });
+            await AssertErrorAsync(ControlOperations.RemoveRoot, new RootIdRequest { RootId = 1 }, IpcErrorCodes.RootNotFound);
+            await AssertErrorAsync(ControlOperations.SetRootPaused, new SetRootPausedRequest { RootId = 1, Paused = true }, IpcErrorCodes.ServiceUnavailable);
         }
         finally
         {
@@ -263,14 +264,14 @@ public sealed partial class WorkerHostTests
 
         Assert.Empty(error.ToString());
 
-        async Task AssertUnsupportedAsync<T>(string operation, T request) where T : class
+        async Task AssertErrorAsync<T>(string operation, T request, string expectedCode) where T : class
         {
             using NamedPipeClientStream client = NewClient(names, IpcEndpoint.Control);
             await client.ConnectAsync(stop.Token);
             await OpenAsync(client, IpcEndpoint.Control, stop.Token);
             Guid id = await SendAsync(client, operation, request, stop.Token);
             IpcError failure = await ErrorAsync(client, IpcEndpoint.Control, id, stop.Token);
-            Assert.Equal(IpcErrorCodes.ServiceUnavailable, failure.Code);
+            Assert.Equal(expectedCode, failure.Code);
             Assert.False(failure.Retryable);
         }
     }
@@ -982,7 +983,7 @@ public sealed partial class WorkerHostTests
         using StartupOutput output = new();
         using StringWriter error = new(CultureInfo.InvariantCulture);
         Task<int> host = RunForegroundAsync(Data, output, error, stop.Token, new(
-            Ipc: new(NameSuffix: instance, Dispatch: new(Control: WaitForStopAsync))));
+            Ipc: new(NameSuffix: instance, Dispatch: new(Control: WaitForStopAsync, ManagedRoots: WaitForStopAsync))));
         try
         {
             await using NamedPipeClient read = new(owner, IpcEndpoint.Control, instance, self.SafeHandle, GetControlCapability);
