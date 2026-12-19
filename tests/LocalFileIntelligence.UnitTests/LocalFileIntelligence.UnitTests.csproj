@@ -19,6 +19,9 @@
     <None Include="..\..\src\LocalFileIntelligence.Desktop\**\*.cs"
           Exclude="..\..\src\LocalFileIntelligence.Desktop\bin\**;..\..\src\LocalFileIntelligence.Desktop\obj\**"
           Link="Fixtures\Desktop\%(RecursiveDir)%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="..\..\src\LocalFileIntelligence.Desktop\**\*.xaml"
+          Exclude="..\..\src\LocalFileIntelligence.Desktop\bin\**;..\..\src\LocalFileIntelligence.Desktop\obj\**"
+          Link="Fixtures\Desktop\%(RecursiveDir)%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
     <None Include="..\..\tools\LocalFileIntelligence.ServiceAdmin\*.csproj" Link="Fixtures\Projects\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 </Project>
