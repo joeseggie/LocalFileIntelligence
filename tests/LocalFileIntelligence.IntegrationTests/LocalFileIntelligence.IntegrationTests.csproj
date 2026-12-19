@@ -4,6 +4,7 @@
     <IsTestProject>true</IsTestProject>
   </PropertyGroup>
   <ItemGroup>
+    <PackageReference Include="CommunityToolkit.Mvvm" />
     <PackageReference Include="Microsoft.Data.Sqlite" />
     <PackageReference Include="Microsoft.NET.Test.Sdk" />
     <PackageReference Include="xunit" />
@@ -24,6 +25,7 @@
     <Compile Include="..\..\tools\LocalFileIntelligence.ServiceAdmin\ProcessInstance.cs" Link="ServiceAdmin\ProcessInstance.cs" />
     <Compile Include="..\..\tools\LocalFileIntelligence.ServiceAdmin\ServiceLifecycle.cs" Link="ServiceAdmin\ServiceLifecycle.cs" />
     <Compile Include="..\..\src\LocalFileIntelligence.Desktop\Dashboard\DashboardState.cs" Link="Dashboard\DashboardState.cs" />
+    <Compile Include="..\..\src\LocalFileIntelligence.Desktop\Dashboard\DashboardViewModel.cs" Link="Dashboard\DashboardViewModel.cs" />
     <Compile Include="..\..\src\LocalFileIntelligence.Desktop\Dashboard\DashboardRefreshController.cs" Link="Dashboard\DashboardRefreshController.cs" />
     <Compile Include="..\..\src\LocalFileIntelligence.Desktop\OwnerControlGate.cs" Link="Desktop\OwnerControlGate.cs" />
     <Compile Include="..\..\src\LocalFileIntelligence.Desktop\Settings\*.cs" Link="Desktop\Settings\%(Filename)%(Extension)" />

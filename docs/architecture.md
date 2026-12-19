@@ -26,7 +26,7 @@ namespace/interface; presentation code must not use the filesystem adapter.
 Core owns the immutable configuration model and lexical selection policy. WindowsService
 preserves syntax-only validation and composes the Generic Host, storage and worker
 lifecycle. Indexer's startup pass coordinates recovery and scans on Application repositories.
-Desktop becomes a WinUI executable in Phase 6. McpServer exits with a clear stderr
+Desktop includes a WinUI executable in Phase 6. McpServer exits with a clear stderr
 error until Phase 8 rather than pretending to serve MCP.
 
 ## Process model
@@ -171,8 +171,9 @@ short-lived connections to the installed control endpoint. Dashboard and activit
 reads share a read slot; owner mutations reserve separately. They cancel local
 work on hide or close without sending a service command. Activity reads redacted
 history separately from live dashboard status and can provide a narrow
-last-reported SCM startup hint after an installed connection fails. Rendering
-and actual window integration depend on LFI-060; deployed access depends on LFI-083.
+last-reported SCM startup hint after an installed connection fails. LFI-060 adds
+a status shell using the dashboard controller; other rendered workflows and
+interactive Windows validation remain pending. Deployed access depends on LFI-083.
 LFI-065 adds [headless tray and instance policy](decisions/030-desktop-tray-lifecycle.md)
 on top of the dashboard controller. Status reads pause while hidden; Exit drains only the
 Desktop client. Native activation, tray registration and interactive checks remain

@@ -131,6 +131,15 @@ public sealed class ArchitectureTests
             Assert.DoesNotMatch(nonIpcReference, File.ReadAllText(source));
         }
 
+        foreach (string xaml in Directory.GetFiles(Path.Combine(fixtures, "Desktop"), "*.xaml", SearchOption.AllDirectories))
+        {
+            XDocument markup = XDocument.Load(xaml);
+            Assert.All(markup.Descendants().SelectMany(element => element.Attributes())
+                .Where(attribute => attribute.IsNamespaceDeclaration)
+                .Select(attribute => attribute.Value),
+                mapping => Assert.False(IsDisallowedDesktopXamlNamespace(mapping), $"{xaml} maps XAML namespace {mapping}."));
+        }
+
         foreach (string project in new[] { "LocalFileIntelligence.Desktop.csproj", "Directory.Build.props" })
         {
             XDocument configuration = XDocument.Load(Path.Combine(fixtures, "Projects", project));
@@ -138,6 +147,48 @@ public sealed class ArchitectureTests
                 import => Assert.DoesNotMatch(nonIpcImport, import.Value));
         }
     }
+
+    [Theory]
+    [InlineData("clr-namespace:LocalFileIntelligence.Storage", true)]
+    [InlineData("using:LocalFileIntelligence.Core", true)]
+    [InlineData("clr-namespace:LocalFileIntelligence", true)]
+    [InlineData("using:LocalFileIntelligence.ContractsEvil", true)]
+    [InlineData("using:LocalFileIntelligence.Infrastructure.IpcEvil", true)]
+    [InlineData("using:LocalFileIntelligence.Contracts", false)]
+    [InlineData("using:LocalFileIntelligence.Contracts.V1", false)]
+    [InlineData("clr-namespace:LocalFileIntelligence.Infrastructure.Ipc", false)]
+    [InlineData("clr-namespace:LocalFileIntelligence.Infrastructure.Ipc.Client", false)]
+    [InlineData("using:Microsoft.UI.Xaml.Controls", false)]
+    public void DesktopXamlNamespaceMappingGuardRecognizesTheBoundary(string mapping, bool disallowed)
+    {
+        Assert.Equal(disallowed, IsDisallowedDesktopXamlNamespace(mapping));
+    }
+
+    private static bool IsDisallowedDesktopXamlNamespace(string mapping)
+    {
+        string? namespaceName = null;
+        foreach (string prefix in new[] { "clr-namespace:", "using:" })
+        {
+            if (mapping.StartsWith(prefix, StringComparison.Ordinal))
+            {
+                namespaceName = mapping[prefix.Length..].Split(';', 2)[0];
+                break;
+            }
+        }
+
+        if (namespaceName is null)
+        {
+            return false;
+        }
+
+        return namespaceName == "LocalFileIntelligence"
+            || (namespaceName.StartsWith("LocalFileIntelligence.", StringComparison.Ordinal)
+                && !IsNamespaceOrDescendant(namespaceName, "LocalFileIntelligence.Contracts")
+                && !IsNamespaceOrDescendant(namespaceName, "LocalFileIntelligence.Infrastructure.Ipc"));
+    }
+
+    private static bool IsNamespaceOrDescendant(string namespaceName, string allowedNamespace) =>
+        namespaceName == allowedNamespace || namespaceName.StartsWith(allowedNamespace + ".", StringComparison.Ordinal);
 
     private static bool IsWireType(Type type, Assembly contracts)
     {

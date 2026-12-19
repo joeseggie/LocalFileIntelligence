@@ -120,19 +120,19 @@ atomically invalidate newly excluded index data. Pause, search, content reads an
 other query handlers remain unwired. LFI-065 adds a headless
 [Desktop tray policy](docs/decisions/030-desktop-tray-lifecycle.md) for Open,
 hide, redacted status, UI-only Exit, and duplicate launches. Synthetic foreground
-tests exercise continued indexing and reconnect after hide and Exit. Desktop has
-headless workflow controllers, not rendered pages, a native picker, tray
-activation integration, or window lifecycle integration. Accessibility/DPI
-checks and XAML boundary coverage await LFI-060. Installed clients fail closed
-without supported credential provisioning.
+tests exercise continued indexing and reconnect after hide and Exit. The LFI-060
+Desktop shell presents a basic IPC-backed service status and refresh action. Its
+Windows launch, packaging and accessibility/DPI checks remain pending. Other
+workflow pages, the native picker and tray activation remain unwired. Installed
+clients fail closed without supported credential provisioning.
 
-`McpServer` fails explicitly until Phase 8; Desktop is still a library.
+`McpServer` fails explicitly until Phase 8.
 
 ## Build and run
 
 Use Windows 11 and a stable .NET 10 SDK. `global.json` prevents an installed .NET 11
-preview from changing the build. No service install or WinUI workload is needed for
-the foreground worker or tests.
+preview from changing the build. The solution includes the Windows-only WinUI XAML
+compiler. No service installation is needed for the foreground worker or tests.
 
 ```powershell
 git clone https://github.com/joeseggie/LocalFileIntelligence.git
