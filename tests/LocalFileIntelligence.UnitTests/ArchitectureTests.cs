@@ -152,8 +152,12 @@ public sealed class ArchitectureTests
     [InlineData("clr-namespace:LocalFileIntelligence.Storage", true)]
     [InlineData("using:LocalFileIntelligence.Core", true)]
     [InlineData("clr-namespace:LocalFileIntelligence", true)]
+    [InlineData("using:LocalFileIntelligence.ContractsEvil", true)]
+    [InlineData("using:LocalFileIntelligence.Infrastructure.IpcEvil", true)]
     [InlineData("using:LocalFileIntelligence.Contracts", false)]
+    [InlineData("using:LocalFileIntelligence.Contracts.V1", false)]
     [InlineData("clr-namespace:LocalFileIntelligence.Infrastructure.Ipc", false)]
+    [InlineData("clr-namespace:LocalFileIntelligence.Infrastructure.Ipc.Client", false)]
     [InlineData("using:Microsoft.UI.Xaml.Controls", false)]
     public void DesktopXamlNamespaceMappingGuardRecognizesTheBoundary(string mapping, bool disallowed)
     {
@@ -179,9 +183,12 @@ public sealed class ArchitectureTests
 
         return namespaceName == "LocalFileIntelligence"
             || (namespaceName.StartsWith("LocalFileIntelligence.", StringComparison.Ordinal)
-                && namespaceName != "LocalFileIntelligence.Contracts"
-                && namespaceName != "LocalFileIntelligence.Infrastructure.Ipc");
+                && !IsNamespaceOrDescendant(namespaceName, "LocalFileIntelligence.Contracts")
+                && !IsNamespaceOrDescendant(namespaceName, "LocalFileIntelligence.Infrastructure.Ipc"));
     }
+
+    private static bool IsNamespaceOrDescendant(string namespaceName, string allowedNamespace) =>
+        namespaceName == allowedNamespace || namespaceName.StartsWith(allowedNamespace + ".", StringComparison.Ordinal);
 
     private static bool IsWireType(Type type, Assembly contracts)
     {
