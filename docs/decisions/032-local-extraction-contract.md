@@ -10,8 +10,7 @@ Office automation, cloud conversion, network access, or active content.
 Use an Application port that takes an immutable request bound to one
 `IVerifiedExtractionSource`. The caller owns that single-use source until
 extraction and cleanup finish. The port carries no path, stream, native handle,
-or operation to open one. A raw OS handle at the Application boundary would
-not prove provenance, access rights, or that its bytes match the request.
+or operation to open one.
 
 Admission binds a running extract claim, the corresponding file entry, and the
 verified observation before selecting a format or accepting a size. An unrelated
@@ -24,6 +23,9 @@ The final extension token classifies `.txt`, `.md`, `.json`, `.xml`, `.csv`,
 Office (`.doc`, `.xls`, `.ppt`) and macro-enabled variants (`.docm`, `.xlsm`,
 `.pptm`) are unsupported; source extensions are LFI-072. A candidate with no
 registered adapter is a skip, not a worker outage.
+LFI-071 owns the WindowsService host registration mapping formats to local
+adapters and their extractor IDs and versions. A registration or version
+change triggers the bounded reconsideration below.
 
 The [engineering limits](../technical-specification.md#initial-engineering-limits)
 are defaults and ceilings: 16 MiB input, 2,097,152 UTF-16 code units output,
@@ -34,7 +36,26 @@ decoding. This is not a reduction of the text limit. Reject invalid Unicode and
 embedded NUL without returning partial text. Successful text is untrusted data,
 never a command. Its provenance uses the prepared revisions, format, and the
 host's clock and registered extractor ID/version, never child-supplied values.
+The host must discard any success for which `Success.IsFor(request)` is false,
+even if the underlying file and policy are still eligible. This check binds
+output to the exact request, including its source revision, format, and budget;
+it does not replace the live publication fences.
 Do not log extracted text, paths, physical identities, or parser diagnostics.
+
+## Alternatives considered
+
+- A native handle at the Application boundary would not prove it came from the
+  verified reader, what rights it grants, or that it matches the request.
+- A stream would expose byte access to the caller but would not identify an
+  OS object that can be transferred read-only to a restricted child.
+- Passing a path would let a parser reopen a different object after metadata
+  verification. Untrusted parsers never receive names.
+- In-process parsing gives a parser the service's privileges and cannot enforce
+  its time or memory budget independently of the service.
+- Denying write sharing as hashing can would reduce in-place write races, but
+  could block saves for the duration of a parser attempt and would not exclude
+  existing writable mappings. Allow read, write, and delete sharing and recheck
+  both the opened object and its binding.
 
 ## LFI-071 handle and deadline obligations
 
@@ -42,19 +63,29 @@ Do not log extracted text, paths, physical identities, or parser diagnostics.
 leaf name, and `FileSnapshot`, not a content handle. Transfer that state once
 to a private Infrastructure extraction capability, invalidating the old owner.
 On failed transfer the original owner retains it. Reject foreign, reused or
-disposed capabilities. For an admitted request, the capability opens the
-verified leaf relative to its verified parent, with `ReadData | ReadAttributes
-| Synchronize` and `FileNonDirectoryFile | FileOpenReparsePoint | FileOpenNoRecall
-| SynchronousIoNonAlert`. Never open by absolute path or follow links; do not
-widen metadata opens or reuse the overlapped hash handle. Allow read, write,
-and delete sharing so extraction does not block ordinary saves.
+disposed capabilities with `ArgumentException`, `InvalidOperationException`,
+or `ObjectDisposedException`, respectively. Source drift is `FileChanged`.
+Expected adapter failures are typed results; they cannot claim preflight,
+lease, or Storage outcomes. Surface unexpected implementation faults and let
+lease recovery account for the attempt; do not guess at a file failure.
+
+For an admitted request, the capability opens the verified leaf relative to its
+verified parent with `ReadData | ReadAttributes | Synchronize` and
+`FileNonDirectoryFile | FileOpenReparsePoint | FileOpenNoRecall | SynchronousIoNonAlert`.
+Never open by absolute path or follow links; do not widen metadata opens or
+reuse the overlapped hash handle. Allow read, write, and delete sharing so
+extraction does not block ordinary saves.
 
 Compare the opened snapshot (including native change time) before passing
 only the required read rights to the restricted child, and on the same handle
 after draining the child. No name or parent, database, or credential handle is
 passed. Recheck the root, ancestor/name binding, and live access before
-publication; a save, rename or replacement can invalidate the result. This
-is not a filesystem snapshot. Keep restricted-token and network denial separate
+publication; a save, rename, or replacement can invalidate the result. Writes
+not detected by the before/after observations can still yield mixed-revision
+text that remains indexed until a watcher or verified scan observes the change
+and re-extracts it. This is not a filesystem snapshot or a guarantee of
+detection. Record the sharing and recovery limits in the [security model](../security.md)
+when LFI-071 implements this path. Keep restricted-token and network denial separate
 from Job Object limits; the fixed worker memory ceiling is 256 MiB. A confirmed
 memory-limit breach is `extract_memory_limit`, not a generic crash.
 
@@ -109,10 +140,10 @@ No IPC/MCP, schema, package, or current worker behavior changes with LFI-070.
 
 ## Evidence and remaining work
 
-Synthetic contract tests cover source admission, Unicode limits and provenance,
-settlement and token compatibility, and the path-free public surface. They do
-not exercise a child process. LFI-071 needs synthetic tests of handle transfer
-and disposal, concurrent saves and replacement, access and network denial,
+Synthetic contract tests cover source admission, Unicode limits, request binding,
+provenance, settlement and token compatibility, and the path-free public surface.
+They do not exercise a child process. LFI-071 needs synthetic tests of handle
+transfer and disposal, concurrent saves and replacement, access and network denial,
 process budgets and cancellation, and durable skip/stop/recheck settlement with
 the persisted Activity projection. These do not replace separately approved
 installed-service or Phase 7 acceptance.

@@ -34,7 +34,11 @@ public sealed class ExtractionContractTests
     [InlineData("", null)]
     [InlineData(@".\sample.txt", null)]
     [InlineData(".doc", null)]
+    [InlineData(".xls", null)]
+    [InlineData(".ppt", null)]
     [InlineData(".docm", null)]
+    [InlineData(".xlsm", null)]
+    [InlineData(".pptm", null)]
     public void ClassifiesOnlyAllowlistedFinalExtensionTokens(string extension, ExtractionFormat? expected)
     {
         using TestSource source = new(Observation);
@@ -55,6 +59,13 @@ public sealed class ExtractionContractTests
     [Theory]
     [InlineData("type")]
     [InlineData("state")]
+    [InlineData("job id")]
+    [InlineData("nonpositive root")]
+    [InlineData("missing file")]
+    [InlineData("missing file revision")]
+    [InlineData("nonpositive file revision")]
+    [InlineData("nonpositive policy revision")]
+    [InlineData("blank owner")]
     [InlineData("lease")]
     [InlineData("attempt")]
     [InlineData("root")]
@@ -65,15 +76,24 @@ public sealed class ExtractionContractTests
         {
             "type" => Claim with { JobType = IndexJobType.Hash },
             "state" => Claim with { Status = IndexJobStatus.Queued },
+            "job id" => Claim with { Id = 0 },
+            "nonpositive root" => Claim with { RootId = 0 },
+            "missing file" => Claim with { FileId = null },
+            "missing file revision" => Claim with { ExpectedFileRevision = null },
+            "nonpositive file revision" => Claim with { ExpectedFileRevision = 0 },
+            "nonpositive policy revision" => Claim with { ExpectedPolicyRevision = 0 },
+            "blank owner" => Claim with { LeaseOwner = " " },
             "lease" => Claim with { LeaseUntil = null },
             "attempt" => Claim with { Attempts = 0 },
             "root" => Claim with { RootId = Entry.RootId + 1 },
             "file" => Claim with { FileId = Entry.Id + 1 },
             _ => throw new ArgumentOutOfRangeException(nameof(mismatch)),
         };
+        FileEntry entry = mismatch == "nonpositive root" ? Entry with { RootId = claim.RootId } : Entry;
         using TestSource source = new(Observation);
 
-        Assert.Throws<ArgumentException>(() => ExtractionRequest.Prepare(claim, Entry, source, ExtractionBudget.Default));
+        Assert.Throws<ArgumentException>(mismatch is "root" or "file" ? "entry" : "claim",
+            () => ExtractionRequest.Prepare(claim, entry, source, ExtractionBudget.Default));
     }
 
     [Theory]
@@ -136,7 +156,19 @@ public sealed class ExtractionContractTests
         };
         using TestSource source = new(observation);
 
-        ExtractionPreparation result = ExtractionRequest.Prepare(Claim, Entry, source, ExtractionBudget.Default);
+        ExtractionPreparation result = ExtractionRequest.Prepare(
+            Claim, Entry with { Extension = ".unknown" }, source, ExtractionBudget.Default);
+
+        Assert.Equal(ExtractionOutcome.FileChanged, Assert.IsType<ExtractionPreparation.Rejected>(result).Outcome);
+    }
+
+    [Fact]
+    public void GrowthPastTheInputBudgetRequiresARecheckRatherThanASkip()
+    {
+        ExtractionBudget budget = ExtractionBudget.Default;
+        using TestSource source = new(Observation with { SizeBytes = budget.MaxInputBytes + 1L });
+
+        ExtractionPreparation result = ExtractionRequest.Prepare(Claim, Entry, source, budget);
 
         Assert.Equal(ExtractionOutcome.FileChanged, Assert.IsType<ExtractionPreparation.Rejected>(result).Outcome);
     }
@@ -166,6 +198,23 @@ public sealed class ExtractionContractTests
         Assert.Equal(TimeSpan.Zero, result.Provenance.CompletedAtUtc.Offset);
         Assert.DoesNotContain(text, result.ToString());
         Assert.DoesNotContain("synthetic-file-id", precise.ToString());
+    }
+
+    [Fact]
+    public void SuccessIsBoundToOnePreparedRequestEvenWhenAnotherHasTheSameMetadata()
+    {
+        using TestSource original = new(Observation);
+        using TestSource equivalent = new(Observation);
+        using TestSource markdown = new(Observation);
+        ExtractionRequest request = Prepare(original, Entry, ExtractionBudget.Default);
+        ExtractionRequest otherRequest = Prepare(equivalent, Entry, ExtractionBudget.Default);
+        ExtractionRequest otherFormat = Prepare(markdown, Entry with { Extension = ".md" }, ExtractionBudget.Default);
+
+        ExtractionResult.Success result = Assert.IsType<ExtractionResult.Success>(FromText(request, "synthetic text"));
+
+        Assert.True(result.IsFor(request));
+        Assert.False(result.IsFor(otherRequest));
+        Assert.False(result.IsFor(otherFormat));
     }
 
     [Theory]
@@ -243,15 +292,20 @@ public sealed class ExtractionContractTests
     }
 
     [Theory]
-    [InlineData(0)]
-    [InlineData(0xd800)]
-    [InlineData(0xdc00)]
-    public void InvalidWorkerTextNeverProducesPartialSuccess(int invalidCodeUnit)
+    [InlineData(0, 0x61)]
+    [InlineData(0xd800, 0x61)]
+    [InlineData(0xdc00, 0x61)]
+    [InlineData(0xd800, -1)]
+    [InlineData(0xdc00, 0xd800)]
+    public void InvalidWorkerTextNeverProducesPartialSuccess(int firstCodeUnit, int secondCodeUnit)
     {
         using TestSource source = new(Observation);
         ExtractionRequest request = Prepare(source, Entry, ExtractionBudget.Default);
+        string text = secondCodeUnit < 0
+            ? $"prefix{(char)firstCodeUnit}"
+            : $"prefix{(char)firstCodeUnit}{(char)secondCodeUnit}";
 
-        ExtractionResult outcome = FromText(request, $"prefix{(char)invalidCodeUnit}suffix");
+        ExtractionResult outcome = FromText(request, text);
 
         Assert.Equal(ExtractionOutcome.InvalidWorkerReply, Assert.IsType<ExtractionResult.Rejected>(outcome).Outcome);
     }
@@ -270,12 +324,45 @@ public sealed class ExtractionContractTests
             () => ExtractionResult.FromWorkerText(request, "text", "local", new string('v', 65), Now));
     }
 
+    [Theory]
+    [InlineData("")]
+    [InlineData(" ")]
+    [InlineData("a b")]
+    [InlineData("ext\u00e9")]
+    public void RegistrationTokensMustBeNonemptyAsciiWithoutWhitespace(string token)
+    {
+        using TestSource source = new(Observation);
+        ExtractionRequest request = Prepare(source, Entry, ExtractionBudget.Default);
+
+        Assert.Throws<ArgumentException>("extractorId",
+            () => ExtractionResult.FromWorkerText(request, "text", token, "1", Now));
+        Assert.Throws<ArgumentException>("extractorVersion",
+            () => ExtractionResult.FromWorkerText(request, "text", "local", token, Now));
+    }
+
     [Fact]
-    public void MissingRegistrationIsNotHostFailureAndCancellationIsNotAnAdapterResult()
+    public void AdapterCanReportAnAbsentRegistrationOrAReadTimeLimit()
     {
         Assert.Equal(ExtractionOutcome.NoRegisteredAdapter, ExtractionResult.Reject(ExtractionOutcome.NoRegisteredAdapter).Outcome);
-        Assert.Throws<ArgumentOutOfRangeException>(() => ExtractionResult.Reject(ExtractionOutcome.Succeeded));
-        Assert.Throws<ArgumentOutOfRangeException>(() => ExtractionResult.Reject(ExtractionOutcome.CallerCancelled));
+        Assert.Equal(ExtractionOutcome.InputLimitExceeded, ExtractionResult.Reject(ExtractionOutcome.InputLimitExceeded).Outcome);
+    }
+
+    [Theory]
+    [InlineData(ExtractionOutcome.Succeeded)]
+    [InlineData(ExtractionOutcome.UnsupportedFormat)]
+    [InlineData(ExtractionOutcome.InputLimitAtAdmission)]
+    [InlineData(ExtractionOutcome.JobStale)]
+    [InlineData(ExtractionOutcome.PathTombstoned)]
+    [InlineData(ExtractionOutcome.Stopped)]
+    [InlineData(ExtractionOutcome.CallerCancelled)]
+    [InlineData(ExtractionOutcome.LeaseLost)]
+    [InlineData(ExtractionOutcome.StorageUnavailable)]
+    [InlineData(ExtractionOutcome.StorageBusy)]
+    [InlineData(ExtractionOutcome.JobDeadline)]
+    [InlineData((ExtractionOutcome)999)]
+    public void AdapterCannotReportAdmissionOrSettlementOutcomes(ExtractionOutcome outcome)
+    {
+        Assert.Throws<ArgumentOutOfRangeException>("outcome", () => ExtractionResult.Reject(outcome));
     }
 
     [Fact]
@@ -338,7 +425,23 @@ public sealed class ExtractionContractTests
     }
 
     [Fact]
-    public void JobErrorTokensFitTheActivityAllowlistWithoutCollisions()
+    public void FinalAttemptAgreesWithTheDurableJobLimit()
+    {
+        int finalAttempt = SqliteIndexJobRepository.MaximumAttempts;
+        using TestSource source = new(Observation);
+
+        Assert.IsType<ExtractionPreparation.Ready>(ExtractionRequest.Prepare(
+            Claim with { Attempts = finalAttempt }, Entry, source, ExtractionBudget.Default));
+        Assert.Equal(ExtractionDisposition.Failed, ExtractionSettlement.For(ExtractionOutcome.DeadlineExceeded, finalAttempt).Disposition);
+
+        Assert.Throws<ArgumentException>("claim", () => ExtractionRequest.Prepare(
+            Claim with { Attempts = finalAttempt + 1 }, Entry, source, ExtractionBudget.Default));
+        Assert.Throws<ArgumentOutOfRangeException>("attemptNumber",
+            () => ExtractionSettlement.For(ExtractionOutcome.DeadlineExceeded, finalAttempt + 1));
+    }
+
+    [Fact]
+    public void JobErrorTokensAreBoundedUniqueAndCollisionFree()
     {
         HashSet<string> pathCodes = Enum.GetValues<PathJobOutcome>().Select(PathJobDiagnostics.Code).ToHashSet(StringComparer.Ordinal);
         IEnumerable<string> rootReasons = Enum.GetValues<ScanTerminalReason>().Where(reason => reason != ScanTerminalReason.Legacy)
@@ -352,7 +455,7 @@ public sealed class ExtractionContractTests
                 reason, SqliteIndexJobRepository.RootFailurePrefix + reason, "prior:" + SqliteIndexJobRepository.RootFailurePrefix + reason,
             })
             .Concat(pathCodes)
-            .Concat([SqliteIndexJobRepository.LeaseExpiredError, SqliteIndexJobRepository.RootLimitedCoverage, "reconcile_completed"])
+            .Concat([SqliteIndexJobRepository.LeaseExpiredError, SqliteIndexJobRepository.RootLimitedCoverage, SqliteIndexJobRepository.RootSuccess])
             .ToHashSet(StringComparer.Ordinal);
         HashSet<string> seen = new(StringComparer.Ordinal);
         foreach (string code in Enum.GetValues<ExtractionOutcome>()
@@ -410,7 +513,7 @@ public sealed class ExtractionContractTests
                 "static FromWorkerText(ExtractionRequest,String,String,String,DateTimeOffset):ExtractionResult",
                 "static Reject(ExtractionOutcome):Rejected", "Outcome:ExtractionOutcome",
             ],
-            [typeof(ExtractionResult.Success)] = ["Text:String", "Provenance:ExtractionProvenance"],
+            [typeof(ExtractionResult.Success)] = ["Text:String", "Provenance:ExtractionProvenance", "IsFor(ExtractionRequest):Boolean"],
             [typeof(ExtractionResult.Rejected)] = [],
             [typeof(ExtractionProvenance)] =
             [

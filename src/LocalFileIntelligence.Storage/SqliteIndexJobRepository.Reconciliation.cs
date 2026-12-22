@@ -8,7 +8,7 @@ namespace LocalFileIntelligence.Storage;
 public sealed partial class SqliteIndexJobRepository
 {
     private const int RootPriority = 50;
-    private const string RootSuccess = "reconcile_completed";
+    internal const string RootSuccess = "reconcile_completed";
     internal const string RootLimitedCoverage = "reconcile_coverage_only";
     internal const string RootFailurePrefix = "reconcile_failed:";
     // The marker and outcome predicates must match the partial index in migration 0009.

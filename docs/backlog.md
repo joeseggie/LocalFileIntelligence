@@ -71,9 +71,12 @@ mutation, and uses `WaitForReadAsync` at `ListAsync` in
 `RootManagementController.RefreshCoreAsync` for all managed-root lists, including
 refresh after an uncertain mutation. Once #37 is available, consider offering
 the existing confirmed `reindex_root` action for eligible failed-root rows under
-the shared admission policy, not a job-retry endpoint. LFI-070/071 own real
-extraction failure settlement and must keep its
-typed activity evidence consistent; no extractor is wired by LFI-064.
+the shared admission policy, not a job-retry endpoint.
+
+LFI-070 defines the path-free [extraction contract](decisions/032-local-extraction-contract.md),
+including budgets, provenance, and typed settlement. No extraction runs yet.
+LFI-071 owns the worker, verified handle transfer, fenced settlement writer,
+and matching Activity classification.
 
 LFI-062 provides authenticated root controls and a headless Desktop workflow.
 The native picker, rendered consent and cleanup copy, accessibility checks and
