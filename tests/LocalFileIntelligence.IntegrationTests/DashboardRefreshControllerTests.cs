@@ -484,7 +484,7 @@ public sealed class DashboardRefreshControllerTests
                 TimerCreated = due => _timers.Writer.TryWrite(due),
             };
             Controller = new(ReadAsync, Clock, action => (dispatcherAvailable?.Invoke() ?? true) && _posts.Writer.TryWrite(action),
-                admission ?? new());
+                admission ?? new(), new());
             Controller.StateChanged += state =>
             {
                 Notifications++;
