@@ -126,6 +126,9 @@ Windows launch, packaging and accessibility/DPI checks remain pending. Other
 workflow pages, the native picker and tray activation remain unwired. Installed
 clients fail closed without supported credential provisioning.
 
+LFI-070 defines the [local extractor contract](docs/decisions/032-local-extraction-contract.md).
+No extraction runs yet.
+
 `McpServer` fails explicitly until Phase 8.
 
 ## Build and run
