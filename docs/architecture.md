@@ -199,6 +199,8 @@ Text/source, PDF, and Office extraction are Phase 7 issues. Pin reviewed parser 
 never use Office automation, macros, network links, or cloud converters. Run parsers in
 a restricted child with explicit read-only handles, no network, cancellation, and Job
 Object time/memory limits. A Job Object alone is not a filesystem/network sandbox.
+LFI-070 defines the Application boundary and settlement policy in
+[ADR-032](decisions/032-local-extraction-contract.md); it does not run extraction.
 
 ## Agent integration and future work
 
