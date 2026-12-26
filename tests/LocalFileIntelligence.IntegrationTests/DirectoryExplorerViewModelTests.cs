@@ -481,7 +481,9 @@ public sealed class DirectoryExplorerViewModelTests
 
                 using CancellationTokenRegistration registration = token.Register(() => refreshCancelled.TrySetResult());
                 refreshStarted.TrySetResult();
-                await Task.Delay(Timeout.InfiniteTimeSpan, token);
+                // Resume only from the registration; a token-bound delay could resume first and unregister it unobserved.
+                await refreshCancelled.Task;
+                token.ThrowIfCancellationRequested();
                 return Roots(RootStatus.Ready);
             },
             ReadPage = (request, _) =>
