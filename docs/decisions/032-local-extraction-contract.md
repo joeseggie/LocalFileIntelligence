@@ -3,6 +3,13 @@
 Status: Application contract implemented for LFI-070 (#44). The isolated
 worker, format adapters, job admission and settlement are not wired.
 
+Infrastructure contains an internal, unregistered bounded text-decoding
+primitive for UTF-8/UTF-16 text, JSON validation, and DTD-disabled XML text
+extraction. It is not called by the service and does not satisfy LFI-071.
+Its decoded text strips only a leading BOM; text, Markdown, CSV, and JSON
+otherwise preserve source characters, while XML returns concatenated text and
+CDATA nodes without inserted separators.
+
 ## Context and decision
 
 [ADR-010](010-local-processing.md) requires local, isolated extraction without
