@@ -188,6 +188,17 @@ public sealed class StrictTextContentDecoderTests
         Assert.Equal("ok", result.Text);
     }
 
+    [Fact]
+    public async Task UnterminatedXmlDeclarationWithLongWhitespaceIsRejected()
+    {
+        string xml = "<?xml" + new string(' ', 16_384);
+
+        TextContentDecodeResult result = await DecodeAsync(
+            Encoding.UTF8.GetBytes(xml), ExtractionFormat.Xml);
+
+        AssertRejected(result, ExtractionOutcome.InvalidContent);
+    }
+
     [Theory]
     [InlineData("<!DOCTYPE r SYSTEM 'file:///synthetic-does-not-exist'><r>text</r>")]
     [InlineData("<!DOCTYPE lolz [<!ENTITY a \"1234567890\"><!ENTITY b \"&a;&a;&a;&a;&a;&a;&a;&a;&a;&a;\">]><r>&b;</r>")]
@@ -296,6 +307,18 @@ public sealed class StrictTextContentDecoderTests
         await Assert.ThrowsAnyAsync<OperationCanceledException>(async () =>
             await StrictTextContentDecoder.DecodeAsync(
                 source, ExtractionFormat.PlainText, ExtractionBudget.Default, cancellation.Token));
+    }
+
+    [Fact]
+    public async Task CancellationAfterOverLimitProbeReadTakesPrecedence()
+    {
+        using CancellationTokenSource cancellation = new();
+        using CancelAfterReadStream source = new(Encoding.UTF8.GetBytes("abc"), cancellation, cancelAfterBytes: 3);
+        ExtractionBudget budget = new(2, 2, TimeSpan.FromSeconds(1));
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(async () =>
+            await StrictTextContentDecoder.DecodeAsync(
+                source, ExtractionFormat.PlainText, budget, cancellation.Token));
     }
 
     [Fact]

@@ -43,6 +43,7 @@ internal static partial class StrictTextContentDecoder
                 int remainingWithProbe = budget.MaxInputBytes - checked((int)input.Length) + 1;
                 int requested = Math.Min(readBuffer.Length, remainingWithProbe);
                 int read = await source.ReadAsync(readBuffer.AsMemory(0, requested), cancellationToken).ConfigureAwait(false);
+                cancellationToken.ThrowIfCancellationRequested();
                 if (read == 0)
                 {
                     break;
@@ -58,7 +59,7 @@ internal static partial class StrictTextContentDecoder
         }
         finally
         {
-            ArrayPool<byte>.Shared.Return(readBuffer);
+            ArrayPool<byte>.Shared.Return(readBuffer, clearArray: true);
         }
 
         cancellationToken.ThrowIfCancellationRequested();
@@ -186,7 +187,7 @@ internal static partial class StrictTextContentDecoder
         }
         finally
         {
-            ArrayPool<char>.Shared.Return(charBuffer);
+            ArrayPool<char>.Shared.Return(charBuffer, clearArray: true);
         }
 
         return output.ToString();
@@ -262,7 +263,7 @@ internal static partial class StrictTextContentDecoder
         };
     }
 
-    [GeneratedRegex(@"\A<\?xml\s+(?<body>.*?)\?>", RegexOptions.Singleline | RegexOptions.CultureInvariant)]
+    [GeneratedRegex(@"\A<\?xml(?>\s+)(?<body>.*?)\?>", RegexOptions.Singleline | RegexOptions.CultureInvariant)]
     private static partial Regex XmlDeclarationRegex();
 
     [GeneratedRegex("""(?:^|\s)encoding\s*=\s*(['"])(?<name>[^'"]+)\1""", RegexOptions.CultureInvariant)]

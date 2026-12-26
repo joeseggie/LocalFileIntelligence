@@ -1,7 +1,8 @@
 # ADR-032: Verified local extraction contract
 
 Status: Application contract implemented for LFI-070 (#44). The isolated
-worker, format adapters, job admission and settlement are not wired.
+worker, format adapters, job admission and settlement are not wired. Windows
+isolation and integration validation remain pending.
 
 Infrastructure contains an internal, unregistered bounded text-decoding
 primitive for UTF-8/UTF-16 text, JSON validation, and DTD-disabled XML text
