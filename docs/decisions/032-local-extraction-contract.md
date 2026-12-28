@@ -49,7 +49,9 @@ provisional list is `.adb`, `.ads`, `.asm`, `.bash`, `.c`, `.cbl`, `.cc`, `.clj`
 `.mts`, `.nim`, `.php`, `.pl`, `.pm`, `.ps1`, `.psd1`, `.psm1`, `.proto`,
 `.py`, `.pyi`, `.pyw`, `.r`, `.rb`, `.rs`, `.s`, `.scala`, `.sc`, `.sh`, `.sql`,
 `.sv`, `.svh`, `.swift`, `.t`, `.ts`, `.tsx`, `.v`, `.zig`, and `.zsh`.
-Extensionless names and composite extension strings are not candidates.
+The catalog accepts extension tokens, not filenames; extensionless names and
+compound suffix strings such as `.d.ts` are not tokens it recognizes. A caller
+that supplies only the final token `.ts` receives the `.ts` classification.
 
 This groundwork does not implement extraction, provenance, source admission,
 worker registration, persistence, or reconsideration of previously skipped
