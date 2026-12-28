@@ -35,6 +35,30 @@ LFI-071 owns the WindowsService host registration mapping formats to local
 adapters and their extractor IDs and versions. A registration or version
 change triggers the bounded reconsideration below.
 
+### LFI-072 source-extension groundwork
+
+The Application's internal `SourceCodeExtensionCatalog` is an explicit,
+case-insensitive list of source-like extension tokens for future plain-text
+adapters. It is not consulted by `ExtractionRequest` or any production
+admission path; a match does not make a file eligible for extraction. The
+provisional list is `.adb`, `.ads`, `.asm`, `.bash`, `.c`, `.cbl`, `.cc`, `.clj`,
+`.cljs`, `.cljc`, `.cob`, `.cpp`, `.cs`, `.cts`, `.cjs`, `.cr`, `.cxx`, `.d`,
+`.dart`, `.ex`, `.exs`, `.f`, `.f03`, `.f08`, `.f90`, `.f95`, `.for`, `.fs`,
+`.fsi`, `.fsx`, `.go`, `.graphql`, `.gql`, `.h`, `.hh`, `.hpp`, `.hrl`, `.hs`,
+`.hxx`, `.java`, `.js`, `.jsx`, `.kt`, `.kts`, `.lhs`, `.lua`, `.m`, `.mm`,
+`.mts`, `.nim`, `.php`, `.pl`, `.pm`, `.ps1`, `.psd1`, `.psm1`, `.proto`,
+`.py`, `.pyi`, `.pyw`, `.r`, `.rb`, `.rs`, `.s`, `.scala`, `.sc`, `.sh`, `.sql`,
+`.sv`, `.svh`, `.swift`, `.t`, `.ts`, `.tsx`, `.v`, `.zig`, and `.zsh`.
+Extensionless names and composite extension strings are not candidates.
+
+This groundwork does not implement extraction, provenance, source admission,
+worker registration, persistence, or reconsideration of previously skipped
+files. LFI-071 must wire the isolated worker, adapters, and fenced settlement
+before source extensions can become eligible. The candidate list is not a
+binary or minification detector; the future adapter must define explicit
+bounded outcomes for binary, oversized, and invalidly encoded input. No
+compilation or execution is performed by this catalog.
+
 The [engineering limits](../technical-specification.md#initial-engineering-limits)
 are defaults and ceilings: 16 MiB input, 2,097,152 UTF-16 code units output,
 and 10 seconds. Callers may choose smaller positive budgets. The future child
