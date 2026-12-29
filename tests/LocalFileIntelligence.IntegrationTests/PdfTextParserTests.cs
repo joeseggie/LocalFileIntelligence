@@ -221,6 +221,54 @@ public sealed class PdfTextParserTests
     }
 
     [Theory]
+    [InlineData(0)]
+    [InlineData(4097)]
+    public async Task InvalidPngPredictorTagRejectsTheWholeDocument(int invalidTagOffset)
+    {
+        byte[] content = Encoding.ASCII.GetBytes("BT /F1 12 Tf 72 720 Td (predicted) Tj ET".PadRight(8192));
+        byte[] rows = new byte[8194];
+        content.AsSpan(0, 4096).CopyTo(rows.AsSpan(1));
+        content.AsSpan(4096, 4096).CopyTo(rows.AsSpan(4098));
+        rows[invalidTagOffset] = 5;
+
+        PdfTextParseResult result = await ParseAsync(
+            TwoPages("/FlateDecode /DecodeParms << /Predictor 12 /Columns 4096 >>", Deflate(rows)));
+
+        Assert.Equal(PdfTextParseResult.Reject(ExtractionOutcome.InvalidContent), result);
+    }
+
+    [Fact]
+    public async Task PngPredictorRowsCanCrossInflationBufferBoundaries()
+    {
+        byte[] content = Encoding.ASCII.GetBytes("BT /F1 12 Tf 72 720 Td (predicted) Tj ET".PadRight(8192));
+        byte[] rows = new byte[8194];
+        content.AsSpan(0, 4096).CopyTo(rows.AsSpan(1));
+        content.AsSpan(4096, 4096).CopyTo(rows.AsSpan(4098));
+
+        PdfTextParseResult result = await ParseAsync(
+            TwoPages("/FlateDecode /DecodeParms << /Predictor 12 /Columns 4096 >>", Deflate(rows)));
+
+        Assert.Equal("first\npredicted", result.Text);
+    }
+
+    [Fact]
+    public async Task AllValidPngPredictorTagsAreAccepted()
+    {
+        byte[] content = Encoding.ASCII.GetBytes("     BT /F1 12 Tf 72 720 Td (predicted) Tj ET");
+        byte[] rows = [.. content.SelectMany(value => new byte[] { 0, value })];
+        for (int tag = 1; tag <= 4; tag++)
+        {
+            rows[tag * 2] = (byte)tag;
+            rows[(tag * 2) + 1] = tag == 1 ? (byte)32 : tag == 3 ? (byte)16 : (byte)0;
+        }
+
+        PdfTextParseResult result = await ParseAsync(
+            TwoPages("/FlateDecode /DecodeParms << /Predictor 12 >>", Deflate(rows)));
+
+        Assert.Equal("first\npredicted", result.Text);
+    }
+
+    [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public async Task UnfinishedContentRejectsTheWholeDocument(bool compressed)
@@ -256,6 +304,30 @@ public sealed class PdfTextParserTests
                 + " /Ascent 800 /Descent -200 /CapHeight 700 /StemV 80 >>");
 
         PdfTextParseResult result = await ParseAsync(bytes);
+
+        Assert.Equal(PdfTextParseResult.Reject(ExtractionOutcome.InvalidContent), result);
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(3)]
+    public async Task DamagedCharacterMapTakesPrecedenceOverOutputLimit(int maximumOutputChars)
+    {
+        byte[] bytes = Build(
+            Catalog,
+            "<< /Type /Pages /Kids [3 0 R 8 0 R] /Count 2 >>",
+            Page(5),
+            "<< /Type /Font /Subtype /TrueType /BaseFont /Synthetic /FirstChar 65 /LastChar 65 /Widths [500]"
+                + " /FontDescriptor 7 0 R /ToUnicode 6 0 R >>",
+            Content("AAA"),
+            Stream("abcdefgh", " /Filter /FlateDecode"),
+            "<< /Type /FontDescriptor /FontName /Synthetic /Flags 32 /FontBBox [0 0 1000 1000] /ItalicAngle 0"
+                + " /Ascent 800 /Descent -200 /CapHeight 700 /StemV 80 >>",
+            Page(9, font: 10),
+            Content("later text"),
+            Font);
+
+        PdfTextParseResult result = await ParseAsync(bytes, maximumOutputChars: maximumOutputChars);
 
         Assert.Equal(PdfTextParseResult.Reject(ExtractionOutcome.InvalidContent), result);
     }

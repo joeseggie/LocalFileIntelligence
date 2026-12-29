@@ -69,7 +69,14 @@ internal sealed class StrictFilterProvider(CancellationToken cancellationToken) 
                     return filter.Decode(input, streamDictionary, filterProvider, filterIndex);
                 }
 
-                long expected = DecodedLength(streamDictionary, filterIndex, owner.InflatedLength(input));
+                (int predictor, long row) = PredictorParameters(streamDictionary, filterIndex);
+                long inflated = owner.InflatedLength(input, predictor >= 10 ? row + 1 : 0);
+                long encodedRow = predictor >= 10 ? row + 1 : row;
+                long expected = predictor == 1
+                    ? inflated
+                    : inflated % encodedRow == 0
+                        ? inflated / encodedRow * row
+                        : throw new InvalidDataException("The predictor data is incomplete or unsupported.");
                 Memory<byte> decoded = filter.Decode(input, streamDictionary, filterProvider, filterIndex);
 
                 // PdfPig hands back its input when predictor processing fails.
@@ -82,7 +89,7 @@ internal sealed class StrictFilterProvider(CancellationToken cancellationToken) 
     private void ThrowIfCancellationRequested() => cancellationToken.ThrowIfCancellationRequested();
 
     // ZLibStream accepts truncated input. It only asks for more than is available when the stream is incomplete.
-    private long InflatedLength(Memory<byte> input)
+    private long InflatedLength(Memory<byte> input, long pngRowLength)
     {
         using CompressedInput compressed = new(input);
         using ZLibStream inflater = new(compressed, CompressionMode.Decompress);
@@ -92,6 +99,18 @@ internal sealed class StrictFilterProvider(CancellationToken cancellationToken) 
         while ((read = inflater.Read(buffer)) != 0)
         {
             ThrowIfCancellationRequested();
+            if (pngRowLength != 0)
+            {
+                long nextTag = (pngRowLength - (length % pngRowLength)) % pngRowLength;
+                for (long offset = nextTag; offset < read; offset += pngRowLength)
+                {
+                    if (buffer[(int)offset] > 4)
+                    {
+                        throw new InvalidDataException("The PNG predictor row tag is invalid.");
+                    }
+                }
+            }
+
             length += read;
         }
 
@@ -101,7 +120,7 @@ internal sealed class StrictFilterProvider(CancellationToken cancellationToken) 
             : length;
     }
 
-    private static long DecodedLength(DictionaryToken streamDictionary, int filterIndex, long inflated)
+    private static (int Predictor, long Row) PredictorParameters(DictionaryToken streamDictionary, int filterIndex)
     {
         IToken? parameters = null;
         if (streamDictionary.TryGet(NameToken.DecodeParms, out IToken token)
@@ -112,7 +131,7 @@ internal sealed class StrictFilterProvider(CancellationToken cancellationToken) 
 
         if (parameters is null or NullToken)
         {
-            return inflated;
+            return (1, 0);
         }
 
         if (parameters is not DictionaryToken dictionary)
@@ -123,7 +142,7 @@ internal sealed class StrictFilterProvider(CancellationToken cancellationToken) 
         int predictor = Parameter(dictionary, "Predictor", 1, 15);
         if (predictor == 1)
         {
-            return inflated;
+            return (1, 0);
         }
 
         long bitsPerRow = (long)Parameter(dictionary, "Colors", 1, 32)
@@ -131,10 +150,8 @@ internal sealed class StrictFilterProvider(CancellationToken cancellationToken) 
             * Parameter(dictionary, "Columns", 1, 1 << 20);
         long row = (bitsPerRow + 7) / 8;
 
-        // PNG predictors (10 to 15) prefix every row with a tag byte; the TIFF predictor (2) does not.
-        long encodedRow = predictor >= 10 ? row + 1 : row;
-        return (predictor == 2 || predictor >= 10) && inflated % encodedRow == 0
-            ? inflated / encodedRow * row
+        return predictor == 2 || predictor >= 10
+            ? (predictor, row)
             : throw new InvalidDataException("The predictor data is incomplete or unsupported.");
     }
 

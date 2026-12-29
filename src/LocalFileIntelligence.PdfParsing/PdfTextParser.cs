@@ -118,7 +118,7 @@ internal static class PdfTextParser
             cancellationToken.ThrowIfCancellationRequested();
 
             // PdfPig silently stops at unfinished content, which leaves a text object open.
-            if (page.Operations.Count(operation => operation is BeginText)
+            if (filters.Failed || page.Operations.Count(operation => operation is BeginText)
                 != page.Operations.Count(operation => operation is EndText))
             {
                 return PdfTextParseResult.Reject(ExtractionOutcome.InvalidContent);
