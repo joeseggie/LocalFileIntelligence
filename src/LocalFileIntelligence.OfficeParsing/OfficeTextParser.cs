@@ -400,6 +400,7 @@ internal static class OfficeTextParser
             ReadSharedStrings(package, part, shared, strings);
         }
 
+        string sharedText = shared.Text.ToString();
         foreach ((string id, string? name) in sheets)
         {
             if (!relationships.TryGetValue(id, out OfficeRelationship? sheet)
@@ -417,7 +418,7 @@ internal static class OfficeTextParser
             output.Append(name);
             output.EndLine();
             package.ReadPart(OfficePackage.Resolve(sheet), "worksheet", Spreadsheet,
-                reader => ReadSheet(package, reader, shared.Text, strings, output, maximumStoredChars));
+                reader => ReadSheet(package, reader, sharedText, strings, output, maximumStoredChars));
         }
     }
 
@@ -508,7 +509,7 @@ internal static class OfficeTextParser
     private static void ReadSheet(
         OfficePackage package,
         XmlReader reader,
-        StringBuilder shared,
+        string shared,
         List<(int Start, int Length)> strings,
         TextOutput output,
         int maximumStoredChars)
@@ -577,7 +578,7 @@ internal static class OfficeTextParser
                     else if (int.TryParse(value.Text.ToString(), NumberStyles.None, CultureInfo.InvariantCulture,
                         out int index) && index < strings.Count)
                     {
-                        output.Append(shared, strings[index].Start, strings[index].Length);
+                        output.Append(shared.AsSpan(strings[index].Start, strings[index].Length));
                     }
                     else
                     {
@@ -623,6 +624,12 @@ internal static class OfficeTextParser
         {
             Require(length);
             Text.Append(value, start, length);
+        }
+
+        public void Append(ReadOnlySpan<char> value)
+        {
+            Require(value.Length);
+            Text.Append(value);
         }
 
         public void EndLine()

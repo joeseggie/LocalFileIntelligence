@@ -111,7 +111,9 @@ entries. Split archives, ZIP64 records, and ambiguous end records are rejected.
 Spreadsheet shared strings and cell values use a separate staging allowance
 bounded by the inflated-input ceiling. The output ceiling applies only to
 emitted text, after decoding SpreadsheetML escapes, not to unused shared strings
-or their encoded representation.
+or their encoded representation. The shared-string table is flattened once for
+indexed lookups. This temporarily duplicates the bounded table in memory and
+can cause large workbooks to exceed the worker memory ceiling.
 
 Review and remaining risks:
 

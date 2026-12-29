@@ -145,6 +145,28 @@ public sealed class OfficeTextParserTests
             new ExtractionBudget(1 << 20, expected.Length - 1, TimeSpan.FromSeconds(1))));
     }
 
+    [Fact]
+    public async Task ExtractsRepeatedSharedStringsWithLargeUnusedTail()
+    {
+        const int count = 4_000;
+        string repeated = string.Concat(Enumerable.Repeat("<c t=\"s\"><v>0</v></c>", count));
+        Dictionary<string, string> parts = Workbook(
+            $"<row>{repeated}<c t=\"s\"><v>2</v></c><c t=\"s\"><v>0</v></c></row>");
+        parts["xl/sharedStrings.xml"] = $"<sst xmlns=\"{Sheet}\"><si><t>a_x0042_</t></si>"
+            + $"<si><t>{new string('z', 1_000_000)}</t></si><si><t>last</t></si></sst>";
+        string expected = "Second\n" + string.Concat(Enumerable.Repeat("aB\t", count))
+            + "last\taB\nFirst\nlast\n";
+        byte[] package = Package(parts);
+
+        OfficeTextParseResult result = await ParseAsync(package, ExtractionFormat.ExcelOpenXml,
+            new ExtractionBudget(1 << 20, expected.Length, TimeSpan.FromSeconds(1)));
+
+        Assert.Equal(ExtractionOutcome.Succeeded, result.Outcome);
+        Assert.Equal(expected, result.Text);
+        AssertRejected(ExtractionOutcome.OutputLimitExceeded, await ParseAsync(package, ExtractionFormat.ExcelOpenXml,
+            new ExtractionBudget(1 << 20, expected.Length - 1, TimeSpan.FromSeconds(1))));
+    }
+
     [Theory]
     [InlineData("s")]
     [InlineData("inlineStr")]
