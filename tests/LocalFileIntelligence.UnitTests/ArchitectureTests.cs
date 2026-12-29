@@ -133,7 +133,7 @@ public sealed class ArchitectureTests
                 Assert.DoesNotContain("LocalFileIntelligence.PdfParsing", reference.Include, StringComparison.OrdinalIgnoreCase);
                 if (reference.Project != "LocalFileIntelligence.PdfParsing")
                 {
-                    Assert.NotEqual("PdfPig", reference.Include);
+                    Assert.NotEqual("PdfPig", reference.Include, StringComparer.OrdinalIgnoreCase);
                 }
             });
     }
