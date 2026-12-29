@@ -15,6 +15,7 @@ internal sealed class OfficePackage : IDisposable
     public const int MaximumRelationships = 10_000;
     public const int ExpansionFactor = 4;
     private const int MaximumXmlDepth = 256;
+    private const int MaximumTargetLength = 1024;
 
     private const string RelationshipsNamespace = "http://schemas.openxmlformats.org/package/2006/relationships";
     private static readonly string[] RelationshipTypePrefixes =
@@ -164,7 +165,8 @@ internal sealed class OfficePackage : IDisposable
     public static string Resolve(OfficeRelationship relationship)
     {
         string target = relationship.Target;
-        if (relationship.External || target.Contains('\\') || target.Contains(':'))
+        // Bounded before splitting, which would otherwise allocate for every separator.
+        if (relationship.External || target.Length > MaximumTargetLength || target.Contains('\\') || target.Contains(':'))
         {
             throw new OfficeRejectedException(ExtractionOutcome.InvalidContent);
         }

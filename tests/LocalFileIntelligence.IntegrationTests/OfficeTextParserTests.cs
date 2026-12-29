@@ -67,6 +67,75 @@ public sealed class OfficeTextParserTests
     }
 
     [Fact]
+    public async Task ReadsFallbackTextWhenThePreferredChoiceHasNone()
+    {
+        Dictionary<string, string> parts = Document(
+            $"<w:p><w:r><w:t>hi </w:t><mc:AlternateContent xmlns:mc=\"{Compatibility}\"><mc:Choice Requires=\"x\">"
+            + "<x:symEx xmlns:x=\"urn:synthetic\"/></mc:Choice><mc:Fallback><w:t>\U0001F600</w:t></mc:Fallback>"
+            + "</mc:AlternateContent></w:r></w:p>");
+
+        OfficeTextParseResult result = await ParseAsync(Package(parts), ExtractionFormat.WordOpenXml);
+
+        Assert.Equal("hi \U0001F600\n", result.Text);
+    }
+
+    [Fact]
+    public async Task SeparatesTextBoxParagraphsFromTheSurroundingParagraph()
+    {
+        Dictionary<string, string> parts = Document(
+            "<w:p><w:r><w:t>before</w:t></w:r><w:r><w:txbxContent><w:p><w:r><w:t>box</w:t></w:r></w:p>"
+            + "</w:txbxContent></w:r><w:r><w:t>after</w:t></w:r></w:p>");
+
+        OfficeTextParseResult result = await ParseAsync(Package(parts), ExtractionFormat.WordOpenXml);
+
+        Assert.Equal("before\nbox\nafter\n", result.Text);
+    }
+
+    [Fact]
+    public async Task DecodesSpreadsheetStringEscapes()
+    {
+        Dictionary<string, string> parts = Workbook(
+            "<row><c t=\"inlineStr\"><is><t>_x005F_x0041_</t></is></c><c t=\"s\"><v>0</v></c>"
+            + "<c t=\"str\"><v>_xD83D__xDE00_ _x0000_ _xD800_</v></c></row>");
+        parts["xl/sharedStrings.xml"] = $"<sst xmlns=\"{Sheet}\"><si><t>a_x0009_b</t></si></sst>";
+
+        OfficeTextParseResult result = await ParseAsync(Package(parts), ExtractionFormat.ExcelOpenXml);
+
+        Assert.Equal("Second\n_x0041_\ta\tb\t\U0001F600 _x0000_ _xD800_\nFirst\nlast\n", result.Text);
+    }
+
+    [Theory]
+    [InlineData("<row><c><v><x xmlns=\"urn:synthetic\"/>1</v></c></row>", "<si/>")]
+    [InlineData("", "<si><t><x xmlns=\"urn:synthetic\"></x></t></si>")]
+    public async Task ToleratesUnexpectedMarkupInsideTextValues(string rows, string items)
+    {
+        Dictionary<string, string> parts = Workbook(rows);
+        parts["xl/sharedStrings.xml"] = $"<sst xmlns=\"{Sheet}\">{items}</sst>";
+
+        OfficeTextParseResult result = await ParseAsync(Package(parts), ExtractionFormat.ExcelOpenXml);
+
+        Assert.Equal(ExtractionOutcome.Succeeded, result.Outcome);
+    }
+
+    [Fact]
+    public async Task RejectsNestedSharedStringItems()
+    {
+        Dictionary<string, string> parts = Workbook(string.Empty);
+        parts["xl/sharedStrings.xml"] = $"<sst xmlns=\"{Sheet}\"><si><si/></si></sst>";
+
+        AssertRejected(ExtractionOutcome.InvalidContent, await ParseAsync(Package(parts), ExtractionFormat.ExcelOpenXml));
+    }
+
+    [Fact]
+    public async Task RejectsOversizedRelationshipTargets()
+    {
+        Dictionary<string, string> parts = Document(string.Empty);
+        parts["_rels/.rels"] = Relationships(("r1", "officeDocument", new string('/', 2_000) + "word/document.xml"));
+
+        AssertRejected(ExtractionOutcome.InvalidContent, await ParseAsync(Package(parts), ExtractionFormat.WordOpenXml));
+    }
+
+    [Fact]
     public async Task ExtractsStrictNamespaces()
     {
         Dictionary<string, string> parts = Document("<w:p><w:r><w:t>strict</w:t></w:r></w:p>");

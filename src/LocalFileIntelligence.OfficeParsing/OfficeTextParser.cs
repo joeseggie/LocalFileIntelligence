@@ -255,6 +255,7 @@ internal static class OfficeTextParser
     {
         bool inText = false;
         int skippedDepth = -1;
+        Stack<long> alternatives = new();
         while (package.Read(reader))
         {
             if (skippedDepth >= 0)
@@ -270,8 +271,17 @@ internal static class OfficeTextParser
             bool matches = namespaces.Contains(reader.NamespaceURI);
             if (reader.NodeType == XmlNodeType.Element)
             {
-                // Fallbacks repeat their preferred content; deleted and moved-from text is no longer in the file.
-                if ((reader.LocalName == "Fallback" && reader.NamespaceURI == CompatibilityNamespace)
+                bool compatibility = reader.NamespaceURI == CompatibilityNamespace;
+                if (compatibility && reader.LocalName == "AlternateContent" && !reader.IsEmptyElement)
+                {
+                    alternatives.Push(output.ValueLength);
+                }
+
+                // Alternatives repeat one another, so stop at the first that yields text: a preferred choice may
+                // hold only markup that is not read, with the readable text in the fallback.
+                // Deleted and moved-from text is no longer in the file.
+                if ((compatibility && reader.LocalName is "Choice" or "Fallback"
+                        && alternatives.TryPeek(out long before) && output.ValueLength != before)
                     || (matches && reader.LocalName is "del" or "moveFrom" or "tabs"))
                 {
                     skippedDepth = reader.IsEmptyElement ? -1 : reader.Depth;
@@ -280,6 +290,10 @@ internal static class OfficeTextParser
                 {
                     switch (reader.LocalName)
                     {
+                        // Text box paragraphs nest inside a paragraph and must not join its words.
+                        case "p":
+                            output.EndLine();
+                            break;
                         case "t":
                             inText = !reader.IsEmptyElement;
                             break;
@@ -297,7 +311,11 @@ internal static class OfficeTextParser
             }
             else if (reader.NodeType == XmlNodeType.EndElement)
             {
-                if (matches && reader.LocalName == "t")
+                if (reader.LocalName == "AlternateContent" && reader.NamespaceURI == CompatibilityNamespace)
+                {
+                    alternatives.Pop();
+                }
+                else if (matches && reader.LocalName == "t")
                 {
                     inText = false;
                 }
@@ -401,8 +419,10 @@ internal static class OfficeTextParser
         package.ReadPart(part, "sst", Spreadsheet, reader =>
         {
             bool inText = false;
+            bool inItem = false;
             int phoneticDepth = -1;
             int start = 0;
+            int textStart = 0;
             while (package.Read(reader))
             {
                 if (phoneticDepth >= 0)
@@ -420,10 +440,18 @@ internal static class OfficeTextParser
                 {
                     if (reader.LocalName == "si")
                     {
-                        if (strings.Count == MaximumSharedStrings)
+                        // Items are counted when they close, so nesting would slip past the ceiling.
+                        if (inItem)
+                        {
+                            throw new OfficeRejectedException(ExtractionOutcome.InvalidContent);
+                        }
+
+                        if (strings.Count >= MaximumSharedStrings)
                         {
                             throw new OfficeRejectedException(ExtractionOutcome.InputLimitExceeded);
                         }
+
+                        inItem = !reader.IsEmptyElement;
 
                         start = shared.Text.Length;
 
@@ -440,6 +468,7 @@ internal static class OfficeTextParser
                     else if (reader.LocalName == "t")
                     {
                         inText = !reader.IsEmptyElement;
+                        textStart = shared.Text.Length;
                     }
                 }
                 else if (reader.NodeType == XmlNodeType.EndElement && matches)
@@ -447,9 +476,11 @@ internal static class OfficeTextParser
                     if (reader.LocalName == "t")
                     {
                         inText = false;
+                        shared.DecodeEscapes(textStart);
                     }
                     else if (reader.LocalName == "si")
                     {
+                        inItem = false;
                         strings.Add((start, shared.Text.Length - start));
                     }
                 }
@@ -474,6 +505,7 @@ internal static class OfficeTextParser
         bool inValue = false;
         bool rowHasValue = false;
         int phoneticDepth = -1;
+        int textStart = 0;
         while (package.Read(reader))
         {
             if (phoneticDepth >= 0)
@@ -497,6 +529,7 @@ internal static class OfficeTextParser
                         break;
                     case "v" or "t":
                         inValue = !reader.IsEmptyElement;
+                        textStart = value.Text.Length;
                         break;
                     case "rPh" when !reader.IsEmptyElement:
                         phoneticDepth = reader.Depth;
@@ -508,6 +541,7 @@ internal static class OfficeTextParser
                 if (reader.LocalName is "v" or "t")
                 {
                     inValue = false;
+                    value.DecodeEscapes(textStart);
                 }
                 else if (reader.LocalName == "c" && value.Text.Length != 0)
                 {
@@ -549,6 +583,9 @@ internal static class OfficeTextParser
     {
         public StringBuilder Text { get; } = new();
 
+        /// <summary>Characters taken from the document, as opposed to inserted separators.</summary>
+        public long ValueLength { get; private set; }
+
         public void Append(char value)
         {
             Require(1);
@@ -575,9 +612,64 @@ internal static class OfficeTextParser
             }
         }
 
+        // SpreadsheetML writes some characters as _xHHHH_ and a literal underscore before "x" as _x005F_.
+        public void DecodeEscapes(int start)
+        {
+            string value = Text.ToString(start, Text.Length - start);
+            if (!value.Contains("_x", StringComparison.Ordinal))
+            {
+                return;
+            }
+
+            Text.Length = start;
+            for (int index = 0; index < value.Length;)
+            {
+                if (TryReadEscape(value, index, out char first))
+                {
+                    // NUL and unpaired surrogates stay escaped, because extracted text must be valid Unicode.
+                    if (first != '\0' && !char.IsSurrogate(first))
+                    {
+                        Text.Append(first);
+                        index += 7;
+                        continue;
+                    }
+
+                    if (TryReadEscape(value, index + 7, out char second) && char.IsSurrogatePair(first, second))
+                    {
+                        Text.Append(first).Append(second);
+                        index += 14;
+                        continue;
+                    }
+                }
+
+                Text.Append(value[index++]);
+            }
+        }
+
+        private static bool TryReadEscape(string value, int index, out char decoded)
+        {
+            decoded = default;
+            if (index > value.Length - 7 || value[index] != '_' || value[index + 1] != 'x' || value[index + 6] != '_'
+                || !ushort.TryParse(value.AsSpan(index + 2, 4), NumberStyles.AllowHexSpecifier,
+                    CultureInfo.InvariantCulture, out ushort code))
+            {
+                return false;
+            }
+
+            decoded = (char)code;
+            return true;
+        }
+
         // Reads in chunks so that one large text node is not materialised before it is checked.
         public void AppendValue(XmlReader reader)
         {
+            // Unexpected markup inside a text element has no value to read.
+            if (reader.NodeType is not (XmlNodeType.Text or XmlNodeType.CDATA
+                or XmlNodeType.Whitespace or XmlNodeType.SignificantWhitespace))
+            {
+                return;
+            }
+
             char[] buffer = ArrayPool<char>.Shared.Rent(4096);
             try
             {
@@ -586,6 +678,7 @@ internal static class OfficeTextParser
                 {
                     Require(read);
                     Text.Append(buffer, 0, read);
+                    ValueLength += read;
                 }
             }
             finally

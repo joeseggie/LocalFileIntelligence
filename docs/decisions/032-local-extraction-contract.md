@@ -86,6 +86,8 @@ Text scope:
   stored as a number appears as its serial number.
 - PPTX: slide text in presentation order, without notes or comments.
 - Charts, diagrams and embedded objects are not read.
+- Where a file offers markup-compatibility alternatives, the first that yields
+  text is used. Required namespaces are not evaluated.
 
 Parts are read only from inside the archive and nothing is written to disk.
 External targets are never followed: one on a part the parser needs makes the
