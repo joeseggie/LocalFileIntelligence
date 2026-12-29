@@ -105,6 +105,13 @@ The parser also limits the archive to 10,000 central-directory records, total
 inflated bytes to four times the input ceiling, XML depth to 256, and
 relationships, sheets, slides and shared strings. Each part is read once, and its
 recorded length and CRC-32 are verified.
+Central-directory records are walked within validated end-record bounds before
+opening the archive; ZIP signatures in payloads and comments do not count as
+entries. Split archives, ZIP64 records, and ambiguous end records are rejected.
+Spreadsheet shared strings and cell values use a separate staging allowance
+bounded by the inflated-input ceiling. The output ceiling applies only to
+emitted text, after decoding SpreadsheetML escapes, not to unused shared strings
+or their encoded representation.
 
 Review and remaining risks:
 

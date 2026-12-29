@@ -136,10 +136,7 @@ internal static class OfficeTextParser
         }
 
         // ZipArchive materialises every directory record, so bound them before constructing it.
-        if (bytes.Count("PK\u0001\u0002"u8) > OfficePackage.MaximumEntries)
-        {
-            return OfficeTextParseResult.Reject(ExtractionOutcome.InputLimitExceeded);
-        }
+        OfficePackage.ValidateCentralDirectory(bytes, cancellationToken);
 
         using OfficePackage package = new(input, budget.MaxInputBytes, cancellationToken);
         OfficeRelationship[] main = [.. package.ReadRelationships(string.Empty).Values
@@ -159,7 +156,7 @@ internal static class OfficeTextParser
                 ReadDocument(package, mainPart, output);
                 break;
             case ExtractionFormat.ExcelOpenXml:
-                ReadWorkbook(package, mainPart, output, budget.MaxOutputChars);
+                ReadWorkbook(package, mainPart, output, checked(budget.MaxInputBytes * OfficePackage.ExpansionFactor));
                 break;
             default:
                 ReadPresentation(package, mainPart, output);
@@ -389,13 +386,13 @@ internal static class OfficeTextParser
         return references;
     }
 
-    private static void ReadWorkbook(OfficePackage package, string mainPart, TextOutput output, int maximumOutputChars)
+    private static void ReadWorkbook(OfficePackage package, string mainPart, TextOutput output, int maximumStoredChars)
     {
         List<(string Id, string? Name)> sheets = ReadReferences(package, mainPart, "workbook", Spreadsheet, "sheet");
         Dictionary<string, OfficeRelationship> relationships = package.ReadRelationships(mainPart);
 
-        // Shared strings are kept in one buffer, addressed by offset, and limited like the output.
-        TextOutput shared = new(maximumOutputChars);
+        // Staging is bounded by the inflated-input allowance; only emitted text consumes the output budget.
+        TextOutput shared = new(maximumStoredChars, ExtractionOutcome.InputLimitExceeded);
         List<(int Start, int Length)> strings = [];
         foreach (string part in relationships.Values.Where(relationship => relationship.Kind == "sharedStrings")
             .Select(OfficePackage.Resolve).Distinct(StringComparer.OrdinalIgnoreCase))
@@ -420,7 +417,7 @@ internal static class OfficeTextParser
             output.Append(name);
             output.EndLine();
             package.ReadPart(OfficePackage.Resolve(sheet), "worksheet", Spreadsheet,
-                reader => ReadSheet(package, reader, shared.Text, strings, output, maximumOutputChars));
+                reader => ReadSheet(package, reader, shared.Text, strings, output, maximumStoredChars));
         }
     }
 
@@ -514,9 +511,9 @@ internal static class OfficeTextParser
         StringBuilder shared,
         List<(int Start, int Length)> strings,
         TextOutput output,
-        int maximumOutputChars)
+        int maximumStoredChars)
     {
-        TextOutput value = new(maximumOutputChars);
+        TextOutput value = new(maximumStoredChars, ExtractionOutcome.InputLimitExceeded);
         string? type = null;
         bool inValue = false;
         bool rowHasValue = false;
@@ -600,8 +597,10 @@ internal static class OfficeTextParser
         }
     }
 
-    /// <summary>A text buffer that rejects, before appending, anything past the output ceiling.</summary>
-    private sealed class TextOutput(int maximumChars)
+    /// <summary>A text buffer that rejects, before appending, anything past its ceiling.</summary>
+    private sealed class TextOutput(
+        int maximumChars,
+        ExtractionOutcome limitOutcome = ExtractionOutcome.OutputLimitExceeded)
     {
         public StringBuilder Text { get; } = new();
 
@@ -713,7 +712,7 @@ internal static class OfficeTextParser
         {
             if (length > maximumChars - Text.Length)
             {
-                throw new OfficeRejectedException(ExtractionOutcome.OutputLimitExceeded);
+                throw new OfficeRejectedException(limitOutcome);
             }
         }
     }

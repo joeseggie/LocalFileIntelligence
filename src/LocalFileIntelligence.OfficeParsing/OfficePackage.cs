@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using System.IO.Compression;
 using System.Xml;
 using LocalFileIntelligence.Application.Extraction;
@@ -32,6 +33,96 @@ internal sealed class OfficePackage : IDisposable
     private readonly CancellationToken cancellationToken;
     private long expandedBytes;
     private long compressedBytes;
+
+    /// <summary>Validates and bounds the ZIP directory before ZipArchive materializes its entries.</summary>
+    public static void ValidateCentralDirectory(ReadOnlySpan<byte> bytes, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        const int endRecordLength = 22;
+        const int centralHeaderLength = 46;
+        const uint endSignature = 0x06054B50;
+        const uint centralSignature = 0x02014B50;
+
+        // ZipArchive searches backwards for the last end signature, including inside the comment.
+        // Use the same candidate so it cannot subsequently read a different directory.
+        int end = bytes.Length - endRecordLength;
+        int searchStart = Math.Max(0, end - ushort.MaxValue);
+        while (end >= searchStart && BinaryPrimitives.ReadUInt32LittleEndian(bytes.Slice(end, 4)) != endSignature)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            end--;
+        }
+
+        if (end < searchStart)
+        {
+            throw new OfficeRejectedException(ExtractionOutcome.InvalidContent);
+        }
+
+        ReadOnlySpan<byte> endRecord = bytes[end..];
+        ushort commentLength = BinaryPrimitives.ReadUInt16LittleEndian(endRecord[20..]);
+        ushort disk = BinaryPrimitives.ReadUInt16LittleEndian(endRecord[4..]);
+        ushort directoryDisk = BinaryPrimitives.ReadUInt16LittleEndian(endRecord[6..]);
+        ushort diskEntries = BinaryPrimitives.ReadUInt16LittleEndian(endRecord[8..]);
+        ushort totalEntries = BinaryPrimitives.ReadUInt16LittleEndian(endRecord[10..]);
+        uint directorySize = BinaryPrimitives.ReadUInt32LittleEndian(endRecord[12..]);
+        uint directoryOffset = BinaryPrimitives.ReadUInt32LittleEndian(endRecord[16..]);
+        if (endRecord.Length != endRecordLength + commentLength || disk != 0 || directoryDisk != 0
+            || diskEntries != totalEntries || totalEntries == ushort.MaxValue
+            || directorySize == uint.MaxValue || directoryOffset == uint.MaxValue
+            || (ulong)directoryOffset + directorySize != (ulong)end)
+        {
+            throw new OfficeRejectedException(ExtractionOutcome.InvalidContent);
+        }
+
+        if (totalEntries > MaximumEntries)
+        {
+            throw new OfficeRejectedException(ExtractionOutcome.InputLimitExceeded);
+        }
+
+        int offset = (int)directoryOffset;
+        int count = 0;
+        while (offset < end)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (end - offset < centralHeaderLength
+                || BinaryPrimitives.ReadUInt32LittleEndian(bytes.Slice(offset, 4)) != centralSignature)
+            {
+                throw new OfficeRejectedException(ExtractionOutcome.InvalidContent);
+            }
+
+            ReadOnlySpan<byte> header = bytes.Slice(offset, centralHeaderLength);
+            int recordLength = centralHeaderLength
+                + BinaryPrimitives.ReadUInt16LittleEndian(header[28..])
+                + BinaryPrimitives.ReadUInt16LittleEndian(header[30..])
+                + BinaryPrimitives.ReadUInt16LittleEndian(header[32..]);
+            if (recordLength > end - offset
+                || BinaryPrimitives.ReadUInt16LittleEndian(header[34..]) != 0
+                || BinaryPrimitives.ReadUInt32LittleEndian(header[20..]) == uint.MaxValue
+                || BinaryPrimitives.ReadUInt32LittleEndian(header[24..]) == uint.MaxValue
+                || BinaryPrimitives.ReadUInt32LittleEndian(header[42..]) >= directoryOffset)
+            {
+                throw new OfficeRejectedException(ExtractionOutcome.InvalidContent);
+            }
+
+            if (++count > MaximumEntries)
+            {
+                throw new OfficeRejectedException(ExtractionOutcome.InputLimitExceeded);
+            }
+
+            ushort flags = BinaryPrimitives.ReadUInt16LittleEndian(header[8..]);
+            if ((flags & 0x0041) != 0)
+            {
+                throw new OfficeRejectedException(ExtractionOutcome.ProtectedContent);
+            }
+
+            offset += recordLength;
+        }
+
+        if (count != totalEntries)
+        {
+            throw new OfficeRejectedException(ExtractionOutcome.InvalidContent);
+        }
+    }
 
     public OfficePackage(MemoryStream input, int maximumInputBytes, CancellationToken cancellationToken)
     {

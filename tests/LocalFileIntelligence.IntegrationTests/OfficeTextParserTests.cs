@@ -127,6 +127,53 @@ public sealed class OfficeTextParserTests
         Assert.Equal("Second\n_x0041_\ta\tb\t\U0001F600 _x0000_ _xD800_\nFirst\nlast\n", result.Text);
     }
 
+    [Fact]
+    public async Task UnusedSharedStringsDoNotConsumeTheOutputBudget()
+    {
+        Dictionary<string, string> parts = Workbook("<row><c t=\"s\"><v>1</v></c></row>");
+        parts["xl/sharedStrings.xml"] = $"<sst xmlns=\"{Sheet}\"><si><t>{new string('a', 10_000)}</t></si>"
+            + "<si><t>short</t></si></sst>";
+        const string expected = "Second\nshort\nFirst\nlast\n";
+        byte[] package = Package(parts);
+
+        OfficeTextParseResult result = await ParseAsync(package, ExtractionFormat.ExcelOpenXml,
+            new ExtractionBudget(1 << 20, expected.Length, TimeSpan.FromSeconds(1)));
+
+        Assert.Equal(ExtractionOutcome.Succeeded, result.Outcome);
+        Assert.Equal(expected, result.Text);
+        AssertRejected(ExtractionOutcome.OutputLimitExceeded, await ParseAsync(package, ExtractionFormat.ExcelOpenXml,
+            new ExtractionBudget(1 << 20, expected.Length - 1, TimeSpan.FromSeconds(1))));
+    }
+
+    [Theory]
+    [InlineData("s")]
+    [InlineData("inlineStr")]
+    [InlineData("str")]
+    public async Task AppliesOutputLimitAfterDecodingSpreadsheetStrings(string type)
+    {
+        string encoded = string.Concat(Enumerable.Repeat("_x0041_", 30)) + "_x005F_x0041__xD83D__xDE00_";
+        string decoded = new string('A', 30) + "_x0041_\U0001F600";
+        string cell = type switch
+        {
+            "s" => "<c t=\"s\"><v>1</v></c><c t=\"s\"><v>2</v></c>",
+            "inlineStr" => $"<c t=\"inlineStr\"><is><t>{encoded}</t></is></c>",
+            _ => $"<c t=\"str\"><v>{encoded}</v></c>",
+        };
+        Dictionary<string, string> parts = Workbook($"<row>{cell}</row>");
+        parts["xl/sharedStrings.xml"] = $"<sst xmlns=\"{Sheet}\"><si><t>unused</t></si>"
+            + $"<si><t>{encoded}</t></si><si><t>after</t></si></sst>";
+        string expected = $"Second\n{decoded}{(type == "s" ? "\tafter" : "")}\nFirst\nlast\n";
+        byte[] package = Package(parts);
+
+        OfficeTextParseResult result = await ParseAsync(package, ExtractionFormat.ExcelOpenXml,
+            new ExtractionBudget(1 << 20, expected.Length, TimeSpan.FromSeconds(1)));
+
+        Assert.Equal(ExtractionOutcome.Succeeded, result.Outcome);
+        Assert.Equal(expected, result.Text);
+        AssertRejected(ExtractionOutcome.OutputLimitExceeded, await ParseAsync(package, ExtractionFormat.ExcelOpenXml,
+            new ExtractionBudget(1 << 20, expected.Length - 1, TimeSpan.FromSeconds(1))));
+    }
+
     [Theory]
     [InlineData("<row><c><v><x xmlns=\"urn:synthetic\"/>1</v></c></row>", "<si/>")]
     [InlineData("", "<si><t><x xmlns=\"urn:synthetic\"></x></t></si>")]
@@ -369,6 +416,27 @@ public sealed class OfficeTextParserTests
             [.. Enumerable.Range(0, 10_001).Select(index => ($"r{index}", "image", "a.png"))]);
         AssertRejected(ExtractionOutcome.InputLimitExceeded,
             await ParseAsync(Package(parts), ExtractionFormat.WordOpenXml));
+    }
+
+    [Fact]
+    public async Task IgnoresZipSignaturesInUnusedStoredPayload()
+    {
+        using MemoryStream input = new();
+        input.Write(Package(Document("<w:p><w:r><w:t>visible</w:t></w:r></w:p>")));
+        input.Position = 0;
+        using (ZipArchive archive = new(input, ZipArchiveMode.Update, leaveOpen: true))
+        {
+            using Stream entry = archive.CreateEntry("word/media/ignored.bin", CompressionLevel.NoCompression).Open();
+            for (int index = 0; index < 10_001; index++)
+            {
+                entry.Write("PK\u0001\u0002"u8);
+            }
+        }
+
+        OfficeTextParseResult result = await ParseAsync(input.ToArray(), ExtractionFormat.WordOpenXml);
+
+        Assert.Equal(ExtractionOutcome.Succeeded, result.Outcome);
+        Assert.Equal("visible\n", result.Text);
     }
 
     [Fact]
