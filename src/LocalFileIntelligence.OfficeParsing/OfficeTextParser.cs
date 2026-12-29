@@ -163,7 +163,10 @@ internal static class OfficeTextParser
                 break;
         }
 
-        return OfficeTextParseResult.Success(output.Text.ToString());
+        // Separators are charged here, once those of discarded alternatives are gone.
+        return output.Text.Length > budget.MaxOutputChars
+            ? OfficeTextParseResult.Reject(ExtractionOutcome.OutputLimitExceeded)
+            : OfficeTextParseResult.Success(output.Text.ToString());
     }
 
     // Looks for the stream that holds an encrypted package among the 128 byte compound file directory entries.
@@ -252,7 +255,8 @@ internal static class OfficeTextParser
     {
         bool inText = false;
         int skippedDepth = -1;
-        Stack<(long Values, int Length)> alternatives = new();
+        AlternativeContent alternatives = new(
+            () => (output.ValueLength, output.Text.Length, 0), (length, _) => output.Text.Length = length);
         while (package.Read(reader))
         {
             if (skippedDepth >= 0)
@@ -265,31 +269,16 @@ internal static class OfficeTextParser
                 continue;
             }
 
+            if (alternatives.TrySkip(package, reader))
+            {
+                continue;
+            }
+
             bool matches = namespaces.Contains(reader.NamespaceURI);
             if (reader.NodeType == XmlNodeType.Element)
             {
-                bool compatibility = reader.NamespaceURI == CompatibilityNamespace;
-                if (compatibility && reader.LocalName == "AlternateContent" && !reader.IsEmptyElement)
-                {
-                    alternatives.Push((output.ValueLength, output.Text.Length));
-                }
-
-                // Alternatives repeat one another, so stop at the first that yields text: a preferred choice may
-                // hold only markup that is not read, with the readable text in the fallback.
                 // Deleted and moved-from text is no longer in the file.
-                bool alreadyRead = false;
-                if (compatibility && reader.LocalName is "Choice" or "Fallback"
-                    && alternatives.TryPeek(out (long Values, int Length) start))
-                {
-                    alreadyRead = output.ValueLength != start.Values;
-                    if (!alreadyRead)
-                    {
-                        // Drop the separators left by an earlier branch that had no text.
-                        output.Text.Length = start.Length;
-                    }
-                }
-
-                if (alreadyRead || (matches && reader.LocalName is "del" or "moveFrom" or "tabs"))
+                if (matches && reader.LocalName is "del" or "moveFrom" or "tabs")
                 {
                     skippedDepth = reader.IsEmptyElement ? -1 : reader.Depth;
                 }
@@ -318,11 +307,7 @@ internal static class OfficeTextParser
             }
             else if (reader.NodeType == XmlNodeType.EndElement)
             {
-                if (reader.LocalName == "AlternateContent" && reader.NamespaceURI == CompatibilityNamespace)
-                {
-                    alternatives.Pop();
-                }
-                else if (matches && reader.LocalName == "t")
+                if (matches && reader.LocalName == "t")
                 {
                     inText = false;
                 }
@@ -363,9 +348,11 @@ internal static class OfficeTextParser
         List<(string, string?)> references = [];
         package.ReadPart(mainPart, root, namespaces, reader =>
         {
+            AlternativeContent alternatives = new(() => (references.Count, 0, 0));
             while (package.Read(reader))
             {
-                if (reader.NodeType != XmlNodeType.Element || reader.LocalName != element
+                if (alternatives.TrySkip(package, reader)
+                    || reader.NodeType != XmlNodeType.Element || reader.LocalName != element
                     || !namespaces.Contains(reader.NamespaceURI))
                 {
                     continue;
@@ -431,6 +418,13 @@ internal static class OfficeTextParser
             int phoneticDepth = -1;
             int start = 0;
             int textStart = 0;
+            AlternativeContent alternatives = new(
+                () => (shared.ValueLength, shared.Text.Length, strings.Count),
+                (length, count) =>
+                {
+                    shared.Text.Length = length;
+                    strings.RemoveRange(count, strings.Count - count);
+                });
             while (package.Read(reader))
             {
                 if (phoneticDepth >= 0)
@@ -440,6 +434,11 @@ internal static class OfficeTextParser
                         phoneticDepth = -1;
                     }
 
+                    continue;
+                }
+
+                if (alternatives.TrySkip(package, reader))
+                {
                     continue;
                 }
 
@@ -520,6 +519,7 @@ internal static class OfficeTextParser
         bool rowHasValue = false;
         int phoneticDepth = -1;
         int textStart = 0;
+        AlternativeContent alternatives = new(() => (value.ValueLength, 0, 0));
         while (package.Read(reader))
         {
             if (phoneticDepth >= 0)
@@ -529,6 +529,11 @@ internal static class OfficeTextParser
                     phoneticDepth = -1;
                 }
 
+                continue;
+            }
+
+            if (alternatives.TrySkip(package, reader))
+            {
                 continue;
             }
 
@@ -598,7 +603,62 @@ internal static class OfficeTextParser
         }
     }
 
-    /// <summary>A text buffer that rejects, before appending, anything past its ceiling.</summary>
+    /// <summary>
+    /// Follows markup-compatibility blocks. Their branches repeat one another, so nothing after the first that yields
+    /// text is read: a preferred choice may hold only markup that is not read, with the readable text in the fallback.
+    /// </summary>
+    private sealed class AlternativeContent(
+        Func<(long Yielded, int Length, int Items)> mark, Action<int, int>? rewind = null)
+    {
+        private readonly Stack<(long Yielded, int Length, int Items)> open = new();
+
+        /// <summary>Consumes the current element, and returns true, if it is a branch that is not needed.</summary>
+        public bool TrySkip(OfficePackage package, XmlReader reader)
+        {
+            if (reader.NamespaceURI != CompatibilityNamespace)
+            {
+                return false;
+            }
+
+            if (reader.NodeType == XmlNodeType.EndElement && reader.LocalName == "AlternateContent")
+            {
+                open.Pop();
+            }
+            else if (reader.NodeType == XmlNodeType.Element && reader.LocalName == "AlternateContent"
+                && !reader.IsEmptyElement)
+            {
+                open.Push(mark());
+            }
+            else if (reader.NodeType == XmlNodeType.Element && reader.LocalName is "Choice" or "Fallback"
+                && open.TryPeek(out (long Yielded, int Length, int Items) start))
+            {
+                if (mark().Yielded == start.Yielded)
+                {
+                    // Drop what an earlier branch without text left behind.
+                    rewind?.Invoke(start.Length, start.Items);
+                    return false;
+                }
+
+                if (!reader.IsEmptyElement)
+                {
+                    int depth = reader.Depth;
+                    while (package.Read(reader)
+                        && !(reader.NodeType == XmlNodeType.EndElement && reader.Depth == depth))
+                    {
+                    }
+                }
+
+                return true;
+            }
+
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// A text buffer that rejects, before appending, text past its ceiling. Single separator characters are accepted
+    /// and count at the next text or at the end, because a discarded alternative may remove them.
+    /// </summary>
     private sealed class TextOutput(
         int maximumChars,
         ExtractionOutcome limitOutcome = ExtractionOutcome.OutputLimitExceeded)
@@ -608,11 +668,7 @@ internal static class OfficeTextParser
         /// <summary>Characters taken from the document, as opposed to inserted separators.</summary>
         public long ValueLength { get; private set; }
 
-        public void Append(char value)
-        {
-            Require(1);
-            Text.Append(value);
-        }
+        public void Append(char value) => Text.Append(value);
 
         public void Append(string? value)
         {

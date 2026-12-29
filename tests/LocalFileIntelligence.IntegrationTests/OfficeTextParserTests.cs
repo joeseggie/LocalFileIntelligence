@@ -1,5 +1,6 @@
 using System.IO.Compression;
 using System.Text;
+using System.Text.RegularExpressions;
 using LocalFileIntelligence.Application.Extraction;
 using LocalFileIntelligence.OfficeParsing;
 
@@ -89,6 +90,62 @@ public sealed class OfficeTextParserTests
         OfficeTextParseResult result = await ParseAsync(Package(parts), ExtractionFormat.WordOpenXml);
 
         Assert.Equal("hello\n", result.Text);
+    }
+
+    [Theory]
+    [InlineData(ExtractionFormat.ExcelOpenXml, "xl/workbook.xml", "Second\nFirst\nlast\n")]
+    [InlineData(ExtractionFormat.PowerPointOpenXml, "ppt/presentation.xml", "opening\nline\nclosing\n")]
+    public async Task ReadsOneAlternativeOfSheetAndSlideReferences(ExtractionFormat format, string part, string expected)
+    {
+        Dictionary<string, string> parts = format == ExtractionFormat.ExcelOpenXml ? Workbook(string.Empty) : Deck();
+        parts[part] = Regex.Replace(parts[part], "<(?:p:sldId|sheet) [^>]*/>",
+            match => Alternatives(match.Value, match.Value));
+
+        OfficeTextParseResult result = await ParseAsync(Package(parts), format);
+
+        Assert.Equal(expected, result.Text);
+    }
+
+    [Theory]
+    [InlineData("<si><t>one</t></si>", "<si><t>other</t></si>", "one")]
+    [InlineData("<si><phoneticPr/></si>", "<si><t>one</t></si>", "one")]
+    public async Task KeepsSharedStringIndicesAcrossAlternativeItems(string choice, string fallback, string first)
+    {
+        Dictionary<string, string> parts = Workbook("<row><c t=\"s\"><v>0</v></c><c t=\"s\"><v>1</v></c></row>");
+        parts["xl/sharedStrings.xml"] = $"<sst xmlns=\"{Sheet}\">{Alternatives(choice, fallback)}<si>"
+            + Alternatives("<t>two</t>", "<t>other</t>") + "</si></sst>";
+
+        OfficeTextParseResult result = await ParseAsync(Package(parts), ExtractionFormat.ExcelOpenXml);
+
+        Assert.Equal($"Second\n{first}\ttwo\nFirst\nlast\n", result.Text);
+    }
+
+    [Fact]
+    public async Task ReadsOneAlternativeOfSpreadsheetCellsAndValues()
+    {
+        Dictionary<string, string> parts = Workbook(
+            "<row>" + Alternatives("<c t=\"str\"><v>a</v></c>", "<c t=\"str\"><v>other</v></c>")
+            + Alternatives("<c/>", "<c t=\"str\"><v>b</v></c>")
+            + "<c t=\"str\">" + Alternatives("<v>c</v>", "<v>other</v>") + "</c></row>");
+
+        OfficeTextParseResult result = await ParseAsync(Package(parts), ExtractionFormat.ExcelOpenXml);
+
+        Assert.Equal("Second\na\tb\tc\nFirst\nlast\n", result.Text);
+    }
+
+    [Fact]
+    public async Task ChargesOnlyKeptSeparatorsAgainstTheOutputBudget()
+    {
+        const string Separators = "<w:r><w:br/><w:tab/><w:br/><w:br/><w:br/><w:br/><w:br/></w:r>";
+        ExtractionBudget budget = new(1 << 20, "hello\n".Length, TimeSpan.FromSeconds(1));
+
+        OfficeTextParseResult discarded = await ParseAsync(Package(Document(
+            $"<w:p>{Alternatives(Separators, "<w:r><w:t>hello</w:t></w:r>")}</w:p>")),
+            ExtractionFormat.WordOpenXml, budget);
+
+        Assert.Equal("hello\n", discarded.Text);
+        AssertRejected(ExtractionOutcome.OutputLimitExceeded, await ParseAsync(
+            Package(Document($"<w:p>{Separators}</w:p>")), ExtractionFormat.WordOpenXml, budget));
     }
 
     [Theory]
@@ -614,6 +671,10 @@ public sealed class OfficeTextParserTests
         file[offset + 66] = 2;
         return file;
     }
+
+    private static string Alternatives(string choice, string fallback) =>
+        $"<mc:AlternateContent xmlns:mc=\"{Compatibility}\"><mc:Choice Requires=\"x\">{choice}</mc:Choice>"
+        + $"<mc:Fallback>{fallback}</mc:Fallback></mc:AlternateContent>";
 
     private static string Relationships(params (string Id, string Kind, string Target)[] relationships) =>
         $"<Relationships xmlns=\"{PackageRelationships}\">"

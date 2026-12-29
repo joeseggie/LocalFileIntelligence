@@ -87,7 +87,8 @@ Text scope:
 - PPTX: slide text in presentation order, without notes or comments.
 - Charts, diagrams and embedded objects are not read.
 - Where a file offers markup-compatibility alternatives, the first that yields
-  text is used. Required namespaces are not evaluated.
+  text, or a sheet or slide reference, is used. Required namespaces are not
+  evaluated.
 
 Parts are read only from inside the archive and nothing is written to disk.
 External targets are never followed: one on a part the parser needs makes the
@@ -111,7 +112,8 @@ entries. Split archives, ZIP64 records, and ambiguous end records are rejected.
 Spreadsheet shared strings and cell values use a separate staging allowance
 bounded by the inflated-input ceiling. The output ceiling applies only to
 emitted text, after decoding SpreadsheetML escapes, not to unused shared strings
-or their encoded representation. The shared-string table is flattened once for
+or their encoded representation. Separators from a discarded alternative do not
+count. The shared-string table is flattened once for
 indexed lookups. This temporarily duplicates the bounded table in memory and
 can cause large workbooks to exceed the worker memory ceiling.
 
