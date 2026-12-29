@@ -133,6 +133,42 @@ public sealed class OfficeTextParserTests
         Assert.Equal("Second\na\tb\tc\nFirst\nlast\n", result.Text);
     }
 
+    [Theory]
+    [InlineData("<c t=\"s\"><v>0</v></c>", "<c t=\"str\"><v>b</v></c>", "")]
+    [InlineData("<row><c t=\"s\"><v>0</v></c></row>", "<row><c t=\"str\"><v>b</v></c></row>", "row")]
+    [InlineData("<v>0</v>", "<v>1</v>", "cell")]
+    public async Task ReadsFallbackWhenTheChoiceRefersToAnEmptySharedString(string choice, string fallback, string shape)
+    {
+        // Enough discarded cells that their tabs alone would exceed the budget.
+        string alternatives = Alternatives(
+            shape.Length == 0 ? string.Concat(Enumerable.Repeat(choice, 32)) : choice, fallback);
+        string rows = shape switch
+        {
+            "row" => alternatives,
+            "cell" => $"<row><c t=\"str\"><v>a</v></c><c t=\"s\">{alternatives}</c></row>",
+            _ => $"<row><c t=\"str\"><v>a</v></c>{alternatives}</row>",
+        };
+        Dictionary<string, string> parts = Workbook(rows);
+        parts["xl/sharedStrings.xml"] = $"<sst xmlns=\"{Sheet}\"><si/><si><t>b</t></si></sst>";
+        string expected = $"Second\n{(shape == "row" ? "b" : "a\tb")}\nFirst\nlast\n";
+
+        OfficeTextParseResult result = await ParseAsync(Package(parts), ExtractionFormat.ExcelOpenXml,
+            new ExtractionBudget(1 << 20, expected.Length, TimeSpan.FromSeconds(1)));
+
+        Assert.Equal(expected, result.Text);
+    }
+
+    [Fact]
+    public async Task ReadsAChoiceHoldingOnlyANoBreakHyphen()
+    {
+        Dictionary<string, string> parts = Document(
+            $"<w:p><w:r>{Alternatives("<w:noBreakHyphen/>", "<w:t>other</w:t>")}</w:r></w:p>");
+
+        OfficeTextParseResult result = await ParseAsync(Package(parts), ExtractionFormat.WordOpenXml);
+
+        Assert.Equal("-\n", result.Text);
+    }
+
     [Fact]
     public async Task ChargesOnlyKeptSeparatorsAgainstTheOutputBudget()
     {

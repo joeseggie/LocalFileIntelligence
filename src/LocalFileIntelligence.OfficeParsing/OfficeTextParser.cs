@@ -255,8 +255,11 @@ internal static class OfficeTextParser
     {
         bool inText = false;
         int skippedDepth = -1;
-        AlternativeContent alternatives = new(
-            () => (output.ValueLength, output.Text.Length, 0), (length, _) => output.Text.Length = length);
+        AlternativeContent alternatives = new(() => output.ValueLength, () =>
+        {
+            int length = output.Text.Length;
+            return () => output.Text.Length = length;
+        });
         while (package.Read(reader))
         {
             if (skippedDepth >= 0)
@@ -300,7 +303,7 @@ internal static class OfficeTextParser
                             output.Append('\n');
                             break;
                         case "noBreakHyphen":
-                            output.Append('-');
+                            output.AppendCharacter('-');
                             break;
                     }
                 }
@@ -348,7 +351,7 @@ internal static class OfficeTextParser
         List<(string, string?)> references = [];
         package.ReadPart(mainPart, root, namespaces, reader =>
         {
-            AlternativeContent alternatives = new(() => (references.Count, 0, 0));
+            AlternativeContent alternatives = new(() => references.Count);
             while (package.Read(reader))
             {
                 if (alternatives.TrySkip(package, reader)
@@ -418,13 +421,16 @@ internal static class OfficeTextParser
             int phoneticDepth = -1;
             int start = 0;
             int textStart = 0;
-            AlternativeContent alternatives = new(
-                () => (shared.ValueLength, shared.Text.Length, strings.Count),
-                (length, count) =>
+            AlternativeContent alternatives = new(() => shared.ValueLength, () =>
+            {
+                int length = shared.Text.Length;
+                int count = strings.Count;
+                return () =>
                 {
                     shared.Text.Length = length;
                     strings.RemoveRange(count, strings.Count - count);
-                });
+                };
+            });
             while (package.Read(reader))
             {
                 if (phoneticDepth >= 0)
@@ -519,7 +525,21 @@ internal static class OfficeTextParser
         bool rowHasValue = false;
         int phoneticDepth = -1;
         int textStart = 0;
-        AlternativeContent alternatives = new(() => (value.ValueLength, 0, 0));
+        long yielded = 0;
+
+        // Text still being read counts too, for alternatives inside a value.
+        AlternativeContent alternatives = new(() => yielded + (inValue ? value.Text.Length - textStart : 0), () =>
+        {
+            int outputLength = output.Text.Length;
+            int valueLength = value.Text.Length;
+            bool hadValue = rowHasValue;
+            return () =>
+            {
+                output.Text.Length = outputLength;
+                value.Text.Length = Math.Min(valueLength, value.Text.Length);
+                rowHasValue = hadValue;
+            };
+        });
         while (package.Read(reader))
         {
             if (phoneticDepth >= 0)
@@ -567,6 +587,9 @@ internal static class OfficeTextParser
                 {
                     inValue = false;
                     value.DecodeEscapes(textStart);
+                    yielded += type == "s"
+                        ? ReferencedLength(value.Text, strings)
+                        : value.Text.Length - textStart;
                 }
                 else if (reader.LocalName == "c" && value.Text.Length != 0)
                 {
@@ -603,14 +626,22 @@ internal static class OfficeTextParser
         }
     }
 
+    // A shared-string cell yields the text it refers to, not the digits of its index. Anything that is not a short,
+    // valid index counts as it stands, so that it is kept and rejected, and is not copied again for each value.
+    private static int ReferencedLength(StringBuilder value, List<(int Start, int Length)> strings) =>
+        value.Length <= 16
+            && int.TryParse(value.ToString(), NumberStyles.None, CultureInfo.InvariantCulture, out int index)
+            && index < strings.Count
+            ? strings[index].Length
+            : value.Length;
+
     /// <summary>
     /// Follows markup-compatibility blocks. Their branches repeat one another, so nothing after the first that yields
     /// text is read: a preferred choice may hold only markup that is not read, with the readable text in the fallback.
     /// </summary>
-    private sealed class AlternativeContent(
-        Func<(long Yielded, int Length, int Items)> mark, Action<int, int>? rewind = null)
+    private sealed class AlternativeContent(Func<long> yielded, Func<Action>? snapshot = null)
     {
-        private readonly Stack<(long Yielded, int Length, int Items)> open = new();
+        private readonly Stack<(long Yielded, Action? Rewind)> open = new();
 
         /// <summary>Consumes the current element, and returns true, if it is a branch that is not needed.</summary>
         public bool TrySkip(OfficePackage package, XmlReader reader)
@@ -627,15 +658,15 @@ internal static class OfficeTextParser
             else if (reader.NodeType == XmlNodeType.Element && reader.LocalName == "AlternateContent"
                 && !reader.IsEmptyElement)
             {
-                open.Push(mark());
+                open.Push((yielded(), snapshot?.Invoke()));
             }
             else if (reader.NodeType == XmlNodeType.Element && reader.LocalName is "Choice" or "Fallback"
-                && open.TryPeek(out (long Yielded, int Length, int Items) start))
+                && open.TryPeek(out (long Yielded, Action? Rewind) start))
             {
-                if (mark().Yielded == start.Yielded)
+                if (yielded() == start.Yielded)
                 {
                     // Drop what an earlier branch without text left behind.
-                    rewind?.Invoke(start.Length, start.Items);
+                    start.Rewind?.Invoke();
                     return false;
                 }
 
@@ -669,6 +700,13 @@ internal static class OfficeTextParser
         public long ValueLength { get; private set; }
 
         public void Append(char value) => Text.Append(value);
+
+        /// <summary>Appends a character of the document's text that is not held in a text element.</summary>
+        public void AppendCharacter(char value)
+        {
+            Append(value);
+            ValueLength++;
+        }
 
         public void Append(string? value)
         {
@@ -773,7 +811,8 @@ internal static class OfficeTextParser
 
         private void Require(int length)
         {
-            if (length > maximumChars - Text.Length)
+            // Nothing to add is not rejected for separators that may yet be discarded.
+            if (length != 0 && length > maximumChars - Text.Length)
             {
                 throw new OfficeRejectedException(limitOutcome);
             }
