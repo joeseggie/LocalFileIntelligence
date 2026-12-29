@@ -373,6 +373,17 @@ public sealed class PdfTextParserTests
             () => PdfTextParser.ParseAsync(stream, ExtractionBudget.Default, cancellation.Token).AsTask());
     }
 
+    [Fact]
+    public async Task CancellationDuringOverLimitProbeTakesPrecedence()
+    {
+        using CancellationTokenSource cancellation = new();
+        await using CancellingStream stream = new(Document("cancelled"), cancellation);
+        ExtractionBudget budget = new(2, ExtractionBudget.Default.MaxOutputChars, ExtractionBudget.Default.Timeout);
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(
+            () => PdfTextParser.ParseAsync(stream, budget, cancellation.Token).AsTask());
+    }
+
     // A regression tripwire only. It does not prove network denial, which the worker host has to enforce.
     [Fact]
     public void ParserAssembliesDoNotReferenceNetworkingAssemblies()

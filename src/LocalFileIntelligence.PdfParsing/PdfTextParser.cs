@@ -39,6 +39,7 @@ internal static class PdfTextParser
                 int remainingWithProbe = budget.MaxInputBytes - checked((int)input.Length) + 1;
                 int requested = Math.Min(readBuffer.Length, remainingWithProbe);
                 int read = await source.ReadAsync(readBuffer.AsMemory(0, requested), cancellationToken).ConfigureAwait(false);
+                cancellationToken.ThrowIfCancellationRequested();
                 if (read == 0)
                 {
                     break;
