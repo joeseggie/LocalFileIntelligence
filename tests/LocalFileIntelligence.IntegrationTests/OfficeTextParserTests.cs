@@ -80,6 +80,29 @@ public sealed class OfficeTextParserTests
     }
 
     [Fact]
+    public async Task DiscardsSeparatorsFromAlternativesWithoutText()
+    {
+        Dictionary<string, string> parts = Document(
+            $"<w:p><mc:AlternateContent xmlns:mc=\"{Compatibility}\"><mc:Choice Requires=\"x\"><w:r><w:br/></w:r></mc:Choice>"
+            + "<mc:Fallback><w:r><w:t>hello</w:t></w:r></mc:Fallback></mc:AlternateContent></w:p>");
+
+        OfficeTextParseResult result = await ParseAsync(Package(parts), ExtractionFormat.WordOpenXml);
+
+        Assert.Equal("hello\n", result.Text);
+    }
+
+    [Theory]
+    [InlineData("<row><c t=\"str\"><v><v>a</v></v></c></row>", "<si/>")]
+    [InlineData("", "<si><t><t>a</t></t></si>")]
+    public async Task RejectsNestedTextValues(string rows, string items)
+    {
+        Dictionary<string, string> parts = Workbook(rows);
+        parts["xl/sharedStrings.xml"] = $"<sst xmlns=\"{Sheet}\">{items}</sst>";
+
+        AssertRejected(ExtractionOutcome.InvalidContent, await ParseAsync(Package(parts), ExtractionFormat.ExcelOpenXml));
+    }
+
+    [Fact]
     public async Task SeparatesTextBoxParagraphsFromTheSurroundingParagraph()
     {
         Dictionary<string, string> parts = Document(

@@ -255,7 +255,7 @@ internal static class OfficeTextParser
     {
         bool inText = false;
         int skippedDepth = -1;
-        Stack<long> alternatives = new();
+        Stack<(long Values, int Length)> alternatives = new();
         while (package.Read(reader))
         {
             if (skippedDepth >= 0)
@@ -274,15 +274,25 @@ internal static class OfficeTextParser
                 bool compatibility = reader.NamespaceURI == CompatibilityNamespace;
                 if (compatibility && reader.LocalName == "AlternateContent" && !reader.IsEmptyElement)
                 {
-                    alternatives.Push(output.ValueLength);
+                    alternatives.Push((output.ValueLength, output.Text.Length));
                 }
 
                 // Alternatives repeat one another, so stop at the first that yields text: a preferred choice may
                 // hold only markup that is not read, with the readable text in the fallback.
                 // Deleted and moved-from text is no longer in the file.
-                if ((compatibility && reader.LocalName is "Choice" or "Fallback"
-                        && alternatives.TryPeek(out long before) && output.ValueLength != before)
-                    || (matches && reader.LocalName is "del" or "moveFrom" or "tabs"))
+                bool alreadyRead = false;
+                if (compatibility && reader.LocalName is "Choice" or "Fallback"
+                    && alternatives.TryPeek(out (long Values, int Length) start))
+                {
+                    alreadyRead = output.ValueLength != start.Values;
+                    if (!alreadyRead)
+                    {
+                        // Drop the separators left by an earlier branch that had no text.
+                        output.Text.Length = start.Length;
+                    }
+                }
+
+                if (alreadyRead || (matches && reader.LocalName is "del" or "moveFrom" or "tabs"))
                 {
                     skippedDepth = reader.IsEmptyElement ? -1 : reader.Depth;
                 }
@@ -467,6 +477,12 @@ internal static class OfficeTextParser
                     }
                     else if (reader.LocalName == "t")
                     {
+                        // Nesting would decode the same characters repeatedly.
+                        if (inText)
+                        {
+                            throw new OfficeRejectedException(ExtractionOutcome.InvalidContent);
+                        }
+
                         inText = !reader.IsEmptyElement;
                         textStart = shared.Text.Length;
                     }
@@ -528,6 +544,12 @@ internal static class OfficeTextParser
                         value.Text.Clear();
                         break;
                     case "v" or "t":
+                        // Nesting would decode the same characters repeatedly.
+                        if (inValue)
+                        {
+                            throw new OfficeRejectedException(ExtractionOutcome.InvalidContent);
+                        }
+
                         inValue = !reader.IsEmptyElement;
                         textStart = value.Text.Length;
                         break;
