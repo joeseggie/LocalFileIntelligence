@@ -59,25 +59,31 @@ internal static class PdfTextParser
         }
 
         cancellationToken.ThrowIfCancellationRequested();
+        PdfTextParseResult result;
         try
         {
-            return ExtractText(input.GetBuffer().AsMemory(0, checked((int)input.Length)),
+            result = ExtractText(input.GetBuffer().AsMemory(0, checked((int)input.Length)),
                 budget.MaxOutputChars, cancellationToken);
         }
         catch (PdfDocumentEncryptedException)
         {
-            return PdfTextParseResult.Reject(ExtractionOutcome.ProtectedContent);
+            result = PdfTextParseResult.Reject(ExtractionOutcome.ProtectedContent);
         }
         // PdfPig reports damaged input through general runtime exceptions as well as its own.
-        catch (Exception error) when (error is PdfDocumentFormatException or InvalidFontFormatException
+        catch (Exception error) when (error is PdfDocumentFormatException or PdfDocumentStackDepthException
+            or InvalidFontFormatException
             or InvalidOperationException or ArgumentException or IndexOutOfRangeException
             or InvalidCastException or NotImplementedException or NotSupportedException or InvalidDataException
             or OverflowException or KeyNotFoundException
             // It also throws the base type itself for some malformed resources.
             || error.GetType() == typeof(Exception))
         {
-            return PdfTextParseResult.Reject(ExtractionOutcome.InvalidContent);
+            result = PdfTextParseResult.Reject(ExtractionOutcome.InvalidContent);
         }
+
+        // Cancellation that arrived while parsing takes precedence over any result.
+        cancellationToken.ThrowIfCancellationRequested();
+        return result;
     }
 
     private static PdfTextParseResult ExtractText(

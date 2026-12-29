@@ -9,7 +9,7 @@ using UglyToad.PdfPig.Exceptions;
 namespace LocalFileIntelligence.IntegrationTests;
 
 // Every document is generated here. Hang, stack-exhaustion and decompression-bomb inputs are deliberately
-// absent: they cannot be contained in the test process and belong to the isolated worker's tests.
+// absent (nesting is only tested just past the parser's own limit): they cannot be contained in the test process and belong to the isolated worker's tests.
 public sealed class PdfTextParserTests
 {
     private const string Catalog = "<< /Type /Catalog /Pages 2 0 R >>";
@@ -81,6 +81,21 @@ public sealed class PdfTextParserTests
                 + $"/Resources << /Font << /F1 4 0 R >>{resources} >> >>",
             Font,
             Stream($"{operators} BT /F1 12 Tf 72 720 Td (text) Tj ET"));
+
+        PdfTextParseResult result = await ParseAsync(bytes);
+
+        Assert.Equal(PdfTextParseResult.Reject(ExtractionOutcome.InvalidContent), result);
+    }
+
+    [Fact]
+    public async Task NestingBeyondTheStackDepthLimitIsInvalid()
+    {
+        byte[] bytes = Build(
+            Catalog,
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            Page(5, extra: $" /Nested {new string('[', 300)}{new string(']', 300)}"),
+            Font,
+            Content("text"));
 
         PdfTextParseResult result = await ParseAsync(bytes);
 
