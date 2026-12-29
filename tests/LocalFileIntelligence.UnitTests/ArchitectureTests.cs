@@ -119,6 +119,26 @@ public sealed class ArchitectureTests
     }
 
     [Fact]
+    public void NoProductionProjectShipsTheUnisolatedPdfParser()
+    {
+        string[] projects = Directory.GetFiles(
+            Path.Combine(AppContext.BaseDirectory, "Fixtures", "Projects"), "*.csproj");
+        Assert.Contains(projects, path => Path.GetFileNameWithoutExtension(path) == "LocalFileIntelligence.PdfParsing");
+
+        Assert.All(projects.SelectMany(path => XDocument.Load(path).Descendants()
+                .Where(element => element.Name.LocalName is "ProjectReference" or "PackageReference")
+                .Select(element => (Project: Path.GetFileNameWithoutExtension(path), Include: element.Attribute("Include")?.Value))),
+            reference =>
+            {
+                Assert.DoesNotContain("LocalFileIntelligence.PdfParsing", reference.Include, StringComparison.OrdinalIgnoreCase);
+                if (reference.Project != "LocalFileIntelligence.PdfParsing")
+                {
+                    Assert.NotEqual("PdfPig", reference.Include, StringComparer.OrdinalIgnoreCase);
+                }
+            });
+    }
+
+    [Fact]
     public void DesktopSourcesUseOnlyTheIpcNamespaceFromInfrastructure()
     {
         const string nonIpcReference = @"\bInfrastructure\b\s*(?:;|\.\s*(?!\s*Ipc\b)\w)";

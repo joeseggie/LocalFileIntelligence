@@ -237,7 +237,8 @@
     {
       "id": "LFI-073", "phase": 7, "title": "PDF extraction", "dependsOn": ["LFI-070", "LFI-071"],
       "scope": "Add a reviewed pinned local PDF parser inside the existing isolation boundary.",
-      "acceptance": ["Synthetic valid/malformed/encrypted/large PDFs and parser crash/timeouts are covered.", "No network links, active content, cloud conversion or unapproved OCR; licensing/deployment risks are recorded."]
+      "acceptance": ["Synthetic valid/malformed/encrypted/large PDFs and parser crash/timeouts are covered.", "No network links, active content, cloud conversion or unapproved OCR; licensing/deployment risks are recorded."],
+      "status": "Pinned, unwired parser adapter and synthetic tests only; parser crash/timeout coverage and isolated-worker integration are blocked on the LFI-071 worker."
     },
     {
       "id": "LFI-074", "phase": 7, "title": "Office extraction", "dependsOn": ["LFI-070", "LFI-071"],
