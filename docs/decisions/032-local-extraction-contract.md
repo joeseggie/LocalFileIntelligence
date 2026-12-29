@@ -68,6 +68,55 @@ LFI-073's parser crash and hard-timeout criteria remain **open**. They require t
 worker described below, which does not exist. Deep-nesting, reference-cycle and
 decompression-bomb fixtures are deferred to that worker's tests.
 
+## LFI-074 Office parser groundwork
+
+`LocalFileIntelligence.OfficeParsing` holds an internal DOCX, XLSX and PPTX text
+parser built on the .NET `ZipArchive` and `XmlReader`, with no Office automation
+and no new package. No production project references it, and an architecture
+test keeps it that way until the isolated worker exists. It does not implement
+`IFileExtractor`, admission, provenance or settlement, and no Office file is
+extracted or indexed by the product.
+
+Text scope:
+
+- DOCX: body, headers, footers, footnotes and endnotes. Comments, deleted and
+  moved-from text, and field instructions are excluded.
+- XLSX: worksheets in workbook order, with sheet names, tab-separated cells and
+  one line per row. Stored and inline values only, never formulas, so a date
+  stored as a number appears as its serial number.
+- PPTX: slide text in presentation order, without notes or comments.
+- Charts, diagrams and embedded objects are not read.
+
+Parts are read only from inside the archive and nothing is written to disk.
+External targets are never followed: one on a part the parser needs makes the
+file invalid, and others, such as hyperlinks, are ignored. Macro parts are not
+opened. DTDs are prohibited and there is no XML resolver.
+
+Legacy (`.doc`, `.xls`, `.ppt`) and macro-enabled extensions are already
+`UnsupportedFormat` at admission. Under a supported extension, legacy binary or
+macro-enabled content is invalid content. A package with an encrypted ZIP entry,
+or a compound file holding an `EncryptedPackage` stream, is protected content;
+the latter is detected by a heuristic scan of directory entries.
+
+The input and output ceilings apply, and no partial text is returned on failure.
+The parser also limits the archive to 10,000 central-directory records, total
+inflated bytes to four times the input ceiling, XML depth to 256, and
+relationships, sheets, slides and shared strings. Each part is read once, and its
+recorded length and CRC-32 are verified.
+
+Review and remaining risks:
+
+- **Not safe in process.** Parsing is synchronous, and the ceilings do not fully
+  bound memory or time inside the ZIP and XML libraries, for example very large
+  attribute values or names. Only the restricted worker with its deadline and
+  Job Object limits can contain this.
+- **Completeness is not guaranteed.** Data cut short with a matching forged
+  length and CRC-32 cannot be detected, and overlapping ZIP entries are limited
+  only in aggregate. Treat extracted text as best effort.
+
+Worker integration, hard timeout and memory containment, and Windows isolation
+checks remain **open**.
+
 ## Context and decision
 
 [ADR-010](010-local-processing.md) requires local, isolated extraction without

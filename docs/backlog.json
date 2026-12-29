@@ -243,7 +243,8 @@
     {
       "id": "LFI-074", "phase": 7, "title": "Office extraction", "dependsOn": ["LFI-070", "LFI-071"],
       "scope": "Extract supported Office formats locally using reviewed parsers, without Office automation.",
-      "acceptance": ["Synthetic document/spreadsheet/presentation, corrupt package, zip-bomb and encrypted-file cases are bounded.", "Macros/external relationships never execute or fetch network content; unsupported legacy formats are explicit."]
+      "acceptance": ["Synthetic document/spreadsheet/presentation, corrupt package, zip-bomb and encrypted-file cases are bounded.", "Macros/external relationships never execute or fetch network content; unsupported legacy formats are explicit."],
+      "status": "Unwired parser and synthetic tests only; isolated-worker integration and time/memory containment are blocked on the LFI-071 worker."
     },
     {
       "id": "LFI-075", "phase": 7, "title": "FTS5 search service", "dependsOn": ["LFI-015", "LFI-071"],
