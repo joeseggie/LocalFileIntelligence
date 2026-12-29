@@ -28,6 +28,22 @@ that open with an empty password, are protected content. Malformed input and
 breaches of the input or output ceiling return no partial text. Line endings are
 normalized to `\n`.
 
+PdfPig returns partial output for some damaged data and swallows some decoding
+errors, and .NET's zlib reader accepts truncated input. The adapter therefore
+decodes only unfiltered streams and chains ending in `FlateDecode` (optionally
+preceded by `ASCII85Decode` or `ASCIIHexDecode`) that reach the end of the zlib
+stream and have usable, directly specified predictor parameters. Indirect decode
+parameters cannot be verified inside a filter and are rejected. Any other chain it must decode,
+including a lone ASCII filter, `LZWDecode` or `RunLengthDecode`, makes the
+document invalid, as does a page with unbalanced text objects. This rejects some
+valid PDFs.
+
+**Completeness is not guaranteed.** These checks cover known silent failures.
+PdfPig can still ignore other damaged syntax, for example in form XObjects, font
+programs that decode but do not parse, or unfiltered data cut between text
+objects. Treat extracted text as best effort, and revisit this before publishing
+it to an index.
+
 Review and deployment risks:
 
 - **Not safe in process.** Parsing is synchronous; cancellation is observed only

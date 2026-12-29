@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.IO.Compression;
 using System.Text;
 using LocalFileIntelligence.Application.Extraction;
 using LocalFileIntelligence.PdfParsing;
@@ -68,6 +69,24 @@ public sealed class PdfTextParserTests
         Assert.Equal(PdfTextParseResult.Reject(ExtractionOutcome.InvalidContent), result);
     }
 
+    [Theory]
+    [InlineData("", "/G gs")]
+    [InlineData(" /Pattern << /P << >> >>", "")]
+    public async Task MalformedGraphicsResourcesAreInvalid(string resources, string operators)
+    {
+        byte[] bytes = Build(
+            Catalog,
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 5 0 R "
+                + $"/Resources << /Font << /F1 4 0 R >>{resources} >> >>",
+            Font,
+            Stream($"{operators} BT /F1 12 Tf 72 720 Td (text) Tj ET"));
+
+        PdfTextParseResult result = await ParseAsync(bytes);
+
+        Assert.Equal(PdfTextParseResult.Reject(ExtractionOutcome.InvalidContent), result);
+    }
+
     [Fact]
     public async Task EveryTruncationIsEitherInvalidOrStillCompletelyReadable()
     {
@@ -86,6 +105,162 @@ public sealed class PdfTextParserTests
                 Assert.Equal(PdfTextParseResult.Reject(ExtractionOutcome.InvalidContent), result);
             }
         }
+    }
+
+    [Theory]
+    [InlineData("/FlateDecode")]
+    [InlineData("[/ASCIIHexDecode /FlateDecode]")]
+    public async Task IntactCompressedPagesAreExtracted(string filter)
+    {
+        byte[] data = Compress("compressed text");
+        if (filter.Contains("ASCIIHex", StringComparison.Ordinal))
+        {
+            data = Encoding.ASCII.GetBytes(Convert.ToHexString(data) + ">");
+        }
+
+        PdfTextParseResult result = await ParseAsync(TwoPages(filter, data));
+
+        Assert.Equal(ExtractionOutcome.Succeeded, result.Outcome);
+        Assert.Equal("first\ncompressed text", result.Text);
+    }
+
+    [Theory]
+    [InlineData("garbage")]
+    [InlineData("body")]
+    [InlineData("checksum")]
+    [InlineData("half")]
+    [InlineData("trailer")]
+    [InlineData("empty")]
+    [InlineData("unfinished-block")]
+    public async Task DamagedCompressedPageRejectsTheWholeDocument(string damage)
+    {
+        byte[] data = Compress(string.Join(' ', Enumerable.Range(0, 200)));
+        switch (damage)
+        {
+            case "garbage":
+                data = Encoding.ASCII.GetBytes("abcdefgh");
+                break;
+            case "body":
+                data[data.Length / 2] ^= 0xFF;
+                break;
+            case "checksum":
+                data[^1] ^= 0xFF;
+                break;
+            case "half":
+                data = data[..(data.Length / 2)];
+                break;
+            case "trailer":
+                data = data[..^4];
+                break;
+            case "unfinished-block":
+                data = [0x78, 0x9C, 0x00, 0x00, 0x00, 0x01];
+                break;
+            default:
+                data = [];
+                break;
+        }
+
+        PdfTextParseResult result = await ParseAsync(TwoPages("/FlateDecode", data));
+
+        Assert.Equal(PdfTextParseResult.Reject(ExtractionOutcome.InvalidContent), result);
+    }
+
+    [Theory]
+    [InlineData("/BogusDecode")]
+    [InlineData("/LZWDecode")]
+    [InlineData("/RunLengthDecode")]
+    [InlineData("/ASCII85Decode")]
+    [InlineData("/ASCIIHexDecode")]
+    [InlineData("[/FlateDecode /ASCIIHexDecode]")]
+    public async Task UnknownOrUnverifiableFiltersAreInvalid(string filter)
+    {
+        PdfTextParseResult result = await ParseAsync(TwoPages(filter, Encoding.ASCII.GetBytes("abcdefgh")));
+
+        Assert.Equal(PdfTextParseResult.Reject(ExtractionOutcome.InvalidContent), result);
+    }
+
+    [Theory]
+    [InlineData("/Predictor 12 /Columns -1")]
+    [InlineData("/Predictor 12 /Columns 1000")]
+    [InlineData("/Predictor 7")]
+    [InlineData("/Predictor 12 /Columns 3 0 R")]
+    public async Task UnusablePredictorRejectsTheWholeDocument(string parameters)
+    {
+        PdfTextParseResult result = await ParseAsync(
+            TwoPages($"/FlateDecode /DecodeParms << {parameters} >>", Compress("second")));
+
+        Assert.Equal(PdfTextParseResult.Reject(ExtractionOutcome.InvalidContent), result);
+    }
+
+    [Fact]
+    public async Task CompressedPageWithAPngPredictorIsExtracted()
+    {
+        // One PNG row per byte with the "none" tag.
+        byte[] rows = [.. Encoding.ASCII.GetBytes("BT /F1 12 Tf 72 720 Td (predicted) Tj ET")
+            .SelectMany(value => new byte[] { 0, value })];
+
+        PdfTextParseResult result = await ParseAsync(
+            TwoPages("/FlateDecode /DecodeParms << /Predictor 12 >>", Deflate(rows)));
+
+        Assert.Equal("first\npredicted", result.Text);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task UnfinishedContentRejectsTheWholeDocument(bool compressed)
+    {
+        byte[] data = Encoding.ASCII.GetBytes("BT /F1 12 Tf 72 720 Td (second) Tj ET BT /F1 12 Tf (lost");
+
+        PdfTextParseResult result = await ParseAsync(compressed
+            ? TwoPages("/FlateDecode", Deflate(data))
+            : Build(
+                Catalog,
+                "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+                Page(5),
+                Font,
+                Stream(Encoding.ASCII.GetString(data))));
+
+        Assert.Equal(PdfTextParseResult.Reject(ExtractionOutcome.InvalidContent), result);
+    }
+
+    [Theory]
+    [InlineData("/FlateDecode")]
+    [InlineData("/LZWDecode")]
+    public async Task DamagedCharacterMapIsNotSilentlyIgnored(string filter)
+    {
+        byte[] bytes = Build(
+            Catalog,
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            Page(5),
+            "<< /Type /Font /Subtype /TrueType /BaseFont /Synthetic /FirstChar 65 /LastChar 65 /Widths [500]"
+                + " /FontDescriptor 7 0 R /ToUnicode 6 0 R >>",
+            Content("AAA"),
+            Stream("abcdefgh", $" /Filter {filter}"),
+            "<< /Type /FontDescriptor /FontName /Synthetic /Flags 32 /FontBBox [0 0 1000 1000] /ItalicAngle 0"
+                + " /Ascent 800 /Descent -200 /CapHeight 700 /StemV 80 >>");
+
+        PdfTextParseResult result = await ParseAsync(bytes);
+
+        Assert.Equal(PdfTextParseResult.Reject(ExtractionOutcome.InvalidContent), result);
+    }
+
+    [Fact]
+    public async Task ImagesAreNeitherDecodedNorAReasonToRejectTheText()
+    {
+        byte[] bytes = Build(
+            Catalog,
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 5 0 R "
+                + "/Resources << /Font << /F1 4 0 R >> /XObject << /Im1 6 0 R >> >> >>",
+            Font,
+            Stream("q /Im1 Do Q BT /F1 12 Tf 72 720 Td (caption) Tj ET"),
+            Stream("not a JPEG", " /Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceGray"
+                + " /BitsPerComponent 8 /Filter /DCTDecode"));
+
+        PdfTextParseResult result = await ParseAsync(bytes);
+
+        Assert.Equal("caption", result.Text);
     }
 
     [Fact]
@@ -256,11 +431,35 @@ public sealed class PdfTextParserTests
         + (contents is null ? string.Empty : $" /Contents {contents} 0 R")
         + extra + " >>";
 
-    private static string Content(string text)
+    private static string Content(string text) => Stream($"BT /F1 12 Tf 72 720 Td ({text}) Tj ET");
+
+    private static string Stream(string data, string entries = "") =>
+        $"<< /Length {data.Length}{entries} >>\nstream\n{data}\nendstream";
+
+    private static byte[] Compress(string text) =>
+        Deflate(Encoding.ASCII.GetBytes($"BT /F1 12 Tf 72 720 Td ({text}) Tj ET"));
+
+    private static byte[] Deflate(byte[] data)
     {
-        string operators = $"BT /F1 12 Tf 72 720 Td ({text}) Tj ET";
-        return $"<< /Length {operators.Length} >>\nstream\n{operators}\nendstream";
+        using MemoryStream output = new();
+        using (ZLibStream compressor = new(output, CompressionLevel.Optimal, leaveOpen: true))
+        {
+            compressor.Write(data);
+        }
+
+        return output.ToArray();
     }
+
+    // Latin-1 maps each byte to one character, so binary stream data survives the text-based builder.
+    private static byte[] TwoPages(string filter, byte[] secondPage) =>
+        Build(
+            Catalog,
+            "<< /Type /Pages /Kids [4 0 R 6 0 R] /Count 2 >>",
+            Font,
+            Page(5, font: 3),
+            Content("first"),
+            Page(7, font: 3),
+            Stream(Encoding.Latin1.GetString(secondPage), $" /Filter {filter}"));
 
     private static byte[] Build(params string[] objects) => Build(objects, string.Empty);
 
@@ -284,7 +483,7 @@ public sealed class PdfTextParserTests
         pdf.Append(
             CultureInfo.InvariantCulture,
             $"trailer\n<< /Size {objects.Length + 1} /Root 1 0 R{trailerEntries} >>\nstartxref\n{crossReference}\n%%EOF\n");
-        return Encoding.ASCII.GetBytes(pdf.ToString());
+        return Encoding.Latin1.GetBytes(pdf.ToString());
     }
 
     private sealed class CancellingStream(byte[] bytes, CancellationTokenSource cancellation) : MemoryStream(bytes)

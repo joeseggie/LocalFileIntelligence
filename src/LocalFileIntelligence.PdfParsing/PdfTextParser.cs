@@ -7,6 +7,7 @@ using UglyToad.PdfPig.Core;
 using UglyToad.PdfPig.DocumentLayoutAnalysis.TextExtractor;
 using UglyToad.PdfPig.Exceptions;
 using UglyToad.PdfPig.Fonts;
+using UglyToad.PdfPig.Graphics.Operations.TextObjects;
 
 namespace LocalFileIntelligence.PdfParsing;
 
@@ -69,7 +70,10 @@ internal static class PdfTextParser
         // PdfPig reports damaged input through general runtime exceptions as well as its own.
         catch (Exception error) when (error is PdfDocumentFormatException or InvalidFontFormatException
             or InvalidOperationException or ArgumentException or IndexOutOfRangeException
-            or InvalidCastException or NotImplementedException or OverflowException)
+            or InvalidCastException or NotImplementedException or NotSupportedException or InvalidDataException
+            or OverflowException or KeyNotFoundException
+            // It also throws the base type itself for some malformed resources.
+            || error.GetType() == typeof(Exception))
         {
             return PdfTextParseResult.Reject(ExtractionOutcome.InvalidContent);
         }
@@ -80,11 +84,13 @@ internal static class PdfTextParser
         int maximumOutputChars,
         CancellationToken cancellationToken)
     {
+        StrictFilterProvider filters = new(cancellationToken);
         ParsingOptions options = new()
         {
             UseLenientParsing = false,
             SkipMissingFonts = false,
             MaxStackDepth = MaximumStackDepth,
+            FilterProvider = filters,
         };
         using PdfDocument document = PdfDocument.Open(bytes, options);
 
@@ -103,6 +109,14 @@ internal static class PdfTextParser
             // Only the page text layer is read: no annotations, links, forms, scripts, attachments or images.
             string text = ContentOrderTextExtractor.GetText(page).ReplaceLineEndings("\n");
             cancellationToken.ThrowIfCancellationRequested();
+
+            // PdfPig silently stops at unfinished content, which leaves a text object open.
+            if (page.Operations.Count(operation => operation is BeginText)
+                != page.Operations.Count(operation => operation is EndText))
+            {
+                return PdfTextParseResult.Reject(ExtractionOutcome.InvalidContent);
+            }
+
             if (text.Length == 0)
             {
                 continue;
@@ -127,7 +141,10 @@ internal static class PdfTextParser
             output.Append(text);
         }
 
-        return PdfTextParseResult.Success(output.ToString());
+        // Font and character map failures are swallowed by PdfPig and would silently change the text.
+        return filters.Failed
+            ? PdfTextParseResult.Reject(ExtractionOutcome.InvalidContent)
+            : PdfTextParseResult.Success(output.ToString());
     }
 
     private static bool IsValidText(ReadOnlySpan<char> text)
