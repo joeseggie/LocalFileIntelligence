@@ -117,9 +117,7 @@ internal static class PdfTextParser
             string text = ContentOrderTextExtractor.GetText(page).ReplaceLineEndings("\n");
             cancellationToken.ThrowIfCancellationRequested();
 
-            // PdfPig silently stops at unfinished content, which leaves a text object open.
-            if (filters.Failed || page.Operations.Count(operation => operation is BeginText)
-                != page.Operations.Count(operation => operation is EndText))
+            if (filters.Failed || !HasBalancedTextObjects(page))
             {
                 return PdfTextParseResult.Reject(ExtractionOutcome.InvalidContent);
             }
@@ -152,6 +150,34 @@ internal static class PdfTextParser
         return filters.Failed
             ? PdfTextParseResult.Reject(ExtractionOutcome.InvalidContent)
             : PdfTextParseResult.Success(output.ToString());
+    }
+
+    private static bool HasBalancedTextObjects(Page page)
+    {
+        bool open = false;
+        foreach (var operation in page.Operations)
+        {
+            if (operation is BeginText)
+            {
+                if (open)
+                {
+                    return false;
+                }
+
+                open = true;
+            }
+            else if (operation is EndText)
+            {
+                if (!open)
+                {
+                    return false;
+                }
+
+                open = false;
+            }
+        }
+
+        return !open;
     }
 
     private static bool IsValidText(ReadOnlySpan<char> text)

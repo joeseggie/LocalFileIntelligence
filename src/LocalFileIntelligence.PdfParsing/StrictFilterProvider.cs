@@ -122,16 +122,35 @@ internal sealed class StrictFilterProvider(CancellationToken cancellationToken) 
 
     private static (int Predictor, long Row) PredictorParameters(DictionaryToken streamDictionary, int filterIndex)
     {
-        IToken? parameters = null;
-        if (streamDictionary.TryGet(NameToken.DecodeParms, out IToken token)
-            || streamDictionary.TryGet(NameToken.Dp, out token))
-        {
-            parameters = token is ArrayToken array && filterIndex < array.Length ? array.Data[filterIndex] : token;
-        }
-
-        if (parameters is null or NullToken)
+        if (!streamDictionary.TryGet(NameToken.Dp, out IToken parameters)
+            && !streamDictionary.TryGet(NameToken.DecodeParms, out parameters))
         {
             return (1, 0);
+        }
+
+        if (parameters is NullToken)
+        {
+            return (1, 0);
+        }
+
+        streamDictionary.TryGet(NameToken.Filter, out IToken filter);
+        if (filter is null)
+        {
+            streamDictionary.TryGet(NameToken.F, out filter);
+        }
+
+        if (filter is ArrayToken && parameters is ArrayToken array)
+        {
+            if (filterIndex >= array.Length || array.Data[filterIndex] is NullToken)
+            {
+                return (1, 0);
+            }
+
+            parameters = array.Data[filterIndex];
+        }
+        else if (filter is not NameToken || parameters is not DictionaryToken)
+        {
+            throw new InvalidDataException("The decode parameters cannot be verified.");
         }
 
         if (parameters is not DictionaryToken dictionary)

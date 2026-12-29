@@ -207,6 +207,46 @@ public sealed class PdfTextParserTests
         Assert.Equal(PdfTextParseResult.Reject(ExtractionOutcome.InvalidContent), result);
     }
 
+    [Theory]
+    [InlineData("/FlateDecode /DecodeParms [<< /Predictor 2 >>]")]
+    [InlineData("[/FlateDecode] /DecodeParms << /Predictor 2 >>")]
+    [InlineData("8 0 R /DecodeParms << /Predictor 2 >>")]
+    public async Task IgnoredDecodeParameterShapesAreRejected(string filter)
+    {
+        byte[] bytes = Build(
+            Catalog,
+            "<< /Type /Pages /Kids [4 0 R 6 0 R] /Count 2 >>",
+            Font,
+            Page(5, font: 3),
+            Content("first"),
+            Page(7, font: 3),
+            Stream(Encoding.Latin1.GetString(Compress("second")), $" /Filter {filter}"),
+            "/FlateDecode");
+
+        PdfTextParseResult result = await ParseAsync(bytes);
+
+        Assert.Equal(PdfTextParseResult.Reject(ExtractionOutcome.InvalidContent), result);
+    }
+
+    [Theory]
+    [InlineData("/FlateDecode /DP << /Predictor 2 /Columns 40 >> /DecodeParms << /Predictor 1 >>")]
+    [InlineData("[/FlateDecode] /DP [<< /Predictor 2 /Columns 40 >>] /DecodeParms [<< /Predictor 1 >>]")]
+    public async Task AbbreviatedDecodeParametersTakePrecedence(string filter)
+    {
+        byte[] content = Encoding.ASCII.GetBytes("BT /F1 12 Tf 72 720 Td (predicted) Tj ET");
+        Assert.Equal(40, content.Length);
+        byte[] encoded = new byte[content.Length];
+        encoded[0] = content[0];
+        for (int index = 1; index < content.Length; index++)
+        {
+            encoded[index] = unchecked((byte)(content[index] - content[index - 1]));
+        }
+
+        PdfTextParseResult result = await ParseAsync(TwoPages(filter, Deflate(encoded)));
+
+        Assert.Equal("first\npredicted", result.Text);
+    }
+
     [Fact]
     public async Task CompressedPageWithAPngPredictorIsExtracted()
     {
@@ -274,6 +314,27 @@ public sealed class PdfTextParserTests
     public async Task UnfinishedContentRejectsTheWholeDocument(bool compressed)
     {
         byte[] data = Encoding.ASCII.GetBytes("BT /F1 12 Tf 72 720 Td (second) Tj ET BT /F1 12 Tf (lost");
+
+        PdfTextParseResult result = await ParseAsync(compressed
+            ? TwoPages("/FlateDecode", Deflate(data))
+            : Build(
+                Catalog,
+                "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+                Page(5),
+                Font,
+                Stream(Encoding.ASCII.GetString(data))));
+
+        Assert.Equal(PdfTextParseResult.Reject(ExtractionOutcome.InvalidContent), result);
+    }
+
+    [Theory]
+    [InlineData("ET BT /F1 12 Tf (unfinished", false)]
+    [InlineData("ET BT /F1 12 Tf (unfinished", true)]
+    [InlineData("BT /F1 12 Tf (nested) Tj ET ET", false)]
+    [InlineData("BT /F1 12 Tf (nested) Tj ET ET", true)]
+    public async Task MisorderedTextObjectsRejectTheWholeDocument(string suffix, bool compressed)
+    {
+        byte[] data = Encoding.ASCII.GetBytes($"BT /F1 12 Tf 72 720 Td (second) Tj ET {suffix}");
 
         PdfTextParseResult result = await ParseAsync(compressed
             ? TwoPages("/FlateDecode", Deflate(data))
