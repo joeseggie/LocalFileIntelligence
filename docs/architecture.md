@@ -12,6 +12,7 @@ the structure and executable design contracts; later phases implement runtime be
 | `Contracts` | Versioned IPC DTOs, envelopes, stable error codes | BCL only |
 | `Storage` | SQLite connections, SQL migrations, repositories, FTS5 | Application, Core |
 | `Infrastructure` | Filesystem, hashing, extraction, and Named Pipe implementations | Application, Core, Contracts |
+| `PdfParsing` | Untrusted PDF parsing, reserved for the isolated extraction worker (ADR-032); not yet referenced by any process | Application |
 | `Indexer` | Crawling orchestration, changes, reconciliation, scheduling | Application, Core |
 | `WindowsService` | Generic Host, composition root, pipe server, lifecycle | Application, Contracts, Storage, Infrastructure, Indexer |
 | `Desktop` | WinUI 3, CommunityToolkit.Mvvm, tray, owner workflows | Contracts, Infrastructure's IPC namespace |

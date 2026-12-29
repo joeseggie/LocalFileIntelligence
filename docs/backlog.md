@@ -77,6 +77,10 @@ LFI-070 defines the path-free [extraction contract](decisions/032-local-extracti
 including budgets, provenance, and typed settlement. No extraction runs yet.
 LFI-071 owns the worker, verified handle transfer, fenced settlement writer,
 and matching Activity classification.
+LFI-073 adds a pinned [PDF parser adapter](decisions/032-local-extraction-contract.md#lfi-073-pdf-parser-groundwork)
+that no production process references. It stays open: the isolated worker it
+must run in was not delivered under LFI-071, so parser crash and hard-timeout
+containment, worker integration and Windows isolation checks are outstanding.
 
 LFI-062 provides authenticated root controls and a headless Desktop workflow.
 The native picker, rendered consent and cleanup copy, accessibility checks and

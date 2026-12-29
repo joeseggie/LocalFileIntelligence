@@ -11,6 +11,47 @@ Its decoded text strips only a leading BOM; text, Markdown, CSV, and JSON
 otherwise preserve source characters, while XML returns concatenated text and
 CDATA nodes without inserted separators.
 
+## LFI-073 PDF parser groundwork
+
+`LocalFileIntelligence.PdfParsing` holds an internal text-layer adapter over
+[PdfPig](https://github.com/UglyToad/PdfPig), pinned to exactly `0.1.16`
+(Apache-2.0, no further NuGet dependencies on `net10.0`). No production project
+references it, so no shipped process contains the parser; an architecture test
+keeps it that way until the isolated worker exists. It does not implement
+`IFileExtractor`, admission, provenance or settlement, and no PDF is extracted
+or indexed by the product.
+
+The adapter parses strictly and reads only each page's text layer. It does not
+read annotations, links, forms, scripts, attachments or images, and performs no
+OCR, so an image-only page yields no text. Encrypted documents, including those
+that open with an empty password, are protected content. Malformed input and
+breaches of the input or output ceiling return no partial text. Line endings are
+normalized to `\n`.
+
+Review and deployment risks:
+
+- **Not safe in process.** Parsing is synchronous; cancellation is observed only
+  while reading and between pages. Input and output ceilings do not bound
+  decompressed data, memory, recursion or time. A hostile file may hang, exhaust
+  memory or overflow the stack, which ends the process. Only the restricted
+  worker with its deadline and Job Object limits can contain this.
+- **Filesystem access.** The package's font code can enumerate and read installed
+  system fonts. The worker's restricted token must allow or deny this
+  deliberately, and both outcomes need testing on Windows.
+- **Network.** A metadata inspection of the seven `net9.0` assemblies (the assets
+  selected for `net10.0`) found no `System.Net` or `System.Diagnostics.Process`
+  references and no P/Invoke imports. This is not proof of network denial, which
+  the worker host must enforce and test.
+- **Licensing.** Distribution must include the Apache-2.0 license and attribution
+  notices for PdfPig. Review them, including bundled font metric resources,
+  before the parser ships.
+- **Maintenance.** PdfPig is pre-1.0. Repeat this review and the synthetic tests
+  before changing the pin.
+
+LFI-073's parser crash and hard-timeout criteria remain **open**. They require the
+worker described below, which does not exist. Deep-nesting, reference-cycle and
+decompression-bomb fixtures are deferred to that worker's tests.
+
 ## Context and decision
 
 [ADR-010](010-local-processing.md) requires local, isolated extraction without
