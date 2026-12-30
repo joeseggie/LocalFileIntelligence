@@ -562,6 +562,10 @@ internal static class OfficeTextParser
             {
                 switch (reader.LocalName)
                 {
+                    case "row" when reader.IsEmptyElement:
+                        output.Append('\n');
+                        rowHasValue = false;
+                        break;
                     case "c":
                         type = reader.GetAttribute("t");
                         value.Text.Clear();
@@ -615,7 +619,7 @@ internal static class OfficeTextParser
                 }
                 else if (reader.LocalName == "row")
                 {
-                    output.EndLine();
+                    output.Append('\n');
                     rowHasValue = false;
                 }
             }

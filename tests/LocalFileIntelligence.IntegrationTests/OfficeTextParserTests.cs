@@ -59,6 +59,23 @@ public sealed class OfficeTextParserTests
     }
 
     [Fact]
+    public async Task PreservesEmptySpreadsheetRows()
+    {
+        Dictionary<string, string> parts = Workbook(
+            "<row/><row></row><row><c t=\"str\"><v>a_x000A_</v></c></row><row/>"
+            + "<row><c t=\"str\"><v>b</v></c></row>");
+        const string expected = "Second\n\n\na\n\n\nb\nFirst\nlast\n";
+        byte[] package = Package(parts);
+
+        OfficeTextParseResult result = await ParseAsync(package, ExtractionFormat.ExcelOpenXml,
+            new ExtractionBudget(1 << 20, expected.Length, TimeSpan.FromSeconds(1)));
+
+        Assert.Equal(expected, result.Text);
+        AssertRejected(ExtractionOutcome.OutputLimitExceeded, await ParseAsync(package, ExtractionFormat.ExcelOpenXml,
+            new ExtractionBudget(1 << 20, expected.Length - 1, TimeSpan.FromSeconds(1))));
+    }
+
+    [Fact]
     public async Task ExtractsSlidesInPresentationOrder()
     {
         OfficeTextParseResult result = await ParseAsync(Package(Deck()), ExtractionFormat.PowerPointOpenXml);
