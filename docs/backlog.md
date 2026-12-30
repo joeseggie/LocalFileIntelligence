@@ -81,6 +81,10 @@ LFI-073 adds a pinned [PDF parser adapter](decisions/032-local-extraction-contra
 that no production process references. It stays open: the isolated worker it
 must run in was not delivered under LFI-071, so parser crash and hard-timeout
 containment, worker integration and Windows isolation checks are outstanding.
+LFI-074 adds an [Office parser](decisions/032-local-extraction-contract.md#lfi-074-office-parser-groundwork)
+for DOCX, XLSX and PPTX that no production process references. Its parser bounds
+are tested with synthetic files; worker integration, hard time and memory
+containment and Windows isolation checks are outstanding for the same reason.
 
 LFI-062 provides authenticated root controls and a headless Desktop workflow.
 The native picker, rendered consent and cleanup copy, accessibility checks and

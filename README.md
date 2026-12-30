@@ -127,8 +127,8 @@ workflow pages, the native picker and tray activation remain unwired. Installed
 clients fail closed without supported credential provisioning.
 
 LFI-070 defines the [local extractor contract](docs/decisions/032-local-extraction-contract.md).
-A pinned PDF parser adapter is present for testing but is not part of any running
-process. No extraction runs yet.
+A pinned PDF parser adapter and a bounded DOCX/XLSX/PPTX parser are present for
+testing but are not part of any running process. No extraction runs yet.
 
 `McpServer` fails explicitly until Phase 8.
 

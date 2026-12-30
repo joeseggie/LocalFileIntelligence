@@ -456,6 +456,12 @@
           "LocalFileIntelligence.Contracts": "[1.0.0, )"
         }
       },
+      "localfileintelligence.officeparsing": {
+        "type": "Project",
+        "dependencies": {
+          "LocalFileIntelligence.Application": "[1.0.0, )"
+        }
+      },
       "localfileintelligence.pdfparsing": {
         "type": "Project",
         "dependencies": {

@@ -139,6 +139,18 @@ public sealed class ArchitectureTests
     }
 
     [Fact]
+    public void NoProductionProjectShipsTheUnisolatedOfficeParser()
+    {
+        string[] projects = Directory.GetFiles(
+            Path.Combine(AppContext.BaseDirectory, "Fixtures", "Projects"), "*.csproj");
+        Assert.Contains(projects, path => Path.GetFileNameWithoutExtension(path) == "LocalFileIntelligence.OfficeParsing");
+
+        Assert.All(projects.SelectMany(path => XDocument.Load(path).Descendants("ProjectReference")
+                .Select(element => element.Attribute("Include")?.Value)),
+            reference => Assert.DoesNotContain("LocalFileIntelligence.OfficeParsing", reference, StringComparison.OrdinalIgnoreCase));
+    }
+
+    [Fact]
     public void DesktopSourcesUseOnlyTheIpcNamespaceFromInfrastructure()
     {
         const string nonIpcReference = @"\bInfrastructure\b\s*(?:;|\.\s*(?!\s*Ipc\b)\w)";
