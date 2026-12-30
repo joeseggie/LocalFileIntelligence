@@ -292,6 +292,11 @@ internal static class OfficeTextParser
                         // Text box paragraphs nest inside a paragraph and must not join its words.
                         case "p":
                             output.EndLine();
+                            if (reader.IsEmptyElement)
+                            {
+                                output.Append('\n');
+                            }
+
                             break;
                         case "t":
                             inText = !reader.IsEmptyElement;

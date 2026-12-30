@@ -84,6 +84,41 @@ public sealed class OfficeTextParserTests
         Assert.Equal("opening\nline\nclosing\n", result.Text);
     }
 
+    [Theory]
+    [InlineData(ExtractionFormat.WordOpenXml)]
+    [InlineData(ExtractionFormat.PowerPointOpenXml)]
+    public async Task EquivalentEmptyParagraphsProduceTheSameText(ExtractionFormat format)
+    {
+        Dictionary<string, string> selfClosing;
+        Dictionary<string, string> explicitClosing;
+        if (format == ExtractionFormat.WordOpenXml)
+        {
+            selfClosing = Document("<w:p><w:r><w:t>before</w:t></w:r></w:p><w:p/><w:p><w:r><w:t>after</w:t></w:r></w:p>");
+            explicitClosing = Document("<w:p><w:r><w:t>before</w:t></w:r></w:p><w:p></w:p><w:p><w:r><w:t>after</w:t></w:r></w:p>");
+        }
+        else
+        {
+            selfClosing = Deck();
+            explicitClosing = Deck();
+            selfClosing["ppt/slides/slide2.xml"] = SlideXml("<a:p><a:r><a:t>before</a:t></a:r></a:p><a:p/><a:p><a:r><a:t>after</a:t></a:r></a:p>");
+            explicitClosing["ppt/slides/slide2.xml"] = SlideXml("<a:p><a:r><a:t>before</a:t></a:r></a:p><a:p></a:p><a:p><a:r><a:t>after</a:t></a:r></a:p>");
+        }
+
+        byte[] package = Package(selfClosing);
+        OfficeTextParseResult expected = await ParseAsync(Package(explicitClosing), format);
+        OfficeTextParseResult actual = await ParseAsync(package, format);
+
+        Assert.Equal(ExtractionOutcome.Succeeded, expected.Outcome);
+        Assert.Equal(format == ExtractionFormat.WordOpenXml ? "before\n\nafter\n" : "before\n\nafter\nclosing\n", expected.Text);
+        Assert.Equal(ExtractionOutcome.Succeeded, actual.Outcome);
+        Assert.Equal(expected.Text, actual.Text);
+        int length = expected.Text!.Length;
+        Assert.Equal(expected.Text, (await ParseAsync(package, format,
+            new ExtractionBudget(1 << 20, length, TimeSpan.FromSeconds(1)))).Text);
+        AssertRejected(ExtractionOutcome.OutputLimitExceeded, await ParseAsync(package, format,
+            new ExtractionBudget(1 << 20, length - 1, TimeSpan.FromSeconds(1))));
+    }
+
     [Fact]
     public async Task ReadsFallbackTextWhenThePreferredChoiceHasNone()
     {
