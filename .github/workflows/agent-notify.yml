@@ -1,0 +1,31 @@
+name: Agent notify
+# Added by start-agent-session. Its unattended milestone runs act as you, and GitHub does not notify
+# you about your own activity; a mention by github-actions[bot] reaches you, including on GitHub Mobile.
+on:
+  workflow_dispatch:
+    inputs:
+      number:
+        description: Issue or pull request number to comment on
+        required: true
+      message:
+        description: Notification text
+        required: true
+permissions:
+  issues: write
+  pull-requests: write
+jobs:
+  notify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Mention the person who started the run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          NUMBER: ${{ inputs.number }}
+          MESSAGE: ${{ inputs.message }}
+          ACTOR: ${{ github.triggering_actor }}
+        run: |
+          if ! [[ "$NUMBER" =~ ^[0-9]+$ ]]; then echo "Invalid number: $NUMBER" >&2; exit 1; fi
+          printf '@%s %s\n' "$ACTOR" "$MESSAGE" > body.md
+          gh issue comment "$NUMBER" --body-file body.md
