@@ -76,6 +76,8 @@ public sealed class ContentSearchQueriesTests
 
         Assert.True(offset > 0);
         Assert.Equal(Enumerable.Range(1, 100).Select(i => $"bulk-{i:D6}.txt"), paths);
+        Assert.Equal(ContentSearchIssue.TooLarge, Assert.IsType<ContentSearchOutcome.Failure>(
+            await SearchAsync(store, new("synthetic", null, 25, 0, null), sizing: static _ => static _ => false)).Issue);
     }
 
     [WindowsFact]
@@ -94,11 +96,20 @@ public sealed class ContentSearchQueriesTests
         Assert.Equal(1, page.NextOffset);
         Assert.False(page.Partial);
 
-        var omitted = new Probe((_, chain, _) => Task.FromResult(chain.LastOrDefault()?.Entry?.Id == second
-            ? new BrowseProbeResult(BrowseProbeState.EntryUnavailable, chain.Count - 1)
-            : new BrowseProbeResult(BrowseProbeState.Verified, chain.Count)));
+        var empty = Assert.IsType<ContentSearchOutcome.Page>(await SearchAsync(store, query, Omit(first)));
+        Assert.Empty(empty.Matches);
+        Assert.True(empty.Partial);
+        int nextOffset = Assert.IsType<int>(empty.NextOffset);
+        Assert.Equal(1, nextOffset);
+
+        var resumed = Assert.IsType<ContentSearchOutcome.Page>(await SearchAsync(store,
+            query with { Offset = nextOffset, ExpectedRevision = empty.Revision }, Omit(first)));
+        Assert.Equal([second, third], resumed.Matches.Select(match => match.FileId));
+        Assert.False(resumed.Partial);
+        Assert.Null(resumed.NextOffset);
+
         var next = Assert.IsType<ContentSearchOutcome.Page>(await SearchAsync(store,
-            query with { Offset = 1, ExpectedRevision = page.Revision }, omitted));
+            query with { Offset = 1, ExpectedRevision = page.Revision }, Omit(second)));
         Assert.Equal([third], next.Matches.Select(match => match.FileId));
         Assert.True(next.Partial);
         Assert.Null(next.NextOffset);
@@ -108,6 +119,10 @@ public sealed class ContentSearchQueriesTests
             : new BrowseProbeResult(BrowseProbeState.Verified, chain.Count)));
         Assert.Equal(ContentSearchIssue.Busy, Assert.IsType<ContentSearchOutcome.Failure>(
             await SearchAsync(store, query with { Offset = 1, ExpectedRevision = page.Revision }, saturated)).Issue);
+
+        static Probe Omit(long id) => new((_, chain, _) => Task.FromResult(chain.LastOrDefault()?.Entry?.Id == id
+            ? new BrowseProbeResult(BrowseProbeState.EntryUnavailable, chain.Count - 1)
+            : new BrowseProbeResult(BrowseProbeState.Verified, chain.Count)));
     }
 
     [WindowsFact]
@@ -129,6 +144,42 @@ public sealed class ContentSearchQueriesTests
             new(start, start + "synthetic".Length));
         Assert.StartsWith("\U0001f600", boundary, StringComparison.Ordinal);
         Assert.Equal(512, boundary.EnumerateRunes().Count());
+    }
+
+    [Fact]
+    public void ExcerptTruncatesLongMatchAtACompleteSupplementaryScalar()
+    {
+        const string prefix = "leading context ";
+        string expected = new string('x', 511) + "\U0001f600";
+        string matched = expected + " rest of the match";
+        byte[] source = Encoding.UTF8.GetBytes(prefix + matched + " and some context");
+        int matchStart = Encoding.UTF8.GetByteCount(prefix);
+        string excerpt = ContentExcerpt.Window(source, new(matchStart, matchStart + Encoding.UTF8.GetByteCount(matched)));
+        Assert.Equal(expected, excerpt);
+        Assert.Equal(512, excerpt.EnumerateRunes().Count());
+        Assert.DoesNotContain('\ufffd', excerpt);
+    }
+
+    [WindowsFact]
+    public async Task InvalidBudgetIsRejectedAndTimerSetupFailureDoesNotLeakSearchAdmission()
+    {
+        using ContentSearchFixture fixture = new();
+        using var store = await fixture.OpenAsync();
+        var reader = new SqliteContentSearchReader(store);
+        var probe = new Probe();
+        foreach (TimeSpan budget in new[] { Timeout.InfiniteTimeSpan, TimeSpan.Zero, TimeSpan.FromMilliseconds(uint.MaxValue) })
+        {
+            Assert.Throws<ArgumentOutOfRangeException>("readBudget",
+                () => new ContentSearchQueries(reader, probe, static _ => false, TimeProvider.System, budget));
+        }
+
+        var queries = new ContentSearchQueries(reader, probe, static _ => false, new FirstTwoTimersFail(), TimeSpan.FromSeconds(5));
+        var request = new ContentSearchRequest("synthetic", null, 25, 0, null);
+        Task<ContentSearchOutcome> Search() =>
+            queries.SearchAsync(QueryCredential, [], request, static _ => static _ => true, default);
+        await Assert.ThrowsAsync<InvalidOperationException>(Search);
+        await Assert.ThrowsAsync<InvalidOperationException>(Search);
+        Assert.Empty(Assert.IsType<ContentSearchOutcome.Page>(await Search()).Matches);
     }
 
     [WindowsFact]
@@ -190,5 +241,14 @@ public sealed class ContentSearchQueriesTests
         await roots.UpdateStateAsync(offline.Id, true, IndexRootStatus.Ready, DateTimeOffset.UtcNow);
         Assert.Equal(ContentSearchIssue.Busy, Assert.IsType<ContentSearchOutcome.Failure>(await SearchAsync(store,
             query with { ExpectedRevision = first.Revision, Offset = 1 })).Issue);
+    }
+
+    private sealed class FirstTwoTimersFail : TimeProvider
+    {
+        private int _attempts;
+
+        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period) =>
+            ++_attempts <= 2 ? throw new InvalidOperationException("Synthetic timer failure.")
+            : System.CreateTimer(callback, state, dueTime, period);
     }
 }

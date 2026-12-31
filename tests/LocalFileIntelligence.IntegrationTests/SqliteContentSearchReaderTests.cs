@@ -166,6 +166,20 @@ public sealed class SqliteContentSearchReaderTests
     }
 
     [WindowsFact]
+    public async Task ExcerptRangeCanBeReadWithoutRankingOnTheSameConnection()
+    {
+        using ContentSearchFixture fixture = new();
+        using var store = await fixture.OpenAsync();
+        var root = await AddRootAsync(store, "excerpt-only");
+        long fileId = await AddFileAsync(store, root.Id, "fixture.txt", "prefix caf\u00e9 suffix");
+
+        var reader = new SqliteContentSearchReader(store);
+        var range = await reader.ReadAsync((snapshot, token) =>
+            snapshot.ReadExcerptRangeAsync(new(QueryCredential.Id, [root.Id]), fileId, "\"cafe\"", token), default);
+        Assert.Equal(new ExcerptRange(7, 12), range);
+    }
+
+    [WindowsFact]
     public async Task MatchLeadsThePlanAndCorpusStatisticsDoNotReadText()
     {
         using ContentSearchFixture fixture = new();

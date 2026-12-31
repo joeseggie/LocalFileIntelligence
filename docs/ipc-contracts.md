@@ -383,8 +383,10 @@ to 512 Unicode scalars, and a scoped BM25 `rank` (lower is better, then file ID)
 The page has `untrusted: true`. `partial` indicates authorized omissions such
 as an unavailable implicit root or an unverified candidate. An advancing
 `nextOffset` consumes checked ranked slots, not deferred candidates, and is
-null on exhaustion. The service enforces bounded text work and the 248 KiB
-allowance for escaped structured and duplicate-text result copies.
+null on exhaustion. A page may be empty and `partial` with a `nextOffset`
+when earlier candidates were omitted and a work or size limit deferred the
+next one. The service enforces bounded text work and the 248 KiB allowance
+for escaped structured and duplicate-text result copies.
 
 Reuse unchanged explicit roots, query and the returned `indexRevision` as
 `expectedIndexRevision` for consistent traversal. Mismatch or contention

@@ -8,10 +8,11 @@ using SQLitePCL;
 
 namespace LocalFileIntelligence.Storage;
 
-internal enum ContentSearchPhase { Statistics, Ranking, Snippet }
+internal enum ContentSearchPhase { Statistics, DocumentFrequency, Ranking, Snippet }
 
 internal sealed class SqliteContentSearchReader(SqliteConnectionFactory factory,
-    Action<ContentSearchPhase, TimeSpan>? observeTiming = null) : IContentSearchStore
+    Action<ContentSearchPhase, TimeSpan>? observeTiming = null,
+    Func<SqliteConnection, CancellationToken, ValueTask>? scoreCheckpoint = null) : IContentSearchStore
 {
     private const string ContentJoin = "CROSS JOIN file_contents AS c ON c.file_id = f.id AND c.file_revision = f.revision";
     private const string GrantJoin = "CROSS JOIN client_root_grants AS g ON g.client_id = $client AND g.root_id = r.id";
@@ -72,7 +73,8 @@ internal sealed class SqliteContentSearchReader(SqliteConnectionFactory factory,
         $"SELECT f.id, f.root_id, lfi_bm25(file_contents_fts, $documents, $average, {FrequencyParameters(phraseCount)}) {MatchJoins};";
 
     public Task<T> ReadAsync<T>(Func<IContentSearchSnapshot, CancellationToken, Task<T>> read, CancellationToken token) =>
-        ReadInterruptiblyAsync((connection, transaction, ct) => read(new Snapshot(connection, transaction, observeTiming), ct), token);
+        ReadInterruptiblyAsync((connection, transaction, ct) =>
+            read(new Snapshot(connection, transaction, observeTiming, scoreCheckpoint), ct), token);
 
     internal async Task<T> ReadInterruptiblyAsync<T>(
         Func<SqliteConnection, SqliteTransaction, CancellationToken, Task<T>> read, CancellationToken token)
@@ -110,15 +112,18 @@ internal sealed class SqliteContentSearchReader(SqliteConnectionFactory factory,
     private static string FrequencyParameters(int count)
     {
         ArgumentOutOfRangeException.ThrowIfLessThan(count, 1);
-        ArgumentOutOfRangeException.ThrowIfGreaterThan(count, ContentSearchQueries.MaximumPhrases);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(count, ContentSearchLimits.MaximumPhrases);
         return string.Join(", ", Enumerable.Range(0, count).Select(FrequencyParameter));
     }
 
     private static string FrequencyParameter(int index) => FormattableString.Invariant($"$df{index}");
 
     private sealed class Snapshot(SqliteConnection connection, SqliteTransaction transaction,
-        Action<ContentSearchPhase, TimeSpan>? observeTiming) : IContentSearchSnapshot
+        Action<ContentSearchPhase, TimeSpan>? observeTiming, Func<SqliteConnection, CancellationToken, ValueTask>? scoreCheckpoint)
+        : IContentSearchSnapshot
     {
+        private bool _auxiliariesRegistered;
+
         public IDirectoryBrowseSnapshot Paths { get; } = new SqliteDirectoryBrowseReader.Snapshot(connection, transaction);
 
         public Task<IReadOnlyList<IpcRootGrant>?> ReadGrantsAsync(IpcCredential credential, CancellationToken token) =>
@@ -149,23 +154,22 @@ internal sealed class SqliteContentSearchReader(SqliteConnectionFactory factory,
                 }
             }
 
+            observeTiming?.Invoke(ContentSearchPhase.DocumentFrequency, Stopwatch.GetElapsedTime(start));
             if (frequencies.Count == 0)
             {
-                observeTiming?.Invoke(ContentSearchPhase.Ranking, Stopwatch.GetElapsedTime(start));
                 return [];
             }
 
-            long statsStart = Stopwatch.GetTimestamp();
+            start = Stopwatch.GetTimestamp();
             var (documents, tokens) = await StatisticsAsync(corpus, roots, token).ConfigureAwait(false);
-            TimeSpan statsElapsed = Stopwatch.GetElapsedTime(statsStart);
-            observeTiming?.Invoke(ContentSearchPhase.Statistics, statsElapsed);
+            observeTiming?.Invoke(ContentSearchPhase.Statistics, Stopwatch.GetElapsedTime(start));
             if (documents < 1 || tokens < 1 || frequencies.Any(df => df > documents))
             {
                 throw new InvalidDataException("Search document frequencies do not agree with the eligible corpus.");
             }
 
-            token.ThrowIfCancellationRequested();
-            SqliteFts5Metrics.Register(connection, token);
+            start = Stopwatch.GetTimestamp();
+            EnsureAuxiliariesRegistered(token);
             await using var score = CorpusCommand(ScoreSql(frequencies.Count), corpus, roots);
             score.Parameters.AddWithValue("$match", string.Join(' ', phrases));
             score.Parameters.AddWithValue("$documents", documents);
@@ -178,6 +182,11 @@ internal sealed class SqliteContentSearchReader(SqliteConnectionFactory factory,
             int capacity = checked(offset + take);
             PriorityQueue<RankedContent, (double Rank, long FileId)> best = new(capacity,
                 Comparer<(double Rank, long FileId)>.Create(static (first, second) => second.CompareTo(first)));
+            if (scoreCheckpoint is not null)
+            {
+                await scoreCheckpoint(connection, token).ConfigureAwait(false);
+            }
+
             await using var matches = await score.ExecuteReaderAsync(token).ConfigureAwait(false);
             while (await matches.ReadAsync(token).ConfigureAwait(false))
             {
@@ -200,7 +209,7 @@ internal sealed class SqliteContentSearchReader(SqliteConnectionFactory factory,
 
             var page = best.UnorderedItems.OrderBy(static candidate => candidate.Priority).Skip(offset)
                 .Select(static candidate => candidate.Element).ToArray();
-            observeTiming?.Invoke(ContentSearchPhase.Ranking, Stopwatch.GetElapsedTime(start) - statsElapsed);
+            observeTiming?.Invoke(ContentSearchPhase.Ranking, Stopwatch.GetElapsedTime(start));
             return page;
         }
 
@@ -252,6 +261,7 @@ internal sealed class SqliteContentSearchReader(SqliteConnectionFactory factory,
             CancellationToken token)
         {
             long start = Stopwatch.GetTimestamp();
+            EnsureAuxiliariesRegistered(token);
             await using var command = CorpusCommand(SnippetSql, corpus);
             command.Parameters.AddWithValue("$file", fileId);
             command.Parameters.AddWithValue("$match", expression);
@@ -259,6 +269,16 @@ internal sealed class SqliteContentSearchReader(SqliteConnectionFactory factory,
             observeTiming?.Invoke(ContentSearchPhase.Snippet, Stopwatch.GetElapsedTime(start));
             return result is long range
                 ? new((int)(range >> 32), (int)range) : throw new InvalidDataException("FTS5 did not return an excerpt range.");
+        }
+
+        private void EnsureAuxiliariesRegistered(CancellationToken token)
+        {
+            token.ThrowIfCancellationRequested();
+            if (!_auxiliariesRegistered)
+            {
+                SqliteFts5Metrics.Register(connection, token);
+                _auxiliariesRegistered = true;
+            }
         }
 
         private SqliteCommand CorpusCommand(string sql, ContentCorpus corpus, string? roots = null)

@@ -249,7 +249,8 @@
     {
       "id": "LFI-075", "phase": 7, "title": "FTS5 search service", "dependsOn": ["LFI-015", "LFI-071"],
       "scope": "Implement parameterized, grant-scoped literal-term FTS queries with ranking, excerpts, paging and freshness.",
-      "acceptance": ["Metadata-only access cannot infer content through matches/excerpts; stale/revoked content is excluded.", "FTS escaping, byte/result limits, snapshot mismatch and a documented synthetic performance baseline are tested."]
+      "acceptance": ["Metadata-only access cannot infer content through matches/excerpts; stale/revoked content is excluded.", "FTS escaping, byte/result limits, snapshot mismatch and a documented synthetic performance baseline are tested."],
+      "status": "Synthetic search implemented. Before the Phase 7 gate, verify the 500 ms FTS p95 target given the original deep-page miss; use split timings and prove grant and snapshot invalidation before caching totals."
     },
     {
       "id": "LFI-076", "phase": 7, "title": "Search UI", "dependsOn": ["LFI-061", "LFI-075"],

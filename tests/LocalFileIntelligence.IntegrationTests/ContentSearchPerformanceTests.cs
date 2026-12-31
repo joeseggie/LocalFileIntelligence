@@ -63,12 +63,13 @@ public sealed class ContentSearchPerformanceTests(ITestOutputHelper output)
             await new SqliteIpcAuthorizationReader(store).ReadCurrentGrantsAsync(QueryCredential, default));
         var context = new PipeRequestContext(Guid.NewGuid(), QueryCredential.Id, IpcEndpoint.Query, grants, QueryCredential,
             IpcVersionPolicy.Default);
-        TimeSpan statistics = default, ranking = default, snippets = default, probes = default;
+        TimeSpan statistics = default, frequencies = default, ranking = default, snippets = default, probes = default;
         var storage = new SqliteContentSearchReader(store, (phase, elapsed) =>
         {
             switch (phase)
             {
                 case ContentSearchPhase.Statistics: statistics += elapsed; break;
+                case ContentSearchPhase.DocumentFrequency: frequencies += elapsed; break;
                 case ContentSearchPhase.Ranking: ranking += elapsed; break;
                 case ContentSearchPhase.Snippet: snippets += elapsed; break;
                 default: throw new InvalidOperationException("Unexpected search phase.");
@@ -101,7 +102,7 @@ public sealed class ContentSearchPerformanceTests(ITestOutputHelper output)
             double maxBusyMs = 0;
             for (int i = -2; i < repetitions; i++)
             {
-                statistics = ranking = snippets = probes = TimeSpan.Zero;
+                statistics = frequencies = ranking = snippets = probes = TimeSpan.Zero;
                 var request = new IpcRequest<SearchContentRequest>(new(1, 0), Guid.NewGuid(), QueryOperations.SearchContent,
                     new() { Query = term, Offset = offset });
                 long start = Stopwatch.GetTimestamp();
@@ -129,16 +130,16 @@ public sealed class ContentSearchPerformanceTests(ITestOutputHelper output)
                 Assert.Equal(nextOffset, page.NextOffset);
                 if (i >= 0)
                 {
-                    samples.Add(new(statistics, ranking, snippets, probes, total, encoded.Length));
+                    samples.Add(new(statistics, frequencies, ranking, snippets, probes, total, encoded.Length));
                 }
             }
 
             output.WriteLine(FormattableString.Invariant($"{label}: {samples.Count}/{repetitions} warm pages, {busy} busy (max {maxBusyMs:F1} ms)."));
             if (samples.Count != 0)
             {
-                output.WriteLine($"  p50/p95 ms: corpus {Timing(static s => s.Statistics)}, df+rank {Timing(static s => s.Ranking)}, "
-                    + $"snippet {Timing(static s => s.Snippets)}, NTFS {Timing(static s => s.Probes)}, "
-                    + $"FTS {Timing(static s => s.Statistics + s.Ranking + s.Snippets)}, total {Timing(static s => s.Total)}; "
+                output.WriteLine($"  p50/p95 ms: corpus {Timing(static s => s.Statistics)}, df {Timing(static s => s.Frequencies)}, "
+                    + $"rank {Timing(static s => s.Ranking)}, excerpt {Timing(static s => s.Snippets)}, NTFS {Timing(static s => s.Probes)}, "
+                    + $"FTS {Timing(static s => s.Statistics + s.Frequencies + s.Ranking + s.Snippets)}, total {Timing(static s => s.Total)}; "
                     + $"encoded IPC body up to {samples.Max(static s => s.Bytes)} bytes.");
             }
 
@@ -150,7 +151,8 @@ public sealed class ContentSearchPerformanceTests(ITestOutputHelper output)
         }
     }
 
-    private sealed record Sample(TimeSpan Statistics, TimeSpan Ranking, TimeSpan Snippets, TimeSpan Probes, TimeSpan Total, int Bytes);
+    private sealed record Sample(TimeSpan Statistics, TimeSpan Frequencies, TimeSpan Ranking, TimeSpan Snippets, TimeSpan Probes,
+        TimeSpan Total, int Bytes);
 
     private sealed class SearchPerformanceFactAttribute : FactAttribute
     {

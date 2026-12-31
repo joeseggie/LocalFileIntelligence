@@ -114,7 +114,7 @@ internal static unsafe class SqliteFts5Metrics
     {
         score = 0;
         int phrases = argc - 2;
-        if (api is null || api->Version < 1 || phrases is < 1 or > ContentSearchQueries.MaximumPhrases
+        if (api is null || api->Version < 1 || phrases is < 1 or > ContentSearchLimits.MaximumPhrases
             || api->PhraseCount == null || api->ColumnSize == null || api->PhraseFirst == null || api->PhraseNext == null
             || api->PhraseCount(fts) != phrases)
         {
@@ -220,7 +220,7 @@ internal static unsafe class SqliteFts5Metrics
 
         nint db = native.ContextDbHandle(result);
         int phrases = api->PhraseCount(fts);
-        if (phrases is < 1 or > ContentSearchQueries.MaximumPhrases)
+        if (phrases is < 1 or > ContentSearchLimits.MaximumPhrases)
         {
             return raw.SQLITE_ERROR;
         }

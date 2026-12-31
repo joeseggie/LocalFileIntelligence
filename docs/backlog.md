@@ -89,6 +89,12 @@ LFI-075 implements [authenticated FTS5 content search](decisions/033-grant-scope
 with scoped rank, plain excerpts, paging and live release fences. Only tests
 seed extracted text. Production results depend on #45 and its atomic content
 revision publication; this does not complete the Phase 7 gate.
+Before that gate, verify the 500 ms FTS p95 target on representative hardware:
+the original common deep page took 536.5 ms p95, though the review rerun was
+below target. Use the separate corpus, document-frequency and score timings
+to target optimization if needed. Evaluate scoped totals caching or writer
+totals only after verifying invalidation across grant, index, policy, cache
+and visibility-floor changes.
 
 LFI-062 provides authenticated root controls and a headless Desktop workflow.
 The native picker, rendered consent and cleanup copy, accessibility checks and

@@ -6,6 +6,7 @@ using LocalFileIntelligence.Contracts.V1;
 using LocalFileIntelligence.Infrastructure.Ipc;
 using LocalFileIntelligence.Storage;
 using LocalFileIntelligence.WindowsService;
+using SQLitePCL;
 using static LocalFileIntelligence.IntegrationTests.NamedPipeAuthorizationTests;
 using static LocalFileIntelligence.IntegrationTests.NamedPipeEndpointTests;
 using static LocalFileIntelligence.IntegrationTests.PipeAuthorizationFixture;
@@ -245,7 +246,7 @@ public sealed partial class WorkerHostTests
         Task<int> host = RunForegroundAsync(Data, output, error, stop.Token, new(
             Reconciliation: new(Disabled: true),
             Ipc: new(NameSuffix: Guid.NewGuid(), Transport: new(Bound: bound.SetResult), Clock: new TestClock(),
-                SearchReadCheckpoint: async token =>
+                SearchScoreCheckpoint: async (_, token) =>
                 {
                     if (Interlocked.Increment(ref readers) == 2)
                     {
@@ -283,6 +284,114 @@ public sealed partial class WorkerHostTests
         finally
         {
             proceed.TrySetResult();
+            await stop.CancelAsync();
+            Assert.Equal(0, await host.WaitAsync(TestTimeout));
+        }
+    }
+
+    [WindowsTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task WorkerInterruptsActiveSearchRankingAndRemainsAvailable(bool disconnect)
+    {
+        long denseRoot, healthyRoot, healthyFile;
+        using (var seed = await CreateMigratedAsync(Data))
+        {
+            denseRoot = (await AddSearchRootAsync(seed, CreateDirectory("synthetic-dense-ranking"))).Id;
+            await ContentSearchFixture.AddBatchAsync(seed, denseRoot, 20_000, "dense synthetic text dense synthetic hit");
+            var healthy = await AddSearchRootAsync(seed, CreateDirectory("synthetic-retry-ranking"));
+            healthyRoot = healthy.Id;
+            healthyFile = await ContentSearchFixture.AddVerifiedFileAsync(seed, healthy, "fixture.txt", "independent synthetic hit");
+            await SeedBrowseGrantsAsync(seed, (denseRoot, true), (healthyRoot, true));
+        }
+
+        TaskCompletionSource<PipeNames> bound = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource started = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource insideScore = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource peerProbeReady = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource<bool> cancelled = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        using ManualResetEventSlim resumeScore = new();
+        int searchStarted = 0, checkpoints = 0;
+        TimeSpan peerInterval = PipeServerTiming.Default.PeerProbe;
+        TestClock clock = new()
+        {
+            TimerCreated = due =>
+            {
+                if (due == peerInterval && Volatile.Read(ref searchStarted) != 0)
+                {
+                    peerProbeReady.TrySetResult();
+                }
+            },
+        };
+        using CancellationTokenSource stop = new(TestTimeout);
+        using StartupOutput output = new(started.SetResult);
+        using StringWriter error = new(CultureInfo.InvariantCulture);
+        Task<int> host = RunForegroundAsync(Data, output, error, stop.Token, new(
+            Reconciliation: new(Disabled: true),
+            Ipc: new(NameSuffix: Guid.NewGuid(), Clock: clock, Transport: new(Bound: bound.SetResult),
+                SearchScoreCheckpoint: (connection, token) =>
+                {
+                    if (Interlocked.Increment(ref checkpoints) == 1)
+                    {
+                        sqlite3 handle = connection.Handle ?? throw new InvalidOperationException("Search fixture has no SQLite handle.");
+                        Assert.Equal(raw.SQLITE_OK, raw.sqlite3_set_authorizer(handle, (_, action, table, column, _, _) =>
+                        {
+                            // Statistics have finished; xColumnSize prepares this read inside the scoring auxiliary.
+                            if (action == raw.SQLITE_READ && table == "file_contents_fts_docsize" && column == "sz"
+                                && insideScore.TrySetResult())
+                            {
+                                bool interrupted = disconnect ? token.WaitHandle.WaitOne(TestTimeout)
+                                    : resumeScore.Wait(TestTimeout) && token.IsCancellationRequested;
+                                cancelled.TrySetResult(interrupted);
+                            }
+
+                            return raw.SQLITE_OK;
+                        }, null));
+                    }
+
+                    return ValueTask.CompletedTask;
+                })));
+        try
+        {
+            PipeNames names = await bound.Task.WaitAsync(stop.Token);
+            await started.Task.WaitAsync(stop.Token);
+            using var query = await OpenSearchClientAsync(names, stop.Token);
+            Volatile.Write(ref searchStarted, 1);
+            Guid pending = await SendAsync(query, QueryOperations.SearchContent, new SearchContentRequest
+            { Query = "dense", RootIds = [denseRoot] }, stop.Token);
+            await insideScore.Task.WaitAsync(stop.Token);
+            if (disconnect)
+            {
+                await peerProbeReady.Task.WaitAsync(stop.Token);
+                query.Dispose();
+                clock.Advance(peerInterval);
+            }
+            else
+            {
+                clock.Advance(TimeSpan.FromSeconds(5));
+                resumeScore.Set();
+                var reply = await ReplyAsync<SearchContentResult>(query, IpcEndpoint.Query, QueryOperations.SearchContent,
+                    pending, stop.Token);
+                Assert.Null(reply.Result);
+                var denied = Assert.IsType<IpcError>(reply.Error);
+                Assert.Equal(IpcErrorCodes.IndexBusy, denied.Code);
+                Assert.True(denied.Retryable);
+                Assert.NotEqual(Guid.Empty, denied.CorrelationId);
+            }
+
+            Assert.True(await cancelled.Task.WaitAsync(stop.Token));
+            using var reconnected = disconnect ? await OpenSearchClientAsync(names, stop.Token) : null;
+            var client = reconnected ?? query;
+            Guid list = await SendAsync(client, QueryOperations.ListDirectory, new ListDirectoryRequest { RootId = healthyRoot }, stop.Token);
+            var browse = await ReplyAsync<ListDirectoryResult>(client, IpcEndpoint.Query, QueryOperations.ListDirectory, list, stop.Token);
+            Assert.Equal(healthyFile, Assert.Single(Assert.IsType<ListDirectoryResult>(browse.Result).Entries).FileId);
+            Assert.Equal(healthyFile, Assert.Single((await SearchPageAsync(client, new()
+            { Query = "independent", RootIds = [healthyRoot] }, stop.Token)).Matches).FileId);
+            Assert.Equal(2, Volatile.Read(ref checkpoints));
+        }
+        finally
+        {
+            resumeScore.Set();
             await stop.CancelAsync();
             Assert.Equal(0, await host.WaitAsync(TestTimeout));
         }

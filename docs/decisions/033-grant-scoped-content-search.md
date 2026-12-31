@@ -76,8 +76,10 @@ unchanged explicit roots, terms and revision for consistent traversal. The
 revision sum is not a grant fingerprint: equal-sum implicit scope changes can
 go undetected between requests. Omitting the revision makes offsets best
 effort. `nextOffset` consumes ranked slots checked, including stale omissions,
-but never a candidate deferred for bytes or deterministic work limits. Return
-an error rather than skip a candidate or supply an illegal advancing offset.
+but never a candidate deferred for bytes or deterministic work limits. An
+empty `partial` page can advance past checked omissions before a deferred hit.
+If more candidates remain and no slot was consumed or the next offset exceeds
+10,000, return `SIZE_LIMIT_EXCEEDED` rather than skip a hit.
 
 | Condition | Result and scope |
 | --- | --- |
@@ -102,9 +104,10 @@ probe saturation or deadline withholds the whole page.
 Use the documented FTS5 auxiliary ABI via the already loaded Windows `e_sqlite3`
 module identified by the SQLitePCLRaw provider's native version-string address.
 Verify that module's export returns the same address; never load another
-SQLite DLL or an extension. Register the static cdecl auxiliaries on each unpooled
-scoring connection after retrieving `fts5_api` through `fts5_api_ptr`. Pass
-statistics as bound SQL parameters; no managed request object crosses the ABI.
+SQLite DLL or an extension. Retrieve `fts5_api` through `fts5_api_ptr` and
+register both static cdecl auxiliaries once on the unpooled snapshot connection,
+before the first scoring or excerpt query. Pass statistics as bound SQL
+parameters; no managed request object crosses the ABI.
 Version, export and registration failures fail closed. Repeat the score,
 excerpt-range, docsize-layout, cancellation and reopen checks after a provider
 or tokenizer upgrade. Neither callback errors nor store exceptions expose
@@ -117,8 +120,13 @@ lists, SQLite and NTFS contention still affect timing and can cause deadlines.
 The rank describes the eligible indexed snapshot, not a live filesystem census.
 SQLite, NTFS and the final IPC grant checks are point-in-time fences, not one
 atomic transaction. Compatible opens can still trigger on-access scanning.
-Record the [synthetic baseline](../development-guide.md#synthetic-content-search-baseline)
-without a CI timing assertion. Foreground fixtures prove neither installed
-identity nor real extraction: #45 owns the extraction/settlement writer and
-the same-transaction index-revision bump. Phase 7 and production credential
+The [synthetic baseline](../development-guide.md#synthetic-content-search-baseline)
+originally measured 536.5 ms FTS p95 for a common deep page, above the 500 ms
+target. A faster rerun does not establish repeatability for Phase 7. Use the
+separate corpus, document-frequency and score timings to investigate; do not
+add a CI timing assertion. Before caching scoped counts or using writer-maintained
+totals, prove that grant, index and policy changes and cache/visibility-floor
+transitions cannot make out-of-scope rows count. Foreground fixtures prove neither
+installed identity nor real extraction: #45 owns the extraction/settlement writer
+and the same-transaction index-revision bump. Phase 7 and production credential
 provisioning remain open.

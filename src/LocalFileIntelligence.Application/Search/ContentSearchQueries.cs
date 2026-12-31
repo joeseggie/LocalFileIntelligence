@@ -6,20 +6,19 @@ using LocalFileIntelligence.Core.Configuration;
 
 namespace LocalFileIntelligence.Application.Search;
 
-internal sealed class ContentSearchQueries(IContentSearchStore store, IBrowsePathVerifier verifier,
-    Func<IndexRoot, bool> overlapsStorage, TimeProvider clock, TimeSpan readBudget,
-    Func<CancellationToken, ValueTask>? checkpoint = null)
+public sealed class ContentSearchQueries(IContentSearchStore store, IBrowsePathVerifier verifier,
+    Func<IndexRoot, bool> overlapsStorage, TimeProvider clock, TimeSpan readBudget)
 {
-    internal const int MaximumPhrases = 32;
     private const int MaximumExpressionBytes = 4_224;
     private const int MaximumOffset = 10_000;
     private const int MaximumComponents = 16_384;
     private const int MaximumPathCharacters = 256 * 1024;
     private const int MaximumTextWorkBytes = 24 * 1024 * 1024;
     private static readonly UTF8Encoding StrictUtf8 = new(false, true);
+    private readonly TimeSpan _readBudget = ValidateReadBudget(readBudget);
     private readonly SemaphoreSlim _searches = new(2, 2);
 
-    internal async Task<ContentSearchOutcome> SearchAsync(IpcCredential credential, IReadOnlyList<IpcRootGrant> admitted,
+    public async Task<ContentSearchOutcome> SearchAsync(IpcCredential credential, IReadOnlyList<IpcRootGrant> admitted,
         ContentSearchRequest request, Func<long, Func<ContentSearchMatch, bool>> startSizeBudget, CancellationToken token)
     {
         if (!_searches.Wait(0, token))
@@ -27,43 +26,53 @@ internal sealed class ContentSearchQueries(IContentSearchStore store, IBrowsePat
             return new ContentSearchOutcome.Failure(ContentSearchIssue.Busy);
         }
 
-        using CancellationTokenSource deadline = new(readBudget, clock);
-        using CancellationTokenSource linked = CancellationTokenSource.CreateLinkedTokenSource(deadline.Token, token);
         try
         {
-            CancellationToken search = linked.Token;
-            Preparation prepared = await store.ReadAsync((snapshot, ct) => PrepareAsync(snapshot, credential, admitted,
-                request, ct), search).ConfigureAwait(false);
-            search.ThrowIfCancellationRequested();
-            if (prepared is Rejected denied)
+            using CancellationTokenSource deadline = new(_readBudget, clock);
+            using CancellationTokenSource linked = CancellationTokenSource.CreateLinkedTokenSource(deadline.Token, token);
+            try
             {
-                return denied.Failure;
-            }
+                CancellationToken search = linked.Token;
+                Preparation prepared = await store.ReadAsync((snapshot, ct) => PrepareAsync(snapshot, credential, admitted,
+                    request, ct), search).ConfigureAwait(false);
+                search.ThrowIfCancellationRequested();
+                if (prepared is Rejected denied)
+                {
+                    return denied.Failure;
+                }
 
-            var basis = (PreparedPage)prepared;
-            if (basis.Roots.Count == 0)
+                var basis = (PreparedPage)prepared;
+                if (basis.Roots.Count == 0)
+                {
+                    return new ContentSearchOutcome.Page([], null, basis.Revision, false, basis.Scope);
+                }
+
+                ContentSearchOutcome result = await VerifyAndFinishAsync(basis, credential, request,
+                    startSizeBudget(basis.Revision), search).ConfigureAwait(false);
+                search.ThrowIfCancellationRequested();
+                return result;
+            }
+            catch (OperationCanceledException) when (!token.IsCancellationRequested && deadline.IsCancellationRequested)
             {
-                return new ContentSearchOutcome.Page([], null, basis.Revision, false, basis.Scope);
+                return new ContentSearchOutcome.Failure(ContentSearchIssue.Busy);
             }
-
-            ContentSearchOutcome result = await VerifyAndFinishAsync(basis, credential, request,
-                startSizeBudget(basis.Revision), search).ConfigureAwait(false);
-            search.ThrowIfCancellationRequested();
-            return result;
-        }
-        catch (OperationCanceledException) when (!token.IsCancellationRequested && deadline.IsCancellationRequested)
-        {
-            return new ContentSearchOutcome.Failure(ContentSearchIssue.Busy);
-        }
-        catch (ContentSearchStoreBusyException)
-        {
-            token.ThrowIfCancellationRequested();
-            return new ContentSearchOutcome.Failure(ContentSearchIssue.Busy);
+            catch (ContentSearchStoreBusyException)
+            {
+                token.ThrowIfCancellationRequested();
+                return new ContentSearchOutcome.Failure(ContentSearchIssue.Busy);
+            }
         }
         finally
         {
             _searches.Release();
         }
+    }
+
+    private static TimeSpan ValidateReadBudget(TimeSpan readBudget)
+    {
+        ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(readBudget, TimeSpan.Zero);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(readBudget, TimeSpan.FromMilliseconds(uint.MaxValue - 1));
+        return readBudget;
     }
 
     private async Task<Preparation> PrepareAsync(IContentSearchSnapshot snapshot, IpcCredential credential,
@@ -138,7 +147,7 @@ internal sealed class ContentSearchQueries(IContentSearchStore store, IBrowsePat
         ContentCorpus corpus = new(credential.Id, eligible);
         if (roots.Length == 0)
         {
-            return new PreparedPage(scope, corpus, registrations, [], revision, Partial: false, More: false, Limited: false);
+            return new PreparedPage(scope, corpus, registrations, [], revision, Partial: false, More: false);
         }
 
         var phrases = QuotePhrases(request.Query);
@@ -149,12 +158,7 @@ internal sealed class ContentSearchQueries(IContentSearchStore store, IBrowsePat
 
         if (eligible.Count == 0 || phrases.Length == 0)
         {
-            return new PreparedPage(scope, corpus, registrations, [], revision, partial, More: false, Limited: false);
-        }
-
-        if (checkpoint is not null)
-        {
-            await checkpoint(token).ConfigureAwait(false);
+            return new PreparedPage(scope, corpus, registrations, [], revision, partial, More: false);
         }
 
         int take = request.Offset < MaximumOffset ? Math.Min(request.Limit, MaximumOffset - request.Offset) : request.Limit;
@@ -163,7 +167,7 @@ internal sealed class ContentSearchQueries(IContentSearchStore store, IBrowsePat
         List<PreparedMatch?> matches = [];
         Dictionary<long, RootExclusionRules> exclusions = [];
         int prepBytes = MaximumTextWorkBytes, releaseBytes = MaximumTextWorkBytes, pathCharacters = MaximumPathCharacters;
-        bool limited = false;
+        bool more = ranked.Count > take;
         foreach (RankedContent hit in ranked.Take(take))
         {
             token.ThrowIfCancellationRequested();
@@ -184,7 +188,7 @@ internal sealed class ContentSearchQueries(IContentSearchStore store, IBrowsePat
             }
             catch (DirectoryBrowseQueries.PathLimitException)
             {
-                limited = true;
+                more = true;
                 break;
             }
 
@@ -201,7 +205,7 @@ internal sealed class ContentSearchQueries(IContentSearchStore store, IBrowsePat
             int prepareCost = bytes * 4, releaseCost = bytes * 2;
             if (prepareCost > prepBytes || releaseCost > releaseBytes || pathCost > pathCharacters)
             {
-                limited = true;
+                more = true;
                 break;
             }
 
@@ -221,7 +225,7 @@ internal sealed class ContentSearchQueries(IContentSearchStore store, IBrowsePat
                 chain, witness));
         }
 
-        return new PreparedPage(scope, corpus, registrations, matches, revision, partial, limited || ranked.Count > take, limited);
+        return new PreparedPage(scope, corpus, registrations, matches, revision, partial, more);
     }
 
     private async Task<ContentSearchOutcome> VerifyAndFinishAsync(PreparedPage basis, IpcCredential credential,
@@ -244,7 +248,7 @@ internal sealed class ContentSearchQueries(IContentSearchStore store, IBrowsePat
 
         List<PreparedMatch> verified = [];
         int consumed = 0;
-        bool limited = basis.Limited, partial = basis.Partial;
+        bool more = basis.More, partial = basis.Partial;
         foreach (PreparedMatch? candidate in basis.Matches)
         {
             bool include = false;
@@ -253,7 +257,7 @@ internal sealed class ContentSearchQueries(IContentSearchStore store, IBrowsePat
                 var state = await ProbeAsync(basis.Roots[candidate.Match.RootId].Root, candidate.Chain).ConfigureAwait(false);
                 if (state is null)
                 {
-                    limited = true;
+                    more = true;
                     break;
                 }
 
@@ -266,7 +270,7 @@ internal sealed class ContentSearchQueries(IContentSearchStore store, IBrowsePat
                 {
                     if (!tryFit(candidate.Match))
                     {
-                        limited = true;
+                        more = true;
                         break;
                     }
 
@@ -279,9 +283,8 @@ internal sealed class ContentSearchQueries(IContentSearchStore store, IBrowsePat
             consumed++;
         }
 
-        bool more = limited || basis.More;
         int next = request.Offset + consumed;
-        if ((limited && verified.Count == 0) || (more && (consumed == 0 || next > MaximumOffset)))
+        if (more && (consumed == 0 || next > MaximumOffset))
         {
             return new ContentSearchOutcome.Failure(ContentSearchIssue.TooLarge, basis.Scope);
         }
@@ -420,7 +423,7 @@ internal sealed class ContentSearchQueries(IContentSearchStore store, IBrowsePat
 
             string phrase = "\"" + chunk.Replace("\"", "\"\"", StringComparison.Ordinal) + "\"";
             bytes += StrictUtf8.GetByteCount(phrase) + (phrases.Count == 0 ? 0 : 1);
-            if (phrases.Count == MaximumPhrases || bytes > MaximumExpressionBytes)
+            if (phrases.Count == ContentSearchLimits.MaximumPhrases || bytes > MaximumExpressionBytes)
             {
                 return null;
             }
@@ -473,7 +476,7 @@ internal sealed class ContentSearchQueries(IContentSearchStore store, IBrowsePat
     private sealed record RootBasis(BrowseRoot Root, bool Eligible);
     private sealed record PreparedPage(ContentSearchScope Scope, ContentCorpus Corpus,
         IReadOnlyDictionary<long, RootBasis> Roots, IReadOnlyList<PreparedMatch?> Matches, long Revision,
-        bool Partial, bool More, bool Limited) : Preparation;
+        bool Partial, bool More) : Preparation;
     private sealed record PreparedMatch(ContentSearchMatch Match, IReadOnlyList<BrowsePathComponent> Chain, ContentWitness Witness);
     private sealed record ContentWitness(long Revision, string Extractor, string Version, string ExtractedAt, long Units,
         int Bytes, byte[] Digest);

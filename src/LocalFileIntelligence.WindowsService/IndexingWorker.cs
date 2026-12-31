@@ -306,8 +306,8 @@ internal sealed class IndexingWorker(
             verifier, storage.Overlaps, clock, browseBudget));
         var contentVerifier = verifier.ForContent(
             ipc?.DecorateContentProbe?.Invoke(WindowsBrowsePathVerifier.VerifyContent) ?? WindowsBrowsePathVerifier.VerifyContent);
-        var search = new ContentSearchHandler(new(new SqliteContentSearchReader(storage.Factory), contentVerifier,
-            storage.Overlaps, clock, TimeSpan.FromTicks(defaultBrowseTicks), ipc?.SearchReadCheckpoint));
+        var search = new ContentSearchHandler(new(new SqliteContentSearchReader(storage.Factory, scoreCheckpoint: ipc?.SearchScoreCheckpoint),
+            contentVerifier, storage.Overlaps, clock, TimeSpan.FromTicks(defaultBrowseTicks)));
         RootManagementWake rootWake = new();
         RootScanCancellation scanCancellation = new();
         using RootManagementHandler managedRoots = new(storage, health, rootWake, clock, indexingClock, ipc?.Roots, scanCancellation);
