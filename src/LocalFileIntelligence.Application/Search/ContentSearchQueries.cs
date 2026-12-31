@@ -378,7 +378,8 @@ public sealed class ContentSearchQueries(IContentSearchStore store, IBrowsePathV
                 continue;
             }
 
-            if (!entriesById.TryGetValue(prior.Id, out BrowseEntry? leaf) || prior != leaf)
+            if (!entriesById.TryGetValue(prior.Id, out BrowseEntry? leaf)
+                || prior with { Generation = leaf.Generation } != leaf)
             {
                 partial = true;
                 continue;

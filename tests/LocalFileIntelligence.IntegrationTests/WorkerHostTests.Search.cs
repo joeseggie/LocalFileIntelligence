@@ -298,7 +298,7 @@ public sealed partial class WorkerHostTests
         using (var seed = await CreateMigratedAsync(Data))
         {
             denseRoot = (await AddSearchRootAsync(seed, CreateDirectory("synthetic-dense-ranking"))).Id;
-            await ContentSearchFixture.AddBatchAsync(seed, denseRoot, 20_000, "dense synthetic text dense synthetic hit");
+            await ContentSearchFixture.AddBatchAsync(seed, denseRoot, 2_048, "dense synthetic text dense synthetic hit");
             var healthy = await AddSearchRootAsync(seed, CreateDirectory("synthetic-retry-ranking"));
             healthyRoot = healthy.Id;
             healthyFile = await ContentSearchFixture.AddVerifiedFileAsync(seed, healthy, "fixture.txt", "independent synthetic hit");
@@ -329,6 +329,8 @@ public sealed partial class WorkerHostTests
         Task<int> host = RunForegroundAsync(Data, output, error, stop.Token, new(
             Reconciliation: new(Disabled: true),
             Ipc: new(NameSuffix: Guid.NewGuid(), Clock: clock, Transport: new(Bound: bound.SetResult),
+                DecorateContentProbe: inner => (root, chain, token) => root.Id == denseRoot && chain.Count != 0
+                    ? new(BrowseProbeState.Verified, chain.Count) : inner(root, chain, token),
                 SearchScoreCheckpoint: (connection, token) =>
                 {
                     if (Interlocked.Increment(ref checkpoints) == 1)

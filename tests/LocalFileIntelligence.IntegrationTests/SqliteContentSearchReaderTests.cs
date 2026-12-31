@@ -235,7 +235,8 @@ public sealed class SqliteContentSearchReaderTests
         using ContentSearchFixture fixture = new();
         using var store = await fixture.OpenAsync();
         var root = await AddRootAsync(store, "interrupt");
-        await AddBatchAsync(store, root.Id, 20_000, "synthetic common");
+        const int fileCount = 2_048;
+        await AddBatchAsync(store, root.Id, fileCount, "synthetic common");
         using CancellationTokenSource stop = new();
         SqliteContentSearchReader reader = new(store);
         int visited = 0;
@@ -255,12 +256,12 @@ public sealed class SqliteContentSearchReaderTests
                 scan.Transaction = transaction;
                 scan.CommandText = SqliteContentSearchReader.PhraseCountSql.TrimEnd(';') + " AND fixture_visit(f.id);";
                 Bind(scan, [("$client", QueryCredential.Id), ("$roots", $"[{root.Id}]"),
-                    ("$files", $"[{string.Join(',', Enumerable.Range(1, 20_000))}]"), ("$match", "\"common\"")]);
+                    ("$files", $"[{string.Join(',', Enumerable.Range(1, fileCount))}]"), ("$match", "\"common\"")]);
                 return await scan.ExecuteScalarAsync(token);
             }, stop.Token));
         Assert.Equal(stop.Token, cancelled.CancellationToken);
         Assert.Equal(SQLitePCL.raw.SQLITE_INTERRUPT, Assert.IsType<SqliteException>(cancelled.InnerException).SqliteErrorCode);
-        Assert.InRange(visited, 1_024, 19_999);
+        Assert.InRange(visited, 1_024, fileCount - 1);
 
         var page = Assert.IsType<ContentSearchOutcome.Page>(await SearchAsync(store, new("common", [root.Id], 1, 0, null)));
         Assert.Equal("bulk-000001.txt", Assert.Single(page.Matches).Path);

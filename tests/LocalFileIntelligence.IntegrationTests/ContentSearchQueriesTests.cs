@@ -203,6 +203,30 @@ public sealed class ContentSearchQueriesTests
     }
 
     [WindowsFact]
+    public async Task GenerationOnlyRescanDoesNotOmitLiveVerifiedContent()
+    {
+        using ContentSearchFixture fixture = new();
+        using var store = await fixture.OpenAsync();
+        var root = await AddRootAsync(store, "generation");
+        long file = await AddFileAsync(store, root.Id, "hit.txt", "synthetic");
+        var probe = new Probe(async (_, chain, _) =>
+        {
+            if (chain.Count == 0)
+            {
+                await ExecuteAsync(store,
+                    "UPDATE file_entries SET last_seen_generation=last_seen_generation+1 WHERE id=$file;", ("$file", file));
+            }
+
+            return new(BrowseProbeState.Verified, chain.Count);
+        });
+
+        var page = Assert.IsType<ContentSearchOutcome.Page>(await SearchAsync(store,
+            new("synthetic", [root.Id], 25, 0, null), probe));
+        Assert.Equal(file, Assert.Single(page.Matches).FileId);
+        Assert.False(page.Partial);
+    }
+
+    [WindowsFact]
     public async Task ReleaseIgnoresRoutineWritesButOmitsReplacedAndGrownTextAtTheSameFileRevision()
     {
         using ContentSearchFixture fixture = new();

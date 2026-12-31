@@ -41,12 +41,12 @@ internal sealed class SqliteContentSearchReader(SqliteConnectionFactory factory,
     private const string Eligible =
         $"f.root_id IN (SELECT value FROM json_each($roots)) AND ({EligibleRoot}) AND ({EligibleFile})";
     private static readonly string EligibleEntriesSql =
-        """
+        $"""
         SELECT f.id, f.root_id, f.relative_path, f.path_key, f.parent_path_key, f.name, f.extension, f.entry_type, f.size_bytes,
             f.volume_file_identity, f.indexing_status, f.is_deleted, f.last_seen_generation, f.revision,
             f.created_at_fs, f.modified_at_fs, f.last_indexed_at, f.extraction_status, f.ntfs_change_time_ticks
         FROM file_entries AS f
-        """ + EligibleJoins + $"""
+        {EligibleJoins}
         WHERE ({Eligible})
         ORDER BY f.root_id, f.id
         LIMIT {ContentSearchLimits.MaximumLiveCandidates + 1};
