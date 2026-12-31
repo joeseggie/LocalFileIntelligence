@@ -102,6 +102,52 @@ in the disposable data directory while the empty worker idles, stop it cooperati
 then restart in the same fixture. Match the `WORKER_STARTUP_PASS` correlation against
 stdout and look for `WORKER_STOPPING`. See [read sharing and fallback](technical-specification.md#worker-diagnostics).
 
+## Synthetic content search baseline
+
+After a Release build, run the opt-in search baseline on fixed NTFS:
+
+```powershell
+$env:LFI_RUN_PERFORMANCE = '1'
+try {
+    dotnet test tests\LocalFileIntelligence.IntegrationTests --configuration Release --no-build --filter 'FullyQualifiedName~MeasureContentSearchOnSyntheticStore' --logger 'console;verbosity=detailed'
+} finally {
+    Remove-Item Env:\LFI_RUN_PERFORMANCE
+}
+```
+
+The migrated disposable store contains 60,000 content-granted, 20,000
+metadata-only and 20,000 ungranted rows. Only the sampled page candidates
+are backed by generated files; native root/leaf probes are real. The baseline
+runs two warm-ups and 20 sequential samples per scenario. Corpus means the
+scoped token-length pass; df+rank includes MATCH document frequencies and
+scoring; snippets mean the bounded SQLite excerpt-position calls. FTS is their sum.
+Total also includes snapshot setup, text/witness work, live NTFS verification,
+release recheck and IPC encoding, but not a pipe round trip. Byte counts are the
+encoded IPC body before framing. Ordinary foreground integration tests exercise
+authenticated pipes, revocation after preparation and encoding, and cancellation.
+Neither test proves installed-service identity or production extraction.
+
+Measured on fixed NTFS, Windows 11 Enterprise Insider build 28120, Ryzen 9 PRO
+7940HS (8 cores / 16 threads, 55.7 GiB visible RAM), .NET SDK 10.0.405 and
+bundled SQLite 3.53.4. The common term matched 59,996 of 60,000 eligible
+documents and all 40,000 documents outside content consent. The selective term
+matched two eligible documents. The maximum-size case used two 2,097,152
+UTF-16-unit (4 MiB UTF-8) documents, each with 1,048,576 term occurrences; the
+text-work cap returned one and deferred the other.
+
+| Workload | Corpus ms p50/p95 | df+rank ms p50/p95 | Excerpt ms p50/p95 | NTFS ms p50/p95 | FTS ms p50/p95 | Total ms p50/p95 | Max IPC bytes |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Common, offset 0 | 89.6 / 127.5 | 279.6 / 355.5 | 4.2 / 6.8 | 17.7 / 22.2 | 379.5 / 470.6 | 440.5 / 535.8 | 8,203 |
+| Selective, offset 0 | 90.0 / 140.8 | 1.1 / 1.3 | 0.3 / 0.6 | 2.1 / 3.1 | 91.4 / 142.6 | 105.6 / 159.4 | 483 |
+| Common, offset 9,975 | 86.5 / 140.1 | 283.6 / 388.3 | 4.2 / 7.2 | 18.6 / 23.7 | 379.1 / 536.5 | 422.2 / 597.6 | 8,266 |
+| Maximum-size, offset 0 | 84.7 / 101.9 | 18.9 / 22.1 | 6.6 / 8.2 | 1.3 / 1.6 | 110.5 / 128.3 | 164.3 / 184.6 | 1,347 |
+
+All 80 warm requests completed without `INDEX_BUSY`. Common first-page FTS
+p95 was below the 500 ms target; common deep FTS p95 and common total p95
+exceeded 500 ms. These are measurements, not CI timing assertions. The
+stock `snippet()` prototype had to be stopped during the dense maximum-size
+trial; the shipped excerpt-position pass avoids its quadratic rescans.
+
 ## Installed worker validation
 
 LFI-034 supplies the worker side of the

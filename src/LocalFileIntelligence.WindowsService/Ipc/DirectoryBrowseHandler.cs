@@ -164,7 +164,9 @@ internal static class BrowseSize
     private static readonly int CopyOverhead = Copies("{\"ok\":true,\"data\":"u8) + Copies("}"u8) + 2;
 
     internal static IBrowseSizeBudget Start<TResult, TEntry>(TResult empty, Func<BrowseNode, TEntry> project) =>
-        new Budget<TEntry>(Size(empty), project);
+        new Budget<TEntry>(Start(empty), project);
+
+    internal static CopyBudget Start<TResult>(TResult empty) => new(Size(empty));
 
     internal static bool Fits<T>(T result) => Size(result) <= IpcLimits.MaxMcpResultCopiesBytes;
 
@@ -172,16 +174,22 @@ internal static class BrowseSize
 
     private static int Copies(ReadOnlySpan<byte> json) => json.Length + JsonEncodedText.Encode(json).EncodedUtf8Bytes.Length;
 
-    private sealed class Budget<T>(int emptySize, Func<BrowseNode, T> project) : IBrowseSizeBudget
+    private sealed class Budget<T>(CopyBudget budget, Func<BrowseNode, T> project) : IBrowseSizeBudget
+    {
+        public bool FitsEmpty => budget.FitsEmpty;
+        public bool TryAdd(BrowseNode node) => budget.TryAdd(project(node));
+    }
+
+    internal sealed class CopyBudget(int emptySize)
     {
         private int _remaining = IpcLimits.MaxMcpResultCopiesBytes - emptySize;
 
         public bool FitsEmpty => emptySize <= IpcLimits.MaxMcpResultCopiesBytes;
 
-        public bool TryAdd(BrowseNode node)
+        internal bool TryAdd<T>(T entry)
         {
             // Conservatively reserve a comma in both copies even for the first item.
-            int charge = Copies(IpcJson.SerializeResult(project(node))) + 2;
+            int charge = Copies(IpcJson.SerializeResult(entry)) + 2;
             if (charge > _remaining)
             {
                 return false;

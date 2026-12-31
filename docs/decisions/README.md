@@ -38,6 +38,7 @@ requirements have been implemented or verified.
 | [ADR-030](030-desktop-tray-lifecycle.md) | Keep Desktop tray lifecycle and activation independent of indexing |
 | [ADR-031](031-owner-settings-and-exclusions.md) | Save bounded local settings and verified exclusions through authenticated owner control |
 | [ADR-032](032-local-extraction-contract.md) | Bind local extraction to verified sources, revision fences, and typed settlement |
+| [ADR-033](033-grant-scoped-content-search.md) | Rank and release FTS5 pages within the caller's current content grants |
 
 New decisions should describe context, alternatives, consequences, compatibility,
 and required validation. Never overwrite a shipped migration or silently widen a

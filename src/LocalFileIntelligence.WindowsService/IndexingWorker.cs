@@ -304,13 +304,17 @@ internal sealed class IndexingWorker(
             serviceStop.Token, () => Observe(new(PipeEvent.RequestFailed, PipeReason.HandlerFailed, IpcEndpoint.Query, Guid.NewGuid())));
         var browse = new DirectoryBrowseHandler(new DirectoryBrowseQueries(new SqliteDirectoryBrowseReader(storage.Factory),
             verifier, storage.Overlaps, clock, browseBudget));
+        var contentVerifier = verifier.ForContent(
+            ipc?.DecorateContentProbe?.Invoke(WindowsBrowsePathVerifier.VerifyContent) ?? WindowsBrowsePathVerifier.VerifyContent);
+        var search = new ContentSearchHandler(new(new SqliteContentSearchReader(storage.Factory), contentVerifier,
+            storage.Overlaps, clock, TimeSpan.FromTicks(defaultBrowseTicks), ipc?.SearchReadCheckpoint));
         RootManagementWake rootWake = new();
         RootScanCancellation scanCancellation = new();
         using RootManagementHandler managedRoots = new(storage, health, rootWake, clock, indexingClock, ipc?.Roots, scanCancellation);
         PipeDispatch overrides = ipc?.Dispatch ?? new();
         PipeDispatch dispatch = overrides with
         {
-            Query = overrides.Query ?? browse.ReadAsync,
+            Query = overrides.Query ?? QueryAsync,
             Dashboard = new DashboardStatusHandler(health).ReadAsync,
             Activity = new OwnerActivityHandler(health, new SqliteWorkerActivityReader(storage.Factory, ipc?.ActivityReadCheckpoint),
                 clock, Observe).ReadAsync,
@@ -343,6 +347,15 @@ internal sealed class IndexingWorker(
 
         stoppingToken.ThrowIfCancellationRequested();
         throw new InvalidOperationException("An indexing or IPC loop stopped unexpectedly.");
+
+        ValueTask<PipeReply> QueryAsync(PipeRequestContext context, IpcRequest request, CancellationToken token) =>
+            request.Operation switch
+            {
+                QueryOperations.SearchContent => search.ReadAsync(context, request, token),
+                QueryOperations.ListIndexRoots or QueryOperations.ListDirectory or QueryOperations.GetDirectoryTree
+                    or QueryOperations.GetFileMetadata => browse.ReadAsync(context, request, token),
+                _ => ValueTask.FromResult<PipeReply>(new PipeReply.Failure(IpcErrorCodes.ServiceUnavailable)),
+            };
 
         void Observe(PipeObservation observation)
         {

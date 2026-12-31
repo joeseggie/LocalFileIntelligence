@@ -104,9 +104,11 @@ See [ADR-029](decisions/029-owner-activity.md) and
 The [directory browse queries](decisions/028-grant-scoped-directory-browse.md)
 use admitted root grants, indexed visibility, and fresh bound NTFS handles before
 releasing metadata. They do not enumerate live children, read bytes, or disclose
-absolute paths, physical identifiers or digests. Pause, search, content reads
-and other query handlers remain unwired, and normal deployments cannot
-provision credentials yet.
+absolute paths, physical identifiers or digests. The
+[content search query](decisions/033-grant-scoped-content-search.md) requires
+content consent even for matches without an excerpt. Pause, metadata search,
+raw file reads and other query handlers remain unwired, and normal deployments
+cannot provision credentials yet.
 LFI-066 also wires local settings and exclusion edits on owner control. Their
 writes recheck the bound control credential's ID, endpoint, enabled state,
 generation and digest in the same writer transaction as the change. Revocation
@@ -283,12 +285,25 @@ Do not treat an unverified replacement as enrollment. A verified newer scan can
 reopen the original binding; retained rows below its visible generation stay
 hidden. Partial coverage alone never sweeps unseen entries.
 
-Revocation still relies on explicit state and grant guards, service identity
-checks (LFI-034), and live access checks at the query boundaries (LFI-063/075).
-Future serving code must enforce the cache fence and the generation floor in
-addition to grant, policy and revision checks. Neither raw repository lookups nor
-FTS matches are authorization. Diagnostics expose stable reasons, counts and
-correlation IDs, not paths or exception details. This adds no serving path.
+Revocation relies on explicit state and grant guards, service identity checks
+(LFI-034), and live access checks at the query boundaries (LFI-063/075). Enforce
+the cache fence and generation floor in addition to grant, policy and revision
+checks. Neither raw repository lookups nor FTS matches are authorization.
+
+Search uses only content-granted eligible rows for matches, excerpts, BM25
+statistics, fixed limits and paging. The final leaf probe proves current
+read-data access, physical identity and stored NTFS change time on the same
+handle without reading bytes or hydrating placeholders. A second SQLite
+snapshot checks root policy/fences and stored content witnesses, and IPC
+rechecks the credential and all affecting root grants after encoding.
+These are point-in-time checks, not an atomic constraint over SQLite and NTFS.
+
+The service resolves its FTS5 auxiliary from the already loaded SQLite provider
+module, checks the ABI, registers per lease and fails closed on error. It does
+not load an extension or a second DLL. Shared posting lists and SQLite/NTFS
+contention can still affect latency or deadline outcomes. This is not a
+constant-time search. Diagnostics expose stable reasons, counts and correlation
+IDs, not queries, paths, excerpts, witnesses or exception details.
 
 Logical deletion does not guarantee physical erasure from SQLite free pages, WAL,
 backups, storage snapshots, or an SSD. Provide an explicit purge/checkpoint procedure,

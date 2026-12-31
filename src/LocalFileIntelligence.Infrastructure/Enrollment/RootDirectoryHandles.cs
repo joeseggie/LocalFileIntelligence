@@ -71,6 +71,11 @@ internal static class RootDirectoryHandles
         OpenHandle(leaf, parent, Synchronize | ReadAttributes, FileShare.Read | FileShare.Write | FileShare.Delete,
             FileNonDirectoryFile | SynchronousIoNonAlert | FileOpenReparsePoint | FileOpenNoRecall, requireSuccess: true);
 
+    internal static SafeFileHandle OpenFileForContentProbe(SafeFileHandle parent, string leaf) =>
+        OpenHandle(leaf, parent, Synchronize | ReadAttributes | ReadData, FileShare.Read | FileShare.Write | FileShare.Delete,
+            FileNonDirectoryFile | SynchronousIoNonAlert | FileOpenReparsePoint | FileOpenNoRecall | CompleteIfOplocked,
+            requireSuccess: true);
+
     internal static SafeFileHandle OpenFileForHash(SafeFileHandle parent, string leaf)
     {
         bool pinned = false;
