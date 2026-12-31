@@ -118,10 +118,11 @@ for [indexed directory browse](decisions/028-grant-scoped-directory-browse.md).
 Application resolves and rechecks indexed visibility in short SQLite snapshots;
 Infrastructure verifies the indexed names through native handles between reads.
 LFI-075 uses the same boundary for [content search](decisions/033-grant-scoped-content-search.md).
-The service ranks over revision-current extracted text from authorized roots,
-verifies live leaf read-data access without reading source bytes, and rechecks
-grants, policy, visibility and stored content before release. LFI-071 still owns
-production extraction and settlement; only test fixtures currently seed text.
+The service live-verifies every eligible file before ranking over revision-current
+extracted text from authorized roots, then rechecks grants, policy, visibility and
+stored content before release. It fails closed when the bounded corpus limit is
+exceeded. LFI-071 still owns production extraction and settlement; only test
+fixtures currently seed text.
 
 Content search, excerpts, raw supported-text reads, hashes, and duplicate groups require
 content consent because even matching without an excerpt can disclose source content.

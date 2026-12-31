@@ -380,13 +380,15 @@ No content scope returns an empty result at revision 0, not a text match.
 
 Matches carry a root-relative path, file/revision IDs, a plain excerpt of up
 to 512 Unicode scalars, and a scoped BM25 `rank` (lower is better, then file ID).
-The page has `untrusted: true`. `partial` indicates authorized omissions such
-as an unavailable implicit root or an unverified candidate. An advancing
-`nextOffset` consumes checked ranked slots, not deferred candidates, and is
-null on exhaustion. A page may be empty and `partial` with a `nextOffset`
-when earlier candidates were omitted and a work or size limit deferred the
-next one. The service enforces bounded text work and the 248 KiB allowance
-for escaped structured and duplicate-text result copies.
+The page has `untrusted: true`. All eligible files are live-verified before
+they can affect BM25 statistics, ranking, paging, or response metadata.
+`partial` indicates authorized omissions such as an unavailable implicit root
+or any eligible file that could not be verified, whether or not it matched the
+query. `nextOffset` advances only through live-verified ranked slots, not
+omitted or deferred candidates, and is null on exhaustion. Eligible corpora
+larger than 16,384 files or 24 MiB of extracted UTF-8 text fail with
+`SIZE_LIMIT_EXCEEDED`. The service also enforces bounded page text work and the
+248 KiB allowance for escaped structured and duplicate-text result copies.
 
 Reuse unchanged explicit roots, query and the returned `indexRevision` as
 `expectedIndexRevision` for consistent traversal. Mismatch or contention

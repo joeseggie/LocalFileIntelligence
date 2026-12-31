@@ -102,55 +102,19 @@ in the disposable data directory while the empty worker idles, stop it cooperati
 then restart in the same fixture. Match the `WORKER_STARTUP_PASS` correlation against
 stdout and look for `WORKER_STOPPING`. See [read sharing and fallback](technical-specification.md#worker-diagnostics).
 
-## Synthetic content search baseline
+## Synthetic content search limits
 
-After a Release build, run the opt-in search baseline on fixed NTFS:
+Search verifies every eligible corpus file and its extracted-text witness before
+ranking or paging. Requests fail closed with `SIZE_LIMIT_EXCEEDED` when the
+eligible inventory exceeds 16,384 files or 24 MiB of extracted UTF-8 text.
+This bounded live check replaces the earlier 100,000-file ranking benchmark;
+its timing results do not describe the current implementation.
+
+On Windows, the synthetic oversized-corpus guard can be checked with:
 
 ```powershell
-$env:LFI_RUN_PERFORMANCE = '1'
-try {
-    dotnet test tests\LocalFileIntelligence.IntegrationTests --configuration Release --no-build --filter 'FullyQualifiedName~MeasureContentSearchOnSyntheticStore' --logger 'console;verbosity=detailed'
-} finally {
-    Remove-Item Env:\LFI_RUN_PERFORMANCE
-}
+dotnet test tests\LocalFileIntelligence.IntegrationTests --configuration Release --filter 'FullyQualifiedName~OversizedLiveCorpusFailsClosedBeforeAnyProbeOrRanking'
 ```
-
-The migrated disposable store contains 60,000 content-granted, 20,000
-metadata-only and 20,000 ungranted rows. Only the sampled page candidates
-are backed by generated files; native root/leaf probes are real. The baseline
-runs two warm-ups and 20 sequential samples per scenario. Corpus means the
-scoped token-length pass, df measures the MATCH document-frequency pass, rank
-measures MATCH scoring and ordering, and excerpt measures the bounded SQLite
-excerpt-position calls. FTS sums those four phases per request.
-Total also includes snapshot setup, text/witness work, live NTFS verification,
-release recheck and IPC encoding, but not a pipe round trip. Byte counts are the
-encoded IPC body before framing. Ordinary foreground integration tests exercise
-authenticated pipes, revocation after preparation and encoding, and cancellation.
-Neither test proves installed-service identity or production extraction.
-
-Measured on fixed NTFS, Windows 11 Enterprise Insider build 28120, Ryzen 9 PRO
-7940HS (8 cores / 16 threads, 55.7 GiB visible RAM), .NET SDK 10.0.405 and
-bundled SQLite 3.53.4. The common term matched 59,996 of 60,000 eligible
-documents and all 40,000 documents outside content consent. The selective term
-matched two eligible documents. The maximum-size case used two 2,097,152
-UTF-16-unit (4 MiB UTF-8) documents, each with 1,048,576 term occurrences; the
-text-work cap returned one and deferred the other.
-
-| Review rerun workload | Corpus ms p50/p95 | df ms p50/p95 | Rank ms p50/p95 | Excerpt ms p50/p95 | NTFS ms p50/p95 | FTS ms p50/p95 | Total ms p50/p95 | Max IPC bytes |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Common, offset 0 | 55.7 / 62.5 | 57.7 / 59.7 | 99.1 / 109.4 | 2.0 / 2.2 | 11.8 / 12.8 | 217.8 / 233.9 | 244.1 / 264.4 | 8,203 |
-| Selective, offset 0 | 56.3 / 62.7 | 0.3 / 0.3 | 0.4 / 0.6 | 0.2 / 0.2 | 1.5 / 1.9 | 57.1 / 63.6 | 66.8 / 74.1 | 483 |
-| Common, offset 9,975 | 54.6 / 57.7 | 57.8 / 60.7 | 98.5 / 102.8 | 2.0 / 2.1 | 10.6 / 11.6 | 213.3 / 220.8 | 238.6 / 247.7 | 8,266 |
-| Maximum-size, offset 0 | 54.6 / 60.6 | 2.5 / 2.8 | 9.3 / 9.7 | 4.4 / 5.3 | 0.9 / 1.1 | 71.1 / 76.7 | 103.4 / 109.7 | 1,347 |
-
-Both runs completed all 80 warm requests without `INDEX_BUSY`. The original
-common first and deep pages measured 470.6 and 536.5 ms FTS p95, respectively
-(535.8 and 597.6 ms total p95). The deep page missed the 500 ms FTS target.
-The faster review rerun is not proof of an optimization or a repeatable Phase 7
-result; the benchmark does not assert timings. In the rerun, scoring was the
-largest common-term cost and the corpus pass still dominated the selective case.
-The stock `snippet()` prototype had to be stopped during the dense maximum-size
-trial; the excerpt-position pass avoids its quadratic rescans.
 
 ## Installed worker validation
 

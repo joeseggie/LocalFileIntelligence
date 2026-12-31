@@ -290,12 +290,13 @@ Revocation relies on explicit state and grant guards, service identity checks
 the cache fence and generation floor in addition to grant, policy and revision
 checks. Neither raw repository lookups nor FTS matches are authorization.
 
-Search uses only content-granted eligible rows for matches, excerpts, BM25
-statistics, fixed limits and paging. The final leaf probe proves current
-read-data access, physical identity and stored NTFS change time on the same
-handle without reading bytes or hydrating placeholders. A second SQLite
-snapshot checks root policy/fences and stored content witnesses, and IPC
-rechecks the credential and all affecting root grants after encoding.
+Search live-verifies every eligible corpus file before it can affect matches,
+excerpts, BM25 statistics, fixed limits or paging. The leaf probe proves
+current read-data access, physical identity and stored NTFS change time on the
+same handle without reading bytes or hydrating placeholders. A second SQLite
+snapshot checks root policy/fences and every stored content witness before
+ranking; IPC rechecks the credential and all affecting root grants after
+encoding. Corpus limits fail closed instead of ranking an unverified subset.
 These are point-in-time checks, not an atomic constraint over SQLite and NTFS.
 
 The service resolves its FTS5 auxiliary from the already loaded SQLite provider

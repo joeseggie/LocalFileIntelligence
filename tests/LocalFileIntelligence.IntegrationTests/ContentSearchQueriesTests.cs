@@ -81,7 +81,7 @@ public sealed class ContentSearchQueriesTests
     }
 
     [WindowsFact]
-    public async Task TextWorkBudgetDefersLargeRowsButConsumesAnUnverifiedLeaf()
+    public async Task TextWorkBudgetDefersLargeRowsAndExcludesAnUnverifiedLeafBeforePaging()
     {
         using ContentSearchFixture fixture = new();
         using var store = await fixture.OpenAsync();
@@ -96,17 +96,10 @@ public sealed class ContentSearchQueriesTests
         Assert.Equal(1, page.NextOffset);
         Assert.False(page.Partial);
 
-        var empty = Assert.IsType<ContentSearchOutcome.Page>(await SearchAsync(store, query, Omit(first)));
-        Assert.Empty(empty.Matches);
-        Assert.True(empty.Partial);
-        int nextOffset = Assert.IsType<int>(empty.NextOffset);
-        Assert.Equal(1, nextOffset);
-
-        var resumed = Assert.IsType<ContentSearchOutcome.Page>(await SearchAsync(store,
-            query with { Offset = nextOffset, ExpectedRevision = empty.Revision }, Omit(first)));
-        Assert.Equal([second, third], resumed.Matches.Select(match => match.FileId));
-        Assert.False(resumed.Partial);
-        Assert.Null(resumed.NextOffset);
+        var withoutFirst = Assert.IsType<ContentSearchOutcome.Page>(await SearchAsync(store, query, Omit(first)));
+        Assert.Equal([second, third], withoutFirst.Matches.Select(match => match.FileId));
+        Assert.True(withoutFirst.Partial);
+        Assert.Null(withoutFirst.NextOffset);
 
         var next = Assert.IsType<ContentSearchOutcome.Page>(await SearchAsync(store,
             query with { Offset = 1, ExpectedRevision = page.Revision }, Omit(second)));
@@ -123,6 +116,33 @@ public sealed class ContentSearchQueriesTests
         static Probe Omit(long id) => new((_, chain, _) => Task.FromResult(chain.LastOrDefault()?.Entry?.Id == id
             ? new BrowseProbeResult(BrowseProbeState.EntryUnavailable, chain.Count - 1)
             : new BrowseProbeResult(BrowseProbeState.Verified, chain.Count)));
+    }
+
+    [WindowsFact]
+    public async Task UnreadableCorpusRowsCannotChangeRankOrPagination()
+    {
+        using ContentSearchFixture fixture = new();
+        using var store = await fixture.OpenAsync();
+        var root = await AddRootAsync(store, "live-ranking");
+        long readable = await AddFileAsync(store, root.Id, "readable.txt", "needle");
+        long unreadable = await AddFileAsync(store, root.Id, "unreadable.txt",
+            "needle " + string.Concat(Enumerable.Repeat("padding ", 20)));
+        var query = new ContentSearchRequest("needle", [root.Id], 1, 0, null);
+        var denied = new Probe((_, chain, _) => Task.FromResult(chain.LastOrDefault()?.Entry?.Id == unreadable
+            ? new BrowseProbeResult(BrowseProbeState.EntryUnavailable, chain.Count - 1)
+            : new BrowseProbeResult(BrowseProbeState.Verified, chain.Count)));
+
+        var partial = Assert.IsType<ContentSearchOutcome.Page>(await SearchAsync(store, query, denied));
+        var onlyReadable = Assert.Single(partial.Matches);
+        Assert.Equal(readable, onlyReadable.FileId);
+        Assert.True(partial.Partial);
+        Assert.Null(partial.NextOffset);
+
+        await ExecuteAsync(store, "UPDATE file_entries SET indexing_status='excluded' WHERE id=$file;", ("$file", unreadable));
+        var baseline = Assert.IsType<ContentSearchOutcome.Page>(await SearchAsync(store, query));
+        Assert.Equal(onlyReadable.Rank, Assert.Single(baseline.Matches).Rank);
+        Assert.False(baseline.Partial);
+        Assert.Null(baseline.NextOffset);
     }
 
     [WindowsFact]

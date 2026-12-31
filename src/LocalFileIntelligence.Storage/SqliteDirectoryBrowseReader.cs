@@ -204,7 +204,7 @@ internal sealed class SqliteDirectoryBrowseReader(SqliteConnectionFactory factor
             return await rows.ReadAsync(token).ConfigureAwait(false) ? ReadEntry(rows) : null;
         }
 
-        private static BrowseEntry ReadEntry(SqliteDataReader row)
+        internal static BrowseEntry ReadEntry(SqliteDataReader row)
         {
             string path = row.GetString(2), key = row.GetString(3), parent = row.GetString(4), name = row.GetString(5);
             int lastSeparator = path.LastIndexOf('\\');

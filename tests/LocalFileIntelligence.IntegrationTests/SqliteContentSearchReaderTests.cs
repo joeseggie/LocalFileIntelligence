@@ -175,7 +175,7 @@ public sealed class SqliteContentSearchReaderTests
 
         var reader = new SqliteContentSearchReader(store);
         var range = await reader.ReadAsync((snapshot, token) =>
-            snapshot.ReadExcerptRangeAsync(new(QueryCredential.Id, [root.Id]), fileId, "\"cafe\"", token), default);
+            snapshot.ReadExcerptRangeAsync(new(QueryCredential.Id, [root.Id], [fileId]), fileId, "\"cafe\"", token), default);
         Assert.Equal(new ExcerptRange(7, 12), range);
     }
 
@@ -194,7 +194,7 @@ public sealed class SqliteContentSearchReaderTests
         foreach (string roots in new[] { "[1]", "[1,2,3,4,5,6,7,8]" })
         {
             command.Parameters.Clear();
-            Bind(command, [("$client", 1), ("$roots", roots), ("$match", "\"synthetic\""), ("$file", 1),
+            Bind(command, [("$client", 1), ("$roots", roots), ("$files", "[1]"), ("$match", "\"synthetic\""), ("$file", 1),
                 ("$documents", 1), ("$average", 2.0), ("$df0", 1)]);
             foreach (string sql in new[]
                 { SqliteContentSearchReader.PhraseCountSql, SqliteContentSearchReader.ScoreSql(1), SqliteContentSearchReader.SnippetSql })
@@ -254,7 +254,8 @@ public sealed class SqliteContentSearchReaderTests
                 await using var scan = connection.CreateCommand();
                 scan.Transaction = transaction;
                 scan.CommandText = SqliteContentSearchReader.PhraseCountSql.TrimEnd(';') + " AND fixture_visit(f.id);";
-                Bind(scan, [("$client", QueryCredential.Id), ("$roots", $"[{root.Id}]"), ("$match", "\"common\"")]);
+                Bind(scan, [("$client", QueryCredential.Id), ("$roots", $"[{root.Id}]"),
+                    ("$files", $"[{string.Join(',', Enumerable.Range(1, 20_000))}]"), ("$match", "\"common\"")]);
                 return await scan.ExecuteScalarAsync(token);
             }, stop.Token));
         Assert.Equal(stop.Token, cancelled.CancellationToken);

@@ -593,9 +593,12 @@ integrity check verifies the index against the base table.
 LFI-075 joins MATCH rowids through `file_contents`, `file_entries`, `index_roots`,
 and `client_root_grants`, filtering on current revision, eligibility, exclusions,
 cache state, visible generation, and current content grants in the ranking
-snapshot. It binds quoted literal expressions, ranks by scoped BM25 then file ID,
-and reads text only for bounded page snippets/witnesses. Before releasing data,
-the service checks live access and rechecks stored content and authorization.
+snapshot. It bounds and live-verifies the full eligible file inventory before
+ranking, then restricts statistics and MATCH to entries whose paths and stored
+text witnesses still match in the ranking snapshot. It binds quoted literal
+expressions, ranks by scoped BM25 then file ID, and reads page excerpts only
+after corpus verification. Before releasing data, the service checks stored
+content and authorization.
 
 To compute scoped document counts and average token length without reading
 corpus text, the service validates one packed FTS5 varint per eligible row

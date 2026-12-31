@@ -132,9 +132,10 @@ testing but are not part of any running process. No extraction runs yet.
 
 LFI-075 serves [indexed content search](docs/ipc-contracts.md#content-search)
 over authenticated query IPC, with literal FTS5 matching, grant-scoped rank,
-plain excerpts and revision-aware paging. Only synthetic tests seed extracted
-text today; production results require #45. Metadata search and raw file reads
-are still unwired. This does not complete Phase 7.
+plain excerpts and revision-aware paging after live verification of the bounded
+corpus. Oversized corpora fail closed. Only synthetic tests seed extracted text
+today; production results require #45. Metadata search and raw file reads are
+still unwired. This does not complete Phase 7.
 
 `McpServer` fails explicitly until Phase 8.
 

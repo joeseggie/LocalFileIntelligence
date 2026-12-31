@@ -6,6 +6,7 @@ namespace LocalFileIntelligence.Application.Search;
 public static class ContentSearchLimits
 {
     public const int MaximumPhrases = 32;
+    public const int MaximumLiveCandidates = 16_384;
 }
 
 public sealed record ContentSearchRequest(string Query, IReadOnlyList<long>? RootIds, int Limit, int Offset,
@@ -26,10 +27,11 @@ public abstract record ContentSearchOutcome
     public sealed record Failure(ContentSearchIssue Issue, ContentSearchScope? Scope = null) : ContentSearchOutcome;
 }
 
-public readonly record struct ContentCorpus(long ClientId, IReadOnlyList<long> RootIds);
+public readonly record struct ContentCorpus(long ClientId, IReadOnlyList<long> RootIds, IReadOnlyList<long> FileIds);
 public readonly record struct RankedContent(long FileId, long RootId, double Rank);
 public readonly record struct ExcerptRange(int StartByte, int EndByte);
 public sealed record StoredContent(long Revision, string Text, string Extractor, string Version, string ExtractedAt, long Units);
+public sealed record StoredContentCandidate(long FileId, int Bytes, StoredContent Content);
 
 // Each read callback observes one committed snapshot and must not perform native filesystem probes.
 public interface IContentSearchStore
@@ -41,10 +43,11 @@ public interface IContentSearchSnapshot
 {
     IDirectoryBrowseSnapshot Paths { get; }
     Task<IReadOnlyList<IpcRootGrant>?> ReadGrantsAsync(IpcCredential credential, CancellationToken token);
+    Task<IReadOnlyList<BrowseEntry>> ReadEligibleEntriesAsync(ContentCorpus corpus, CancellationToken token);
+    Task<IReadOnlyList<StoredContentCandidate>?> ReadContentSourcesAsync(ContentCorpus corpus, int maximumBytes,
+        CancellationToken token);
     Task<IReadOnlyList<RankedContent>> RankAsync(ContentCorpus corpus, IReadOnlyList<string> phrases, int offset,
         int take, CancellationToken token);
-    Task<int?> ReadSizeAsync(ContentCorpus corpus, long fileId, CancellationToken token);
-    Task<StoredContent> ReadTextAsync(ContentCorpus corpus, long fileId, CancellationToken token);
     Task<ExcerptRange> ReadExcerptRangeAsync(ContentCorpus corpus, long fileId, string expression, CancellationToken token);
 }
 

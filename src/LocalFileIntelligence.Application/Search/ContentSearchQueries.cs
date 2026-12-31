@@ -11,7 +11,7 @@ public sealed class ContentSearchQueries(IContentSearchStore store, IBrowsePathV
 {
     private const int MaximumExpressionBytes = 4_224;
     private const int MaximumOffset = 10_000;
-    private const int MaximumComponents = 16_384;
+    private const int MaximumComponents = 65_536;
     private const int MaximumPathCharacters = 256 * 1024;
     private const int MaximumTextWorkBytes = 24 * 1024 * 1024;
     private static readonly UTF8Encoding StrictUtf8 = new(false, true);
@@ -144,10 +144,11 @@ public sealed class ContentSearchQueries(IContentSearchStore store, IBrowsePathV
             return Reject(ContentSearchIssue.Busy);
         }
 
-        ContentCorpus corpus = new(credential.Id, eligible);
+        ContentCorpus corpus = new(credential.Id, eligible, []);
         if (roots.Length == 0)
         {
-            return new PreparedPage(scope, corpus, registrations, [], revision, Partial: false, More: false);
+            return new PreparedPage(scope, corpus, registrations, [], [], new Dictionary<long, ContentWitness>(), revision,
+                Partial: false);
         }
 
         var phrases = QuotePhrases(request.Query);
@@ -158,74 +159,85 @@ public sealed class ContentSearchQueries(IContentSearchStore store, IBrowsePathV
 
         if (eligible.Count == 0 || phrases.Length == 0)
         {
-            return new PreparedPage(scope, corpus, registrations, [], revision, partial, More: false);
+            return new PreparedPage(scope, corpus, registrations, [], phrases, new Dictionary<long, ContentWitness>(),
+                revision, partial);
         }
 
-        int take = request.Offset < MaximumOffset ? Math.Min(request.Limit, MaximumOffset - request.Offset) : request.Limit;
-        var ranked = await snapshot.RankAsync(corpus, phrases, request.Offset, take + 1, token).ConfigureAwait(false);
-        string expression = string.Join(' ', phrases);
-        List<PreparedMatch?> matches = [];
         Dictionary<long, RootExclusionRules> exclusions = [];
-        int prepBytes = MaximumTextWorkBytes, releaseBytes = MaximumTextWorkBytes, pathCharacters = MaximumPathCharacters;
-        bool more = ranked.Count > take;
-        foreach (RankedContent hit in ranked.Take(take))
+        List<PreparedEntry> entries = [];
+        int pathCharacters = MaximumPathCharacters;
+        IReadOnlyList<BrowseEntry> eligibleEntries = await snapshot.ReadEligibleEntriesAsync(corpus, token).ConfigureAwait(false);
+        if (eligibleEntries.Count > ContentSearchLimits.MaximumLiveCandidates)
+        {
+            return Reject(ContentSearchIssue.TooLarge, scope);
+        }
+
+        foreach (BrowseEntry entry in eligibleEntries)
         {
             token.ThrowIfCancellationRequested();
-            BrowseRoot root = registrations[hit.RootId].Root;
-            var leaf = await snapshot.Paths.FindEntryAsync(hit.FileId, [hit.RootId], token).ConfigureAwait(false)
-                ?? throw new InvalidDataException("An eligible search file is missing.");
-            if (!exclusions.TryGetValue(hit.RootId, out var rules))
+            BrowseRoot root = registrations[entry.RootId].Root;
+            if (!exclusions.TryGetValue(entry.RootId, out var rules))
             {
-                rules = await snapshot.Paths.ReadExclusionsAsync(hit.RootId, token).ConfigureAwait(false);
-                exclusions.Add(hit.RootId, rules);
+                rules = await snapshot.Paths.ReadExclusionsAsync(entry.RootId, token).ConfigureAwait(false);
+                exclusions.Add(entry.RootId, rules);
             }
 
             IReadOnlyList<BrowsePathComponent>? chain;
             try
             {
-                chain = await DirectoryBrowseQueries.ReadChainAsync(snapshot.Paths, root, rules, leaf.Path,
-                    leaf, allowExcludedLeaf: false, token).ConfigureAwait(false);
+                chain = await DirectoryBrowseQueries.ReadChainAsync(snapshot.Paths, root, rules, entry.Path,
+                    entry, allowExcludedLeaf: false, token).ConfigureAwait(false);
             }
             catch (DirectoryBrowseQueries.PathLimitException)
             {
-                more = true;
-                break;
+                return Reject(ContentSearchIssue.TooLarge, scope);
             }
 
             if (chain is null)
             {
-                matches.Add(null);
+                partial = true;
                 continue;
             }
 
             int pathCost = chain.Sum(static item => item.Path.Length + item.ParentKey.Length);
-            int bytes = await snapshot.ReadSizeAsync(corpus, hit.FileId, token).ConfigureAwait(false)
-                ?? throw new InvalidDataException("An eligible search file has no text.");
-            // Text reads and digest passes occur in both snapshots; preparation also reads and tokenizes the excerpt source.
-            int prepareCost = bytes * 4, releaseCost = bytes * 2;
-            if (prepareCost > prepBytes || releaseCost > releaseBytes || pathCost > pathCharacters)
+            if (pathCost > pathCharacters)
             {
-                more = true;
-                break;
+                return Reject(ContentSearchIssue.TooLarge, scope);
             }
 
-            prepBytes -= prepareCost;
-            releaseBytes -= releaseCost;
             pathCharacters -= pathCost;
-            var content = await snapshot.ReadTextAsync(corpus, hit.FileId, token).ConfigureAwait(false);
-            byte[] source = EncodeContent(content, bytes);
-            var witness = Witness(content, source);
-            if (witness.Revision != leaf.Revision)
+            entries.Add(new(entry, chain));
+        }
+
+        corpus = corpus with { FileIds = entries.Select(static entry => entry.Entry.Id).ToArray() };
+        IReadOnlyList<StoredContentCandidate>? sources = await snapshot.ReadContentSourcesAsync(corpus,
+            MaximumTextWorkBytes, token).ConfigureAwait(false);
+        if (sources is null)
+        {
+            return Reject(ContentSearchIssue.TooLarge, scope);
+        }
+
+        if (sources.Count != entries.Count)
+        {
+            throw new InvalidDataException("The eligible search corpus changed within its read snapshot.");
+        }
+
+        Dictionary<long, PreparedEntry> entriesById = entries.ToDictionary(static entry => entry.Entry.Id);
+        Dictionary<long, ContentWitness> witnesses = [];
+        foreach (StoredContentCandidate source in sources)
+        {
+            byte[] bytes = EncodeContent(source.Content, source.Bytes);
+            ContentWitness witness = Witness(source.FileId, source.Content, bytes);
+            if (!entriesById.TryGetValue(source.FileId, out PreparedEntry? entry)
+                || entry.Entry.Revision != witness.Revision)
             {
                 throw new InvalidDataException("A search file and its content have different revisions.");
             }
 
-            ExcerptRange range = await snapshot.ReadExcerptRangeAsync(corpus, hit.FileId, expression, token).ConfigureAwait(false);
-            matches.Add(new(new(hit.FileId, hit.RootId, leaf.Path, leaf.Revision, ContentExcerpt.Window(source, range), hit.Rank),
-                chain, witness));
+            witnesses.Add(source.FileId, witness);
         }
 
-        return new PreparedPage(scope, corpus, registrations, matches, revision, partial, more);
+        return new PreparedPage(scope, corpus, registrations, entries, phrases, witnesses, revision, partial);
     }
 
     private async Task<ContentSearchOutcome> VerifyAndFinishAsync(PreparedPage basis, IpcCredential credential,
@@ -246,54 +258,52 @@ public sealed class ContentSearchQueries(IContentSearchStore store, IBrowsePathV
             }
         }
 
-        List<PreparedMatch> verified = [];
-        int consumed = 0;
-        bool more = basis.More, partial = basis.Partial;
-        foreach (PreparedMatch? candidate in basis.Matches)
+        HashSet<long> verified = [];
+        bool partial = basis.Partial;
+        foreach (PreparedEntry candidate in basis.Entries)
         {
-            bool include = false;
-            if (candidate is not null)
+            var state = await ProbeAsync(basis.Roots[candidate.Entry.RootId].Root, candidate.Chain).ConfigureAwait(false);
+            if (state is null)
             {
-                var state = await ProbeAsync(basis.Roots[candidate.Match.RootId].Root, candidate.Chain).ConfigureAwait(false);
-                if (state is null)
-                {
-                    more = true;
-                    break;
-                }
-
-                if (state is BrowseProbeState.RootUnavailable or BrowseProbeState.Busy)
-                {
-                    return ProbeFailure(state);
-                }
-
-                if (state == BrowseProbeState.Verified)
-                {
-                    if (!tryFit(candidate.Match))
-                    {
-                        more = true;
-                        break;
-                    }
-
-                    verified.Add(candidate);
-                    include = true;
-                }
+                return new ContentSearchOutcome.Failure(ContentSearchIssue.TooLarge, basis.Scope);
             }
 
-            partial |= !include;
-            consumed++;
+            if (state is BrowseProbeState.RootUnavailable or BrowseProbeState.Busy)
+            {
+                return ProbeFailure(state);
+            }
+
+            if (state == BrowseProbeState.Verified)
+            {
+                verified.Add(candidate.Entry.Id);
+            }
+            else
+            {
+                partial = true;
+            }
         }
 
-        int next = request.Offset + consumed;
-        if (more && (consumed == 0 || next > MaximumOffset))
+        FinalPage? page = await store.ReadAsync((snapshot, ct) =>
+            RecheckRankAndReadAsync(snapshot, basis, credential, request, tryFit, verified, partial, ct), token)
+            .ConfigureAwait(false);
+        if (page is null)
+        {
+            return new ContentSearchOutcome.Failure(ContentSearchIssue.Busy);
+        }
+
+        if (page.TooLarge)
         {
             return new ContentSearchOutcome.Failure(ContentSearchIssue.TooLarge, basis.Scope);
         }
 
-        var fresh = await store.ReadAsync((snapshot, ct) => RecheckAsync(snapshot, basis, credential, verified, ct), token)
-            .ConfigureAwait(false);
-        return fresh is null ? new ContentSearchOutcome.Failure(ContentSearchIssue.Busy)
-            : new ContentSearchOutcome.Page(fresh, more ? next : null, basis.Revision, partial || fresh.Count != verified.Count,
-                basis.Scope);
+        int next = request.Offset + page.Consumed;
+        if (page.More && (page.Consumed == 0 || next > MaximumOffset))
+        {
+            return new ContentSearchOutcome.Failure(ContentSearchIssue.TooLarge, basis.Scope);
+        }
+
+        return new ContentSearchOutcome.Page(page.Matches, page.More ? next : null, basis.Revision, page.Partial,
+            basis.Scope);
 
         async Task<BrowseProbeState?> ProbeAsync(BrowseRoot root, IReadOnlyList<BrowsePathComponent> chain)
         {
@@ -318,15 +328,15 @@ public sealed class ContentSearchQueries(IContentSearchStore store, IBrowsePathV
 
         ContentSearchOutcome.Failure ProbeFailure(BrowseProbeState? state) => state switch
         {
-            null => new(ContentSearchIssue.TooLarge, basis.Scope),
             BrowseProbeState.RootUnavailable => new(ContentSearchIssue.Unavailable, ExplicitFailureScope(basis.Scope, request)),
             BrowseProbeState.Busy => new(ContentSearchIssue.Busy),
             _ => throw new InvalidOperationException("The root content probe returned an invalid state."),
         };
     }
 
-    private async Task<List<ContentSearchMatch>?> RecheckAsync(IContentSearchSnapshot snapshot, PreparedPage basis,
-        IpcCredential credential, IReadOnlyList<PreparedMatch> emitted, CancellationToken token)
+    private async Task<FinalPage?> RecheckRankAndReadAsync(IContentSearchSnapshot snapshot, PreparedPage basis,
+        IpcCredential credential, ContentSearchRequest request, Func<ContentSearchMatch, bool> tryFit,
+        IReadOnlySet<long> verified, bool partial, CancellationToken token)
     {
         var grants = await snapshot.ReadGrantsAsync(credential, token).ConfigureAwait(false);
         if (grants is null)
@@ -350,49 +360,136 @@ public sealed class ContentSearchQueries(IContentSearchStore store, IBrowsePathV
 
         List<ContentSearchMatch> fresh = [];
         Dictionary<long, RootExclusionRules> exclusions = [];
-        foreach (PreparedMatch candidate in emitted)
+        Dictionary<long, IReadOnlyList<BrowsePathComponent>> chains = [];
+        IReadOnlyList<BrowseEntry> currentEntries = await snapshot.ReadEligibleEntriesAsync(basis.Corpus, token)
+            .ConfigureAwait(false);
+        if (currentEntries.Count > ContentSearchLimits.MaximumLiveCandidates)
         {
-            var match = candidate.Match;
-            if (await snapshot.ReadSizeAsync(basis.Corpus, match.FileId, token).ConfigureAwait(false) != candidate.Witness.Bytes
-                || await snapshot.Paths.FindEntryAsync(match.FileId, [match.RootId], token).ConfigureAwait(false) is not { } leaf
-                || leaf.Revision != match.Revision)
+            return null;
+        }
+
+        Dictionary<long, BrowseEntry> entriesById = currentEntries.ToDictionary(static entry => entry.Id);
+        foreach (PreparedEntry candidate in basis.Entries)
+        {
+            token.ThrowIfCancellationRequested();
+            BrowseEntry prior = candidate.Entry;
+            if (!verified.Contains(prior.Id))
             {
                 continue;
             }
 
-            if (!exclusions.TryGetValue(match.RootId, out var rules))
+            if (!entriesById.TryGetValue(prior.Id, out BrowseEntry? leaf) || prior != leaf)
             {
-                rules = await snapshot.Paths.ReadExclusionsAsync(match.RootId, token).ConfigureAwait(false);
-                exclusions.Add(match.RootId, rules);
+                partial = true;
+                continue;
+            }
+
+            if (!exclusions.TryGetValue(prior.RootId, out var rules))
+            {
+                rules = await snapshot.Paths.ReadExclusionsAsync(prior.RootId, token).ConfigureAwait(false);
+                exclusions.Add(prior.RootId, rules);
             }
 
             IReadOnlyList<BrowsePathComponent>? chain;
             try
             {
-                chain = await DirectoryBrowseQueries.ReadChainAsync(snapshot.Paths, roots[match.RootId], rules, leaf.Path,
+                chain = await DirectoryBrowseQueries.ReadChainAsync(snapshot.Paths, roots[prior.RootId], rules, leaf.Path,
                     leaf, allowExcludedLeaf: false, token).ConfigureAwait(false);
             }
             catch (DirectoryBrowseQueries.PathLimitException)
             {
+                partial = true;
                 continue;
             }
 
             if (chain is null || !SameChain(candidate.Chain, chain))
             {
+                partial = true;
                 continue;
             }
 
-            ContentWitness before = candidate.Witness;
-            StoredContent text = await snapshot.ReadTextAsync(basis.Corpus, match.FileId, token).ConfigureAwait(false);
-            if (before.Revision == text.Revision && before.Extractor == text.Extractor && before.Version == text.Version
-                && before.ExtractedAt == text.ExtractedAt && before.Units == text.Units
-                && before.Digest.AsSpan().SequenceEqual(SHA256.HashData(EncodeContent(text, before.Bytes))))
-            {
-                fresh.Add(match);
-            }
+            chains.Add(prior.Id, chain);
         }
 
-        return fresh;
+        long[] verifiedIds = chains.Keys.Order().ToArray();
+        ContentCorpus verifiedCorpus = basis.Corpus with { FileIds = verifiedIds };
+        IReadOnlyList<StoredContentCandidate>? sources = await snapshot.ReadContentSourcesAsync(verifiedCorpus,
+            MaximumTextWorkBytes, token).ConfigureAwait(false);
+        if (sources is null)
+        {
+            return new([], 0, partial, More: false, TooLarge: true);
+        }
+
+        if (sources.Count != verifiedIds.Length)
+        {
+            throw new InvalidDataException("The verified search corpus changed within its read snapshot.");
+        }
+
+        Dictionary<long, StoredContentCandidate> sourcesById = [];
+        foreach (StoredContentCandidate source in sources)
+        {
+            byte[] bytes = EncodeContent(source.Content, source.Bytes);
+            ContentWitness witness = Witness(source.FileId, source.Content, bytes);
+            if (!basis.Witnesses.TryGetValue(source.FileId, out ContentWitness? original)
+                || !original.Matches(witness))
+            {
+                partial = true;
+                chains.Remove(source.FileId);
+                continue;
+            }
+
+            sourcesById.Add(source.FileId, source);
+        }
+
+        long[] liveIds = chains.Keys.Order().ToArray();
+        ContentCorpus corpus = basis.Corpus with { FileIds = liveIds };
+        int take = request.Offset < MaximumOffset ? Math.Min(request.Limit, MaximumOffset - request.Offset) : request.Limit;
+        IReadOnlyList<RankedContent> ranked = basis.Phrases.Count == 0 || liveIds.Length == 0
+            ? [] : await snapshot.RankAsync(corpus, basis.Phrases, request.Offset, take + 1, token).ConfigureAwait(false);
+        bool more = ranked.Count > take;
+        int prepBytes = MaximumTextWorkBytes, releaseBytes = MaximumTextWorkBytes, pathCharacters = MaximumPathCharacters;
+        int consumed = 0;
+        string expression = string.Join(' ', basis.Phrases);
+        foreach (RankedContent hit in ranked.Take(take))
+        {
+            token.ThrowIfCancellationRequested();
+            IReadOnlyList<BrowsePathComponent> chain = chains[hit.FileId];
+            BrowseEntry leaf = chain[^1].Entry ?? throw new InvalidDataException("A verified search path has no leaf entry.");
+            int pathCost = chain.Sum(static item => item.Path.Length + item.ParentKey.Length);
+            StoredContentCandidate sourceContent = sourcesById[hit.FileId];
+            int bytes = sourceContent.Bytes;
+            int prepareCost = checked(bytes * 4), releaseCost = checked(bytes * 2);
+            if (prepareCost > prepBytes || releaseCost > releaseBytes || pathCost > pathCharacters)
+            {
+                more = true;
+                break;
+            }
+
+            prepBytes -= prepareCost;
+            releaseBytes -= releaseCost;
+            pathCharacters -= pathCost;
+            StoredContent content = sourceContent.Content;
+            if (content.Revision != leaf.Revision)
+            {
+                throw new InvalidDataException("A search file and its content have different revisions.");
+            }
+
+            byte[] source = EncodeContent(content, bytes);
+            ExcerptRange range = await snapshot.ReadExcerptRangeAsync(corpus, hit.FileId, expression, token)
+                .ConfigureAwait(false);
+            ContentSearchMatch match = new(hit.FileId, hit.RootId, leaf.Path, leaf.Revision,
+                ContentExcerpt.Window(source, range), hit.Rank);
+            if (!tryFit(match))
+            {
+                more = true;
+                break;
+            }
+
+            fresh.Add(match);
+            consumed++;
+        }
+
+        return new(fresh, consumed, partial, more);
     }
 
     private static string[]? QuotePhrases(string query)
@@ -445,8 +542,9 @@ public sealed class ContentSearchQueries(IContentSearchStore store, IBrowsePathV
         return source;
     }
 
-    private static ContentWitness Witness(StoredContent text, ReadOnlySpan<byte> source) =>
-        new(text.Revision, text.Extractor, text.Version, text.ExtractedAt, text.Units, source.Length, SHA256.HashData(source));
+    private static ContentWitness Witness(long fileId, StoredContent text, ReadOnlySpan<byte> source) =>
+        new(fileId, text.Revision, text.Extractor, text.Version, text.ExtractedAt, text.Units, source.Length,
+            SHA256.HashData(source));
 
     private static bool SameRoot(BrowseRoot before, BrowseRoot after) =>
         before.Registration.Path == after.Registration.Path
@@ -475,9 +573,16 @@ public sealed class ContentSearchQueries(IContentSearchStore store, IBrowsePathV
     private sealed record Rejected(ContentSearchOutcome.Failure Failure) : Preparation;
     private sealed record RootBasis(BrowseRoot Root, bool Eligible);
     private sealed record PreparedPage(ContentSearchScope Scope, ContentCorpus Corpus,
-        IReadOnlyDictionary<long, RootBasis> Roots, IReadOnlyList<PreparedMatch?> Matches, long Revision,
-        bool Partial, bool More) : Preparation;
-    private sealed record PreparedMatch(ContentSearchMatch Match, IReadOnlyList<BrowsePathComponent> Chain, ContentWitness Witness);
-    private sealed record ContentWitness(long Revision, string Extractor, string Version, string ExtractedAt, long Units,
-        int Bytes, byte[] Digest);
+        IReadOnlyDictionary<long, RootBasis> Roots, IReadOnlyList<PreparedEntry> Entries, IReadOnlyList<string> Phrases,
+        IReadOnlyDictionary<long, ContentWitness> Witnesses, long Revision, bool Partial) : Preparation;
+    private sealed record PreparedEntry(BrowseEntry Entry, IReadOnlyList<BrowsePathComponent> Chain);
+    private sealed record FinalPage(IReadOnlyList<ContentSearchMatch> Matches, int Consumed, bool Partial, bool More,
+        bool TooLarge = false);
+    private sealed record ContentWitness(long FileId, long Revision, string Extractor, string Version, string ExtractedAt,
+        long Units, int Bytes, byte[] Digest)
+    {
+        public bool Matches(ContentWitness other) => FileId == other.FileId && Revision == other.Revision
+            && Extractor == other.Extractor && Version == other.Version && ExtractedAt == other.ExtractedAt
+            && Units == other.Units && Bytes == other.Bytes && Digest.AsSpan().SequenceEqual(other.Digest);
+    }
 }

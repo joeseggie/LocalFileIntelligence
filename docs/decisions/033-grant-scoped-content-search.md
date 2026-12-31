@@ -34,15 +34,30 @@ Windows adapter proves live access. Desktop and MCP acquire no new data path.
    are not supported. The bundled tokenizer may drop punctuation-only phrases
    and equate case/diacritic variants; distinct spellings remain distinct scoring
    phrases. Check the 32-chunk/4,224-byte expression limit after authorization.
-3. Use a single eligibility predicate for corpus statistics, document
-   frequencies, and combined MATCH. The corpus contains eligible indexed files
-   at their current extraction revision, cached above the visibility floor and
-   outside exclusions. Read one validated token-count varint per document from
-   `file_contents_fts_docsize` under the same snapshot. This is a read-only
-   exception for the locked FTS5 configuration, not a general shadow-table API.
-   MATCH drives row lookups for frequencies, ranking and snippets; statistics
-   use relational row metadata and never load corpus text.
-4. Compute SQLite-style BM25 from those scoped statistics and per-hit FTS5
+3. In the initial snapshot, collect every eligible file in the authorized roots,
+   above the visibility floor, outside exclusions, and at its current extraction
+   revision. Bound the inventory to 16,384 files and its extracted UTF-8 text to
+   24 MiB; exceeding either bound returns `SIZE_LIMIT_EXCEEDED` without ranking.
+   Capture a digest and extraction witness for every inventory row under this
+   snapshot. The snapshot performs no native filesystem probes.
+4. After closing the initial reader, prove every contributing root binding and
+   every inventory file's exact path chain using the shared two-slot native
+   verifier. The leaf opens with read-data/attributes and read/write/delete
+   sharing, rejects reparse/recall, and checks file ID, size, timestamps and
+   NTFS change time without reading bytes. Unverified files are omitted before
+   any scoring or paging and set `partial`, independent of whether they match
+   the query. A probe or component budget exhaustion withholds the whole page.
+5. In a separate short read snapshot, recheck grants, root binding/eligibility,
+   policy, cache and floor, then every verified entry's path and revision and
+   every extracted-text witness. Files that changed are omitted before ranking
+   and set `partial`. Only the remaining live-verified file IDs may contribute
+   to document frequencies, corpus statistics, MATCH, ranking, excerpts or
+   continuation. Read one validated token-count varint per document from
+   `file_contents_fts_docsize` under this snapshot. This is a read-only exception
+   for the locked FTS5 configuration, not a general shadow-table API. BM25
+   statistics use relational row metadata; the separate bounded witness pass
+   reads text only to hash and verify the corpus before ranking.
+6. Compute SQLite-style BM25 from those scoped statistics and per-hit FTS5
    token and occurrence counts. Iterate phrase positions without materializing
    an array of every occurrence. Lower (more negative) ranks are better; equal
    ranks sort by ascending file ID. Retain at most the offset, page limit and
@@ -52,21 +67,12 @@ Windows adapter proves live access. Desktop and MCP acquire no new data path.
    never add or interpret marker text. Do not call stock `snippet()`, which
    rescans all occurrences per candidate window and did not return within the
    dense maximum-size trial. Each text-work phase is capped at 24 MiB, including
-   full-text, tokenizer and digest passes and the reserved
-   release witness. Fit the actual escaped structured and duplicate-text copies
-   within 248 KiB. No extracted text, query, path, or witness goes to diagnostics.
-5. After closing the initial reader, prove every contributing root binding and
-   the exact candidate path chain using the shared two-slot native verifier.
-   The leaf opens with read-data/attributes and read/write/delete sharing,
-   rejects reparse/recall, and checks file ID, size, timestamps and NTFS change
-   time without reading bytes. Unverified leaves consume their slots and set
-   `partial`; roots no longer proved cannot contribute to a released result.
-6. In a separate short read recheck grants, root binding/eligibility, policy,
-   cache and floor, then the candidate chain, entry revision, content revision,
-   provenance, size and digest of the same stored text. Ignore ordinary
-   root-wide index-revision churn within a request. The dispatcher rechecks
-   the credential and content grants after encoding for **every** contributing
-   or counted root, even if it supplies only statistics or affects paging.
+   full-text, tokenizer and digest passes. Fit the actual escaped structured and
+   duplicate-text copies within 248 KiB. No extracted text, query, path, or
+   witness goes to diagnostics. Ignore ordinary root-wide index-revision churn
+   within a request. The dispatcher rechecks the credential and content grants
+   after encoding for **every** contributing or counted root, even if it supplies
+   only statistics or affects paging.
 
 ### Paging and failures
 
@@ -75,9 +81,9 @@ Use `limit` 1–100 (default 25) and `offset` 0–10,000 (default 0).
 unchanged explicit roots, terms and revision for consistent traversal. The
 revision sum is not a grant fingerprint: equal-sum implicit scope changes can
 go undetected between requests. Omitting the revision makes offsets best
-effort. `nextOffset` consumes ranked slots checked, including stale omissions,
-but never a candidate deferred for bytes or deterministic work limits. An
-empty `partial` page can advance past checked omissions before a deferred hit.
+effort. `nextOffset` consumes only live-verified ranked slots, never a candidate
+deferred for bytes or deterministic work limits. An empty `partial` page can
+advance only when a live-verified hit was checked before a deferred hit.
 If more candidates remain and no slot was consumed or the next offset exceeds
 10,000, return `SIZE_LIMIT_EXCEEDED` rather than skip a hit.
 
@@ -89,7 +95,7 @@ If more candidates remain and no slot was consumed or the next offset exceeds
 | Known unavailable explicit root or lost contributing binding | `SERVICE_UNAVAILABLE`, one explicit root or the aggregate |
 | No content scope | Empty aggregate at revision 0 after the revision check; no MATCH |
 | Revision, grant, policy or visibility fence changed; budget/permit/reader contention | Retryable `INDEX_BUSY`, no data |
-| Query shape, atomic item, or advancing-offset limit | `SIZE_LIMIT_EXCEEDED`, affected content scope |
+| Query shape, corpus file/text-work, atomic item, or advancing-offset limit | `SIZE_LIMIT_EXCEEDED`, affected content scope |
 | Native API, index integrity, or other store fault | Redacted `SERVICE_UNAVAILABLE`, no fallback score or page |
 
 Two concurrent searches may each hold at most one reader, and release it before
@@ -117,7 +123,10 @@ native error text.
 
 Result data, scores and paging caps ignore unauthorized inventory; shared posting
 lists, SQLite and NTFS contention still affect timing and can cause deadlines.
-The rank describes the eligible indexed snapshot, not a live filesystem census.
+The rank describes the bounded, live-verified indexed corpus snapshot. Corpora
+larger than the file or text-work bounds fail closed rather than rank an
+unverified subset. The historical 100,000-file benchmark predates this
+verification requirement and is not a current search performance claim.
 SQLite, NTFS and the final IPC grant checks are point-in-time fences, not one
 atomic transaction. Compatible opens can still trigger on-access scanning.
 The [synthetic baseline](../development-guide.md#synthetic-content-search-baseline)

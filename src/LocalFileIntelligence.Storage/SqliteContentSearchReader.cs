@@ -40,18 +40,33 @@ internal sealed class SqliteContentSearchReader(SqliteConnectionFactory factory,
         """;
     private const string Eligible =
         $"f.root_id IN (SELECT value FROM json_each($roots)) AND ({EligibleRoot}) AND ({EligibleFile})";
+    private static readonly string EligibleEntriesSql =
+        """
+        SELECT f.id, f.root_id, f.relative_path, f.path_key, f.parent_path_key, f.name, f.extension, f.entry_type, f.size_bytes,
+            f.volume_file_identity, f.indexing_status, f.is_deleted, f.last_seen_generation, f.revision,
+            f.created_at_fs, f.modified_at_fs, f.last_indexed_at, f.extraction_status, f.ntfs_change_time_ticks
+        FROM file_entries AS f
+        """ + EligibleJoins + $"""
+        WHERE ({Eligible})
+        ORDER BY f.root_id, f.id
+        LIMIT {ContentSearchLimits.MaximumLiveCandidates + 1};
+        """;
     private const string MatchJoins =
         $"""
         FROM file_contents_fts
         CROSS JOIN file_entries AS f ON f.id = file_contents_fts.rowid
         {EligibleJoins}
         WHERE file_contents_fts MATCH $match AND ({Eligible})
+          AND f.id IN (SELECT value FROM json_each($files))
         """;
-    private const string ContentRow =
+    private static readonly string ContentSourcesSql =
         $"""
+        SELECT f.id, octet_length(c.extracted_text), c.file_revision, c.extracted_text, c.extractor,
+            c.extractor_version, c.extracted_at, c.content_length
         FROM file_entries AS f
         {EligibleJoins}
-        WHERE f.id = $file AND ({Eligible})
+        WHERE ({Eligible}) AND f.id IN (SELECT value FROM json_each($files))
+        ORDER BY f.id;
         """;
 
     internal const string StatisticsSql =
@@ -63,7 +78,8 @@ internal sealed class SqliteContentSearchReader(SqliteConnectionFactory factory,
         CROSS JOIN file_entries AS f ON f.root_id = r.id
         {ContentJoin}
         LEFT JOIN file_contents_fts_docsize AS d ON d.id = f.id
-        WHERE ({EligibleRoot}) AND ({EligibleFile});
+        WHERE ({EligibleRoot}) AND ({EligibleFile})
+          AND f.id IN (SELECT value FROM json_each($files));
         """;
     internal const string PhraseCountSql = $"SELECT count(*) {MatchJoins};";
     internal const string SnippetSql =
@@ -129,9 +145,60 @@ internal sealed class SqliteContentSearchReader(SqliteConnectionFactory factory,
         public Task<IReadOnlyList<IpcRootGrant>?> ReadGrantsAsync(IpcCredential credential, CancellationToken token) =>
             SqliteIpcAuthorizationReader.ReadCurrentGrantsAsync(connection, transaction, credential, token);
 
+        public async Task<IReadOnlyList<BrowseEntry>> ReadEligibleEntriesAsync(ContentCorpus corpus, CancellationToken token)
+        {
+            await using var command = CorpusCommand(EligibleEntriesSql, corpus);
+            await using var rows = await command.ExecuteReaderAsync(token).ConfigureAwait(false);
+            List<BrowseEntry> entries = [];
+            while (await rows.ReadAsync(token).ConfigureAwait(false))
+            {
+                token.ThrowIfCancellationRequested();
+                entries.Add(SqliteDirectoryBrowseReader.Snapshot.ReadEntry(rows));
+            }
+
+            return entries;
+        }
+
+        public async Task<IReadOnlyList<StoredContentCandidate>?> ReadContentSourcesAsync(ContentCorpus corpus,
+            int maximumBytes, CancellationToken token)
+        {
+            ArgumentOutOfRangeException.ThrowIfNegative(maximumBytes);
+            await using var command = CorpusCommand(ContentSourcesSql, corpus);
+            await using var rows = await command.ExecuteReaderAsync(token).ConfigureAwait(false);
+            List<StoredContentCandidate> sources = [];
+            int totalBytes = 0;
+            while (await rows.ReadAsync(token).ConfigureAwait(false))
+            {
+                token.ThrowIfCancellationRequested();
+                long length = rows.GetInt64(1);
+                if (length is < 0 or > SqliteFts5Metrics.MaximumTextBytes)
+                {
+                    throw new InvalidDataException("Stored extraction exceeds the search text ceiling.");
+                }
+
+                int bytes = (int)length;
+                totalBytes = checked(totalBytes + bytes);
+                if (totalBytes > maximumBytes)
+                {
+                    return null;
+                }
+
+                sources.Add(new(rows.GetInt64(0), bytes,
+                    new(rows.GetInt64(2), rows.GetString(3), rows.GetString(4), rows.GetString(5),
+                        rows.GetString(6), rows.GetInt64(7))));
+            }
+
+            return sources;
+        }
+
         public async Task<IReadOnlyList<RankedContent>> RankAsync(ContentCorpus corpus, IReadOnlyList<string> phrases,
             int offset, int take, CancellationToken token)
         {
+            if (corpus.FileIds.Count == 0)
+            {
+                return [];
+            }
+
             long start = Stopwatch.GetTimestamp();
             List<long> frequencies = new(phrases.Count);
             string roots = JsonSerializer.Serialize(corpus.RootIds);
@@ -233,30 +300,6 @@ internal sealed class SqliteContentSearchReader(SqliteConnectionFactory factory,
             return (documents, tokens);
         }
 
-        public async Task<int?> ReadSizeAsync(ContentCorpus corpus, long fileId, CancellationToken token)
-        {
-            await using var command = CorpusCommand($"SELECT octet_length(c.extracted_text) {ContentRow};", corpus);
-            command.Parameters.AddWithValue("$file", fileId);
-            return await command.ExecuteScalarAsync(token).ConfigureAwait(false) switch
-            {
-                null => null,
-                long size when size is >= 0 and <= SqliteFts5Metrics.MaximumTextBytes => (int)size,
-                _ => throw new InvalidDataException("Stored extraction exceeds the search text ceiling."),
-            };
-        }
-
-        public async Task<StoredContent> ReadTextAsync(ContentCorpus corpus, long fileId, CancellationToken token)
-        {
-            await using var command = CorpusCommand(
-                $"SELECT c.file_revision, c.extracted_text, c.extractor, c.extractor_version, c.extracted_at, c.content_length {ContentRow};",
-                corpus);
-            command.Parameters.AddWithValue("$file", fileId);
-            await using var row = await command.ExecuteReaderAsync(token).ConfigureAwait(false);
-            return await row.ReadAsync(token).ConfigureAwait(false)
-                ? new(row.GetInt64(0), row.GetString(1), row.GetString(2), row.GetString(3), row.GetString(4), row.GetInt64(5))
-                : throw new InvalidDataException("The matched extraction was not present in the search snapshot.");
-        }
-
         public async Task<ExcerptRange> ReadExcerptRangeAsync(ContentCorpus corpus, long fileId, string expression,
             CancellationToken token)
         {
@@ -288,6 +331,7 @@ internal sealed class SqliteContentSearchReader(SqliteConnectionFactory factory,
             command.CommandText = sql;
             command.Parameters.AddWithValue("$client", corpus.ClientId);
             command.Parameters.AddWithValue("$roots", roots ?? JsonSerializer.Serialize(corpus.RootIds));
+            command.Parameters.AddWithValue("$files", JsonSerializer.Serialize(corpus.FileIds));
             return command;
         }
     }
