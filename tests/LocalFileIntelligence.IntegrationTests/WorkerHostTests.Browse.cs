@@ -171,7 +171,6 @@ public sealed partial class WorkerHostTests
                 var check = stop.Token;
                 await AssertUnavailableAsync(QueryOperations.ListIndexRoots, new ListIndexRootsRequest { IncludeDisabled = true });
                 await AssertUnavailableAsync(QueryOperations.GetIndexStatus, new GetIndexStatusRequest());
-                await AssertUnavailableAsync(QueryOperations.SearchFiles, new SearchFilesRequest { Query = "synthetic" });
                 await AssertUnavailableAsync(QueryOperations.ReadFile, new ReadFileRequest { FileId = metadata.FileId });
                 await AssertUnavailableAsync(QueryOperations.FindDuplicates, new FindDuplicatesRequest());
                 await AssertUnavailableAsync(QueryOperations.GetRecentActivity, new GetRecentActivityRequest());

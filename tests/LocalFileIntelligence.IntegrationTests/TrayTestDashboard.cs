@@ -12,7 +12,7 @@ internal static class TrayTestDashboard
     internal static DashboardRefreshController Create(
         Func<CancellationToken, Task<DashboardReadOutcome>> read, TimeProvider clock, TrayTestDispatcher dispatcher,
         OwnerControlAdmission? admission = null) =>
-        new(read, clock, dispatcher.TryPost, admission ?? new OwnerControlAdmission());
+        new(read, clock, dispatcher.TryPost, admission ?? new OwnerControlAdmission(), new());
 
     internal static DashboardReadOutcome Ready(DashboardHealth health = DashboardHealth.Healthy) =>
         new(DashboardReadState.Ready, DashboardServicePhase.Idle, new()

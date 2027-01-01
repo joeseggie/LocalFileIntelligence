@@ -1,4 +1,4 @@
-# ADR-034: .NET 11 without an SDK pin
+# ADR-035: .NET 11 without an SDK pin
 
 Status: Accepted. Supersedes the runtime version and SDK selection in
 [ADR-002](002-dotnet-10.md).

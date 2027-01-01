@@ -308,6 +308,8 @@ internal sealed class IndexingWorker(
             ipc?.DecorateContentProbe?.Invoke(WindowsBrowsePathVerifier.VerifyContent) ?? WindowsBrowsePathVerifier.VerifyContent);
         var search = new ContentSearchHandler(new(new SqliteContentSearchReader(storage.Factory, scoreCheckpoint: ipc?.SearchScoreCheckpoint),
             contentVerifier, storage.Overlaps, clock, TimeSpan.FromTicks(defaultBrowseTicks)));
+        var metadataSearch = new MetadataSearchHandler(new(new SqliteMetadataSearchReader(storage.Factory, ipc?.MetadataReadCheckpoint),
+            verifier, storage.Overlaps, clock, TimeSpan.FromTicks(defaultBrowseTicks)));
         RootManagementWake rootWake = new();
         RootScanCancellation scanCancellation = new();
         using RootManagementHandler managedRoots = new(storage, health, rootWake, clock, indexingClock, ipc?.Roots, scanCancellation);
@@ -351,6 +353,7 @@ internal sealed class IndexingWorker(
         ValueTask<PipeReply> QueryAsync(PipeRequestContext context, IpcRequest request, CancellationToken token) =>
             request.Operation switch
             {
+                QueryOperations.SearchFiles => metadataSearch.ReadAsync(context, request, token),
                 QueryOperations.SearchContent => search.ReadAsync(context, request, token),
                 QueryOperations.ListIndexRoots or QueryOperations.ListDirectory or QueryOperations.GetDirectoryTree
                     or QueryOperations.GetFileMetadata => browse.ReadAsync(context, request, token),

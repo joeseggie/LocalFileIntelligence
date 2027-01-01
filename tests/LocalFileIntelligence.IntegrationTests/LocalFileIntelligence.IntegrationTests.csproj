@@ -7,6 +7,7 @@
     <PackageReference Include="CommunityToolkit.Mvvm" />
     <PackageReference Include="Microsoft.Data.Sqlite" />
     <PackageReference Include="Microsoft.NET.Test.Sdk" />
+    <PackageReference Include="ModelContextProtocol.Core" />
     <PackageReference Include="xunit" />
     <PackageReference Include="xunit.runner.visualstudio" PrivateAssets="all" />
     <Using Include="Xunit" />
@@ -14,6 +15,7 @@
   <ItemGroup>
     <ProjectReference Include="..\..\src\LocalFileIntelligence.Indexer\LocalFileIntelligence.Indexer.csproj" />
     <ProjectReference Include="..\..\src\LocalFileIntelligence.Infrastructure\LocalFileIntelligence.Infrastructure.csproj" />
+    <ProjectReference Include="..\..\src\LocalFileIntelligence.McpServer\LocalFileIntelligence.McpServer.csproj" />
     <ProjectReference Include="..\..\src\LocalFileIntelligence.OfficeParsing\LocalFileIntelligence.OfficeParsing.csproj" />
     <ProjectReference Include="..\..\src\LocalFileIntelligence.PdfParsing\LocalFileIntelligence.PdfParsing.csproj" />
     <ProjectReference Include="..\..\src\LocalFileIntelligence.Storage\LocalFileIntelligence.Storage.csproj" />
@@ -36,6 +38,8 @@
     <Compile Include="..\..\src\LocalFileIntelligence.Desktop\Tray\TrayLifecycle.cs" Link="Tray\TrayLifecycle.cs" />
     <Compile Include="..\..\src\LocalFileIntelligence.Desktop\Tray\TrayPolicy.cs" Link="Tray\TrayPolicy.cs" />
     <Compile Include="..\..\src\LocalFileIntelligence.Desktop\Explorer\DirectoryExplorerViewModel.cs" Link="Explorer\DirectoryExplorerViewModel.cs" />
+    <Compile Include="..\..\src\LocalFileIntelligence.Desktop\QueryInput.cs" Link="Desktop\QueryInput.cs" />
+    <Compile Include="..\..\src\LocalFileIntelligence.Desktop\Search\*.cs" Link="Search\%(Filename)%(Extension)" />
     <Compile Include="..\..\src\LocalFileIntelligence.Desktop\OwnerControlAdmission.cs" Link="OwnerControlAdmission.cs" />
     <Compile Include="..\..\src\LocalFileIntelligence.Desktop\Activity\ActivityController.cs" Link="Activity\ActivityController.cs" />
     <Compile Include="..\..\src\LocalFileIntelligence.Desktop\Activity\ActivityState.cs" Link="Activity\ActivityState.cs" />

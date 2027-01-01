@@ -446,7 +446,7 @@ public sealed partial class NamedPipeClientTests
             polling.TrySetResult();
             await Task.Delay(Timeout.InfiniteTimeSpan, token);
             return new(DashboardReadState.ServiceNotReachable);
-        }, clock, RunInline, admission);
+        }, clock, RunInline, admission, new());
         Channel<ActivityState> states = Channel.CreateUnbounded<ActivityState>();
         int clients = 0, probes = 0;
         OwnerActivityReader reader = new(() =>

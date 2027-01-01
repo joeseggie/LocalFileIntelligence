@@ -1,8 +1,11 @@
+using System.Diagnostics;
 using System.Globalization;
 using System.IO.Pipes;
+using System.Security.Principal;
 using LocalFileIntelligence.Application.Explorer;
 using LocalFileIntelligence.Application.Persistence;
 using LocalFileIntelligence.Contracts.V1;
+using LocalFileIntelligence.Infrastructure.Identity;
 using LocalFileIntelligence.Infrastructure.Ipc;
 using LocalFileIntelligence.Storage;
 using LocalFileIntelligence.WindowsService;
@@ -44,17 +47,38 @@ public sealed partial class WorkerHostTests
         TaskCompletionSource<PipeNames> bound = new(TaskCreationOptions.RunContinuationsAsynchronously);
         TaskCompletionSource<SqliteConnectionFactory> live = new(TaskCreationOptions.RunContinuationsAsynchronously);
         TaskCompletionSource started = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        using Process self = Process.GetCurrentProcess();
+        Guid instance = Guid.NewGuid();
+        SecurityIdentifier owner = new(WindowsServiceTokenFactsReader.ReadPrimaryUserSid());
         using CancellationTokenSource stop = new(TestTimeout);
         using StartupOutput output = new(started.SetResult);
         using StringWriter error = new(CultureInfo.InvariantCulture);
         Task<int> host = RunForegroundAsync(Data, output, error, stop.Token, new(
             BeforeMigration: (factory, _) => { live.SetResult(factory); return Task.CompletedTask; },
             Reconciliation: new(Disabled: true),
-            Ipc: new(NameSuffix: Guid.NewGuid(), Transport: new(Bound: bound.SetResult))));
+            Ipc: new(NameSuffix: instance, Transport: new(Bound: bound.SetResult))));
         try
         {
             PipeNames names = await bound.Task.WaitAsync(stop.Token);
             await started.Task.WaitAsync(stop.Token);
+            ISearchReader desktop = new DirectoryExplorerReader(() => new(owner, IpcEndpoint.Query, instance, self.SafeHandle, ReadFixtureCapability));
+            var files = await desktop.SearchFilesAsync(new()
+            {
+                Query = "search-leaf",
+                RootIds = [allowed],
+                Extensions = [".TXT"],
+            }, stop.Token);
+            Assert.Equal(ExplorerReadState.Ready, files.State);
+            var sourceFile = Assert.Single(Assert.IsType<SearchFilesResult>(files.Value).Entries);
+            var contents = await desktop.SearchContentAsync(new() { Query = queryText, RootIds = [allowed] }, stop.Token);
+            Assert.Equal(ExplorerReadState.Ready, contents.State);
+            var sourceText = Assert.Single(Assert.IsType<SearchContentResult>(contents.Value).Matches);
+            Assert.Equal((allowed, file, name, sourceFile.Revision), (sourceText.RootId, sourceText.FileId, sourceText.RelativePath, sourceText.Revision));
+            Assert.Equal((file, source), (sourceFile.FileId, sourceText.Excerpt));
+            var denied = await desktop.SearchContentAsync(new() { Query = queryText, RootIds = [metadata] }, stop.Token);
+            Assert.Equal(ExplorerReadState.AccessDenied, denied.State);
+            Assert.NotNull(denied.CorrelationId);
+
             string path = Path.Combine(selected, name);
             using (FileStream compatibleWriter = new(path, FileMode.Open, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete))
             {

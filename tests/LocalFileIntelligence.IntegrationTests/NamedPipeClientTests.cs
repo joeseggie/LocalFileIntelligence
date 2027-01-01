@@ -790,7 +790,8 @@ public sealed partial class NamedPipeClientTests
             typeof(OwnerSettingsClient), typeof(IOwnerSettingsClient), typeof(OwnerSettingsOutcome<>), typeof(OwnerSettingsStatus),
             typeof(ExclusionEdits), typeof(ExclusionDraftIssue), typeof(ExclusionDraftPreview), typeof(LocalSettingsEdits),
             typeof(OwnerActivityReader), typeof(OwnerActivityReadOutcome), typeof(OwnerActivityReadState),
-            typeof(DirectoryExplorerReader), typeof(IDirectoryExplorerReader), typeof(ExplorerReadResult<>), typeof(ExplorerReadState),
+            typeof(DirectoryExplorerReader), typeof(IDirectoryExplorerReader), typeof(ISearchReader),
+            typeof(ExplorerReadResult<>), typeof(ExplorerReadState),
             typeof(RootManagementClient), typeof(IRootManagementClient), typeof(RootControlOutcome<>), typeof(RootControlState),
         ];
         Type[] actual = typeof(NamedPipeClient).Assembly.GetExportedTypes()

@@ -350,7 +350,7 @@ public sealed class ContentSearchQueries(IContentSearchStore store, IBrowsePathV
             if (!grants.Any(grant => grant.RootId == prior.Root.Id && grant is { AllowsContent: true, RootEnabled: true })
                 || await snapshot.Paths.ReadRootAsync(prior.Root.Id, token).ConfigureAwait(false) is not { } now
                 || DirectoryBrowseQueries.Eligible(now, overlapsStorage) != prior.Eligible
-                || !SameRoot(prior.Root, now))
+                || !DirectoryBrowseQueries.SameRoot(prior.Root, now))
             {
                 return null;
             }
@@ -403,7 +403,7 @@ public sealed class ContentSearchQueries(IContentSearchStore store, IBrowsePathV
                 continue;
             }
 
-            if (chain is null || !SameChain(candidate.Chain, chain))
+            if (chain is null || !DirectoryBrowseQueries.SameChain(candidate.Chain, chain))
             {
                 partial = true;
                 continue;
@@ -546,24 +546,6 @@ public sealed class ContentSearchQueries(IContentSearchStore store, IBrowsePathV
     private static ContentWitness Witness(long fileId, StoredContent text, ReadOnlySpan<byte> source) =>
         new(fileId, text.Revision, text.Extractor, text.Version, text.ExtractedAt, text.Units, source.Length,
             SHA256.HashData(source));
-
-    private static bool SameRoot(BrowseRoot before, BrowseRoot after) =>
-        before.Registration.Path == after.Registration.Path
-        && before.Registration.VolumeIdentity == after.Registration.VolumeIdentity
-        && before.Registration.DirectoryIdentity == after.Registration.DirectoryIdentity
-        && before.Registration.PolicyRevision == after.Registration.PolicyRevision
-        && before.Registration.CacheState == after.Registration.CacheState
-        && before.VisibleGenerationFloor == after.VisibleGenerationFloor;
-
-    private static bool SameChain(IReadOnlyList<BrowsePathComponent> before, IReadOnlyList<BrowsePathComponent> after) =>
-        before.Count == after.Count && before.Zip(after, SameComponent).All(static same => same);
-
-    private static bool SameComponent(BrowsePathComponent a, BrowsePathComponent b) =>
-        a.RootId == b.RootId && a.Path == b.Path && a.Key == b.Key && a.ParentKey == b.ParentKey
-        && a.Name == b.Name && a.Type == b.Type && a.Identity == b.Identity && a.TraversalOnly == b.TraversalOnly
-        && a.Entry?.Id == b.Entry?.Id && (a.Type == IndexEntryType.Directory || (a.Entry?.Size == b.Entry?.Size
-            && a.Entry?.Created == b.Entry?.Created && a.Entry?.Modified == b.Entry?.Modified
-            && a.Entry?.NtfsChangeTimeTicks == b.Entry?.NtfsChangeTimeTicks));
 
     private static Rejected Reject(ContentSearchIssue issue, ContentSearchScope? scope = null) => new(new(issue, scope));
 

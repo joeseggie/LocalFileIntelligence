@@ -1,22 +1,101 @@
 # MCP v1 contracts
 
-Status: proposed Phase 8 contract; Phase 0 validates schemas/examples but does not
-serve MCP. `contracts/mcp/v1/tools.json` is the normative nine-tool inventory. Its
-input/output schemas are self-contained JSON Schema 2020-12, with no remote references.
-`examples.json` contains synthetic data, not actual indexed files or calculated digests.
+Status: LFI-080 serves the MCP handshake over stdio. The Phase 8 tools, resources
+and prompts below are not exposed yet. `contracts/mcp/v1/tools.json` is the normative
+nine-tool inventory. Its input/output schemas are self-contained JSON Schema
+2020-12, with no remote references. `examples.json` contains synthetic data, not
+actual indexed files or calculated digests.
 
 ## Lifecycle and transport
 
-Use the official MCP C# SDK and standard UTF-8 newline-delimited stdio, one process per
-agent. The design baseline is MCP `2025-11-25`; pin a stable SDK and test supported
-version negotiation in LFI-080/081. Reject unsupported protocol versions explicitly.
+The standalone executable uses the official `ModelContextProtocol.Core` C# SDK,
+pinned to `2.5.0`, and standard UTF-8 newline-delimited stdio, one process per
+agent. The only supported protocol revision is `2025-11-25`, set explicitly in
+`McpServerOptions.ProtocolVersion`. This is independent of the internal IPC version.
+Here, a version tag is `params._meta["io.modelcontextprotocol/protocolVersion"]`.
 
-Advertise tools, resources, and prompts, each with `listChanged=false`; resources
-have `subscribe=false` initially. Do not advertise sampling, task augmentation, HTTP,
-or arbitrary filesystem resources. Reserve stdout for MCP; redacted logs use stderr.
-EOF cancels work and exits, and protocol cancellation propagates through IPC.
+| State and request | Behavior with SDK 2.5.0 |
+| --- | --- |
+| `initialize` offers `2025-11-25` or another date | Returns `2025-11-25`: an exact match or a counter-offer. The version tag is ignored for `initialize`. A client that cannot accept the counter-offer should disconnect, per the [MCP lifecycle](https://modelcontextprotocol.io/specification/2025-11-25/basic/lifecycle#version-negotiation). |
+| Before `initialize`, `server/discover` or another non-initialize request tagged `2026-07-28` | Rejects with `-32022` (`UnsupportedProtocolVersion`), `data.requested = "2026-07-28"` and `data.supported = ["2025-11-25"]`. No session is negotiated; `initialize` can follow over the same streams. |
+| Before `initialize`, `server/discover` untagged or tagged `2025-11-25` | Rejects with `-32602` (`InvalidParams`); discovery requires modern per-request metadata. |
+| After `initialize`, `ping` or `server/discover`, with or without the `2026-07-28` tag | The version tag is ignored and the session stays on `2025-11-25`. `ping` returns `{}`; `server/discover` returns `-32601` (`MethodNotFound`). |
 
-Future, non-runnable client configuration:
+`2026-07-28` is deliberately unsupported. Revisit interoperability in LFI-086;
+adopting a new revision requires an ADR and compatibility review.
+The server identifies itself as `local-file-intelligence` with the application's
+informational version (without a Git commit suffix). The SDK advertises only
+`logging: {}` and accepts `logging/setLevel`, but sends no log notifications.
+
+LFI-084 will advertise tools, resources and prompts with `listChanged=false` and
+resources with `subscribe=false`. The executable has no HTTP listener, sampling,
+task augmentation or arbitrary filesystem resource access.
+
+Stdout is reserved for MCP. There are no SDK logging providers or config-file
+reads. Idle stdin EOF or cooperative console cancellation exits `0` without
+stderr. The first Ctrl+C requests cancellation; a second uses the console's
+default termination behavior. Arguments, including `--profile`, are rejected
+before starting the transport (`USAGE_ERROR` on stderr, exit `2`). Known I/O,
+setup, and SDK exceptions, including cancellation exceptions that escape the
+SDK's normal shutdown path, exit `1` with `MCP_SESSION_FAILED` on stderr, without
+client data or exception text. Unexpected runtime failures are not translated.
+
+**Current limits:** SDK 2.5.0 reads unbounded lines. At EOF it lets ordinary
+in-flight handlers finish and drops late replies; it does not cancel them on
+disconnect. It can drop malformed lines (such as invalid JSON, unsupported
+request IDs or batch arrays) without a reply, and can return `-32603` instead of
+`-32602` for invalid initialize parameters or log levels. LFI-081 owns the
+malformed-message test matrix and must bound input and implement cancel-on-EOF
+before any IPC-backed tools are enabled. The query payload and response caps
+below, and propagation of protocol cancellation through IPC, are not yet implemented.
+
+### Synthetic smoke check
+
+After the Release build, run the Windows process checks from PowerShell:
+
+```powershell
+dotnet test tests\LocalFileIntelligence.IntegrationTests\LocalFileIntelligence.IntegrationTests.csproj --configuration Release --no-build --filter FullyQualifiedName~McpServerExecutableTests
+```
+
+For a manual exchange, launch
+`src\LocalFileIntelligence.McpServer\bin\Release\net11.0\LocalFileIntelligence.McpServer.exe`
+with no arguments and separate stdin, stdout and stderr. Use UTF-8 without a BOM
+(PowerShell 7; for Windows PowerShell native input, set
+`$OutputEncoding = [Text.UTF8Encoding]::new($false)`). Write and flush this single
+line to stdin:
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"synthetic-smoke","version":"1"}}}
+```
+
+Wait for the response with `id: 1` and `result.protocolVersion: "2025-11-25"`,
+then send `{"jsonrpc":"2.0","method":"notifications/initialized"}` on its own line.
+Close stdin only after receiving the reply; do not pipe a one-off message whose
+writer immediately closes. Expect exit `0`, no extra stdout lines and empty stderr.
+No service, credentials, real index or external client is needed.
+
+### SDK dependency review
+
+- `ModelContextProtocol.Core` 2.5.0 declares Apache-2.0. Its upstream license
+  notes that some contributions remain MIT. Retain the applicable license,
+  attribution and NOTICE material when distributing the package. The Microsoft
+  packages are MIT, including `Microsoft.Extensions.AI.Abstractions`.
+- The `net11.0` runtime graph adds only `Microsoft.Extensions.AI.Abstractions` 11.1.0.
+  The shared framework supplies `Microsoft.Extensions.Logging.Abstractions`,
+  `Microsoft.Extensions.DependencyInjection.Abstractions` and
+  `System.Diagnostics.DiagnosticSource`. The sole product
+  project reference is Contracts; the sole shared framework is `Microsoft.NETCore.App`.
+- SDK code for client-side HTTP, SSE and process launching is present but unused.
+  The executable's IL has no network assembly references, native imports or
+  references to client transports, sockets or process launch APIs. Local Activity
+  and Meter instrumentation has no listener or exporter registered by McpServer.
+  This is not an OS network sandbox.
+- SDK Trace can include entire protocol lines; other levels can contain client
+  data. Keep SDK logging disabled unless a reviewed, redacted path is available.
+  Never enable raw-message Trace. Repeat the dependency review and real-process
+  negotiation tests before changing the pin.
+
+### Future client configuration (not runnable)
 
 ```json
 {
@@ -46,6 +125,10 @@ Never put a secret in args or committed examples. Unknown clients start with no 
 | `read_file` | file ID; `maxBytes=65536`; optional expected revision | Complete supported UTF-8/UTF-16 text within cap; content grant |
 | `get_directory_tree` | root ID, relative path `""`; `depth=3`, `entryLimit=200` | Flat descendant tree with relative paths/depth and explicit truncation |
 | `find_duplicates` | optional root IDs; `minimumSize=1`, `limit=20` | Size/SHA-256 groups from currently accessible files; content grant |
+
+The service-side `search_files` matching and pagination semantics are specified
+by [ADR-034](decisions/034-grant-scoped-metadata-search.md); the MCP adapter
+remains Phase 8 work.
 
 Root/file IDs are positive stable integers, not capabilities. Omitted root ID arrays
 mean currently granted roots; an explicit empty array is invalid. Unknown or
@@ -136,11 +219,12 @@ Example execution failure:
 | `SERVICE_UNAVAILABLE` | Service stopped/upgrading/not ready or authorized root unavailable |
 | `ACCESS_DENIED` | Disabled client or known approved scope lacks content permission |
 
-Malformed JSON-RPC, unknown tools, and schema-invalid arguments use standard SDK
-protocol errors (for example `-32602`), not success-shaped tool results. Operational
-exceptions map to redacted stable errors; logs retain correlation/error codes, not
-paths, queries, text, credentials, or protocol payloads. Do not use error detail to
-confirm that an unauthorized object exists.
+For the full Phase 8 surface, malformed JSON-RPC, unknown tools, and schema-invalid
+arguments must use standard SDK protocol errors (for example `-32602`), not
+success-shaped tool results. The current transport limits are described above.
+Operational exceptions map to redacted stable errors; logs retain correlation/error
+codes, not paths, queries, text, credentials, or protocol payloads. Do not use error
+detail to confirm that an unauthorized object exists.
 
 ## Resources
 

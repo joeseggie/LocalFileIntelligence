@@ -20,7 +20,9 @@ elevated shell or CI runner creates Administrators-owned storage files that inst
 rejects. Production code never changes its token.
 
 Desktop is a library with headless dashboard and tray policies until the LFI-060
-WinUI shell is available. McpServer exits with a clear error until Phase 8.
+WinUI shell is available. McpServer supports the
+[stdio handshake](mcp-contracts.md#lifecycle-and-transport) as of LFI-080, with no
+profiles or index operations.
 Follow `docs/backlog.json` for scope and dependencies.
 
 ## Pending interactive tray checks
@@ -281,7 +283,7 @@ not application/CI dependencies.
 | Suite | Current coverage | Does not prove |
 | --- | --- | --- |
 | UnitTests | Configuration policy, project boundaries, actual MCP JSON Schemas/examples | Live path containment, MCP transport or agent locality |
-| IntegrationTests | In-memory schema/FTS checks; on-disk SQLite connections/migrations; handle-verified enrollment, metadata and SHA-256 on synthetic NTFS trees; foreground indexing, bounded shutdown and crash/lease recovery; diagnostic redaction, rotation and injected I/O failures | Installed-service storage/account access or ETW delivery, cross-user ACL enforcement, real user or cloud-provider folders, removable media, or power-loss durability |
+| IntegrationTests | In-memory schema/FTS checks; on-disk SQLite connections/migrations; handle-verified enrollment, metadata and SHA-256 on synthetic NTFS trees; foreground indexing, bounded shutdown and crash/lease recovery; diagnostic redaction, rotation and injected I/O failures; MCP initialize/negotiation over real stdio | Installed-service storage/account access or ETW delivery, cross-user ACL enforcement, real user or cloud-provider folders, removable media, power-loss durability, or MCP two-client interoperability, grants or UI-closed queries |
 | AcceptanceTests | Safe command arguments, config encoding/size, exit codes/redaction | Installed Windows Service or an interactive WinUI product |
 
 Run a focused suite/filter while developing, then the required checks before a PR:
