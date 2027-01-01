@@ -117,6 +117,12 @@ admission and before releasing a declared reply scope. LFI-063 uses those grants
 for [indexed directory browse](decisions/028-grant-scoped-directory-browse.md).
 Application resolves and rechecks indexed visibility in short SQLite snapshots;
 Infrastructure verifies the indexed names through native handles between reads.
+LFI-075 uses the same boundary for [content search](decisions/033-grant-scoped-content-search.md).
+The service live-verifies every eligible file before ranking over revision-current
+extracted text from authorized roots, then rechecks grants, policy, visibility and
+stored content before release. It fails closed when the bounded corpus limit is
+exceeded. LFI-071 still owns production extraction and settlement; only test
+fixtures currently seed text.
 
 Content search, excerpts, raw supported-text reads, hashes, and duplicate groups require
 content consent because even matching without an excerpt can disclose source content.
@@ -147,9 +153,10 @@ retires the pair and triggers bounded retries without stopping indexing.
   read-only [owner dashboard](decisions/026-owner-dashboard-status.md),
   [owner activity](decisions/029-owner-activity.md), and
   [owner root controls](decisions/027-owner-root-management.md) are wired, as
-  are the four [directory-browse operations](ipc-contracts.md#directory-browse)
-  and [local settings and exclusions](decisions/031-owner-settings-and-exclusions.md).
-  Pause, search, content reads, and other query handlers remain unwired.
+  are the four [directory-browse operations](ipc-contracts.md#directory-browse),
+  [content search](ipc-contracts.md#content-search), and
+  [local settings and exclusions](decisions/031-owner-settings-and-exclusions.md).
+  Pause, metadata search, raw file reads, and other query handlers remain unwired.
 - Frame: 4-byte little-endian length followed by UTF-8 JSON. Check length before
   allocation; maximum 1 MiB/frame and 64 KiB/request payload.
 - Request envelope: `protocolVersion`, `requestId` (UUID), `operation`, `payload`.

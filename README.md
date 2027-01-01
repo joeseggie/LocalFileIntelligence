@@ -116,8 +116,8 @@ root summaries, paged indexed children, bounded trees and entry metadata. The
 worker verifies names and identities without reading file contents. LFI-066 adds
 [local settings and verified exclusions](docs/ipc-contracts.md#local-settings-and-exclusions)
 at IPC 1.2. Exclusion edits require confirmation before expanding index scope and
-atomically invalidate newly excluded index data. Pause, search, content reads and
-other query handlers remain unwired. LFI-065 adds a headless
+atomically invalidate newly excluded index data. Pause remains unwired.
+LFI-065 adds a headless
 [Desktop tray policy](docs/decisions/030-desktop-tray-lifecycle.md) for Open,
 hide, redacted status, UI-only Exit, and duplicate launches. Synthetic foreground
 tests exercise continued indexing and reconnect after hide and Exit. The LFI-060
@@ -129,6 +129,13 @@ clients fail closed without supported credential provisioning.
 LFI-070 defines the [local extractor contract](docs/decisions/032-local-extraction-contract.md).
 A pinned PDF parser adapter and a bounded DOCX/XLSX/PPTX parser are present for
 testing but are not part of any running process. No extraction runs yet.
+
+LFI-075 serves [indexed content search](docs/ipc-contracts.md#content-search)
+over authenticated query IPC, with literal FTS5 matching, grant-scoped rank,
+plain excerpts and revision-aware paging after live verification of the bounded
+corpus. Oversized corpora fail closed. Only synthetic tests seed extracted text
+today; production results require #45. Metadata search and raw file reads are
+still unwired. This does not complete Phase 7.
 
 `McpServer` fails explicitly until Phase 8.
 

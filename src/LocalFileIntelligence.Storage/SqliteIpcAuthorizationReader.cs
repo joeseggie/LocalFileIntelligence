@@ -59,7 +59,14 @@ internal sealed class SqliteIpcAuthorizationReader(SqliteConnectionFactory facto
         IpcCredential credential, CancellationToken cancellationToken)
     {
         await using SqliteConnectionLease lease = await OpenReaderAsync(cancellationToken).ConfigureAwait(false);
-        await using var command = lease.Connection.CreateCommand();
+        return await ReadCurrentGrantsAsync(lease.Connection, null, credential, cancellationToken).ConfigureAwait(false);
+    }
+
+    internal static async Task<IReadOnlyList<IpcRootGrant>?> ReadCurrentGrantsAsync(SqliteConnection connection,
+        SqliteTransaction? transaction, IpcCredential credential, CancellationToken cancellationToken)
+    {
+        await using var command = connection.CreateCommand();
+        command.Transaction = transaction;
         // One statement observes the credential and its grants in the same SQLite snapshot.
         command.CommandText =
             $"""

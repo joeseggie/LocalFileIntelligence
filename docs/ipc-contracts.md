@@ -7,8 +7,10 @@ LFI-054 completes version negotiation and request lifecycle handling.
 LFI-061 wires the read-only owner dashboard, and LFI-064 wires paged owner activity.
 LFI-062 wires the v1.0 owner list, enroll, enable/disable, remove and reindex
 operations. LFI-063 adds four [directory-browse query operations](#directory-browse).
-LFI-066 wires local settings and exclusion edits. Pause, search, content reads
-and other query handlers remain unwired. See
+LFI-066 wires local settings and exclusion edits. LFI-075 wires
+[content search](#content-search). Pause, metadata search, raw file reads and
+other query handlers remain unwired. See
+[ADR-033](decisions/033-grant-scoped-content-search.md),
 [ADR-029](decisions/029-owner-activity.md),
 [ADR-028](decisions/028-grant-scoped-directory-browse.md),
 [ADR-027](decisions/027-owner-root-management.md),
@@ -364,6 +366,38 @@ limits or omissions make the result incomplete. Missing, offline and ungranted
 objects do not appear as successful empty folders. See
 [ADR-028](decisions/028-grant-scoped-directory-browse.md) for precise limits,
 failure scopes and the headless client's refresh behavior.
+
+### Content search
+
+At IPC 1.0 and later in major 1, authenticated `search_content` accepts
+`query`, optional `rootIds` and `expectedIndexRevision`, `limit` (1–100,
+default 25) and `offset` (0–10,000, default 0). It searches literal quoted
+chunks under SQLite's `unicode61` tokenizer, not expression syntax, prefixes
+or field filters. At most 32 distinct chunks and 4,224 UTF-8 bytes of escaped
+expression are admitted after authorization. Omitted roots mean enabled roots
+with current content consent; explicit roots must all be content-authorized.
+No content scope returns an empty result at revision 0, not a text match.
+
+Matches carry a root-relative path, file/revision IDs, a plain excerpt of up
+to 512 Unicode scalars, and a scoped BM25 `rank` (lower is better, then file ID).
+The page has `untrusted: true`. All eligible files are live-verified before
+they can affect BM25 statistics, ranking, paging, or response metadata.
+`partial` indicates authorized omissions such as an unavailable implicit root
+or any eligible file that could not be verified, whether or not it matched the
+query. `nextOffset` advances only through live-verified ranked slots, not
+omitted or deferred candidates, and is null on exhaustion. Eligible corpora
+larger than 16,384 files or 24 MiB of extracted UTF-8 text fail with
+`SIZE_LIMIT_EXCEEDED`. The service also enforces bounded page text work and the
+248 KiB allowance for escaped structured and duplicate-text result copies.
+
+Reuse unchanged explicit roots, query and the returned `indexRevision` as
+`expectedIndexRevision` for consistent traversal. Mismatch or contention
+returns retryable `INDEX_BUSY`. The revision sums selected authorized root
+revisions, including authorized unavailable ones; equal-sum implicit grant
+changes are not detected across pages, and offsets without a revision are
+best effort. See [ADR-033](decisions/033-grant-scoped-content-search.md) for
+failure ordering and release checks. Production extraction and raw file reads
+are separate from this operation.
 
 ## Owner controls
 

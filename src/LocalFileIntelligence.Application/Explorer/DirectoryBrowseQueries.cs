@@ -498,7 +498,7 @@ public sealed class DirectoryBrowseQueries(
                 ? new Freshness(BrowseIssue.Busy, [], []) : new Freshness(null, visible, validKeys);
         }, token);
 
-    private static async Task<IReadOnlyList<BrowsePathComponent>?> ReadChainAsync(IDirectoryBrowseSnapshot snapshot,
+    internal static async Task<IReadOnlyList<BrowsePathComponent>?> ReadChainAsync(IDirectoryBrowseSnapshot snapshot,
         BrowseRoot root, RootExclusionRules rules, string path, BrowseEntry? leaf, bool allowExcludedLeaf,
         CancellationToken token)
     {
@@ -614,7 +614,9 @@ public sealed class DirectoryBrowseQueries(
         }
     }
 
-    private bool Eligible(BrowseRoot root) =>
+    private bool Eligible(BrowseRoot root) => Eligible(root, overlapsStorage);
+
+    internal static bool Eligible(BrowseRoot root, Func<IndexRoot, bool> overlapsStorage) =>
         root.Registration is
         {
             Enabled: true, CacheState: RootCacheState.Current,
@@ -685,7 +687,7 @@ public sealed class DirectoryBrowseQueries(
     private sealed record ScanResult(Folder Folder, bool More, BrowseIssue? LimitIssue = null);
     private sealed record Freshness(BrowseIssue? Issue, HashSet<long> Visible, HashSet<string> ValidKeys);
 
-    private sealed class PathLimitException : Exception;
+    internal sealed class PathLimitException : Exception;
 
     private sealed class CandidateLimitException(bool sawBelowFloor) : Exception("The browse candidate limit was reached.")
     {

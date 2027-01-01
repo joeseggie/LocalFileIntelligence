@@ -13,7 +13,7 @@ internal sealed class SqliteDirectoryBrowseReader(SqliteConnectionFactory factor
         """
         id, root_id, relative_path, path_key, parent_path_key, name, extension, entry_type, size_bytes,
         volume_file_identity, indexing_status, is_deleted, last_seen_generation, revision,
-        created_at_fs, modified_at_fs, last_indexed_at, extraction_status
+        created_at_fs, modified_at_fs, last_indexed_at, extraction_status, ntfs_change_time_ticks
         """;
 
     internal const string ReadChildrenSql =
@@ -74,7 +74,7 @@ internal sealed class SqliteDirectoryBrowseReader(SqliteConnectionFactory factor
         }
     }
 
-    private sealed class Snapshot(SqliteConnection connection, SqliteTransaction transaction) : IDirectoryBrowseSnapshot
+    internal sealed class Snapshot(SqliteConnection connection, SqliteTransaction transaction) : IDirectoryBrowseSnapshot
     {
         public async Task<BrowseRoot?> ReadRootAsync(long id, CancellationToken token)
         {
@@ -204,7 +204,7 @@ internal sealed class SqliteDirectoryBrowseReader(SqliteConnectionFactory factor
             return await rows.ReadAsync(token).ConfigureAwait(false) ? ReadEntry(rows) : null;
         }
 
-        private static BrowseEntry ReadEntry(SqliteDataReader row)
+        internal static BrowseEntry ReadEntry(SqliteDataReader row)
         {
             string path = row.GetString(2), key = row.GetString(3), parent = row.GetString(4), name = row.GetString(5);
             int lastSeparator = path.LastIndexOf('\\');
@@ -220,7 +220,10 @@ internal sealed class SqliteDirectoryBrowseReader(SqliteConnectionFactory factor
                 row.IsDBNull(9) ? null : row.GetString(9), Enum.Parse<FileEntryIndexingStatus>(row.GetString(10), ignoreCase: true),
                 row.GetBoolean(11), row.GetInt64(12), row.GetInt64(13), UtcTimestamp.Parse(row.GetString(14)),
                 UtcTimestamp.Parse(row.GetString(15)), row.IsDBNull(16) ? null : UtcTimestamp.Parse(row.GetString(16)),
-                Enum.Parse<FileEntryExtractionStatus>(row.GetString(17), ignoreCase: true));
+                Enum.Parse<FileEntryExtractionStatus>(row.GetString(17), ignoreCase: true))
+            {
+                NtfsChangeTimeTicks = row.IsDBNull(18) ? null : row.GetInt64(18),
+            };
         }
     }
 }

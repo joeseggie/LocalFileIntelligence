@@ -102,6 +102,20 @@ in the disposable data directory while the empty worker idles, stop it cooperati
 then restart in the same fixture. Match the `WORKER_STARTUP_PASS` correlation against
 stdout and look for `WORKER_STOPPING`. See [read sharing and fallback](technical-specification.md#worker-diagnostics).
 
+## Synthetic content search limits
+
+Search verifies every eligible corpus file and its extracted-text witness before
+ranking or paging. Requests fail closed with `SIZE_LIMIT_EXCEEDED` when the
+eligible inventory exceeds 16,384 files or 24 MiB of extracted UTF-8 text.
+This bounded live check replaces the earlier 100,000-file ranking benchmark;
+its timing results do not describe the current implementation.
+
+On Windows, the synthetic oversized-corpus guard can be checked with:
+
+```powershell
+dotnet test tests\LocalFileIntelligence.IntegrationTests --configuration Release --filter 'FullyQualifiedName~OversizedLiveCorpusFailsClosedBeforeAnyProbeOrRanking'
+```
+
 ## Installed worker validation
 
 LFI-034 supplies the worker side of the

@@ -76,7 +76,9 @@ internal sealed record WorkerPipeHooks(
     Func<CancellationToken, ValueTask>? ActivityReadCheckpoint = null,
     TimeSpan? BrowseReadBudget = null,
     Func<BrowseNativeProbe, BrowseNativeProbe>? DecorateBrowseProbe = null,
-    WorkerRootControlHooks? Roots = null);
+    WorkerRootControlHooks? Roots = null,
+    Func<SqliteConnection, CancellationToken, ValueTask>? SearchScoreCheckpoint = null,
+    Func<BrowseNativeProbe, BrowseNativeProbe>? DecorateContentProbe = null);
 
 internal sealed record WorkerRootControlHooks(
     Func<RootWriteStage, CancellationToken, Task>? WriteCheckpoint = null,

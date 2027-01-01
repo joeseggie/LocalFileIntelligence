@@ -590,14 +590,23 @@ to the virtual table. Tests must query actual MATCH results after updates, delet
 revision changes, and root revocation or removal. The external-content `rank = 1`
 integrity check verifies the index against the base table.
 
-LFI-075 must join MATCH rowids through `file_contents`, `file_entries`, `index_roots`,
-and `client_root_grants`, filtering on current revision, eligibility, cache state,
-visible generation, and per-client content grants before returning matches or
-excerpts. Revalidate live access before release. Do not rely on UI-only filtering.
-Bind SQL parameters and escape/parse literal FTS terms; parameters alone do not
-disable FTS syntax.
-Use bounded BM25 ranking, stable ID tie-breaks, plain-text excerpts, and explicit
-freshness/partial-result metadata.
+LFI-075 joins MATCH rowids through `file_contents`, `file_entries`, `index_roots`,
+and `client_root_grants`, filtering on current revision, eligibility, exclusions,
+cache state, visible generation, and current content grants in the ranking
+snapshot. It bounds and live-verifies the full eligible file inventory before
+ranking, then restricts statistics and MATCH to entries whose paths and stored
+text witnesses still match in the ranking snapshot. It binds quoted literal
+expressions, ranks by scoped BM25 then file ID, and reads page excerpts only
+after corpus verification. Before releasing data, the service checks stored
+content and authorization.
+
+To compute scoped document counts and average token length without reading
+corpus text, the service validates one packed FTS5 varint per eligible row
+from `file_contents_fts_docsize`. This is a read-only exception tied to the
+shipped single-column FTS configuration. Missing or malformed sizes fail
+closed. Per-phrase frequencies and ranked MATCH use the same eligibility
+predicate; neither uses global BM25. See
+[ADR-033](decisions/033-grant-scoped-content-search.md) for the provider boundary.
 
 ## Authorization and retention
 

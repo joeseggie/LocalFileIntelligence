@@ -22,7 +22,10 @@ public sealed record BrowseEntry(
     long Id, long RootId, string Path, string Key, string ParentKey, string Name, string Extension,
     IndexEntryType Type, long Size, string? Identity, FileEntryIndexingStatus IndexingStatus, bool Deleted,
     long Generation, long Revision, DateTimeOffset Created, DateTimeOffset Modified, DateTimeOffset? Indexed,
-    FileEntryExtractionStatus ExtractionStatus);
+    FileEntryExtractionStatus ExtractionStatus)
+{
+    public long? NtfsChangeTimeTicks { get; init; }
+}
 
 public sealed record BrowsePathComponent(
     long RootId, string Path, string Key, string ParentKey, string Name, IndexEntryType Type, string? Identity,
