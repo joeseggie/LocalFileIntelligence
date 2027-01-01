@@ -24,7 +24,7 @@ this separately from foreground identity checks in the [approved IPC VM matrix](
   check proves the absence of all policy. Do not use the tools to override group or device
   policy. Resolve any denied service-logon right before attempting installation.
 - In a clean, native build shell, publish both framework-dependent apphosts using a stable
-  .NET 10 SDK. Do not override the RID. Have a trusted build/reviewer provide a SHA-256
+  .NET 11 SDK. Do not override the RID. Have a trusted build/reviewer provide a SHA-256
   inventory of every artifact, including dependencies and both scripts.
 
 ```powershell
@@ -33,7 +33,7 @@ dotnet publish src\LocalFileIntelligence.WindowsService --configuration Release 
 dotnet publish tools\LocalFileIntelligence.ServiceAdmin --configuration Release --no-restore -o .\artifacts\service-admin-smoke
 ```
 
-In the VM, verify the machine-wide `Microsoft.NETCore.App` 10.x runtime with
+In the VM, verify the machine-wide `Microsoft.NETCore.App` 11.x runtime with
 `& "$env:ProgramFiles\dotnet\dotnet.exe" --list-runtimes`. Verify the PE machine of
 that `dotnet.exe` and both published apphosts is native (`0x8664` for x64, `0xaa64`
 for Arm64); use a trusted PE inspector or `dumpbin /headers`. Do not rely on emulation.

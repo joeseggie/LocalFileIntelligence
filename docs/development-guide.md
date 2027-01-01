@@ -2,8 +2,8 @@
 
 ## Toolchain
 
-Use Windows 11 and a stable .NET 10 SDK. global.json permits .NET 10 stable feature/
-patch versions, not previews or .NET 11. Foreground development requires no admin rights, service
+Use Windows 11 and a stable .NET 11 SDK. No global.json pins the SDK: the newest installed
+one is used, so check `dotnet --version` if a preview is present. Foreground development requires no admin rights, service
 installation, WinUI workload, model, database server, or MCP client.
 
 ```powershell

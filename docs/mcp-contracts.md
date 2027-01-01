@@ -61,7 +61,7 @@ dotnet test tests\LocalFileIntelligence.IntegrationTests\LocalFileIntelligence.I
 ```
 
 For a manual exchange, launch
-`src\LocalFileIntelligence.McpServer\bin\Release\net10.0\LocalFileIntelligence.McpServer.exe`
+`src\LocalFileIntelligence.McpServer\bin\Release\net11.0\LocalFileIntelligence.McpServer.exe`
 with no arguments and separate stdin, stdout and stderr. Use UTF-8 without a BOM
 (PowerShell 7; for Windows PowerShell native input, set
 `$OutputEncoding = [Text.UTF8Encoding]::new($false)`). Write and flush this single
@@ -83,12 +83,12 @@ No service, credentials, real index or external client is needed.
   notes that some contributions remain MIT. Retain the applicable license,
   attribution and NOTICE material when distributing the package. The Microsoft
   packages are MIT, including `Microsoft.Extensions.AI.Abstractions`.
-- The `net10.0` runtime graph adds `Microsoft.Extensions.AI.Abstractions` 11.1.0
-  and `Microsoft.Extensions.Logging.Abstractions` 11.0.1, which brings
+- The `net11.0` runtime graph adds only `Microsoft.Extensions.AI.Abstractions` 11.1.0.
+  The shared framework supplies `Microsoft.Extensions.Logging.Abstractions`,
   `Microsoft.Extensions.DependencyInjection.Abstractions` and
-  `System.Diagnostics.DiagnosticSource`, both 11.0.1. The product project
-  references are Contracts and Infrastructure (through which Application and Core
-  are pulled in). The sole shared framework is `Microsoft.NETCore.App`.
+  `System.Diagnostics.DiagnosticSource`. The product project references are Contracts
+  and Infrastructure (through which Application and Core are pulled in). The sole
+  shared framework is `Microsoft.NETCore.App`.
 - SDK code for client-side HTTP, SSE and process launching is present but unused.
   The executable's IL has no network assembly references, native imports or
   references to client transports, sockets or process launch APIs. Local Activity

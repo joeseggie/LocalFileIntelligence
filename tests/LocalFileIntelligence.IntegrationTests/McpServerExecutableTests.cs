@@ -138,10 +138,7 @@ public sealed class McpServerExecutableTests(ITestOutputHelper testOutput)
         string[] expectedLibraries =
         [
             "package:Microsoft.Extensions.AI.Abstractions/11.1.0",
-            "package:Microsoft.Extensions.DependencyInjection.Abstractions/11.0.1",
-            "package:Microsoft.Extensions.Logging.Abstractions/11.0.1",
             "package:ModelContextProtocol.Core/2.5.0",
-            "package:System.Diagnostics.DiagnosticSource/11.0.1",
             "project:LocalFileIntelligence.Application",
             "project:LocalFileIntelligence.Contracts",
             "project:LocalFileIntelligence.Core",
