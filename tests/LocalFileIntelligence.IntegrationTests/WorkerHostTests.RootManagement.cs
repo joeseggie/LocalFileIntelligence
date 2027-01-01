@@ -357,8 +357,22 @@ public sealed partial class WorkerHostTests
         await SeedRootControlsAsync(async store => await EnrollAsync(new(store), path));
         TaskCompletionSource entered = NewRootSignal(), release = NewRootSignal();
         RootWriteStage block = admitted ? RootWriteStage.AfterDml : RootWriteStage.BeforeDml;
-        await using RootControlHost host = new(Data, new(Ipc: new(
-            Timing: PipeServerTiming.Default with { Control = TimeSpan.FromSeconds(2) },
+        TaskCompletionSource admissionArmed = NewRootSignal();
+        TimeSpan controlBudget = TimeSpan.FromSeconds(2), admissionBudget = controlBudget / 2;
+        int cleanupTimedOut = 0;
+        // Real deadlines can expire before a slow runner reaches the checkpoint.
+        TestClock clock = new()
+        {
+            TimerCreated = due =>
+            {
+                if (due == admissionBudget && Volatile.Read(ref cleanupTimedOut) != 0)
+                {
+                    admissionArmed.TrySetResult();
+                }
+            },
+        };
+        await using RootControlHost host = new(Data, new(Ipc: new(Clock: clock,
+            Timing: PipeServerTiming.Default with { Control = controlBudget },
             Roots: new(WriteCheckpoint: async (stage, token) =>
             {
                 if (stage == block)
@@ -374,13 +388,18 @@ public sealed partial class WorkerHostTests
         {
             Task<(RootControlState State, Guid? Correlation)> control = CleanupAsync(host, remove);
             await entered.Task.WaitAsync(host.Token);
+            clock.Advance(controlBudget);
             var timedOut = await control;
             Assert.Equal(RootControlState.Uncertain, timedOut.State);
             Assert.NotNull(timedOut.Correlation); // Wire CONTROL_TIMEOUT, not a local transport deadline.
 
             if (admitted)
             {
-                Assert.Equal(RootControlState.Busy, (await host.Client.ListAsync(new(), host.Token)).State);
+                Volatile.Write(ref cleanupTimedOut, 1);
+                var waiting = host.Client.ListAsync(new(), host.Token);
+                await admissionArmed.Task.WaitAsync(host.Token);
+                clock.Advance(admissionBudget);
+                Assert.Equal(RootControlState.Busy, (await waiting).State);
             }
         }
         finally
