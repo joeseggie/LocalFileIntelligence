@@ -56,17 +56,21 @@ internal sealed record SearchState
         {
             string corpus = Mode == SearchMode.FullText ? "currently indexed text" : "currently indexed names and paths";
             int count = Page?.Rows.Count ?? 0;
+            int start = (Page?.Offset ?? 0) + 1;
             string status = View switch
             {
                 SearchView.Idle => RootsKnown ? "Enter search terms, choose a scope, and select Search." : "Refresh roots to choose a search scope.",
                 SearchView.LoadingRoots => "Checking granted roots.",
                 SearchView.Loading => "Searching the index.",
                 SearchView.Cancelled => RootsKnown ? "Search cancelled." : "Cancelled. Refresh roots to continue.",
-                SearchView.Results => count == 1 ? "1 result." : $"{count} results.",
+                SearchView.Results when count == 0 => $"No results shown on the page starting at position {start}.",
+                SearchView.Results when count == 1 => $"Showing result {start}.",
+                SearchView.Results => $"Showing results {start}-{start + count - 1}.",
                 SearchView.Empty => $"No matches in {corpus}.",
                 SearchView.End => $"No more matches in {corpus}.",
-                SearchView.Partial when count == 0 => "No results could be shown on this partial page. Some matches or roots were unavailable.",
-                SearchView.Partial => $"Partial page: {count} shown. Some matches or roots were unavailable.",
+                SearchView.Partial when count == 0 => $"No results could be shown on this partial page starting at position {start}."
+                    + " Some matches or roots were unavailable.",
+                SearchView.Partial => $"Partial page starting at position {start}: {count} shown. Some matches or roots were unavailable.",
                 SearchView.NoGrants => Mode == SearchMode.FullText
                     ? "No granted roots allow full-text search." : "No enabled roots are granted for metadata search.",
                 SearchView.PickRoot => "The previous root is not eligible for this search. Choose a granted root or explicitly select All.",

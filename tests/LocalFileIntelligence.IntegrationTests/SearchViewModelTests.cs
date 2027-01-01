@@ -145,8 +145,8 @@ public sealed class SearchViewModelTests
 
         Assert.Equal(partial ? SearchView.Partial : SearchView.Empty, model.State.View);
         Assert.Equal(partial ? 1 : 2, rootReads);
-        Assert.Contains(partial ? "partial page" : "No matches in currently indexed text. Indexing is in progress", model.State.Status,
-            StringComparison.Ordinal);
+        Assert.Contains(partial ? "No results could be shown on this partial page starting at position 1"
+            : "No matches in currently indexed text. Indexing is in progress", model.State.Status, StringComparison.Ordinal);
         Assert.False(model.State.CanContinue);
     }
 
@@ -183,8 +183,10 @@ public sealed class SearchViewModelTests
         Assert.Contains(correlation.ToString("D"), model.State.Status, StringComparison.Ordinal);
     }
 
-    [Fact]
-    public async Task BestEffortPagingRetriesTheSameOffsetAndAllowsRestartAfterRevisionDrift()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task BestEffortPagingRetriesTheSameOffsetAndAllowsRestartAfterRevisionDrift(bool partial)
     {
         List<SearchFilesRequest> requests = [];
         StubReader reader = new()
@@ -192,16 +194,19 @@ public sealed class SearchViewModelTests
             Files = (request, _) =>
             {
                 requests.Add(request);
+                bool partialPage = requests.Count == 3 && partial;
                 return Task.FromResult(requests.Count switch
                 {
                     2 => new(ExplorerReadState.Busy),
                     4 => new(ExplorerReadState.SizeLimit),
-                    _ => Ready(FilePage(revision: requests.Count, next: request.Offset + 2)),
+                    _ => Ready(FilePage(revision: requests.Count, next: request.Offset + 2, count: partialPage ? 1 : 2, partial: partialPage)),
                 });
             },
         };
         UiQueue ui = new();
         await using SearchViewModel model = new(reader, ui.Post);
+        List<string> statuses = [];
+        model.StatusChanged += statuses.Add;
         await ShowAsync(model, ui);
         model.SetQuery("synthetic");
         model.SetExtensions(".txt");
@@ -209,6 +214,7 @@ public sealed class SearchViewModelTests
         model.Submit();
         await ui.SettleAsync(model);
         var firstPage = model.State.Page;
+        Assert.Equal("Showing results 1-2.", statuses[^1]);
         model.Continue();
         await ui.SettleAsync(model);
         Assert.True(model.State.CanRetry);
@@ -219,7 +225,9 @@ public sealed class SearchViewModelTests
         model.Retry();
         await ui.SettleAsync(model);
         Assert.True(model.State.RevisionChanged);
-        Assert.Contains("Results changed; restart", model.State.Status, StringComparison.Ordinal);
+        Assert.StartsWith(partial ? "Partial page starting at position 3: 1 shown." : "Showing results 3-4.", statuses[^1],
+            StringComparison.Ordinal);
+        Assert.Contains("Results changed; restart", statuses[^1], StringComparison.Ordinal);
         model.Continue();
         await ui.SettleAsync(model);
         Assert.Equal(ExplorerReadState.SizeLimit, model.State.Failure);
@@ -237,8 +245,10 @@ public sealed class SearchViewModelTests
         });
     }
 
-    [Fact]
-    public async Task CancelDrainsTheClientBeforeReplacementAndAnnouncesAmbiguousBusyOnce()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task CancelDrainsBeforeReplacementAndLimitsTheBusyHintToTheFirstReply(bool refreshRoots)
     {
         TaskCompletionSource entered = NewSignal();
         TaskCompletionSource cancelled = NewSignal();
@@ -258,7 +268,7 @@ public sealed class SearchViewModelTests
                         }
 
                         return Ready(FilePage(revision: 101));
-                    case 2:
+                    case 2 or 3:
                         return new(ExplorerReadState.Busy);
                     default:
                         return Ready(FilePage());
@@ -276,7 +286,15 @@ public sealed class SearchViewModelTests
         await ui.UntilAsync(() => statuses.Contains("Searching the index."));
         model.Cancel();
         await ui.UntilAsync(() => statuses.Contains("Search cancelled."));
-        model.Submit();
+        if (refreshRoots)
+        {
+            model.RefreshRoots();
+        }
+        else
+        {
+            model.Submit();
+        }
+
         try
         {
             await cancelled.Task.WaitAsync(Timeout);
@@ -288,14 +306,25 @@ public sealed class SearchViewModelTests
         }
 
         await ui.SettleAsync(model);
+        if (refreshRoots)
+        {
+            model.Submit();
+            await ui.SettleAsync(model);
+        }
+
         Assert.True(model.State.CanRetry);
         Assert.Null(model.State.Page);
-        Assert.Single(statuses, status => status.Contains("may still be stopping", StringComparison.Ordinal));
-        Assert.DoesNotContain("1 result.", statuses);
+        Assert.DoesNotContain("Showing result 1.", statuses);
+        model.Retry();
+        await ui.SettleAsync(model);
+        Assert.True(model.State.CanRetry);
+        Assert.Equal("Search is busy. Retry or restart from the first page.", statuses[^1]);
+        Assert.Equal(refreshRoots ? 0 : 1, statuses.Count(status => status.Contains("may still be stopping", StringComparison.Ordinal)));
+
         model.Retry();
         await ui.SettleAsync(model);
         Assert.Equal(1, model.State.Page?.Revision);
-        Assert.Single(statuses, status => status == "1 result.");
+        Assert.Single(statuses, status => status == "Showing result 1.");
     }
 
     [Fact]
@@ -577,22 +606,22 @@ public sealed class SearchViewModelTests
         Status = status,
     };
 
-    private static SearchFilesResult FilePage(long revision = 1, int? next = null) => new()
+    private static SearchFilesResult FilePage(long revision = 1, int? next = null, int count = 1, bool partial = false) => new()
     {
-        Entries = [new()
+        Entries = Enumerable.Range(5, count).Select(id => new MetadataMatch
         {
             RootId = 1,
-            FileId = 5,
+            FileId = id,
             Revision = 1,
             RelativePath = "synthetic.txt",
             Name = "synthetic.txt",
             EntryType = EntryType.File,
             SizeBytes = 9,
             ModifiedAt = DateTimeOffset.UnixEpoch,
-        }],
+        }).ToArray(),
         IndexRevision = revision,
         NextOffset = next,
-        Partial = false,
+        Partial = partial,
     };
 
     private static SearchContentResult ContentPage(bool partial = false) =>

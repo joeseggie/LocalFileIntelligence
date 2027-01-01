@@ -193,6 +193,11 @@ internal sealed class SearchViewModel(ISearchReader reader, Func<Action, bool> t
     private SearchState EnqueueLocked(SearchState state, Criteria? criteria = null, int offset = 0)
     {
         InvalidateLocked();
+        if (criteria is null)
+        {
+            _mayBeStopping = false;
+        }
+
         SearchState loading = Settled(state) with { View = criteria is null ? SearchView.LoadingRoots : SearchView.Loading };
         _pending = new(_generation, loading, criteria, offset, _mayBeStopping);
         _loop ??= Task.Run(RunAsync);
@@ -461,8 +466,9 @@ internal sealed class SearchViewModel(ISearchReader reader, Func<Action, bool> t
                     state = SettledOrFailed(state with { Page = null, RevisionChanged = false });
                 }
             }
-            else if (state.Failure != ExplorerReadState.Busy)
+            else
             {
+                // The next applied search reply consumes the hint, including a Busy reply.
                 _mayBeStopping = false;
             }
 

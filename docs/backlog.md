@@ -98,6 +98,8 @@ and a WinUI Search section for both query modes with granted roots, metadata
 extension filters, cancellable paging and inert excerpts/source references.
 Production extraction (#45) and installed credential provisioning (LFI-083)
 remain open; full-text extension filters need a negotiated request change.
+Rendered keyboard/focus, Narrator announcements, high contrast, DPI and scrolling
+checks for Search remain pending under LFI-060 acceptance.
 
 LFI-062 provides authenticated root controls and a headless Desktop workflow.
 The native picker, rendered consent and cleanup copy, accessibility checks and
