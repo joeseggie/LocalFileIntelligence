@@ -5,13 +5,15 @@ using System.Reflection.Metadata.Ecma335;
 using System.Reflection.PortableExecutable;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using LocalFileIntelligence.McpServer;
 using ModelContextProtocol.Server;
+using Xunit.Abstractions;
 using static LocalFileIntelligence.IntegrationTests.SqliteConnectionFactoryTests;
 
 namespace LocalFileIntelligence.IntegrationTests;
 
-public sealed class McpServerExecutableTests
+public sealed class McpServerExecutableTests(ITestOutputHelper testOutput)
 {
     private const string PinnedProtocol = "2025-11-25";
     private const string DiscoveryProtocol = "2026-07-28";
@@ -19,6 +21,7 @@ public sealed class McpServerExecutableTests
     private const string ClientVersionSentinel = "synthetic-client-version-not-for-logs";
     private const string NoteSentinel = "synthetic-note-not-for-logs";
     private static readonly Encoding Utf8 = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
+    private static readonly JsonSerializerOptions WireJson = new() { DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull };
     private static readonly TimeSpan TestTimeout = TimeSpan.FromSeconds(20);
 
     [WindowsFact]
@@ -36,7 +39,9 @@ public sealed class McpServerExecutableTests
             Assert.Equal(PinnedProtocol, result.GetProperty("protocolVersion").GetString());
             JsonElement server = result.GetProperty("serverInfo");
             Assert.Equal("local-file-intelligence", server.GetProperty("name").GetString());
-            Assert.False(string.IsNullOrWhiteSpace(server.GetProperty("version").GetString()));
+            string? version = server.GetProperty("version").GetString();
+            Assert.False(string.IsNullOrWhiteSpace(version));
+            Assert.DoesNotContain("+", version, StringComparison.Ordinal);
             JsonProperty capability = Assert.Single(result.GetProperty("capabilities").EnumerateObject());
             Assert.Equal("logging", capability.Name);
             AssertEmptyObject(capability.Value);
@@ -77,11 +82,26 @@ public sealed class McpServerExecutableTests
         Assert.Equal((0, "", ""), await RunExecutableAsync());
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task TransportReadFailureReturnsARedactedError(bool unsupportedRead)
+    {
+        using StringWriter error = new();
+        Exception failure = unsupportedRead ? new NotSupportedException(NoteSentinel) : new IOException(NoteSentinel);
+        int exitCode = await McpSessionCommand.RunProcessAsync([], () => new StreamServerTransport(new FaultingInput(failure), Stream.Null),
+            error, CancellationToken.None).WaitAsync(TestTimeout);
+
+        Assert.Equal(1, exitCode);
+        Assert.Equal("MCP_SESSION_FAILED" + Environment.NewLine, error.ToString());
+    }
+
     [WindowsFact]
-    public async Task CancellingTheInitializedSessionReturnsWhileInputIsOpen()
+    public async Task CancellingTheInitializedSessionExitsCleanlyWhileInputIsOpen()
     {
         using CancellationTokenSource deadline = new(TestTimeout);
         using CancellationTokenSource stop = new();
+        using StringWriter error = new();
         string pipeName = $"lfi-mcp-test-{Guid.NewGuid():N}";
         const PipeOptions pipeOptions = PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly;
         await using NamedPipeServerStream server = new(pipeName, PipeDirection.InOut, 1, PipeTransmissionMode.Byte, pipeOptions);
@@ -90,8 +110,7 @@ public sealed class McpServerExecutableTests
         await client.ConnectAsync(deadline.Token);
         await listening;
 
-        await using StreamServerTransport transport = new(server, server);
-        Task session = McpSessionCommand.RunAsync(transport, stop.Token);
+        Task<int> session = McpSessionCommand.RunProcessAsync([], () => new StreamServerTransport(server, server), error, stop.Token);
         try
         {
             await using StreamWriter input = new(client, Utf8, leaveOpen: true);
@@ -103,7 +122,8 @@ public sealed class McpServerExecutableTests
             Assert.False(session.IsCompleted);
 
             await stop.CancelAsync();
-            await session.WaitAsync(deadline.Token);
+            Assert.Equal(0, await session.WaitAsync(deadline.Token));
+            Assert.Empty(error.ToString());
         }
         finally
         {
@@ -151,7 +171,7 @@ public sealed class McpServerExecutableTests
                 "HttpClientTransport" or "StdioClientTransport" or "McpClient" or "HttpListener" or "Socket" or "Process");
     }
 
-    private static async Task<(int ExitCode, string Stdout, string Stderr)> RunExecutableAsync(
+    private async Task<(int ExitCode, string Stdout, string Stderr)> RunExecutableAsync(
         Func<ProtocolPeer, Task>? exchange = null, bool challengeLogging = false, params string[] arguments)
     {
         string executable = Artifact(".exe");
@@ -210,7 +230,14 @@ public sealed class McpServerExecutableTests
         }
         finally
         {
-            fixture.Delete(recursive: true);
+            try
+            {
+                fixture.Delete(recursive: true);
+            }
+            catch (Exception failure) when (failure is IOException or UnauthorizedAccessException)
+            {
+                testOutput.WriteLine($"MCP_FIXTURE_CLEANUP_FAILED ({failure.GetType().Name})");
+            }
         }
     }
 
@@ -247,6 +274,12 @@ public sealed class McpServerExecutableTests
 
     private static void AssertEmptyObject(JsonElement value) => Assert.Empty(value.EnumerateObject());
 
+    private sealed class FaultingInput(Exception failure) : MemoryStream
+    {
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default) =>
+            ValueTask.FromException<int>(failure);
+    }
+
     private sealed class ProtocolPeer(StreamWriter input, StreamReader output, CancellationToken cancellationToken)
     {
         private int _nextId;
@@ -271,7 +304,7 @@ public sealed class McpServerExecutableTests
 
         private async Task SendAsync(object message)
         {
-            await input.WriteLineAsync(JsonSerializer.Serialize(message).AsMemory(), cancellationToken);
+            await input.WriteLineAsync(JsonSerializer.Serialize(message, WireJson).AsMemory(), cancellationToken);
             await input.FlushAsync(cancellationToken);
         }
     }

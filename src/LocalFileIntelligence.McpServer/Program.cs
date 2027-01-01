@@ -1,37 +1,35 @@
 using LocalFileIntelligence.McpServer;
-using ModelContextProtocol;
 using ModelContextProtocol.Server;
 
-if (args.Length != 0)
-{
-    Console.Error.WriteLine("USAGE_ERROR");
-    return 2;
-}
-
 using CancellationTokenSource stop = new();
+Lock signalGate = new();
+Task? stopCompletion = null;
 ConsoleCancelEventHandler cancel = (_, eventArgs) =>
 {
-    eventArgs.Cancel = true;
-    stop.Cancel();
+    lock (signalGate)
+    {
+        if (stopCompletion is null)
+        {
+            stopCompletion = stop.CancelAsync();
+            eventArgs.Cancel = true;
+        }
+    }
 };
 Console.CancelKeyPress += cancel;
 try
 {
-    await using StdioServerTransport transport = new(McpSessionCommand.ServerName);
-    await McpSessionCommand.RunAsync(transport, stop.Token);
-    return 0;
-}
-catch (OperationCanceledException error) when (error.CancellationToken == stop.Token && stop.IsCancellationRequested)
-{
-    return 0;
-}
-catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidOperationException
-    or McpException or OperationCanceledException)
-{
-    Console.Error.WriteLine("MCP_SESSION_FAILED");
-    return 1;
+    return await McpSessionCommand.RunProcessAsync(args, static () => new StdioServerTransport(McpSessionCommand.ServerName),
+        Console.Error, stop.Token);
 }
 finally
 {
     Console.CancelKeyPress -= cancel;
+    Task completion;
+    lock (signalGate)
+    {
+        // A queued signal must not start cancellation after this scope begins disposing the source.
+        completion = stopCompletion ??= Task.CompletedTask;
+    }
+
+    await completion;
 }

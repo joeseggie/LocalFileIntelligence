@@ -33,15 +33,21 @@ task augmentation or arbitrary filesystem resource access.
 
 Stdout is reserved for MCP. There are no SDK logging providers or config-file
 reads. Idle stdin EOF or cooperative console cancellation exits `0` without
-stderr. Arguments, including `--profile`, are rejected before starting the
-transport (`USAGE_ERROR` on stderr, exit `2`). Reported session/transport failures
-exit `1` with `MCP_SESSION_FAILED` on stderr, without client data or exception text.
+stderr. The first Ctrl+C requests cancellation; a second uses the console's
+default termination behavior. Arguments, including `--profile`, are rejected
+before starting the transport (`USAGE_ERROR` on stderr, exit `2`). Known I/O,
+setup, and SDK exceptions, including cancellation exceptions that escape the
+SDK's normal shutdown path, exit `1` with `MCP_SESSION_FAILED` on stderr, without
+client data or exception text. Unexpected runtime failures are not translated.
 
 **Current limits:** SDK 2.5.0 reads unbounded lines. At EOF it lets ordinary
 in-flight handlers finish and drops late replies; it does not cancel them on
-disconnect. LFI-081 must bound input and implement cancel-on-EOF before any
-IPC-backed tools are enabled. The query payload and response caps below, and
-propagation of protocol cancellation through IPC, are not yet implemented.
+disconnect. It can drop malformed lines (such as invalid JSON, unsupported
+request IDs or batch arrays) without a reply, and can return `-32603` instead of
+`-32602` for invalid initialize parameters or log levels. LFI-081 owns the
+malformed-message test matrix and must bound input and implement cancel-on-EOF
+before any IPC-backed tools are enabled. The query payload and response caps
+below, and propagation of protocol cancellation through IPC, are not yet implemented.
 
 ### Synthetic smoke check
 
@@ -213,11 +219,12 @@ Example execution failure:
 | `SERVICE_UNAVAILABLE` | Service stopped/upgrading/not ready or authorized root unavailable |
 | `ACCESS_DENIED` | Disabled client or known approved scope lacks content permission |
 
-Malformed JSON-RPC, unknown tools, and schema-invalid arguments use standard SDK
-protocol errors (for example `-32602`), not success-shaped tool results. Operational
-exceptions map to redacted stable errors; logs retain correlation/error codes, not
-paths, queries, text, credentials, or protocol payloads. Do not use error detail to
-confirm that an unauthorized object exists.
+For the full Phase 8 surface, malformed JSON-RPC, unknown tools, and schema-invalid
+arguments must use standard SDK protocol errors (for example `-32602`), not
+success-shaped tool results. The current transport limits are described above.
+Operational exceptions map to redacted stable errors; logs retain correlation/error
+codes, not paths, queries, text, credentials, or protocol payloads. Do not use error
+detail to confirm that an unauthorized object exists.
 
 ## Resources
 
