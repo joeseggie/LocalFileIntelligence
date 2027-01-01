@@ -28,7 +28,9 @@ public sealed partial class MainWindow : Window
     public MainWindow()
     {
         DashboardStatusReader reader = new();
-        ViewModel = new DashboardViewModel(reader.ReadAsync, action => DispatcherQueue.TryEnqueue(() => action()));
+        DashboardRefreshController dashboard = new(reader.ReadAsync, TimeProvider.System,
+            action => DispatcherQueue.TryEnqueue(() => action()), OwnerControlAdmission.Shared, OwnerControlGate.Shared);
+        ViewModel = new DashboardViewModel(dashboard);
         _search = new SearchViewModel(new DirectoryExplorerReader(), TryPostSearch);
         InitializeComponent();
         _appWindow = AppWindow;

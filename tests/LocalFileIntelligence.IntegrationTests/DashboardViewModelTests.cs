@@ -13,9 +13,8 @@ public sealed class DashboardViewModelTests
     public async Task PresentsServiceOutcomes(DashboardReadState outcome, string expected)
     {
         TaskCompletionSource changed = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        await using DashboardViewModel viewModel = new(
-            _ => Task.FromResult(new DashboardReadOutcome(outcome, DashboardServicePhase.Idle)),
-            action => { action(); return true; });
+        await using DashboardViewModel viewModel = CreateViewModel(
+            _ => Task.FromResult(new DashboardReadOutcome(outcome, DashboardServicePhase.Idle)));
         viewModel.PropertyChanged += (_, args) =>
         {
             if (args.PropertyName == nameof(viewModel.Status) && viewModel.Status == expected)
@@ -35,7 +34,7 @@ public sealed class DashboardViewModelTests
     {
         TaskCompletionSource started = new(TaskCreationOptions.RunContinuationsAsynchronously);
         TaskCompletionSource canceled = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        await using DashboardViewModel viewModel = new(async token =>
+        await using DashboardViewModel viewModel = CreateViewModel(async token =>
         {
             started.TrySetResult();
             try
@@ -48,7 +47,7 @@ public sealed class DashboardViewModelTests
                 canceled.TrySetResult();
                 throw;
             }
-        }, action => { action(); return true; });
+        });
 
         viewModel.SetVisible(true);
         await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
@@ -56,4 +55,7 @@ public sealed class DashboardViewModelTests
 
         await canceled.Task.WaitAsync(TimeSpan.FromSeconds(5));
     }
+
+    private static DashboardViewModel CreateViewModel(Func<CancellationToken, Task<DashboardReadOutcome>> read) =>
+        new(new(read, TimeProvider.System, action => { action(); return true; }, new(), new()));
 }

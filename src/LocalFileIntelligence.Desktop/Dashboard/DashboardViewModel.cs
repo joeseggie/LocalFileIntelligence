@@ -9,9 +9,9 @@ internal sealed class DashboardViewModel : ObservableObject, IAsyncDisposable
     private readonly DashboardRefreshController _controller;
     private string _status = "Connecting to the service.";
 
-    internal DashboardViewModel(Func<CancellationToken, Task<DashboardReadOutcome>> read, Func<Action, bool> tryPost)
+    internal DashboardViewModel(DashboardRefreshController controller)
     {
-        _controller = new DashboardRefreshController(read, TimeProvider.System, tryPost);
+        _controller = controller;
         _controller.StateChanged += OnStateChanged;
         RefreshCommand = new RelayCommand(_controller.Refresh);
     }

@@ -401,7 +401,7 @@ public sealed class RootManagementControllerTests
             Interlocked.Increment(ref reads);
             readEntered.TrySetResult();
             return await finishRead.Task.WaitAsync(token);
-        }, clock, PostInline, admission);
+        }, clock, PostInline, admission, new());
         dashboard.StateChanged += state => { if (!state.IsRefreshing) { dashboardDone.TrySetResult(); } };
         FakeClient client = new()
         {
