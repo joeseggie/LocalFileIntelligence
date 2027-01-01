@@ -47,6 +47,10 @@ Never put a secret in args or committed examples. Unknown clients start with no 
 | `get_directory_tree` | root ID, relative path `""`; `depth=3`, `entryLimit=200` | Flat descendant tree with relative paths/depth and explicit truncation |
 | `find_duplicates` | optional root IDs; `minimumSize=1`, `limit=20` | Size/SHA-256 groups from currently accessible files; content grant |
 
+The service-side `search_files` matching and pagination semantics are specified
+by [ADR-034](decisions/034-grant-scoped-metadata-search.md); the MCP adapter
+remains Phase 8 work.
+
 Root/file IDs are positive stable integers, not capabilities. Omitted root ID arrays
 mean currently granted roots; an explicit empty array is invalid. Unknown or
 unauthorized roots/files are indistinguishable. Explicitly requesting any unauthorized

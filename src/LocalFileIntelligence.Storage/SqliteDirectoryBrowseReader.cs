@@ -9,7 +9,7 @@ namespace LocalFileIntelligence.Storage;
 
 internal sealed class SqliteDirectoryBrowseReader(SqliteConnectionFactory factory) : IDirectoryBrowseStore
 {
-    private const string EntryColumns =
+    internal const string EntryColumns =
         """
         id, root_id, relative_path, path_key, parent_path_key, name, extension, entry_type, size_bytes,
         volume_file_identity, indexing_status, is_deleted, last_seen_generation, revision,

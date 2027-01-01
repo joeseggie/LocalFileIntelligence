@@ -97,29 +97,9 @@ internal sealed class SqliteContentSearchReader(SqliteConnectionFactory factory,
     {
         try
         {
-            await using var lease = await factory.OpenShortReaderAsync(token).ConfigureAwait(false);
-            SqliteConnection connection = lease.Connection;
-            sqlite3 handle = connection.Handle ?? throw new InvalidOperationException("The search reader is not open.");
-            await using var transaction = connection.BeginTransaction(deferred: true);
-            using var interrupt = token.UnsafeRegister(static (db, _) => raw.sqlite3_interrupt((sqlite3)db!), handle);
-            // Cover cancellation just before a statement starts, when sqlite3_interrupt has no effect.
-            raw.sqlite3_progress_handler(handle, 1024, static state => state is CancellationToken ct && ct.IsCancellationRequested ? 1 : 0,
-                token);
-            try
-            {
-                token.ThrowIfCancellationRequested();
-                return await read(connection, transaction, token).ConfigureAwait(false);
-            }
-            finally
-            {
-                raw.sqlite3_progress_handler(handle, 0, null, null);
-            }
+            return await SqliteSearchSnapshot.ReadAsync(factory, read, token).ConfigureAwait(false);
         }
-        catch (SqliteException error) when (error.SqliteErrorCode == raw.SQLITE_INTERRUPT && token.IsCancellationRequested)
-        {
-            throw new OperationCanceledException("The content search was cancelled.", error, token);
-        }
-        catch (SqliteException error) when ((error.SqliteErrorCode & 0xFF) is 5 or 6 or 15)
+        catch (SqliteException error) when (SqliteSearchSnapshot.IsBusy(error))
         {
             throw new ContentSearchStoreBusyException(error);
         }
