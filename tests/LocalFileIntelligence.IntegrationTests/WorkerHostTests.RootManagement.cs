@@ -405,6 +405,8 @@ public sealed partial class WorkerHostTests
         finally
         {
             release.TrySetResult();
+            // Expire the last reply's drain, or its pipe instance blocks host shutdown.
+            clock.Advance(PipeServerTiming.Default.TerminalWrite);
         }
 
         ListManagedRootsResult settled = Success(await host.Client.ListAsync(new(), host.Token));
