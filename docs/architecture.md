@@ -16,7 +16,7 @@ the structure and executable design contracts; later phases implement runtime be
 | `Indexer` | Crawling orchestration, changes, reconciliation, scheduling | Application, Core |
 | `WindowsService` | Generic Host, composition root, pipe server, lifecycle | Application, Contracts, Storage, Infrastructure, Indexer |
 | `Desktop` | WinUI 3, CommunityToolkit.Mvvm, tray, owner workflows | Contracts, Infrastructure's IPC namespace |
-| `McpServer` | Official-SDK standalone stdio adapter | Contracts; Infrastructure's IPC client when implemented |
+| `McpServer` | Official-SDK standalone stdio adapter | Contracts, Infrastructure's query IPC client |
 
 All project names carry the `LocalFileIntelligence.` prefix. Current project references
 are deliberately narrower until an implementation needs an adapter.
@@ -29,7 +29,8 @@ preserves syntax-only validation and composes the Generic Host, storage and work
 lifecycle. Indexer's startup pass coordinates recovery and scans on Application repositories.
 Desktop includes a WinUI executable in Phase 6. LFI-080 starts a standalone stdio
 McpServer using the official Core SDK 2.5.0, pinned to MCP `2025-11-25`. It serves
-the handshake without tools, resources, prompts, profiles or service IPC.
+the handshake without tools, resources, prompts, profiles or service IPC. LFI-082
+adds an authenticated query bridge that is not wired into the executable.
 
 ## Process model
 
@@ -196,6 +197,12 @@ pending work before slot reuse or storage disposal. Phase 5 still needs
 [approved Windows VM evidence](development-guide.md#approved-ipc-identity-vm-checks)
 and concurrent authorized Desktop/MCP clients. Same-user pipe tests do not establish
 those properties.
+
+LFI-082 prepares typed, read-only MCP queries over this same client. The bridge
+validates encoded requests before connecting and bounds accepted calls with one
+process-wide slot and no wait queue. It is not wired into stdio and does not
+provision credentials or enable more service handlers. See the
+[adapter lifecycle and error mapping](ipc-contracts.md#mcp-query-bridge).
 
 ## Storage and extraction
 

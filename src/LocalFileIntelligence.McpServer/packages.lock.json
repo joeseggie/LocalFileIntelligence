@@ -16,8 +16,24 @@
         "resolved": "11.1.0",
         "contentHash": "LM+MEQoOk7r+QPXSWPePg6WY9qYKLa2kDyzsV6lkpoMCSifrrO5+XlqFmOPKRnqRQKjssVznBtRc2KkAC9U23A=="
       },
+      "localfileintelligence.application": {
+        "type": "Project",
+        "dependencies": {
+          "LocalFileIntelligence.Core": "[1.0.0, )"
+        }
+      },
       "localfileintelligence.contracts": {
         "type": "Project"
+      },
+      "localfileintelligence.core": {
+        "type": "Project"
+      },
+      "localfileintelligence.infrastructure": {
+        "type": "Project",
+        "dependencies": {
+          "LocalFileIntelligence.Application": "[1.0.0, )",
+          "LocalFileIntelligence.Contracts": "[1.0.0, )"
+        }
       }
     }
   }

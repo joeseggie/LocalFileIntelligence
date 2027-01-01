@@ -8,6 +8,15 @@
         "resolved": "8.4.2",
         "contentHash": "WadCzGEc2U+3e20avRLng4qNtt4zoOGWrdUISqJWrHe3/FSnrYjuM5Sb4yQb09LhkBXrrI4Zt3dLKgRMbItsrg=="
       },
+      "JsonSchema.Net": {
+        "type": "Direct",
+        "requested": "[9.7.3, )",
+        "resolved": "9.7.3",
+        "contentHash": "txAJA7gJUmMywtcEi7Keg6jemlaA3XSxxSkpAnL4PAokWu/zBR5WEbU+SIdSHIdNLhkQ2g7dFqbS9BG1A7KUmw==",
+        "dependencies": {
+          "JsonPointer.Net": "7.1.1"
+        }
+      },
       "Microsoft.Data.Sqlite": {
         "type": "Direct",
         "requested": "[11.0.1, )",
@@ -54,6 +63,25 @@
         "requested": "[4.0.2, )",
         "resolved": "4.0.2",
         "contentHash": "zRaPcOvd5MTEJlYqRVf4J3zgr2yNL/QDUV13hNJAumjHOwEXvAnSBqSoWTkILdFXbWyQ+VJki7eTWoLJwv5AhQ=="
+      },
+      "Humanizer.Core": {
+        "type": "Transitive",
+        "resolved": "3.0.10",
+        "contentHash": "yZIhtw8sYuvsONzQbZxWpR60tMWYHXoo0DL6nyOqSFiU5POjBTSEyWFpTQtJEZuy+oqiYTXKXY/Mjx7KnqIQFw=="
+      },
+      "Json.More.Net": {
+        "type": "Transitive",
+        "resolved": "3.1.1",
+        "contentHash": "58cdKvwyIcOaq/hhKcMMmm63mwuNdPtsDtTrEjXdmdBtHMXmDBGdxwTAL7QUdib24Hegg6m+Lb6alR/mukNp4g=="
+      },
+      "JsonPointer.Net": {
+        "type": "Transitive",
+        "resolved": "7.1.1",
+        "contentHash": "wS0JYk/t/lbtHtOidBzrmHT2xofwWJfNUppLM5Bdx14J4tbqlpDhlIZP78mRkLfsqOqH+yzV1nqB17/9TOcBlw==",
+        "dependencies": {
+          "Humanizer.Core": "3.0.10",
+          "Json.More.Net": "3.1.1"
+        }
       },
       "Microsoft.CodeCoverage": {
         "type": "Transitive",
@@ -348,6 +376,7 @@
         "type": "Project",
         "dependencies": {
           "LocalFileIntelligence.Contracts": "[1.0.0, )",
+          "LocalFileIntelligence.Infrastructure": "[1.0.0, )",
           "ModelContextProtocol.Core": "[2.5.0, 2.5.0]"
         }
       },

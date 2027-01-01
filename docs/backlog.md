@@ -120,6 +120,10 @@ deletes missed during downtime on persistently gapped unfenced roots: old rows
 and raw FTS terms can remain until targeted verification, a complete scan or
 unregistration.
 
+LFI-084 should assess whether a bounded initial pipe connect can distinguish a
+missing service from a saturated query pool. Until then, a concurrent call in
+the same MCP process reports busy while the admitted call waits for the endpoint.
+
 LFI-065 implements headless Desktop tray and instance policy. The native icon,
 WinUI integration and interactive acceptance checks remain pending on LFI-060.
 This does not satisfy the LFI-065 dependency of LFI-086.
@@ -131,9 +135,9 @@ does not yet render root management, settings, activity or explorer workflows.
 
 LFI-080 adds the standalone [MCP stdio executable](mcp-contracts.md#lifecycle-and-transport)
 and pins `2025-11-25`. LFI-081 still owns bounded input and the full disconnect
-and cancellation checks. Query IPC (LFI-082), profiles (LFI-083), tools, resources
-and prompts (LFI-084), scoped audit (LFI-085) and real-client interoperability
-(LFI-086) remain open.
+and cancellation checks. LFI-082 adds the query bridge without wiring it into
+stdio. Profile provisioning (LFI-083), tools, resources and prompts (LFI-084),
+scoped audit (LFI-085) and real-client interoperability (LFI-086) remain open.
 
 | Phase | Deliverable | LFI issues | Done when |
 | --- | --- | --- | --- |

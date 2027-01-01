@@ -149,6 +149,11 @@ LFI-080 adds a [standalone stdio handshake](docs/mcp-contracts.md#lifecycle-and-
 using the official MCP C# Core SDK 2.5.0. It negotiates only `2025-11-25`.
 There are no tools, resources, prompts, profiles or index access yet.
 
+The partial LFI-082 [query bridge](docs/ipc-contracts.md#mcp-query-bridge) maps
+authenticated Named Pipe replies to bounded, redacted MCP v1 results. Synthetic
+foreground tests exercise grant-scoped metadata search and cancellation without
+Desktop. The bridge is not wired into the stdio executable.
+
 ## Build and run
 
 Use Windows 11 and a stable .NET 11 SDK. No `global.json` pins the SDK, so the newest

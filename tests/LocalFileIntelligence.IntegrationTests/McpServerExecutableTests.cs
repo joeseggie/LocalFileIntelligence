@@ -132,14 +132,17 @@ public sealed class McpServerExecutableTests(ITestOutputHelper testOutput)
     }
 
     [Fact]
-    public void ExecutableDependsOnlyOnTheReviewedLocalStdioStack()
+    public void ExecutableDependsOnlyOnTheReviewedStdioAndQueryStack()
     {
         using JsonDocument deps = JsonDocument.Parse(File.ReadAllBytes(Artifact(".deps.json")));
         string[] expectedLibraries =
         [
             "package:Microsoft.Extensions.AI.Abstractions/11.1.0",
             "package:ModelContextProtocol.Core/2.5.0",
+            "project:LocalFileIntelligence.Application",
             "project:LocalFileIntelligence.Contracts",
+            "project:LocalFileIntelligence.Core",
+            "project:LocalFileIntelligence.Infrastructure",
             "project:LocalFileIntelligence.McpServer",
         ];
         Assert.Equal(expectedLibraries, deps.RootElement.GetProperty("libraries").EnumerateObject().Select(library =>

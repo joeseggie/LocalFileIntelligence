@@ -2,6 +2,8 @@ using System.Buffers.Binary;
 using System.ComponentModel;
 using System.Diagnostics;
 using System.IO.Pipes;
+using System.Reflection;
+using System.Runtime.CompilerServices;
 using System.Runtime.Versioning;
 using System.Security.AccessControl;
 using System.Security.Cryptography;
@@ -26,9 +28,9 @@ public sealed partial class NamedPipeClientTests
 {
     private const string Profile = QueryProfile;
     private const string Capability = QueryCapability;
-    private static readonly TimeSpan Limit = TimeSpan.FromSeconds(15);
-    private static readonly TimeSpan Budget = TimeSpan.FromSeconds(2);
-    private static readonly PipeClientHooks Verified = new(
+    internal static readonly TimeSpan Limit = TimeSpan.FromSeconds(15);
+    internal static readonly TimeSpan Budget = TimeSpan.FromSeconds(2);
+    internal static readonly PipeClientHooks Verified = new(
         VerifyServer: static (_, _, _) => ValueTask.FromResult(PipeServerVerification.Verified),
         ReadCapability: static (endpoint, _) => ValueTask.FromResult(Handshake(endpoint)));
 
@@ -200,6 +202,35 @@ public sealed partial class NamedPipeClientTests
         Assert.False(error.Retryable);
         Assert.Equal((await fixture.NextAsync(test.Token)).CorrelationId, error.CorrelationId);
         await FailsAsync(IpcClientFailureKind.NotConnected, () => client.OpenQuerySessionAsync(test.Token));
+    }
+
+    [WindowsFact]
+    public async Task InstalledQueryFactoryDoesNotReadCapabilitiesForAnUnverifiedPeer()
+    {
+        using CancellationTokenSource test = new(Limit);
+        SecurityIdentifier route = new(FormattableString.Invariant(
+            $"S-1-0-{Random.Shared.Next()}-{Random.Shared.Next()}-{Random.Shared.Next()}"));
+        using Peer peer = new(IpcEndpoint.Query, syntheticInstalledOwner: route);
+        Assert.Throws<ArgumentNullException>(() => NamedPipeClient.CreateInstalledQuery(route, null!));
+        Assert.Throws<ArgumentNullException>(() => NamedPipeClient.CreateInstalledQuery(null!,
+            _ => ValueTask.FromResult(Handshake())));
+
+        int reads = 0;
+        await using NamedPipeClient client = NamedPipeClient.CreateInstalledQuery(route, _ =>
+        {
+            reads++;
+            return ValueTask.FromResult(Handshake());
+        });
+
+        Assert.Equal(0, reads);
+        Task accepting = peer.Pipe.WaitForConnectionAsync(test.Token);
+        await client.ConnectAsync(test.Token);
+        await accepting;
+        Assert.Equal(0, reads);
+        await FailsAsync(IpcClientFailureKind.InvalidOperation, () => client.OpenControlSessionAsync(test.Token));
+        await FailsAsync(IpcClientFailureKind.ServerVerificationFailed, () => client.OpenQuerySessionAsync(test.Token));
+        Assert.Equal(0, reads);
+        await AssertClosedAsync(peer.Pipe, test.Token);
     }
 
     [WindowsFact]
@@ -786,6 +817,7 @@ public sealed partial class NamedPipeClientTests
         Type[] expected =
         [
             typeof(NamedPipeClient), typeof(IpcClientException), typeof(IpcControlCanceledException), typeof(IpcClientFailureKind),
+            typeof(McpQueryWire),
             typeof(DashboardStatusReader), typeof(DashboardReadOutcome), typeof(DashboardReadState),
             typeof(OwnerSettingsClient), typeof(IOwnerSettingsClient), typeof(OwnerSettingsOutcome<>), typeof(OwnerSettingsStatus),
             typeof(ExclusionEdits), typeof(ExclusionDraftIssue), typeof(ExclusionDraftPreview), typeof(LocalSettingsEdits),
@@ -797,8 +829,18 @@ public sealed partial class NamedPipeClientTests
         Type[] actual = typeof(NamedPipeClient).Assembly.GetExportedTypes()
             .Where(type => type.Namespace == typeof(NamedPipeClient).Namespace).ToArray();
         Assert.Equal(expected.OrderBy(type => type.Name), actual.OrderBy(type => type.Name));
+        const BindingFlags declaredPublic = BindingFlags.Public | BindingFlags.Instance | BindingFlags.Static | BindingFlags.DeclaredOnly;
+        Assert.Equal(new[] { "GenericFailureMessage", "Preflight", "RequireQueryClient", "TryWriteEnvelope", "get_GenericFailureMessage" },
+            typeof(McpQueryWire).GetMembers(declaredPublic).Select(member => member.Name).Order(StringComparer.Ordinal));
+        Assert.DoesNotContain(typeof(NamedPipeClient).Assembly.GetCustomAttributes<InternalsVisibleToAttribute>(),
+            attribute => new AssemblyName(attribute.AssemblyName).Name == "LocalFileIntelligence.McpServer");
         Assert.Equal(new[] { typeof(SecurityIdentifier), typeof(IpcEndpoint), typeof(Guid?) },
             Assert.Single(typeof(NamedPipeClient).GetConstructors()).GetParameters().Select(parameter => parameter.ParameterType));
+        MethodInfo queryFactory = Assert.Single(typeof(NamedPipeClient).GetMethods(
+            BindingFlags.Public | BindingFlags.Static | BindingFlags.DeclaredOnly));
+        Assert.Equal(nameof(NamedPipeClient.CreateInstalledQuery), queryFactory.Name);
+        Assert.Equal(new[] { typeof(SecurityIdentifier), typeof(Func<CancellationToken, ValueTask<OpenSessionRequest>>) },
+            queryFactory.GetParameters().Select(parameter => parameter.ParameterType));
         Assert.Empty(Assert.Single(typeof(DashboardStatusReader).GetConstructors()).GetParameters());
         Assert.Empty(Assert.Single(typeof(OwnerSettingsClient).GetConstructors()).GetParameters());
         Assert.Empty(Assert.Single(typeof(OwnerActivityReader).GetConstructors()).GetParameters());
@@ -809,7 +851,7 @@ public sealed partial class NamedPipeClientTests
     private static NamedPipeClient NewAdapter(Fixture fixture, IpcEndpoint endpoint, PipeClientHooks? hooks = null) =>
         new(new SecurityIdentifier(fixture.OwnerSid), endpoint, fixture.Instance, hooks ?? Verified);
 
-    private static SecurityIdentifier CurrentOwner() => new(WindowsServiceTokenFactsReader.ReadPrimaryUserSid());
+    internal static SecurityIdentifier CurrentOwner() => new(WindowsServiceTokenFactsReader.ReadPrimaryUserSid());
 
     private static Task<IpcResponse<ListIndexRootsResult>> ListRootsAsync(NamedPipeClient client, CancellationToken token) =>
         client.SendAsync<ListIndexRootsRequest, ListIndexRootsResult>(QueryOperations.ListIndexRoots, new(), token);
@@ -825,7 +867,7 @@ public sealed partial class NamedPipeClientTests
         return failure;
     }
 
-    private sealed class Peer : IDisposable
+    internal sealed class Peer : IDisposable
     {
         private readonly Guid? _instance;
         private readonly IpcEndpoint _endpoint;

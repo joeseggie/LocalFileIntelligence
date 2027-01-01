@@ -79,6 +79,12 @@ The client does not probe other names
 or fall back to the installed endpoint. A name collision leaves the secured bind
 retry and indexing behavior unchanged.
 
+`NamedPipeClient.CreateInstalledQuery` creates an unconnected client for the fixed
+installed query endpoint. Trusted composition supplies the expected owner SID and
+a capability reader, not a preloaded secret or an MCP argument. The client invokes
+the reader only during a verified handshake, with that handshake's cancellation
+token. Provisioning and storage of credentials remain in LFI-083.
+
 Connect has a 10-second budget; on Windows the BCL polls on a thread-pool
 thread, not the caller's thread. Absent and occupied pools both report local
 endpoint unavailability on expiry; OS access denial is distinct. A successful
@@ -627,11 +633,62 @@ codec rejects this detail on other operations, old pins and the query endpoint.
 | A common semantic code | Preserve code, retryability and correlation ID with an approved redacted message. |
 | `INVALID_REQUEST`, `UNKNOWN_OPERATION`, `PROTOCOL_VERSION_MISMATCH`, or any unknown code | `SERVICE_UNAVAILABLE`, `retryable:false`, preserve correlation ID, message `The local indexing service could not complete the request.` |
 
-Invalid MCP arguments remain SDK protocol errors before an IPC call; this
-mapping is for completed IPC failures, not for schema validation.
-`PROTOCOL_VERSION_MISMATCH` in a correlated `IpcResponse.Error` is a returned
-wire error. A locally rejected selection or an established reply with a different
-version throws `IpcClientException` of kind `ProtocolError` with
-`ProtocolCode = PROTOCOL_VERSION_MISMATCH`.
-Local `Disconnected`, `HandshakeDeadline` and `RequestDeadline` failures are
-also distinct from returned errors and have no server correlation ID.
+### MCP query bridge
+
+The LFI-082 bridge is not wired into the executable. It accepts typed inputs
+for the six dispatched query operations: metadata and content search, root and
+directory listing, directory trees, and file metadata. Its factory supplies a
+fresh, unconnected query client per call; the bridge owns its disposal. The
+bridge does not supply credentials, start a service, or fall back to an owner
+operation, SQLite, or the filesystem. The client verifies the server before
+asking for a capability.
+
+The bridge preflights DTOs through the v1 encoder with no pipe or credential
+access. Invalid DTO values return a distinct invalid-arguments outcome. The
+future SDK tool layer binds raw MCP arguments and emits protocol errors rather
+than tool results for invalid input. A schema-valid request can exceed the
+encoded 64 KiB IPC payload limit (for example after escaping a long relative
+path). That is a size failure, not invalid arguments or an unavailable service.
+
+One nonblocking admission slot per adapter process covers the call through
+disposal. This prevents one process from occupying all four service query
+slots and avoids queuing requests locally. A second valid call is busy even if
+the service has spare slots or the admitted call is still connecting to an
+absent endpoint. A missing endpoint can consume the full connect budget and
+can look like a full service pool. Each admitted call connects, opens
+a verified session, and sends at most one query. A single ten-second adapter
+deadline includes preflight, connect, handshake, query, and result preparation.
+Caller cancellation takes precedence and is not a tool error. If the deadline
+also expires, classified non-retryable client setup and transport exceptions
+retain their error mapping. Failures are not replayed.
+
+| Local adapter outcome | MCP projection |
+| --- | --- |
+| Encoded request or result exceeds its budget, including post-connect `InvalidRequest` with `SIZE_LIMIT_EXCEEDED` | `SIZE_LIMIT_EXCEEDED`, non-retryable |
+| Connect unavailable or adapter deadline before connect; peer disconnect or truncated reply | `SERVICE_UNAVAILABLE`, retryable |
+| Admission full, adapter deadline after connect, or local handshake/request deadline | `INDEX_BUSY`, retryable |
+| Protocol error, including negotiated version mismatch; other client-state or request error | `SERVICE_UNAVAILABLE`, non-retryable, with the generic message above |
+| Windows API failure creating the query client, other than `ERROR_ACCESS_DENIED` | `SERVICE_UNAVAILABLE`, non-retryable |
+| Security or access-denied exception (including Windows `ERROR_ACCESS_DENIED`) creating the query client; missing usable capability or Windows pipe access denial | `ACCESS_DENIED`, non-retryable |
+| Server identity verification failed or is unavailable | `SERVICE_UNAVAILABLE`, non-retryable |
+
+Local failures get a new correlation ID. Client setup and server identity failures
+retain the fixed local diagnostics `CLIENT_SETUP_FAILED`,
+`SERVER_VERIFICATION_FAILED` or `SERVER_VERIFICATION_UNAVAILABLE`; these codes
+are not serialized in the tool response. `PROTOCOL_VERSION_MISMATCH` in a
+correlated `IpcResponse.Error` is a returned wire error; a rejected selection
+or established reply with a different version throws `IpcClientException`
+with `Kind = ProtocolError` and `ProtocolCode = PROTOCOL_VERSION_MISMATCH`.
+Only the correlated wire error keeps the service ID. The adapter deadline
+normally expires before the later transport deadlines; a correlated
+`INDEX_BUSY` received within budget still keeps the service ID.
+
+The bridge produces compact structured JSON and an identical JSON text copy
+without a second DTO serialization. The actual local copies must fit 248 KiB
+including the escaped text string. It shares the service paging calculation,
+but .NET encoder versions can differ in Unicode escapes. If a service-accepted
+page does not fit locally, reject it with `SIZE_LIMIT_EXCEEDED` rather than
+truncating entries or inventing a continuation. SDK wiring must check the
+entire serialized response against the 256 KiB cap. Foreground fixtures do
+not establish stdio interoperability, installed authorization, or the
+multi-client release gate.

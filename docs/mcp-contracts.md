@@ -1,10 +1,11 @@
 # MCP v1 contracts
 
 Status: LFI-080 serves the MCP handshake over stdio. The Phase 8 tools, resources
-and prompts below are not exposed yet. `contracts/mcp/v1/tools.json` is the normative
-nine-tool inventory. Its input/output schemas are self-contained JSON Schema
-2020-12, with no remote references. `examples.json` contains synthetic data, not
-actual indexed files or calculated digests.
+and prompts below are not exposed yet. The LFI-082 query bridge is not wired into
+stdio. `contracts/mcp/v1/tools.json` is the normative nine-tool inventory. Its
+input/output schemas are self-contained JSON Schema 2020-12, with no remote
+references. `examples.json` contains synthetic data, not actual indexed files or
+calculated digests.
 
 ## Lifecycle and transport
 
@@ -46,8 +47,10 @@ disconnect. It can drop malformed lines (such as invalid JSON, unsupported
 request IDs or batch arrays) without a reply, and can return `-32603` instead of
 `-32602` for invalid initialize parameters or log levels. LFI-081 owns the
 malformed-message test matrix and must bound input and implement cancel-on-EOF
-before any IPC-backed tools are enabled. The query payload and response caps
-below, and propagation of protocol cancellation through IPC, are not yet implemented.
+before any IPC-backed tools are enabled. The
+[query bridge](ipc-contracts.md#mcp-query-bridge) bounds encoded IPC requests and
+result copies. The full SDK-encoded response cap and propagation of MCP
+protocol cancellation through IPC are still pending.
 
 ### Synthetic smoke check
 
@@ -83,8 +86,9 @@ No service, credentials, real index or external client is needed.
 - The `net11.0` runtime graph adds only `Microsoft.Extensions.AI.Abstractions` 11.1.0.
   The shared framework supplies `Microsoft.Extensions.Logging.Abstractions`,
   `Microsoft.Extensions.DependencyInjection.Abstractions` and
-  `System.Diagnostics.DiagnosticSource`. The sole product
-  project reference is Contracts; the sole shared framework is `Microsoft.NETCore.App`.
+  `System.Diagnostics.DiagnosticSource`. The product project references are Contracts
+  and Infrastructure (through which Application and Core are pulled in). The sole
+  shared framework is `Microsoft.NETCore.App`.
 - SDK code for client-side HTTP, SSE and process launching is present but unused.
   The executable's IL has no network assembly references, native imports or
   references to client transports, sockets or process launch APIs. Local Activity

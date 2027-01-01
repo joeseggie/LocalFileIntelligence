@@ -9,5 +9,6 @@
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\LocalFileIntelligence.Contracts\LocalFileIntelligence.Contracts.csproj" />
+    <ProjectReference Include="..\LocalFileIntelligence.Infrastructure\LocalFileIntelligence.Infrastructure.csproj" />
   </ItemGroup>
 </Project>

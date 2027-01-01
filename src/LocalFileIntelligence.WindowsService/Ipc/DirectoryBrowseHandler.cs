@@ -1,4 +1,3 @@
-using System.Text.Json;
 using LocalFileIntelligence.Application.Explorer;
 using LocalFileIntelligence.Application.Persistence;
 using LocalFileIntelligence.Contracts.V1;
@@ -161,8 +160,6 @@ internal sealed class DirectoryBrowseHandler(IDirectoryBrowseQueries queries)
 
 internal static class BrowseSize
 {
-    private static readonly int CopyOverhead = Copies("{\"ok\":true,\"data\":"u8) + Copies("}"u8) + 2;
-
     internal static IBrowseSizeBudget Start<TResult, TEntry>(TResult empty, Func<BrowseNode, TEntry> project) =>
         new Budget<TEntry>(Start(empty), project);
 
@@ -170,9 +167,7 @@ internal static class BrowseSize
 
     internal static bool Fits<T>(T result) => Size(result) <= IpcLimits.MaxMcpResultCopiesBytes;
 
-    private static int Size<T>(T result) => CopyOverhead + Copies(IpcJson.SerializeResult(result));
-
-    private static int Copies(ReadOnlySpan<byte> json) => json.Length + JsonEncodedText.Encode(json).EncodedUtf8Bytes.Length;
+    private static int Size<T>(T result) => McpResultCopies.EnvelopeSize(IpcJson.SerializeResult(result));
 
     private sealed class Budget<T>(CopyBudget budget, Func<BrowseNode, T> project) : IBrowseSizeBudget
     {
@@ -189,7 +184,7 @@ internal static class BrowseSize
         internal bool TryAdd<T>(T entry)
         {
             // Conservatively reserve a comma in both copies even for the first item.
-            int charge = Copies(IpcJson.SerializeResult(entry)) + 2;
+            int charge = McpResultCopies.CopySize(IpcJson.SerializeResult(entry)) + 2;
             if (charge > _remaining)
             {
                 return false;

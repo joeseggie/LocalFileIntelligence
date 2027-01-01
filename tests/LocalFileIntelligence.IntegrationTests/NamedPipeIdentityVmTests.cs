@@ -209,10 +209,17 @@ public sealed class NamedPipeIdentityVmTests
         SecurityIdentifier owner = Owner();
         Assert.Equal(owner.Value, WindowsServiceTokenFactsReader.ReadPrimaryUserSid());
         using CancellationTokenSource limit = new(ProbeBudget);
-        await using NamedPipeClient client = new(owner, IpcEndpoint.Query);
+        int reads = 0;
+        await using NamedPipeClient client = NamedPipeClient.CreateInstalledQuery(owner, _ =>
+        {
+            reads++;
+            throw new InvalidOperationException("No credential is supplied for this probe.");
+        });
         await client.ConnectAsync(limit.Token);
+        Assert.Equal(0, reads);
         IpcClientException stopped = await Assert.ThrowsAsync<IpcClientException>(() => client.OpenQuerySessionAsync(limit.Token));
         Assert.Equal(IpcClientFailureKind.CapabilityUnavailable, stopped.Kind);
+        Assert.Equal(1, reads);
     }
 
     private static NamedPipeServerStream CreateInertPipe(SecurityIdentifier routeOwner, string descriptorOwner, Guid instance) =>

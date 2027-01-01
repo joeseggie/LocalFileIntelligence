@@ -30,6 +30,12 @@ prove absence of every PID-reuse race. The foreground GUID only routes and is no
 The internal foreground composition borrows the trusted handle for the client's lifetime.
 Verification failure or missing local credentials closes without sending a handshake.
 
+LFI-082 exposes `NamedPipeClient.CreateInstalledQuery` for trusted local composition.
+It fixes the installed query route, requires an expected owner SID and a deferred
+capability reader, and invokes the reader with the handshake cancellation token
+only after normal server verification. It exposes no verification override,
+foreground pin, control credential source or provisioning.
+
 Bind a successful handshake to the row ID, immutable endpoint, digest and credential
 generation. Query and control need distinct owner-issued profile IDs and secrets, e.g.
 `desktop.query.<id>` and `desktop.control.<id>` (names do not confer rights). Instead of
