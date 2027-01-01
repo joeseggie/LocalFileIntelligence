@@ -145,11 +145,14 @@ Enter handling and page-status text. Rendered keyboard/focus, Narrator announcem
 high contrast, DPI, and wrapping and scrolling of long paths remain pending under
 LFI-060 acceptance. This does not complete Phase 7.
 
-The partial LFI-082 query bridge maps authenticated Named Pipe replies to bounded,
-redacted MCP v1 results. Synthetic foreground tests exercise grant-scoped metadata
-search and cancellation without Desktop. The bridge is not wired into the
-executable: `McpServer` still fails explicitly, and does not serve MCP over stdio
-or connect to an installed service.
+LFI-080 adds a [standalone stdio handshake](docs/mcp-contracts.md#lifecycle-and-transport)
+using the official MCP C# Core SDK 2.5.0. It negotiates only `2025-11-25`.
+There are no tools, resources, prompts, profiles or index access yet.
+
+The partial LFI-082 [query bridge](docs/ipc-contracts.md#mcp-query-bridge) maps
+authenticated Named Pipe replies to bounded, redacted MCP v1 results. Synthetic
+foreground tests exercise grant-scoped metadata search and cancellation without
+Desktop. The bridge is not wired into the stdio executable.
 
 ## Build and run
 
