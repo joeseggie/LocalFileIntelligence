@@ -79,6 +79,12 @@ The client does not probe other names
 or fall back to the installed endpoint. A name collision leaves the secured bind
 retry and indexing behavior unchanged.
 
+`NamedPipeClient.CreateInstalledQuery` creates an unconnected client for the fixed
+installed query endpoint. Trusted composition supplies the expected owner SID and
+a capability reader, not a preloaded secret or an MCP argument. The client invokes
+the reader only during a verified handshake, with that handshake's cancellation
+token. The factory does not provision or store credentials.
+
 Connect has a 10-second budget; on Windows the BCL polls on a thread-pool
 thread, not the caller's thread. Absent and occupied pools both report local
 endpoint unavailability on expiry; OS access denial is distinct. A successful
@@ -633,7 +639,7 @@ The LFI-082 bridge is not wired into the executable. It accepts typed inputs
 for the six dispatched query operations: metadata and content search, root and
 directory listing, directory trees, and file metadata. Its factory supplies a
 fresh, unconnected query client per call; the bridge owns its disposal. The
-bridge does not load credentials, start a service, or fall back to an owner
+bridge does not supply credentials, start a service, or fall back to an owner
 operation, SQLite, or the filesystem. The client verifies the server before
 asking for a capability.
 
@@ -662,13 +668,14 @@ make that failure retryable. Failures are not replayed.
 | Connect unavailable or adapter deadline before connect; peer disconnect or truncated reply | `SERVICE_UNAVAILABLE`, retryable |
 | Admission full, adapter deadline after connect, or local handshake/request deadline | `INDEX_BUSY`, retryable |
 | Protocol error, including negotiated version mismatch; other client-state or request error | `SERVICE_UNAVAILABLE`, non-retryable, with the generic message above |
+| Windows API or security failure creating the query client | `SERVICE_UNAVAILABLE`, non-retryable |
 | Missing usable capability or Windows pipe access denial | `ACCESS_DENIED`, non-retryable |
 | Server identity verification failed or is unavailable | `SERVICE_UNAVAILABLE`, non-retryable |
 
-Local failures get a new correlation ID. Server identity failures retain the
-fixed local diagnostic `SERVER_VERIFICATION_FAILED` or
-`SERVER_VERIFICATION_UNAVAILABLE`; neither code is serialized in the tool
-response. `PROTOCOL_VERSION_MISMATCH` in a
+Local failures get a new correlation ID. Client setup and server identity failures
+retain the fixed local diagnostics `CLIENT_SETUP_FAILED`,
+`SERVER_VERIFICATION_FAILED` or `SERVER_VERIFICATION_UNAVAILABLE`; these codes
+are not serialized in the tool response. `PROTOCOL_VERSION_MISMATCH` in a
 correlated `IpcResponse.Error` is a returned wire error; a rejected selection
 or established reply with a different version throws `IpcClientException`
 with `Kind = ProtocolError` and `ProtocolCode = PROTOCOL_VERSION_MISMATCH`.

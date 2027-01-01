@@ -1,4 +1,6 @@
+using System.ComponentModel;
 using System.Runtime.Versioning;
+using System.Security;
 using System.Text;
 using System.Text.Json;
 using Json.Schema;
@@ -58,6 +60,45 @@ public sealed class McpBridgeTests
         await Assert.ThrowsAsync<ArgumentException>(() =>
             bridge.QueryAsync<SearchFilesRequest, SearchContentResult>(QueryOperations.SearchFiles, new() { Query = "synthetic" }, test.Token));
         Assert.Equal(0, factoryCalls);
+    }
+
+    [WindowsTheory]
+    [InlineData(nameof(Win32Exception))]
+    [InlineData(nameof(SecurityException))]
+    [InlineData(nameof(UnauthorizedAccessException))]
+    public async Task McpBridgeRedactsClientSetupFailuresAndPreservesCallerCancellation(string kind)
+    {
+        const string detail = "private synthetic Windows identity detail";
+        using CancellationTokenSource test = new(Limit);
+        using CancellationTokenSource caller = CancellationTokenSource.CreateLinkedTokenSource(test.Token);
+        TestClock clock = new();
+        bool cancel = false;
+        McpQueryClient bridge = new(() =>
+        {
+            if (cancel)
+            {
+                caller.Cancel();
+                clock.Advance(Budget);
+            }
+
+            throw kind switch
+            {
+                nameof(Win32Exception) => new Win32Exception(detail),
+                nameof(SecurityException) => new SecurityException(detail),
+                nameof(UnauthorizedAccessException) => new UnauthorizedAccessException(detail),
+                _ => new ArgumentOutOfRangeException(nameof(kind)),
+            };
+        }, clock, Budget);
+
+        var result = Assert.IsType<McpQueryOutcome.Completed>(await SearchBridgeAsync(bridge, caller.Token));
+        AssertBridgeError(result, IpcErrorCodes.ServiceUnavailable, message: UnavailableMcpError);
+        Assert.Equal("CLIENT_SETUP_FAILED", result.DiagnosticCode);
+        Assert.DoesNotContain(detail, result.Text, StringComparison.Ordinal);
+        Assert.DoesNotContain("CLIENT_SETUP_FAILED", result.Text, StringComparison.Ordinal);
+
+        cancel = true;
+        var cancelled = await Assert.ThrowsAnyAsync<OperationCanceledException>(() => SearchBridgeAsync(bridge, caller.Token));
+        Assert.Equal(caller.Token, cancelled.CancellationToken);
     }
 
     [WindowsFact]

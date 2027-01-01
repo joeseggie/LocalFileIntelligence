@@ -58,6 +58,16 @@ public sealed class NamedPipeClient : IAsyncDisposable
     {
     }
 
+    /// <summary>Creates an unconnected client for the installed query endpoint only.</summary>
+    /// <param name="expectedOwner">The expected owner SID from trusted local composition.</param>
+    /// <param name="readCapability">Reads the query capability only after the client verifies the server.</param>
+    public static NamedPipeClient CreateInstalledQuery(SecurityIdentifier expectedOwner,
+        Func<CancellationToken, ValueTask<OpenSessionRequest>> readCapability)
+    {
+        ArgumentNullException.ThrowIfNull(readCapability);
+        return new(expectedOwner, IpcEndpoint.Query, (_, token) => readCapability(token));
+    }
+
     internal NamedPipeClient(SecurityIdentifier expectedOwner, IpcEndpoint endpoint, Guid? foregroundInstance, PipeClientHooks? hooks)
         : this(expectedOwner, endpoint, foregroundInstance, hooks, null, null)
     {

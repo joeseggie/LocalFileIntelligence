@@ -205,6 +205,30 @@ public sealed partial class NamedPipeClientTests
     }
 
     [WindowsFact]
+    public async Task InstalledQueryFactoryDoesNotReadCapabilitiesForAnUnverifiedPeer()
+    {
+        using CancellationTokenSource test = new(Limit);
+        SecurityIdentifier route = new(FormattableString.Invariant(
+            $"S-1-0-{Random.Shared.Next()}-{Random.Shared.Next()}-{Random.Shared.Next()}"));
+        using Peer peer = new(IpcEndpoint.Query, syntheticInstalledOwner: route);
+        int reads = 0;
+        await using NamedPipeClient client = NamedPipeClient.CreateInstalledQuery(route, _ =>
+        {
+            reads++;
+            return ValueTask.FromResult(Handshake());
+        });
+
+        await FailsAsync(IpcClientFailureKind.InvalidOperation, () => client.OpenControlSessionAsync(test.Token));
+        Task accepting = peer.Pipe.WaitForConnectionAsync(test.Token);
+        await client.ConnectAsync(test.Token);
+        await accepting;
+        Assert.Equal(0, reads);
+        await FailsAsync(IpcClientFailureKind.ServerVerificationFailed, () => client.OpenQuerySessionAsync(test.Token));
+        Assert.Equal(0, reads);
+        await AssertClosedAsync(peer.Pipe, test.Token);
+    }
+
+    [WindowsFact]
     public async Task ForegroundPinRequiresTheExactDescriptorOnTheConnectedHandle()
     {
         using CancellationTokenSource test = new(Limit);
@@ -807,6 +831,11 @@ public sealed partial class NamedPipeClientTests
             attribute => new AssemblyName(attribute.AssemblyName).Name == "LocalFileIntelligence.McpServer");
         Assert.Equal(new[] { typeof(SecurityIdentifier), typeof(IpcEndpoint), typeof(Guid?) },
             Assert.Single(typeof(NamedPipeClient).GetConstructors()).GetParameters().Select(parameter => parameter.ParameterType));
+        MethodInfo queryFactory = Assert.Single(typeof(NamedPipeClient).GetMethods(
+            BindingFlags.Public | BindingFlags.Static | BindingFlags.DeclaredOnly));
+        Assert.Equal(nameof(NamedPipeClient.CreateInstalledQuery), queryFactory.Name);
+        Assert.Equal(new[] { typeof(SecurityIdentifier), typeof(Func<CancellationToken, ValueTask<OpenSessionRequest>>) },
+            queryFactory.GetParameters().Select(parameter => parameter.ParameterType));
         Assert.Empty(Assert.Single(typeof(DashboardStatusReader).GetConstructors()).GetParameters());
         Assert.Empty(Assert.Single(typeof(OwnerSettingsClient).GetConstructors()).GetParameters());
         Assert.Empty(Assert.Single(typeof(OwnerActivityReader).GetConstructors()).GetParameters());
