@@ -95,7 +95,7 @@ internal sealed class SearchViewModel(ISearchReader reader, Func<Action, bool> t
         }
 
         _query = query;
-        return state.View == SearchView.LoadingRoots ? null : ChangeCriteriaLocked(state);
+        return ChangeCriteriaLocked(state);
     });
 
     internal void SetExtensions(string extensions) => Update(state =>
@@ -106,7 +106,7 @@ internal sealed class SearchViewModel(ISearchReader reader, Func<Action, bool> t
         }
 
         _extensions = extensions;
-        return state.Mode == SearchMode.FullText || state.View == SearchView.LoadingRoots ? null : ChangeCriteriaLocked(state);
+        return state.Mode == SearchMode.FullText ? null : ChangeCriteriaLocked(state);
     });
 
     internal void RefreshRoots() => Update(state => IsPresented && !state.IsLoading ? EnqueueLocked(state) : null);
@@ -179,9 +179,14 @@ internal sealed class SearchViewModel(ISearchReader reader, Func<Action, bool> t
 
     private SearchState ChangeCriteriaLocked(SearchState state)
     {
-        InvalidateLocked();
         _submitted = null;
         state = state with { Page = null, RevisionChanged = false };
+        if (state.View == SearchView.LoadingRoots)
+        {
+            return state;
+        }
+
+        InvalidateLocked();
         return state.RootsKnown ? Settled(state) : SettledOrFailed(state);
     }
 
@@ -207,57 +212,75 @@ internal sealed class SearchViewModel(ISearchReader reader, Func<Action, bool> t
 
     private async Task RunAsync()
     {
-        while (true)
+        try
         {
-            Work work;
-            using CancellationTokenSource attempt = new();
-            lock (_gate)
+            while (true)
             {
-                if (_pending is not { } pending)
-                {
-                    _loop = null;
-                    return;
-                }
-
-                work = pending;
-                _pending = null;
-                _active = attempt;
-                _activeSearch = work.Criteria is not null;
-            }
-
-            SearchState? completed = null;
-            try
-            {
-                completed = work.Criteria is { } criteria
-                    ? await ReadPageAsync(work, criteria, attempt.Token).ConfigureAwait(false)
-                    : SettledOrFailed(await RefreshRootsAsync(work.State, attempt.Token).ConfigureAwait(false));
-            }
-            catch (OperationCanceledException) when (attempt.IsCancellationRequested)
-            {
-            }
-            catch (Exception error) when (error is InvalidOperationException or OperationCanceledException)
-            {
-                completed = Failed(work.State, ExplorerReadState.ClientStateError);
-            }
-            finally
-            {
-                Task cancellation;
+                Work work;
+                using CancellationTokenSource attempt = new();
                 lock (_gate)
                 {
-                    cancellation = _cancellation ?? Task.CompletedTask;
-                    _active = null;
-                    _cancellation = null;
+                    if (_pending is not { } pending)
+                    {
+                        return;
+                    }
+
+                    work = pending;
+                    _pending = null;
+                    _active = attempt;
+                    _activeSearch = work.Criteria is not null;
                 }
 
-                await cancellation.ConfigureAwait(false);
-            }
+                SearchState result;
+                try
+                {
+                    result = await ReadStateAsync(work, attempt.Token).ConfigureAwait(false);
+                }
+                finally
+                {
+                    Task cancellation;
+                    lock (_gate)
+                    {
+                        cancellation = _cancellation ?? Task.CompletedTask;
+                        _active = null;
+                        _cancellation = null;
+                    }
 
-            if (completed is { } result && !attempt.IsCancellationRequested
-                && !DesktopOperation.TryPost(tryPost, () => Apply(work, result)))
-            {
-                DispatcherUnavailable(work.Generation);
+                    await cancellation.ConfigureAwait(false);
+                }
+
+                if (!attempt.IsCancellationRequested && !DesktopOperation.TryPost(tryPost, () => Apply(work, result)))
+                {
+                    DispatcherUnavailable(work.Generation);
+                }
             }
         }
+        finally
+        {
+            lock (_gate)
+            {
+                // Work can arrive between observing an empty queue and releasing the loop.
+                _loop = _pending is not null ? Task.Run(RunAsync) : null;
+            }
+        }
+    }
+
+    private async Task<SearchState> ReadStateAsync(Work work, CancellationToken token)
+    {
+        Task<SearchState> read = ExecuteAsync();
+        Task completion = read;
+        await completion.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        if (read.IsCompletedSuccessfully || read.Exception?.Flatten().InnerExceptions.Any(static error =>
+            error is OutOfMemoryException or StackOverflowException or AccessViolationException) == true)
+        {
+            return await read.ConfigureAwait(false);
+        }
+
+        return Failed(work.Criteria is null ? ForgetRoots(work.State) : work.State, ExplorerReadState.ClientStateError);
+
+        async Task<SearchState> ExecuteAsync() => work.Criteria is { } criteria
+            ? await ReadPageAsync(work, criteria, token).ConfigureAwait(false)
+            : SettledOrFailed(await RefreshRootsAsync(work.State, token).ConfigureAwait(false));
     }
 
     private async Task<SearchState> ReadPageAsync(Work work, Criteria criteria, CancellationToken token)
@@ -430,7 +453,15 @@ internal sealed class SearchViewModel(ISearchReader reader, Func<Action, bool> t
                 return;
             }
 
-            if (work.Criteria is not null && state.Failure != ExplorerReadState.Busy)
+            if (work.Criteria is null)
+            {
+                // Edits don't cancel a root refresh, but its old page is no longer applicable.
+                if (_submitted is null && state.Page is not null)
+                {
+                    state = SettledOrFailed(state with { Page = null, RevisionChanged = false });
+                }
+            }
+            else if (state.Failure != ExplorerReadState.Busy)
             {
                 _mayBeStopping = false;
             }

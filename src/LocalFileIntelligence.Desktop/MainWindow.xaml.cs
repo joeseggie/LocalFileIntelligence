@@ -113,7 +113,7 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private void OnQueryKeyDown(object sender, KeyRoutedEventArgs args)
+    private void OnSearchInputKeyDown(object sender, KeyRoutedEventArgs args)
     {
         if (args.Key == VirtualKey.Enter && _search.State.CanSearch)
         {

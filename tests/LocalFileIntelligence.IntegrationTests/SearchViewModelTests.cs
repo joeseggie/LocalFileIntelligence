@@ -155,7 +155,8 @@ public sealed class SearchViewModelTests
     [InlineData(ExplorerReadState.RootDisabled, RootStatus.Ready, ExplorerReadState.RootDisabled, "is disabled", true)]
     [InlineData(ExplorerReadState.AccessDenied, RootStatus.Ready, ExplorerReadState.AccessDenied, "Access was denied", false)]
     [InlineData(ExplorerReadState.Unavailable, RootStatus.Offline, ExplorerReadState.RootOffline, "is offline", false)]
-    [InlineData(ExplorerReadState.Unavailable, RootStatus.Ready, ExplorerReadState.Unavailable, "may need an update", false)]
+    [InlineData(ExplorerReadState.Unavailable, RootStatus.Ready, ExplorerReadState.Unavailable,
+        "A granted root may be offline or unreachable, or the service may need an update", false)]
     public async Task ExplicitRootFailureRefreshesExactlyOnceAndPreservesItsEvidence(
         ExplorerReadState reply, RootStatus status, ExplorerReadState expected, string hint, bool mustSelect)
     {
@@ -355,6 +356,117 @@ public sealed class SearchViewModelTests
         before = renders;
         ui.Flush();
         Assert.Equal(before, renders);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task CriteriaEditedDuringRootRefreshInvalidatePagingWithoutDiscardingTheRootReply(bool returningToSearch)
+    {
+        TaskCompletionSource entered = NewSignal();
+        TaskCompletionSource<ExplorerReadResult<ListIndexRootsResult>> release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        int rootReads = 0;
+        List<SearchFilesRequest> requests = [];
+        StubReader reader = new()
+        {
+            Roots = token =>
+            {
+                if (Interlocked.Increment(ref rootReads) == 1)
+                {
+                    return Task.FromResult(Roots(Root(1)));
+                }
+
+                entered.TrySetResult();
+                return release.Task.WaitAsync(token);
+            },
+            Files = (request, _) =>
+            {
+                requests.Add(request);
+                return Task.FromResult(Ready(FilePage(next: 1)));
+            },
+        };
+        UiQueue ui = new();
+        await using SearchViewModel model = new(reader, ui.Post);
+        await ShowAsync(model, ui);
+        model.SetQuery("original");
+        model.Submit();
+        await ui.SettleAsync(model);
+        Assert.True(model.State.CanContinue);
+
+        if (returningToSearch)
+        {
+            model.SetPresentation(visible: true, selected: false);
+            model.SetPresentation(visible: true, selected: true);
+        }
+        else
+        {
+            model.RefreshRoots();
+        }
+
+        try
+        {
+            await entered.Task.WaitAsync(Timeout);
+            Assert.Equal(SearchView.LoadingRoots, model.State.View);
+            if (returningToSearch)
+            {
+                model.SetExtensions(".pdf");
+            }
+            else
+            {
+                model.SetQuery("edited");
+            }
+
+            Assert.Null(model.State.Page);
+        }
+        finally
+        {
+            release.TrySetResult(Roots(Root(1), Root(2)));
+        }
+
+        await ui.SettleAsync(model);
+        Assert.Equal(2, rootReads);
+        Assert.Equal([1L, 2L], model.State.EligibleRoots.Select(root => root.Id));
+        Assert.Equal(SearchView.Idle, model.State.View);
+        Assert.Null(model.State.Page);
+        Assert.False(model.State.CanContinue);
+        var refreshed = model.State;
+        model.Continue();
+        Assert.Same(refreshed, model.State);
+        Assert.Single(requests);
+
+        model.Submit();
+        await ui.SettleAsync(model);
+        Assert.Equal(2, requests.Count);
+        Assert.Equal(0, requests[1].Offset);
+        Assert.Equal(returningToSearch ? "original" : "edited", requests[1].Query);
+        Assert.Equal(returningToSearch ? [".pdf"] : null, requests[1].Extensions);
+    }
+
+    [Fact]
+    public async Task UnexpectedReaderFaultIsExplicitAndDoesNotWedgeTheNextSearch()
+    {
+        int calls = 0;
+        StubReader reader = new()
+        {
+            Files = (_, _) => Interlocked.Increment(ref calls) == 1
+                ? throw new IOException("Synthetic reader failure.")
+                : Task.FromResult(Ready(FilePage())),
+        };
+        UiQueue ui = new();
+        await using SearchViewModel model = new(reader, ui.Post);
+        await ShowAsync(model, ui);
+        model.SetQuery("synthetic");
+        model.Submit();
+        await ui.SettleAsync(model);
+        Assert.Equal(SearchView.Failed, model.State.View);
+        Assert.Equal(ExplorerReadState.ClientStateError, model.State.Failure);
+        Assert.DoesNotContain("Synthetic reader failure", model.State.Status, StringComparison.Ordinal);
+
+        model.Submit();
+        await ui.SettleAsync(model);
+        Assert.Equal(2, calls);
+        Assert.Equal(SearchView.Results, model.State.View);
+        Assert.Null(model.State.Failure);
     }
 
     [Theory]

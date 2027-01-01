@@ -76,14 +76,17 @@ every root that affects the result, revision, or paging, using metadata scope on
   queue behind one another. No lease is reserved. Revisit the conservative
   Phase 7 admission limit only with Phase 8 concurrency evidence.
 - Desktop uses best-effort offsets and points out changed revisions. It can
-  restart from zero or retry a busy request explicitly. Closing the client
-  cancels its pipe; a replacement can see Busy until the old handler drains.
+  restart from zero or retry a busy request explicitly. Editing criteria clears
+  the previous page and its continuation even while a root refresh completes.
+  Closing the client cancels its pipe; a replacement can see Busy until the old
+  handler drains.
   The revision is not a grant fingerprint or a guarantee of a stable result
   set across pages. Non-Desktop clients can pin `expectedIndexRevision`.
 - Diagnostics are redacted operational data only. Do not log query, filter
   values, paths, names, excerpts, credentials or native error text.
 
 Synthetic snapshots and foreground NTFS/pipe tests cover pagination, policy,
-revocation, contention, cancellation, and metadata-only grants. They do not
-establish installed credential provisioning, the Phase 7 extraction gate,
-or the documented 100,000-file latency target.
+unavailable roots and their revision contribution, revocation, contention,
+cancellation, and metadata-only grants. They do not establish installed
+credential provisioning, the Phase 7 extraction gate, or the documented
+100,000-file latency target.

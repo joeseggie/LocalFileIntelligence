@@ -101,7 +101,8 @@ internal sealed record SearchState
         ExplorerReadState.RootUnavailable => "The selected root is no longer available. Choose a granted root.",
         ExplorerReadState.RootDisabled => "The selected root is disabled. Choose a different granted root.",
         ExplorerReadState.RootOffline => "The selected root is offline. Bring it online or choose another granted root.",
-        ExplorerReadState.Unavailable => "Search is unavailable. If the service is running, it may need an update.",
+        ExplorerReadState.Unavailable => "Search is unavailable. A granted root may be offline or unreachable, or the service may need an update."
+            + " Refresh roots or choose a specific root.",
         ExplorerReadState.Incompatible => "The service is not compatible with this app.",
         ExplorerReadState.SizeLimit => "The search reached a size limit. Use fewer terms, choose a smaller granted scope, or restart.",
         ExplorerReadState.InvalidMessage => "The service could not process the search request or returned an invalid reply.",

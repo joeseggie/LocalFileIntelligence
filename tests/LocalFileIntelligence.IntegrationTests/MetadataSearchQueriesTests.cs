@@ -120,6 +120,55 @@ public sealed class MetadataSearchQueriesTests
         Assert.True(page.Partial);
     }
 
+    [WindowsTheory]
+    [InlineData(BrowseProbeState.RootUnavailable, MetadataSearchIssue.Unavailable)]
+    [InlineData(BrowseProbeState.Busy, MetadataSearchIssue.Busy)]
+    public async Task FailedLiveRootBindingWithholdsEvenAnEmptyPage(BrowseProbeState probeState, MetadataSearchIssue expected)
+    {
+        using ContentSearchFixture fixture = new();
+        using var store = await fixture.OpenAsync();
+        var root = await AddRootAsync(store, "metadata-binding", content: false);
+        Probe probe = new((registration, chain, _) =>
+        {
+            Assert.Equal(root.Id, registration.Id);
+            Assert.Empty(chain);
+            return Task.FromResult(new BrowseProbeResult(probeState));
+        });
+
+        var result = await SearchAsync(store, new("no hits", null, null, 25, 0, null), probe);
+        Assert.Equal(expected, Assert.IsType<MetadataSearchOutcome.Failure>(result).Issue);
+    }
+
+    [WindowsFact]
+    public async Task StorageOverlapIsExcludedBeforeTheCandidateWindowAndCannotBeSelected()
+    {
+        using ContentSearchFixture fixture = new();
+        using var store = await fixture.OpenAsync();
+        var usable = await AddRootAsync(store, "metadata-usable");
+        var overlapping = await AddRootAsync(store, "metadata-overlapping");
+        long file = await AddMetadataEntryAsync(store, usable.Id, "z-match.txt");
+        await AddMetadataEntryAsync(store, overlapping.Id, "a-match.txt");
+        List<(long RootId, int Components)> probes = [];
+        Probe probe = new((root, chain, _) =>
+        {
+            probes.Add((root.Id, chain.Count));
+            return Task.FromResult(new BrowseProbeResult(BrowseProbeState.Verified, chain.Count));
+        });
+
+        var request = new MetadataSearchRequest("match", null, null, 1, 0, null);
+        var page = Assert.IsType<MetadataSearchOutcome.Page>(await SearchAsync(store, request, probe, OverlapsStorage));
+        Assert.Equal(file, Assert.Single(page.Entries).Id);
+        Assert.True(page.Partial);
+        Assert.Null(page.NextOffset);
+        Assert.Equal([(usable.Id, 0), (usable.Id, 1)], probes);
+
+        var rejected = await SearchAsync(store, request with { RootIds = [usable.Id, overlapping.Id] }, probe, OverlapsStorage);
+        Assert.Equal(MetadataSearchIssue.Unavailable, Assert.IsType<MetadataSearchOutcome.Failure>(rejected).Issue);
+        Assert.Equal(2, probes.Count);
+
+        bool OverlapsStorage(IndexRoot root) => root.Id == overlapping.Id;
+    }
+
     [WindowsFact]
     public async Task EmptyTermsDoNotMatchAllAndTheLimitUsesDistinctNormalizedTerms()
     {
@@ -191,9 +240,9 @@ public sealed class MetadataSearchQueriesTests
             await new SqliteIpcAuthorizationReader(store).ReadCurrentGrantsAsync(QueryCredential, default));
 
     private static async Task<MetadataSearchOutcome> SearchAsync(SqliteConnectionFactory store, MetadataSearchRequest request,
-        IBrowsePathVerifier? probe = null)
+        IBrowsePathVerifier? probe = null, Func<IndexRoot, bool>? overlapsStorage = null)
     {
-        MetadataSearchQueries search = new(new SqliteMetadataSearchReader(store), probe ?? new Probe(), static _ => false,
+        MetadataSearchQueries search = new(new SqliteMetadataSearchReader(store), probe ?? new Probe(), overlapsStorage ?? (_ => false),
             TimeProvider.System, TimeSpan.FromSeconds(5));
         return await search.SearchAsync(QueryCredential, await ReadGrantsAsync(store), request, static _ => static _ => true, default);
     }

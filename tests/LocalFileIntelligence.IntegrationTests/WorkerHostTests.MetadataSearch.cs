@@ -132,6 +132,65 @@ public sealed partial class WorkerHostTests
     }
 
     [WindowsFact]
+    public async Task ForegroundMetadataSearchOmitsOfflineRootsButIncludesTheirRevision()
+    {
+        const long offlineRevision = 47;
+        long usable, offline, disabled, file;
+        using (var seed = await CreateMigratedAsync(Data))
+        {
+            var available = await AddSearchRootAsync(seed, CreateDirectory("synthetic-metadata-available"));
+            usable = available.Id;
+            file = await ContentSearchFixture.AddVerifiedFileAsync(seed, available, "z-match.txt", "synthetic");
+            var unavailable = await AddSearchRootAsync(seed, CreateDirectory("synthetic-metadata-offline"), IndexRootStatus.Offline);
+            offline = unavailable.Id;
+            await MetadataSearchQueriesTests.AddMetadataEntryAsync(seed, offline, "a-match.txt");
+            await ContentSearchFixture.ExecuteAsync(seed, "UPDATE index_roots SET index_revision=$revision WHERE id=$root;",
+                ("$revision", offlineRevision), ("$root", offline));
+            disabled = (await EnrollAsync(new(seed), CreateDirectory("synthetic-metadata-disabled"), enabled: false)).Id;
+            await SeedBrowseGrantsAsync(seed, (usable, false), (offline, false), (disabled, false));
+        }
+
+        TaskCompletionSource<PipeNames> bound = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource started = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        using CancellationTokenSource stop = new(TestTimeout);
+        using StartupOutput output = new(started.SetResult);
+        using StringWriter error = new(CultureInfo.InvariantCulture);
+        Task<int> host = RunForegroundAsync(Data, output, error, stop.Token, new(
+            Reconciliation: new(Disabled: true),
+            Ipc: new(NameSuffix: Guid.NewGuid(), Transport: new(Bound: bound.SetResult))));
+        try
+        {
+            PipeNames names = await bound.Task.WaitAsync(stop.Token);
+            await started.Task.WaitAsync(stop.Token);
+            using var query = await OpenSearchClientAsync(names, stop.Token);
+            var explicitPage = await MetadataPageAsync(query, new() { Query = "match", RootIds = [usable] }, stop.Token);
+            Assert.False(explicitPage.Partial);
+            long expectedRevision = explicitPage.IndexRevision + offlineRevision;
+            var aggregate = await MetadataPageAsync(query, new() { Query = "match", Limit = 1, ExpectedIndexRevision = expectedRevision },
+                stop.Token);
+            var hit = Assert.Single(aggregate.Entries);
+            Assert.Equal((usable, file), (hit.RootId, hit.FileId));
+            Assert.True(aggregate.Partial);
+            Assert.Null(aggregate.NextOffset);
+            Assert.Equal(expectedRevision, aggregate.IndexRevision);
+
+            await FailAsync(new() { Query = "match", ExpectedIndexRevision = explicitPage.IndexRevision }, IpcErrorCodes.IndexBusy,
+                retryable: true);
+            await FailAsync(new() { Query = "match", RootIds = [usable, offline] }, IpcErrorCodes.ServiceUnavailable);
+            await FailAsync(new() { Query = "match", RootIds = [offline, disabled] }, IpcErrorCodes.RootDisabled);
+
+            async Task FailAsync(SearchFilesRequest request, string code, bool retryable = false) =>
+                await AssertBrowseErrorAsync(query, IpcEndpoint.Query,
+                    await SendAsync(query, QueryOperations.SearchFiles, request, stop.Token), code, retryable, stop.Token);
+        }
+        finally
+        {
+            await stop.CancelAsync();
+            Assert.Equal(0, await host.WaitAsync(TestTimeout));
+        }
+    }
+
+    [WindowsFact]
     public async Task MetadataAndContentSearchSnapshotsLeaveCapacityForAQuerySessionAndBrowse()
     {
         long root, file;

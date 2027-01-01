@@ -23,12 +23,14 @@ public sealed class SqliteMetadataSearchReaderTests
         await AddMetadataEntryAsync(store, first.Id, "budget.xlsx");
         await AddMetadataEntryAsync(store, hidden.Id, "000-budget-2024.xlsx");
         long literal = await AddMetadataEntryAsync(store, first.Id, "2024\\Caf\u00E9%_Plan.txt");
-        await AddMetadataEntryAsync(store, first.Id, "Cafe\u0301%_Plan.txt");
+        long decomposed = await AddMetadataEntryAsync(store, first.Id, "Cafe\u0301%_Plan.txt");
         await AddFileAsync(store, first.Id, "ordinary.txt", "contentexclusive");
 
         Assert.Equal([nested, early, late], await FindAsync("  budget 2024 BUDGET "));
         Assert.Equal([literal], await FindAsync("2024/CAF\u00C9%_"));
         Assert.Equal([literal], await FindAsync("\\CAF\u00C9%_"));
+        Assert.Equal([literal], await FindAsync("CAF\u00C9%_"));
+        Assert.Equal([decomposed], await FindAsync("CAFE\u0301%_"));
         Assert.Empty(await FindAsync("cafe%_"));
         Assert.Empty(await FindAsync("contentexclusive"));
 
