@@ -27,8 +27,9 @@ namespace/interface; presentation code must not use the filesystem adapter.
 Core owns the immutable configuration model and lexical selection policy. WindowsService
 preserves syntax-only validation and composes the Generic Host, storage and worker
 lifecycle. Indexer's startup pass coordinates recovery and scans on Application repositories.
-Desktop includes a WinUI executable in Phase 6. McpServer exits with a clear stderr
-error until Phase 8 rather than pretending to serve MCP.
+Desktop includes a WinUI executable in Phase 6. LFI-080 starts a standalone stdio
+McpServer using the official Core SDK 2.5.0, pinned to MCP `2025-11-25`. It serves
+the handshake without tools, resources, prompts, profiles or service IPC.
 
 ## Process model
 
