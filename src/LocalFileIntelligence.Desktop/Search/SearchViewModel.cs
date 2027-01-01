@@ -291,7 +291,7 @@ internal sealed class SearchViewModel(ISearchReader reader, Func<Action, bool> t
     private async Task<SearchState> ReadPageAsync(Work work, Criteria criteria, CancellationToken token)
     {
         SearchState state = work.State;
-        IReadOnlyList<long>? roots = criteria.RootId is { } rootId ? [rootId] : null;
+        IReadOnlyList<long>? roots = criteria.RootId is { } rootId ? (long[])[rootId] : null;
         ExplorerReadResult<SearchPage> reply = criteria.Mode == SearchMode.Metadata
             ? Project(await reader.SearchFilesAsync(new()
             {
