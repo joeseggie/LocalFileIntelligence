@@ -139,8 +139,11 @@ modes, with granted root filters, metadata extension filters, cancellable paging
 and plain-text excerpts and source references. Full-text extension filtering and
 raw file reads are not wired. Only synthetic tests seed extracted text today;
 production results require #45, and installed credentials still require LFI-083.
-Rendered keyboard/focus, Narrator announcements, high contrast, DPI and scrolling
-checks for Search remain pending under LFI-060 acceptance. This does not complete Phase 7.
+Headless tests cover cancellation and result states; authenticated foreground
+tests cover grant-scoped search. The synthetic WinUI smoke predates the current
+Enter handling and page-status text. Rendered keyboard/focus, Narrator announcements,
+high contrast, DPI, and wrapping and scrolling of long paths remain pending under
+LFI-060 acceptance. This does not complete Phase 7.
 
 `McpServer` fails explicitly until Phase 8.
 
