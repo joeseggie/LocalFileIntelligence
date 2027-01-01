@@ -9,6 +9,7 @@ namespace LocalFileIntelligence.McpServer.Ipc;
 [SupportedOSPlatform("windows")]
 internal sealed class McpQueryClient(Func<NamedPipeClient> createQueryClient, TimeProvider? clock = null, TimeSpan? budget = null)
 {
+    private const int Win32ErrorAccessDenied = 5;
     private const int MaxConcurrentQueriesPerProcess = 1;
     private static readonly SemaphoreSlim Admission = new(MaxConcurrentQueriesPerProcess, MaxConcurrentQueriesPerProcess);
 
@@ -49,16 +50,18 @@ internal sealed class McpQueryClient(Func<NamedPipeClient> createQueryClient, Ti
             }
 
             token.ThrowIfCancellationRequested();
+            // The factory transfers ownership of a fresh, unconnected query client on each call.
             NamedPipeClient client;
             try
             {
-                // The factory transfers ownership of a fresh, unconnected query client on each call.
                 client = createQueryClient();
             }
             catch (Exception failure) when (failure is Win32Exception or SecurityException or UnauthorizedAccessException)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                return McpQueryResults.LocalError(IpcErrorCodes.ServiceUnavailable, diagnosticCode: "CLIENT_SETUP_FAILED");
+                string code = failure is Win32Exception { NativeErrorCode: not Win32ErrorAccessDenied }
+                    ? IpcErrorCodes.ServiceUnavailable : IpcErrorCodes.AccessDenied;
+                return McpQueryResults.LocalError(code, diagnosticCode: "CLIENT_SETUP_FAILED");
             }
 
             McpQueryOutcome.Completed outcome;

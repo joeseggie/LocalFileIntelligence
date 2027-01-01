@@ -83,7 +83,7 @@ retry and indexing behavior unchanged.
 installed query endpoint. Trusted composition supplies the expected owner SID and
 a capability reader, not a preloaded secret or an MCP argument. The client invokes
 the reader only during a verified handshake, with that handshake's cancellation
-token. The factory does not provision or store credentials.
+token. Provisioning and storage of credentials remain in LFI-083.
 
 Connect has a 10-second budget; on Windows the BCL polls on a thread-pool
 thread, not the caller's thread. Absent and occupied pools both report local
@@ -658,9 +658,9 @@ absent endpoint. A missing endpoint can consume the full connect budget and
 can look like a full service pool. Each admitted call connects, opens
 a verified session, and sends at most one query. A single ten-second adapter
 deadline includes preflight, connect, handshake, query, and result preparation.
-Caller cancellation takes precedence and is not a tool error. A deadline
-noticed after the transport has classified a non-retryable failure does not
-make that failure retryable. Failures are not replayed.
+Caller cancellation takes precedence and is not a tool error. If the deadline
+also expires, classified non-retryable client setup and transport exceptions
+retain their error mapping. Failures are not replayed.
 
 | Local adapter outcome | MCP projection |
 | --- | --- |
@@ -668,8 +668,8 @@ make that failure retryable. Failures are not replayed.
 | Connect unavailable or adapter deadline before connect; peer disconnect or truncated reply | `SERVICE_UNAVAILABLE`, retryable |
 | Admission full, adapter deadline after connect, or local handshake/request deadline | `INDEX_BUSY`, retryable |
 | Protocol error, including negotiated version mismatch; other client-state or request error | `SERVICE_UNAVAILABLE`, non-retryable, with the generic message above |
-| Windows API or security failure creating the query client | `SERVICE_UNAVAILABLE`, non-retryable |
-| Missing usable capability or Windows pipe access denial | `ACCESS_DENIED`, non-retryable |
+| Windows API failure creating the query client, other than `ERROR_ACCESS_DENIED` | `SERVICE_UNAVAILABLE`, non-retryable |
+| Security or access-denied exception (including Windows `ERROR_ACCESS_DENIED`) creating the query client; missing usable capability or Windows pipe access denial | `ACCESS_DENIED`, non-retryable |
 | Server identity verification failed or is unavailable | `SERVICE_UNAVAILABLE`, non-retryable |
 
 Local failures get a new correlation ID. Client setup and server identity failures

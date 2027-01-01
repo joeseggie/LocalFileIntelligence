@@ -211,6 +211,10 @@ public sealed partial class NamedPipeClientTests
         SecurityIdentifier route = new(FormattableString.Invariant(
             $"S-1-0-{Random.Shared.Next()}-{Random.Shared.Next()}-{Random.Shared.Next()}"));
         using Peer peer = new(IpcEndpoint.Query, syntheticInstalledOwner: route);
+        Assert.Throws<ArgumentNullException>(() => NamedPipeClient.CreateInstalledQuery(route, null!));
+        Assert.Throws<ArgumentNullException>(() => NamedPipeClient.CreateInstalledQuery(null!,
+            _ => ValueTask.FromResult(Handshake())));
+
         int reads = 0;
         await using NamedPipeClient client = NamedPipeClient.CreateInstalledQuery(route, _ =>
         {
@@ -218,11 +222,12 @@ public sealed partial class NamedPipeClientTests
             return ValueTask.FromResult(Handshake());
         });
 
-        await FailsAsync(IpcClientFailureKind.InvalidOperation, () => client.OpenControlSessionAsync(test.Token));
+        Assert.Equal(0, reads);
         Task accepting = peer.Pipe.WaitForConnectionAsync(test.Token);
         await client.ConnectAsync(test.Token);
         await accepting;
         Assert.Equal(0, reads);
+        await FailsAsync(IpcClientFailureKind.InvalidOperation, () => client.OpenControlSessionAsync(test.Token));
         await FailsAsync(IpcClientFailureKind.ServerVerificationFailed, () => client.OpenQuerySessionAsync(test.Token));
         Assert.Equal(0, reads);
         await AssertClosedAsync(peer.Pipe, test.Token);

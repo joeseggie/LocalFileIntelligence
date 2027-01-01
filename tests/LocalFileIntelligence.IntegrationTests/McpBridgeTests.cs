@@ -63,10 +63,12 @@ public sealed class McpBridgeTests
     }
 
     [WindowsTheory]
-    [InlineData(nameof(Win32Exception))]
-    [InlineData(nameof(SecurityException))]
-    [InlineData(nameof(UnauthorizedAccessException))]
-    public async Task McpBridgeRedactsClientSetupFailuresAndPreservesCallerCancellation(string kind)
+    [InlineData(nameof(Win32Exception), 6, IpcErrorCodes.ServiceUnavailable, UnavailableMcpError)]
+    [InlineData(nameof(Win32Exception), 5, IpcErrorCodes.AccessDenied, DeniedMcpError)]
+    [InlineData(nameof(SecurityException), null, IpcErrorCodes.AccessDenied, DeniedMcpError)]
+    [InlineData(nameof(UnauthorizedAccessException), null, IpcErrorCodes.AccessDenied, DeniedMcpError)]
+    public async Task McpBridgeRedactsClientSetupFailuresAndPreservesCallerCancellation(
+        string kind, int? nativeError, string code, string message)
     {
         const string detail = "private synthetic Windows identity detail";
         using CancellationTokenSource test = new(Limit);
@@ -75,15 +77,15 @@ public sealed class McpBridgeTests
         bool cancel = false;
         McpQueryClient bridge = new(() =>
         {
+            clock.Advance(Budget);
             if (cancel)
             {
                 caller.Cancel();
-                clock.Advance(Budget);
             }
 
             throw kind switch
             {
-                nameof(Win32Exception) => new Win32Exception(detail),
+                nameof(Win32Exception) when nativeError is int error => new Win32Exception(error, detail),
                 nameof(SecurityException) => new SecurityException(detail),
                 nameof(UnauthorizedAccessException) => new UnauthorizedAccessException(detail),
                 _ => new ArgumentOutOfRangeException(nameof(kind)),
@@ -91,7 +93,7 @@ public sealed class McpBridgeTests
         }, clock, Budget);
 
         var result = Assert.IsType<McpQueryOutcome.Completed>(await SearchBridgeAsync(bridge, caller.Token));
-        AssertBridgeError(result, IpcErrorCodes.ServiceUnavailable, message: UnavailableMcpError);
+        AssertBridgeError(result, code, message: message);
         Assert.Equal("CLIENT_SETUP_FAILED", result.DiagnosticCode);
         Assert.DoesNotContain(detail, result.Text, StringComparison.Ordinal);
         Assert.DoesNotContain("CLIENT_SETUP_FAILED", result.Text, StringComparison.Ordinal);
