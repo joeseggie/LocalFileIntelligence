@@ -1,7 +1,7 @@
 # Local File Intelligence
 
 Local-first Windows file indexing and AI-agent intelligence, targeting **Windows 11,
-.NET 10, WinUI 3, SQLite + FTS5, a Windows Service, and multiple MCP-compatible agents**.
+.NET 11, WinUI 3, SQLite + FTS5, a Windows Service, and multiple MCP-compatible agents**.
 Only explicitly selected folders are indexed; application processing stays local.
 
 ## Current state: persistence, root registration, and a foreground indexing worker
@@ -151,8 +151,8 @@ There are no tools, resources, prompts, profiles or index access yet.
 
 ## Build and run
 
-Use Windows 11 and a stable .NET 10 SDK. `global.json` prevents an installed .NET 11
-preview from changing the build. The solution includes the Windows-only WinUI XAML
+Use Windows 11 and a stable .NET 11 SDK. No `global.json` pins the SDK, so the newest
+installed one is used, including a preview. The solution includes the Windows-only WinUI XAML
 compiler. No service installation is needed for the foreground worker or tests.
 
 ```powershell
