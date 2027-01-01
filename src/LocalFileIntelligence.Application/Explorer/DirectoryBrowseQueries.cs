@@ -624,6 +624,24 @@ public sealed class DirectoryBrowseQueries(
         }
         && !overlapsStorage(root.Registration);
 
+    internal static bool SameRoot(BrowseRoot before, BrowseRoot after) =>
+        before.Registration.Path == after.Registration.Path
+        && before.Registration.VolumeIdentity == after.Registration.VolumeIdentity
+        && before.Registration.DirectoryIdentity == after.Registration.DirectoryIdentity
+        && before.Registration.PolicyRevision == after.Registration.PolicyRevision
+        && before.Registration.CacheState == after.Registration.CacheState
+        && before.VisibleGenerationFloor == after.VisibleGenerationFloor;
+
+    internal static bool SameChain(IReadOnlyList<BrowsePathComponent> before, IReadOnlyList<BrowsePathComponent> after) =>
+        before.Count == after.Count && before.Zip(after, SameComponent).All(static same => same);
+
+    private static bool SameComponent(BrowsePathComponent a, BrowsePathComponent b) =>
+        a.RootId == b.RootId && a.Path == b.Path && a.Key == b.Key && a.ParentKey == b.ParentKey
+        && a.Name == b.Name && a.Type == b.Type && a.Identity == b.Identity && a.TraversalOnly == b.TraversalOnly
+        && a.Entry?.Id == b.Entry?.Id && (a.Type == IndexEntryType.Directory || (a.Entry?.Size == b.Entry?.Size
+            && a.Entry?.Created == b.Entry?.Created && a.Entry?.Modified == b.Entry?.Modified
+            && a.Entry?.NtfsChangeTimeTicks == b.Entry?.NtfsChangeTimeTicks));
+
     private static bool Visible(BrowseEntry entry, BrowseRoot root, RootExclusionRules rules) =>
         entry.Generation >= root.VisibleGenerationFloor && !entry.Deleted
         && entry.IndexingStatus != FileEntryIndexingStatus.Excluded && rules.MatchKey(entry.Key) == ExclusionMatch.None;

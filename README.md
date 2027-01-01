@@ -123,7 +123,7 @@ hide, redacted status, UI-only Exit, and duplicate launches. Synthetic foregroun
 tests exercise continued indexing and reconnect after hide and Exit. The LFI-060
 Desktop shell presents a basic IPC-backed service status and refresh action. Its
 Windows launch, packaging and accessibility/DPI checks remain pending. Other
-workflow pages, the native picker and tray activation remain unwired. Installed
+workflow pages except Search, the native picker and tray activation remain unwired. Installed
 clients fail closed without supported credential provisioning.
 
 LFI-070 defines the [local extractor contract](docs/decisions/032-local-extraction-contract.md).
@@ -133,9 +133,17 @@ testing but are not part of any running process. No extraction runs yet.
 LFI-075 serves [indexed content search](docs/ipc-contracts.md#content-search)
 over authenticated query IPC, with literal FTS5 matching, grant-scoped rank,
 plain excerpts and revision-aware paging after live verification of the bounded
-corpus. Oversized corpora fail closed. Only synthetic tests seed extracted text
-today; production results require #45. Metadata search and raw file reads are
-still unwired. This does not complete Phase 7.
+corpus. Oversized corpora fail closed. LFI-076 adds [indexed name and path
+search](docs/ipc-contracts.md#metadata-search) and a Desktop Search section for both
+modes, with granted root filters, metadata extension filters, cancellable paging
+and plain-text excerpts and source references. Full-text extension filtering and
+raw file reads are not wired. Only synthetic tests seed extracted text today;
+production results require #45, and installed credentials still require LFI-083.
+Headless tests cover cancellation and result states; authenticated foreground
+tests cover grant-scoped search. The synthetic WinUI smoke predates the current
+Enter handling and page-status text. Rendered keyboard/focus, Narrator announcements,
+high contrast, DPI, and wrapping and scrolling of long paths remain pending under
+LFI-060 acceptance. This does not complete Phase 7.
 
 `McpServer` fails explicitly until Phase 8.
 

@@ -157,7 +157,7 @@ public sealed partial class WorkerHostTests
             var settled = Assert.IsType<DashboardSnapshot>(ready.Snapshot);
             Assert.Equal(DashboardScanStatus.Completed, Assert.Single(settled.Roots).LatestScan?.Status);
 
-            await using (DashboardRefreshController controller = new(reader.ReadAsync, new TestClock(), PostInline, new()))
+            await using (DashboardRefreshController controller = new(reader.ReadAsync, new TestClock(), PostInline, new(), new()))
             {
                 Volatile.Write(ref blockNextRead, 1);
                 controller.SetVisible(true);
@@ -303,7 +303,7 @@ public sealed partial class WorkerHostTests
                 return new(release.Task);
             }));
         DashboardStatusReader reader = new(() => new(owner, IpcEndpoint.Control, instance, self.SafeHandle, ReadFixtureCapability));
-        await using DashboardRefreshController controller = new(reader.ReadAsync, new TestClock(), PostInline, new());
+        await using DashboardRefreshController controller = new(reader.ReadAsync, new TestClock(), PostInline, new(), new());
         controller.StateChanged += state =>
         {
             if (!state.IsRefreshing)

@@ -4,13 +4,11 @@ namespace LocalFileIntelligence.Desktop.Dashboard;
 
 internal sealed class DashboardRefreshController(
     Func<CancellationToken, Task<DashboardReadOutcome>> read, TimeProvider clock, Func<Action, bool> tryPost,
-    OwnerControlAdmission? admission = null, OwnerControlGate? controlGate = null) : IAsyncDisposable
+    OwnerControlAdmission admission, OwnerControlGate controlGate) : IAsyncDisposable
 {
     private static readonly TimeSpan Interval = TimeSpan.FromSeconds(10);
     private const int RetryLimit = 3;
     private readonly object _gate = new();
-    private readonly OwnerControlAdmission _admission = admission ?? OwnerControlAdmission.Shared;
-    private readonly OwnerControlGate _controlGate = controlGate ?? OwnerControlGate.Shared;
     private DashboardState _state = new();
     private TaskCompletionSource _wake = NewSignal();
     private Task? _poll;
@@ -127,9 +125,9 @@ internal sealed class DashboardRefreshController(
                 wake = _wake.Task;
                 userRequested = _visible && _userRequested;
                 delay = userRequested ? TimeSpan.Zero : _visible ? _nextDelay : null;
-                if (delay == TimeSpan.Zero && (slot = _controlGate.TryEnterPoll()) is not null && !userRequested)
+                if (delay == TimeSpan.Zero && (slot = controlGate.TryEnterPoll()) is not null && !userRequested)
                 {
-                    IDisposable? admissionSlot = _admission.TryReserveDashboardPoll();
+                    IDisposable? admissionSlot = admission.TryReserveDashboardPoll();
                     if (admissionSlot is null)
                     {
                         slot.Dispose();
@@ -276,7 +274,7 @@ internal sealed class DashboardRefreshController(
 
     private async Task<IDisposable?> AdmitUserReadAsync(CancellationTokenSource attempt, DashboardState refreshing)
     {
-        Task<IDisposable?> waiting = _admission.WaitForReadAsync(clock, attempt.Token);
+        Task<IDisposable?> waiting = admission.WaitForReadAsync(clock, attempt.Token);
         bool proceed = false;
         try
         {

@@ -183,7 +183,12 @@ public sealed class ArchitectureTests
     [Theory]
     [InlineData("clr-namespace:LocalFileIntelligence.Storage", true)]
     [InlineData("using:LocalFileIntelligence.Core", true)]
+    [InlineData("using:LocalFileIntelligence.Application.Search", true)]
     [InlineData("clr-namespace:LocalFileIntelligence", true)]
+    [InlineData("using:LocalFileIntelligence.Desktop.Search", false)]
+    [InlineData("using:LocalFileIntelligence.Desktop.SearchEvil", true)]
+    [InlineData("using:LocalFileIntelligence.Desktop.Search.Child", true)]
+    [InlineData("using:LocalFileIntelligence.Desktop.Explorer", true)]
     [InlineData("using:LocalFileIntelligence.ContractsEvil", true)]
     [InlineData("using:LocalFileIntelligence.Infrastructure.IpcEvil", true)]
     [InlineData("using:LocalFileIntelligence.Contracts", false)]
@@ -194,6 +199,15 @@ public sealed class ArchitectureTests
     public void DesktopXamlNamespaceMappingGuardRecognizesTheBoundary(string mapping, bool disallowed)
     {
         Assert.Equal(disallowed, IsDisallowedDesktopXamlNamespace(mapping));
+    }
+
+    [Fact]
+    public void DesktopSearchHasNoActiveMarkupForUntrustedResults()
+    {
+        XDocument window = XDocument.Load(Path.Combine(AppContext.BaseDirectory, "Fixtures", "Desktop", "MainWindow.xaml"));
+        XName name = XName.Get("Name", "http://schemas.microsoft.com/winfx/2006/xaml");
+        var search = Assert.Single(window.Descendants(), element => element.Attribute(name)?.Value == "SearchSection");
+        Assert.DoesNotContain(search.Descendants(), element => element.Name.LocalName is "Hyperlink" or "HyperlinkButton" or "RichTextBlock" or "WebView2");
     }
 
     private static bool IsDisallowedDesktopXamlNamespace(string mapping)
@@ -215,6 +229,7 @@ public sealed class ArchitectureTests
 
         return namespaceName == "LocalFileIntelligence"
             || (namespaceName.StartsWith("LocalFileIntelligence.", StringComparison.Ordinal)
+                && namespaceName != "LocalFileIntelligence.Desktop.Search"
                 && !IsNamespaceOrDescendant(namespaceName, "LocalFileIntelligence.Contracts")
                 && !IsNamespaceOrDescendant(namespaceName, "LocalFileIntelligence.Infrastructure.Ipc"));
     }

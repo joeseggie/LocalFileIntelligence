@@ -8,8 +8,9 @@ LFI-061 wires the read-only owner dashboard, and LFI-064 wires paged owner activ
 LFI-062 wires the v1.0 owner list, enroll, enable/disable, remove and reindex
 operations. LFI-063 adds four [directory-browse query operations](#directory-browse).
 LFI-066 wires local settings and exclusion edits. LFI-075 wires
-[content search](#content-search). Pause, metadata search, raw file reads and
-other query handlers remain unwired. See
+[content search](#content-search) and LFI-076 wires [metadata search](#metadata-search).
+Pause, raw file reads and other query handlers remain unwired. See
+[ADR-034](decisions/034-grant-scoped-metadata-search.md),
 [ADR-033](decisions/033-grant-scoped-content-search.md),
 [ADR-029](decisions/029-owner-activity.md),
 [ADR-028](decisions/028-grant-scoped-directory-browse.md),
@@ -366,6 +367,31 @@ limits or omissions make the result incomplete. Missing, offline and ungranted
 objects do not appear as successful empty folders. See
 [ADR-028](decisions/028-grant-scoped-directory-browse.md) for precise limits,
 failure scopes and the headless client's refresh behavior.
+
+### Metadata search
+
+The authenticated `search_files` operation runs at IPC 1.0 and later in major 1.
+It accepts `query`, optional `rootIds`, `extensions`, and `expectedIndexRevision`,
+`limit` (1-100, default 25), and `offset` (0-10,000, default 0). It searches the
+indexed filename and relative path, not content. Split on whitespace or NUL,
+normalize `/` to `\`, and match every distinct term (up to 32) as a literal
+substring of the invariant uppercase path key. There is no Unicode normalization,
+accent folding, sharp-S expansion, or wildcard interpretation. An ancestor-name
+term can match descendants. Dotted extensions match files only, ignoring case.
+
+Omitting roots selects enabled metadata grants; known unavailable enabled
+registrations are omitted with `partial`. Explicit unavailable or unauthorized
+roots fail the request. No metadata scope returns an empty page at revision 0
+after the optional revision check. Results have `untrusted: true`, use indexed
+root-relative spelling, and include source IDs and entry revisions. Pages sort by
+normalized path and entry ID. `nextOffset` counts consumed candidates, including
+an unavailable consumed entry (which also sets `partial`), not a candidate
+deferred by a response/work bound. Zero emitted rows can still have a continuation.
+The server verifies root and path chains and rechecks current grants before release.
+Clients can pass `expectedIndexRevision` with unchanged criteria to reject
+revision drift; otherwise continuation is best effort. See
+[ADR-034](decisions/034-grant-scoped-metadata-search.md) for fences, limits, and
+failure scopes. Older workers without the handler return `SERVICE_UNAVAILABLE`.
 
 ### Content search
 

@@ -255,7 +255,8 @@
     {
       "id": "LFI-076", "phase": 7, "title": "Search UI", "dependsOn": ["LFI-061", "LFI-075"],
       "scope": "Add metadata/full-text search, filters, excerpts and source references through IPC.",
-      "acceptance": ["Search stays responsive with cancellation and explicit empty/partial/failure states.", "Excerpts are rendered as plain untrusted text; no active links/macros or direct SQLite."]
+      "acceptance": ["Search stays responsive with cancellation and explicit empty/partial/failure states.", "Excerpts are rendered as plain untrusted text; no active links/macros or direct SQLite."],
+      "status": "WinUI Search and grant-scoped metadata IPC implemented. Full-text extension filters require a negotiated request change. Production extraction and installed credential provisioning remain open. Rendered keyboard/focus, Narrator announcements, high contrast, DPI and scrolling checks for Search remain pending under LFI-060 acceptance."
     },
     {
       "id": "LFI-080", "phase": 8, "title": "MCP server executable", "dependsOn": ["LFI-001", "LFI-002"],
