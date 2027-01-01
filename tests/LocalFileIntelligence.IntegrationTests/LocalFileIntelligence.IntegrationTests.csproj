@@ -36,6 +36,8 @@
     <Compile Include="..\..\src\LocalFileIntelligence.Desktop\Tray\TrayLifecycle.cs" Link="Tray\TrayLifecycle.cs" />
     <Compile Include="..\..\src\LocalFileIntelligence.Desktop\Tray\TrayPolicy.cs" Link="Tray\TrayPolicy.cs" />
     <Compile Include="..\..\src\LocalFileIntelligence.Desktop\Explorer\DirectoryExplorerViewModel.cs" Link="Explorer\DirectoryExplorerViewModel.cs" />
+    <Compile Include="..\..\src\LocalFileIntelligence.Desktop\QueryInput.cs" Link="Desktop\QueryInput.cs" />
+    <Compile Include="..\..\src\LocalFileIntelligence.Desktop\Search\*.cs" Link="Search\%(Filename)%(Extension)" />
     <Compile Include="..\..\src\LocalFileIntelligence.Desktop\OwnerControlAdmission.cs" Link="OwnerControlAdmission.cs" />
     <Compile Include="..\..\src\LocalFileIntelligence.Desktop\Activity\ActivityController.cs" Link="Activity\ActivityController.cs" />
     <Compile Include="..\..\src\LocalFileIntelligence.Desktop\Activity\ActivityState.cs" Link="Activity\ActivityState.cs" />

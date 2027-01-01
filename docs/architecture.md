@@ -154,9 +154,10 @@ retires the pair and triggers bounded retries without stopping indexing.
   [owner activity](decisions/029-owner-activity.md), and
   [owner root controls](decisions/027-owner-root-management.md) are wired, as
   are the four [directory-browse operations](ipc-contracts.md#directory-browse),
+  [metadata search](ipc-contracts.md#metadata-search),
   [content search](ipc-contracts.md#content-search), and
   [local settings and exclusions](decisions/031-owner-settings-and-exclusions.md).
-  Pause, metadata search, raw file reads, and other query handlers remain unwired.
+  Pause, raw file reads, and other query handlers remain unwired.
 - Frame: 4-byte little-endian length followed by UTF-8 JSON. Check length before
   allocation; maximum 1 MiB/frame and 64 KiB/request payload.
 - Request envelope: `protocolVersion`, `requestId` (UUID), `operation`, `payload`.
@@ -180,8 +181,10 @@ reads share a read slot; owner mutations reserve separately. They cancel local
 work on hide or close without sending a service command. Activity reads redacted
 history separately from live dashboard status and can provide a narrow
 last-reported SCM startup hint after an installed connection fails. LFI-060 adds
-a status shell using the dashboard controller; other rendered workflows and
-interactive Windows validation remain pending. Deployed access depends on LFI-083.
+a status shell using the dashboard controller. LFI-076 adds an authenticated
+Search section for indexed names, paths and text, and pauses dashboard polling
+while Search is selected. Other rendered workflows and installed Windows
+validation remain pending. Deployed access depends on LFI-083.
 LFI-065 adds [headless tray and instance policy](decisions/030-desktop-tray-lifecycle.md)
 on top of the dashboard controller. Status reads pause while hidden; Exit drains only the
 Desktop client. Native activation, tray registration and interactive checks remain

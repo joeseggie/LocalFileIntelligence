@@ -105,10 +105,13 @@ The [directory browse queries](decisions/028-grant-scoped-directory-browse.md)
 use admitted root grants, indexed visibility, and fresh bound NTFS handles before
 releasing metadata. They do not enumerate live children, read bytes, or disclose
 absolute paths, physical identifiers or digests. The
+[metadata search query](decisions/034-grant-scoped-metadata-search.md) matches
+only indexed names and relative paths and uses the same metadata verifier. The
 [content search query](decisions/033-grant-scoped-content-search.md) requires
-content consent even for matches without an excerpt. Pause, metadata search,
-raw file reads and other query handlers remain unwired, and normal deployments
-cannot provision credentials yet.
+content consent even for matches without an excerpt. Desktop displays inert text
+and relative source references without opening files or addresses. Pause, raw
+file reads and other query handlers remain unwired, and normal deployments cannot
+provision credentials yet.
 LFI-066 also wires local settings and exclusion edits on owner control. Their
 writes recheck the bound control credential's ID, endpoint, enabled state,
 generation and digest in the same writer transaction as the change. Revocation

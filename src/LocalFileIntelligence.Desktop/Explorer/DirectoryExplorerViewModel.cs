@@ -94,7 +94,7 @@ internal sealed class DirectoryExplorerViewModel(IDirectoryExplorerReader reader
                 return;
             }
 
-            if (Enum.IsDefined(type) && TryNormalizeExtensions(extensions, out var normalized))
+            if (Enum.IsDefined(type) && QueryInput.TryNormalizeExtensions(extensions, out var normalized))
             {
                 EnqueueLocked(new(ActionKind.Page, NewFolder(_state, id, _state.Path) with { TypeFilter = type, Extensions = normalized }));
             }
@@ -376,39 +376,6 @@ internal sealed class DirectoryExplorerViewModel(IDirectoryExplorerReader reader
             RootStatus.Error => Failed(state, ExplorerReadState.Unavailable),
             _ => state,
         };
-    }
-
-    private static bool TryNormalizeExtensions(IReadOnlyList<string>? extensions, out IReadOnlyList<string>? normalized)
-    {
-        normalized = null;
-        if (extensions is not { Count: > 0 })
-        {
-            return true;
-        }
-
-        List<string> literals = [];
-        foreach (string extension in extensions)
-        {
-            string? trimmed = extension?.Trim();
-            if (trimmed is not { Length: >= 2 and <= 17 } || trimmed[0] != '.' || !trimmed.Skip(1).All(char.IsAsciiLetterOrDigit))
-            {
-                return false;
-            }
-
-            string literal = trimmed.ToLowerInvariant();
-            if (!literals.Contains(literal, StringComparer.Ordinal))
-            {
-                if (literals.Count == 32)
-                {
-                    return false;
-                }
-
-                literals.Add(literal);
-            }
-        }
-
-        normalized = literals.AsReadOnly();
-        return true;
     }
 
     private static DirectoryExplorerState NewFolder(DirectoryExplorerState state, long id, string path) =>

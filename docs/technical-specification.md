@@ -28,14 +28,18 @@ identities, enforces endpoint-specific credentials and rechecks reply authorizat
 Normal deployments cannot provision credentials yet. LFI-061 wires a compact
 owner-only dashboard status operation at IPC 1.1. LFI-064 exposes separate,
 redacted scan/job pages at IPC 1.2 with a headless client controller. LFI-062
-wires owner root controls; pause, search, content reads and the full health
+wires owner root controls; pause, raw file reads and the full health
 history projection are not exposed. The headless LFI-063 slice also wires
 grant-scoped [indexed directory browse](ipc-contracts.md#directory-browse) at
 1.0 and later in major 1. It serves verified metadata and does not read file contents; the
 rendered explorer still depends on the WinUI shell.
-LFI-066 adds local settings/exclusion edits at IPC 1.2.
-Index queries, the full health history projection, and other owner controls are
-not exposed. The rendered settings page still depends on the WinUI shell.
+LFI-066 adds local settings/exclusion edits at IPC 1.2; the rendered settings
+page remains unwired. LFI-075 and LFI-076 serve grant-scoped [content
+search](ipc-contracts.md#content-search) and [metadata search](ipc-contracts.md#metadata-search)
+at IPC 1.0. Desktop offers both modes with root filters, metadata-only extension
+filters, and cancellable best-effort paging. Full-text extension filtering needs
+a negotiated, ADR-backed request change. Production extraction (#45), installed
+credential provisioning (LFI-083) and the Phase 7 gate remain open.
 
 The architecture decisions are indexed in `decisions/README.md`. They cover native
 UI, runtime, service identity, SQLite/FTS5, IPC, MCP stdio/process isolation, selected

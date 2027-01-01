@@ -2,14 +2,94 @@
     x:Class="LocalFileIntelligence.Desktop.MainWindow"
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:search="using:LocalFileIntelligence.Desktop.Search"
     Title="Local File Intelligence">
-    <ScrollViewer>
-        <StackPanel Padding="24" Spacing="16">
-            <TextBlock Text="Local File Intelligence" Style="{ThemeResource TitleTextBlockStyle}" />
-            <TextBlock Text="Service status" Style="{ThemeResource SubtitleTextBlockStyle}" />
-            <TextBlock Text="{x:Bind ViewModel.Status, Mode=OneWay}" TextWrapping="Wrap"
-                       AutomationProperties.LiveSetting="Polite" />
-            <Button Content="Refresh" Command="{x:Bind ViewModel.RefreshCommand}" />
-        </StackPanel>
-    </ScrollViewer>
+    <Grid Padding="24,16" RowSpacing="12">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="*" />
+        </Grid.RowDefinitions>
+        <TextBlock Text="Local File Intelligence" Style="{ThemeResource TitleTextBlockStyle}" />
+        <SelectorBar x:Name="Sections" Grid.Row="1" SelectionChanged="OnSectionChanged"
+                     AutomationProperties.Name="App sections">
+            <SelectorBarItem x:Name="StatusTab" Text="Status" />
+            <SelectorBarItem x:Name="SearchTab" Text="Search" />
+        </SelectorBar>
+        <ScrollViewer x:Name="StatusSection" Grid.Row="2">
+            <StackPanel Spacing="16">
+                <TextBlock Text="Service status" Style="{ThemeResource SubtitleTextBlockStyle}" />
+                <TextBlock Text="{x:Bind ViewModel.Status, Mode=OneWay}" TextWrapping="Wrap"
+                           AutomationProperties.LiveSetting="Polite" />
+                <Button Content="Refresh" Command="{x:Bind ViewModel.RefreshCommand}" />
+            </StackPanel>
+        </ScrollViewer>
+        <Grid x:Name="SearchSection" Grid.Row="2" RowSpacing="8" Visibility="Collapsed">
+            <Grid.RowDefinitions>
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="*" />
+            </Grid.RowDefinitions>
+            <StackPanel Spacing="8">
+                <TextBox x:Name="QueryBox" Header="Search terms" TextChanged="OnQueryChanged" KeyDown="OnQueryKeyDown"
+                         AutomationProperties.Name="Search terms" />
+                <Grid ColumnSpacing="8">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="2*" />
+                    </Grid.ColumnDefinitions>
+                    <ComboBox x:Name="ModeBox" Header="Search in" SelectedIndex="0" SelectionChanged="OnModeChanged"
+                              HorizontalAlignment="Stretch" AutomationProperties.Name="Search mode">
+                        <ComboBoxItem Content="Names and paths" />
+                        <ComboBoxItem Content="Full text" />
+                    </ComboBox>
+                    <ComboBox x:Name="RootBox" Grid.Column="1" Header="Granted root" SelectionChanged="OnRootChanged"
+                              HorizontalAlignment="Stretch" AutomationProperties.Name="Granted root">
+                        <ComboBox.ItemTemplate>
+                            <DataTemplate x:DataType="search:SearchRootOption">
+                                <TextBlock Text="{x:Bind Label}" TextTrimming="CharacterEllipsis"
+                                           FlowDirection="LeftToRight" TextReadingOrder="UseFlowDirection" />
+                            </DataTemplate>
+                        </ComboBox.ItemTemplate>
+                    </ComboBox>
+                </Grid>
+                <TextBox x:Name="ExtensionBox" Header="Extensions (metadata only, optional)" PlaceholderText=".pdf, .txt"
+                         TextChanged="OnExtensionsChanged" AutomationProperties.Name="Extensions, for metadata search only" />
+                <StackPanel Orientation="Horizontal" Spacing="8">
+                    <Button x:Name="SubmitButton" Content="Search" Click="OnSubmit" Style="{ThemeResource AccentButtonStyle}" />
+                    <Button x:Name="CancelButton" Content="Cancel" Click="OnCancel" />
+                    <Button x:Name="NextButton" Content="Next" Click="OnNext" />
+                </StackPanel>
+                <StackPanel Orientation="Horizontal" Spacing="8">
+                    <Button x:Name="RefreshRootsButton" Content="Refresh roots" Click="OnRefreshRoots" />
+                    <Button x:Name="RetryButton" Content="Retry" Click="OnRetry" />
+                    <Button x:Name="RestartButton" Content="Restart" Click="OnSubmit"
+                            AutomationProperties.Name="Restart search from the first page" />
+                </StackPanel>
+            </StackPanel>
+            <TextBlock x:Name="SearchStatus" Grid.Row="1" TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite" />
+            <ListView x:Name="ResultList" Grid.Row="2" IsItemClickEnabled="False" AutomationProperties.Name="Search results"
+                      ScrollViewer.HorizontalScrollMode="Disabled" ScrollViewer.HorizontalScrollBarVisibility="Disabled">
+                <ListView.ItemContainerStyle>
+                    <Style TargetType="ListViewItem">
+                        <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+                    </Style>
+                </ListView.ItemContainerStyle>
+                <ListView.ItemTemplate>
+                    <DataTemplate x:DataType="search:SearchResultRow">
+                        <StackPanel Padding="0,8" Spacing="2">
+                            <TextBlock Text="{x:Bind Name}" Style="{ThemeResource BodyStrongTextBlockStyle}"
+                                       TextWrapping="Wrap" MaxLines="1" TextTrimming="CharacterEllipsis"
+                                       FlowDirection="LeftToRight" TextReadingOrder="UseFlowDirection" />
+                            <TextBlock Text="{x:Bind Path}" TextWrapping="Wrap" MaxLines="2" TextTrimming="CharacterEllipsis"
+                                       FlowDirection="LeftToRight" TextReadingOrder="UseFlowDirection" />
+                            <TextBlock Text="{x:Bind Excerpt}" TextWrapping="Wrap" MaxLines="3" TextTrimming="CharacterEllipsis" />
+                            <TextBlock Text="{x:Bind Source}" Style="{ThemeResource CaptionTextBlockStyle}" TextWrapping="Wrap"
+                                       MaxLines="2" TextTrimming="CharacterEllipsis" />
+                        </StackPanel>
+                    </DataTemplate>
+                </ListView.ItemTemplate>
+            </ListView>
+        </Grid>
+    </Grid>
 </Window>

@@ -22,8 +22,15 @@ public interface IDirectoryExplorerReader
     Task<ExplorerReadResult<GetFileMetadataResult>> MetadataAsync(GetFileMetadataRequest request, CancellationToken token);
 }
 
+public interface ISearchReader
+{
+    Task<ExplorerReadResult<ListIndexRootsResult>> RootsAsync(CancellationToken token);
+    Task<ExplorerReadResult<SearchFilesResult>> SearchFilesAsync(SearchFilesRequest request, CancellationToken token);
+    Task<ExplorerReadResult<SearchContentResult>> SearchContentAsync(SearchContentRequest request, CancellationToken token);
+}
+
 [SupportedOSPlatform("windows")]
-public sealed class DirectoryExplorerReader : IDirectoryExplorerReader
+public sealed class DirectoryExplorerReader : IDirectoryExplorerReader, ISearchReader
 {
     private readonly Func<NamedPipeClient?> _createClient;
 
@@ -42,6 +49,12 @@ public sealed class DirectoryExplorerReader : IDirectoryExplorerReader
 
     public Task<ExplorerReadResult<GetFileMetadataResult>> MetadataAsync(GetFileMetadataRequest request, CancellationToken token) =>
         ReadAsync<GetFileMetadataRequest, GetFileMetadataResult>(QueryOperations.GetFileMetadata, request, token);
+
+    public Task<ExplorerReadResult<SearchFilesResult>> SearchFilesAsync(SearchFilesRequest request, CancellationToken token) =>
+        ReadAsync<SearchFilesRequest, SearchFilesResult>(QueryOperations.SearchFiles, request, token);
+
+    public Task<ExplorerReadResult<SearchContentResult>> SearchContentAsync(SearchContentRequest request, CancellationToken token) =>
+        ReadAsync<SearchContentRequest, SearchContentResult>(QueryOperations.SearchContent, request, token);
 
     private async Task<ExplorerReadResult<TResult>> ReadAsync<TRequest, TResult>(string operation, TRequest request, CancellationToken token)
         where TRequest : class where TResult : class
