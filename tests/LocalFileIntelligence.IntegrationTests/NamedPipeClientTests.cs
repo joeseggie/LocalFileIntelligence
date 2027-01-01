@@ -2,6 +2,8 @@ using System.Buffers.Binary;
 using System.ComponentModel;
 using System.Diagnostics;
 using System.IO.Pipes;
+using System.Reflection;
+using System.Runtime.CompilerServices;
 using System.Runtime.Versioning;
 using System.Security.AccessControl;
 using System.Security.Cryptography;
@@ -21,6 +23,7 @@ using static LocalFileIntelligence.IntegrationTests.SqliteConnectionFactoryTests
 
 namespace LocalFileIntelligence.IntegrationTests;
 
+[Collection(nameof(WorkerHostCollection))]
 [SupportedOSPlatform("windows")]
 public sealed partial class NamedPipeClientTests
 {
@@ -786,6 +789,7 @@ public sealed partial class NamedPipeClientTests
         Type[] expected =
         [
             typeof(NamedPipeClient), typeof(IpcClientException), typeof(IpcControlCanceledException), typeof(IpcClientFailureKind),
+            typeof(McpQueryWire),
             typeof(DashboardStatusReader), typeof(DashboardReadOutcome), typeof(DashboardReadState),
             typeof(OwnerSettingsClient), typeof(IOwnerSettingsClient), typeof(OwnerSettingsOutcome<>), typeof(OwnerSettingsStatus),
             typeof(ExclusionEdits), typeof(ExclusionDraftIssue), typeof(ExclusionDraftPreview), typeof(LocalSettingsEdits),
@@ -797,6 +801,8 @@ public sealed partial class NamedPipeClientTests
         Type[] actual = typeof(NamedPipeClient).Assembly.GetExportedTypes()
             .Where(type => type.Namespace == typeof(NamedPipeClient).Namespace).ToArray();
         Assert.Equal(expected.OrderBy(type => type.Name), actual.OrderBy(type => type.Name));
+        Assert.DoesNotContain(typeof(NamedPipeClient).Assembly.GetCustomAttributes<InternalsVisibleToAttribute>(),
+            attribute => new AssemblyName(attribute.AssemblyName).Name == "LocalFileIntelligence.McpServer");
         Assert.Equal(new[] { typeof(SecurityIdentifier), typeof(IpcEndpoint), typeof(Guid?) },
             Assert.Single(typeof(NamedPipeClient).GetConstructors()).GetParameters().Select(parameter => parameter.ParameterType));
         Assert.Empty(Assert.Single(typeof(DashboardStatusReader).GetConstructors()).GetParameters());

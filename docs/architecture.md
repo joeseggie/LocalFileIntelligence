@@ -27,8 +27,9 @@ namespace/interface; presentation code must not use the filesystem adapter.
 Core owns the immutable configuration model and lexical selection policy. WindowsService
 preserves syntax-only validation and composes the Generic Host, storage and worker
 lifecycle. Indexer's startup pass coordinates recovery and scans on Application repositories.
-Desktop includes a WinUI executable in Phase 6. McpServer exits with a clear stderr
-error until Phase 8 rather than pretending to serve MCP.
+Desktop includes a WinUI executable in Phase 6. LFI-082 adds an unwired query bridge
+in McpServer; the executable still exits with a clear stderr error rather than
+pretending to serve MCP.
 
 ## Process model
 
@@ -195,6 +196,12 @@ pending work before slot reuse or storage disposal. Phase 5 still needs
 [approved Windows VM evidence](development-guide.md#approved-ipc-identity-vm-checks)
 and concurrent authorized Desktop/MCP clients. Same-user pipe tests do not establish
 those properties.
+
+LFI-082 prepares typed, read-only MCP queries over this same client. The bridge
+validates encoded requests before connecting and bounds accepted calls with one
+process-wide slot and no wait queue. It does not provision credentials, serve
+MCP, or enable more service handlers. See the
+[adapter lifecycle and error mapping](ipc-contracts.md#mcp-query-bridge).
 
 ## Storage and extraction
 

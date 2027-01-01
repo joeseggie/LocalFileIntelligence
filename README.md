@@ -145,7 +145,11 @@ Enter handling and page-status text. Rendered keyboard/focus, Narrator announcem
 high contrast, DPI, and wrapping and scrolling of long paths remain pending under
 LFI-060 acceptance. This does not complete Phase 7.
 
-`McpServer` fails explicitly until Phase 8.
+The partial LFI-082 query bridge maps authenticated Named Pipe replies to bounded,
+redacted MCP v1 results. Synthetic foreground tests exercise grant-scoped metadata
+search and cancellation without Desktop. The bridge is not wired into the
+executable: `McpServer` still fails explicitly, and does not serve MCP over stdio
+or connect to an installed service.
 
 ## Build and run
 

@@ -43,6 +43,7 @@ public sealed class NamedPipeClient : IAsyncDisposable
     private bool _disposed;
 
     internal bool IsForeground => _foreground;
+    internal bool IsQueryEndpoint => _endpoint == IpcEndpoint.Query;
 
     internal static NamedPipeClient? CreateInstalledControlForCurrentUser()
     {

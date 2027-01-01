@@ -4,6 +4,7 @@ using System.Reflection.Metadata.Ecma335;
 using System.Reflection.PortableExecutable;
 using System.Runtime.CompilerServices;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using System.Xml.Linq;
 using LocalFileIntelligence.Contracts.V1;
 
@@ -11,6 +12,21 @@ namespace LocalFileIntelligence.UnitTests;
 
 public sealed class ArchitectureTests
 {
+    private const string NonIpcReference = @"\bInfrastructure\b\s*(?:;|\.\s*(?!\s*Ipc\b)\w)";
+    private const string NonIpcImport = @"(?:\A|;)\s*(?:global::)?LocalFileIntelligence\.Infrastructure\s*(?:;|\z|\.\s*(?!\s*Ipc\b)\w)";
+    private const string McpDisallowedApi = """
+        (?ix)
+        \b IpcEndpoint \s* \. \s* Control \b
+        | \b using \s+ (?: static \s+ | \w+ \s* = \s* ) [^;]* \b IpcEndpoint \s* ;
+        | \b (?:ControlOperations|OpenControlSessionAsync|I?RootManagementClient|I?OwnerSettingsClient|DashboardStatusReader|OwnerActivityReader) \b
+        | \b (?:File|Directory) \s* \.
+        | \b System \s* \. \s* IO \s* \. \s* (?:File|Directory) \b
+        | \b (?:FileStream|FileInfo|DirectoryInfo|SafeFileHandle|CreateFile[AW]?) \b
+        | \b (?:ServiceController|OpenSCManager[AW]?|StartService[AW]?|ProcessStartInfo) \b
+        | \b Process \s* \. \s* Start \b
+        | "runas"
+        """;
+
     [Fact]
     public void ContractsDependsOnlyOnTheBclAndExposesWireTypes()
     {
@@ -153,14 +169,12 @@ public sealed class ArchitectureTests
     [Fact]
     public void DesktopSourcesUseOnlyTheIpcNamespaceFromInfrastructure()
     {
-        const string nonIpcReference = @"\bInfrastructure\b\s*(?:;|\.\s*(?!\s*Ipc\b)\w)";
-        const string nonIpcImport = @"(?:\A|;)\s*(?:global::)?LocalFileIntelligence\.Infrastructure\s*(?:;|\z|\.\s*(?!\s*Ipc\b)\w)";
         string fixtures = Path.Combine(AppContext.BaseDirectory, "Fixtures");
         string[] sources = Directory.GetFiles(Path.Combine(fixtures, "Desktop"), "*.cs", SearchOption.AllDirectories);
         Assert.NotEmpty(sources);
         foreach (string source in sources)
         {
-            Assert.DoesNotMatch(nonIpcReference, File.ReadAllText(source));
+            Assert.DoesNotMatch(NonIpcReference, File.ReadAllText(source));
         }
 
         foreach (string xaml in Directory.GetFiles(Path.Combine(fixtures, "Desktop"), "*.xaml", SearchOption.AllDirectories))
@@ -176,9 +190,55 @@ public sealed class ArchitectureTests
         {
             XDocument configuration = XDocument.Load(Path.Combine(fixtures, "Projects", project));
             Assert.All(configuration.Descendants("Using").Attributes("Include"),
-                import => Assert.DoesNotMatch(nonIpcImport, import.Value));
+                import => Assert.DoesNotMatch(NonIpcImport, import.Value));
         }
     }
+
+    [Fact]
+    public void McpSourcesUseOnlyTheQueryIpcBoundary()
+    {
+        string fixtures = Path.Combine(AppContext.BaseDirectory, "Fixtures");
+        string[] sources = Directory.GetFiles(Path.Combine(fixtures, "McpServer"), "*.cs", SearchOption.AllDirectories);
+        Assert.NotEmpty(sources);
+        foreach (string source in sources)
+        {
+            Assert.False(IsDisallowedMcpSource(File.ReadAllText(source)), $"{source} uses a disallowed adapter API.");
+        }
+
+        foreach (string project in new[] { "LocalFileIntelligence.McpServer.csproj", "Directory.Build.props" })
+        {
+            XDocument configuration = XDocument.Load(Path.Combine(fixtures, "Projects", project));
+            foreach (XElement import in configuration.Descendants("Using"))
+            {
+                if (import.Attribute("Include") is not { } name)
+                {
+                    continue;
+                }
+
+                Assert.DoesNotMatch(NonIpcImport, name.Value);
+                string prefix = import.Attribute("Alias") is { } alias ? $"{alias.Value} = "
+                    : (bool?)import.Attribute("Static") == true ? "static " : "";
+                Assert.False(IsDisallowedMcpSource($"using {prefix}{name.Value};"));
+            }
+        }
+    }
+
+    [Theory]
+    [InlineData("global using Reader = global::LocalFileIntelligence.Infrastructure.Enumeration.WindowsVerifiedPathReader;", true)]
+    [InlineData("using static LocalFileIntelligence.Infrastructure.Watching.WindowsRootWatcherFactory;", true)]
+    [InlineData("var endpoint = IpcEndpoint . Control;", true)]
+    [InlineData("using Endpoint = LocalFileIntelligence.Contracts.V1.IpcEndpoint;", true)]
+    [InlineData("await client.OpenControlSessionAsync(token);", true)]
+    [InlineData("RootManagementClient owner = new();", true)]
+    [InlineData("File.OpenRead(path);", true)]
+    [InlineData("using static global::System.IO.Directory;", true)]
+    [InlineData("global::System.Diagnostics.Process.Start(command);", true)]
+    [InlineData("""new ProcessStartInfo { Verb = "RunAs" };""", true)]
+    [InlineData("using LocalFileIntelligence.Infrastructure.Ipc;", false)]
+    [InlineData("await client.OpenQuerySessionAsync(token);", false)]
+    [InlineData("var kind = EntryType.File; var op = QueryOperations.GetFileMetadata;", false)]
+    public void McpSourceGuardRecognizesAdapterBoundary(string source, bool disallowed) =>
+        Assert.Equal(disallowed, IsDisallowedMcpSource(source));
 
     [Theory]
     [InlineData("clr-namespace:LocalFileIntelligence.Storage", true)]
@@ -236,6 +296,10 @@ public sealed class ArchitectureTests
 
     private static bool IsNamespaceOrDescendant(string namespaceName, string allowedNamespace) =>
         namespaceName == allowedNamespace || namespaceName.StartsWith(allowedNamespace + ".", StringComparison.Ordinal);
+
+    private static bool IsDisallowedMcpSource(string source) =>
+        Regex.IsMatch(source, NonIpcReference, RegexOptions.CultureInvariant)
+        || Regex.IsMatch(source, McpDisallowedApi, RegexOptions.CultureInvariant);
 
     private static bool IsWireType(Type type, Assembly contracts)
     {
