@@ -1,6 +1,7 @@
 # ADR-002: .NET 10 and C#
 
-Status: Accepted baseline.
+Status: Runtime version and SDK selection superseded by
+[ADR-034](034-dotnet-11.md). The other decisions remain in force.
 
 Use stable .NET 10 and C# for the service, contracts, adapters, and tests. Centralize
 package versions in Directory.Packages.props; use nullable types, deterministic builds,

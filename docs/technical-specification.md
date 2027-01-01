@@ -1,7 +1,7 @@
 # Local File Intelligence - technical specification
 
 **Status:** Proposed architecture baseline supplied by the owner.
-**Platform:** Windows 11. **Runtime:** .NET 10 / C#.
+**Platform:** Windows 11. **Runtime:** .NET 11 / C#.
 **Desktop:** WinUI 3 + CommunityToolkit.Mvvm.
 **Database:** SQLite + FTS5. **Agents:** Multiple MCP-compatible clients.
 **Processing:** Local only. **Scope:** Explicitly selected folders.

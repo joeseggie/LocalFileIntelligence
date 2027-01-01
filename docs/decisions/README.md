@@ -7,7 +7,7 @@ requirements have been implemented or verified.
 | ID | Decision |
 | --- | --- |
 | [ADR-001](001-winui-3.md) | WinUI 3 for native Windows UI |
-| [ADR-002](002-dotnet-10.md) | Stable .NET 10 and C# |
+| [ADR-002](002-dotnet-10.md) | Stable .NET 10 and C# (version superseded by ADR-034) |
 | [ADR-003](003-windows-service.md) | Least-privileged independent Windows Service |
 | [ADR-004](004-sqlite.md) | SQLite persistence and SQL migrations |
 | [ADR-005](005-fts5.md) | External-content FTS5 for initial full-text search |
@@ -39,6 +39,7 @@ requirements have been implemented or verified.
 | [ADR-031](031-owner-settings-and-exclusions.md) | Save bounded local settings and verified exclusions through authenticated owner control |
 | [ADR-032](032-local-extraction-contract.md) | Bind local extraction to verified sources, revision fences, and typed settlement |
 | [ADR-033](033-grant-scoped-content-search.md) | Rank and release FTS5 pages within the caller's current content grants |
+| [ADR-034](034-dotnet-11.md) | Target stable .NET 11 without an SDK pin |
 
 New decisions should describe context, alternatives, consequences, compatibility,
 and required validation. Never overwrite a shipped migration or silently widen a

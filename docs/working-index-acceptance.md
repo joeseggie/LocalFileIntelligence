@@ -47,7 +47,7 @@ the synthetic fixture; the optional coverage-gap ACL change needs its own approv
 For every VM used, choose a neutral name and a synthetic, unlinked standard
 (non-administrator) local SAM owner with a password and no privileged local
 groups, as required by the service runbook. Use native Windows 11 x64, stable
-.NET 10, and the candidate's Windows App SDK/runtime. Stage verified prerequisites
+.NET 11, and the candidate's Windows App SDK/runtime. Stage verified prerequisites
 before detaching every VM's NICs at the hypervisor. Keep them detached through
 the installed run. Do not disable or bypass endpoint protection; report a
 blocked step instead.

@@ -16,7 +16,7 @@ public sealed class ArchitectureTests
     {
         XDocument project = XDocument.Load(Path.Combine(AppContext.BaseDirectory,
             "Fixtures", "Projects", "LocalFileIntelligence.Contracts.csproj"));
-        Assert.Equal("net10.0", Assert.Single(project.Descendants("TargetFramework")).Value);
+        Assert.Equal("net11.0", Assert.Single(project.Descendants("TargetFramework")).Value);
         string[] disallowed =
         [
             "TargetFrameworks", "ProjectReference", "PackageReference", "FrameworkReference",

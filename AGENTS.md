@@ -14,7 +14,7 @@
 
 ## Architectural invariants
 
-- Windows 11 is the product target; use stable .NET 10. Do not move to a preview SDK.
+- Windows 11 is the product target; use stable .NET 11. Do not move to a preview SDK.
 - `Core` contains domain models and business rules. `Application` owns use cases and
   interfaces. `Contracts` contains versioned IPC DTOs. Adapters depend inward.
 - The service is the only owner of the database and indexing queue. UI and MCP
