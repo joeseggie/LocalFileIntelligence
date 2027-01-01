@@ -1,4 +1,6 @@
+using System.ComponentModel;
 using System.Runtime.Versioning;
+using System.Security;
 using LocalFileIntelligence.Contracts.V1;
 using LocalFileIntelligence.Infrastructure.Ipc;
 
@@ -48,7 +50,16 @@ internal sealed class McpQueryClient(Func<NamedPipeClient> createQueryClient, Ti
 
             token.ThrowIfCancellationRequested();
             // The factory transfers ownership of a fresh, unconnected query client on each call.
-            NamedPipeClient client = createQueryClient();
+            NamedPipeClient client;
+            try
+            {
+                client = createQueryClient();
+            }
+            catch (Exception failure) when (failure is Win32Exception or SecurityException or UnauthorizedAccessException)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                return McpQueryResults.LocalError(IpcErrorCodes.AccessDenied);
+            }
             McpQueryOutcome.Completed outcome;
             await using (client.ConfigureAwait(false))
             {

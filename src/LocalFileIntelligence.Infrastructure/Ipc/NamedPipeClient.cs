@@ -53,6 +53,13 @@ public sealed class NamedPipeClient : IAsyncDisposable
 
     internal static NamedPipeClient? CreateInstalledControl() => CreateInstalledControlForCurrentUser();
 
+    public static NamedPipeClient CreateInstalledQuery(SecurityIdentifier expectedOwner,
+        Func<CancellationToken, ValueTask<OpenSessionRequest>> readCapability)
+    {
+        ArgumentNullException.ThrowIfNull(readCapability);
+        return new(expectedOwner, IpcEndpoint.Query, (_, token) => readCapability(token));
+    }
+
     public NamedPipeClient(SecurityIdentifier expectedOwner, IpcEndpoint endpoint, Guid? foregroundInstance = null)
         : this(expectedOwner, endpoint, foregroundInstance, hooks: null)
     {

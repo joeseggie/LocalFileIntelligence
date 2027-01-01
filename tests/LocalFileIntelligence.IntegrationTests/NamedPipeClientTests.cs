@@ -807,11 +807,41 @@ public sealed partial class NamedPipeClientTests
             attribute => new AssemblyName(attribute.AssemblyName).Name == "LocalFileIntelligence.McpServer");
         Assert.Equal(new[] { typeof(SecurityIdentifier), typeof(IpcEndpoint), typeof(Guid?) },
             Assert.Single(typeof(NamedPipeClient).GetConstructors()).GetParameters().Select(parameter => parameter.ParameterType));
+        Assert.Equal(new[] { typeof(SecurityIdentifier), typeof(Func<CancellationToken, ValueTask<OpenSessionRequest>>) },
+            typeof(NamedPipeClient).GetMethod(nameof(NamedPipeClient.CreateInstalledQuery))!
+                .GetParameters().Select(parameter => parameter.ParameterType));
         Assert.Empty(Assert.Single(typeof(DashboardStatusReader).GetConstructors()).GetParameters());
         Assert.Empty(Assert.Single(typeof(OwnerSettingsClient).GetConstructors()).GetParameters());
         Assert.Empty(Assert.Single(typeof(OwnerActivityReader).GetConstructors()).GetParameters());
         Assert.Empty(Assert.Single(typeof(DirectoryExplorerReader).GetConstructors()).GetParameters());
         Assert.Empty(Assert.Single(typeof(RootManagementClient).GetConstructors()).GetParameters());
+    }
+
+    [WindowsFact]
+    public async Task PublicInstalledQueryFactoryDefersCapabilityAndRejectsAnUnverifiedServer()
+    {
+        using CancellationTokenSource test = new(Limit);
+        using Peer peer = new(IpcEndpoint.Query, syntheticInstalledOwner: new SecurityIdentifier("S-1-5-21-100-200-300-400"));
+        int reads = 0;
+        await using NamedPipeClient client = NamedPipeClient.CreateInstalledQuery(peer.Owner, _ =>
+        {
+            reads++;
+            return ValueTask.FromResult(Handshake(IpcEndpoint.Query));
+        });
+        Assert.True(client.IsQueryEndpoint);
+        Assert.False(client.IsForeground);
+        Assert.Equal(0, reads);
+        Task accept = peer.Pipe.WaitForConnectionAsync(test.Token);
+        await client.ConnectAsync(test.Token);
+        await accept;
+        Assert.Equal(0, reads);
+        await FailsAsync(IpcClientFailureKind.InvalidOperation, () => client.OpenControlSessionAsync(test.Token));
+        await FailsAsync(IpcClientFailureKind.ServerVerificationFailed, () => client.OpenQuerySessionAsync(test.Token));
+        Assert.Equal(0, reads);
+        await AssertClosedAsync(peer.Pipe, test.Token);
+        Assert.Throws<ArgumentNullException>(() => NamedPipeClient.CreateInstalledQuery(peer.Owner, null!));
+        Assert.Throws<ArgumentNullException>(() => NamedPipeClient.CreateInstalledQuery(null!,
+            _ => ValueTask.FromResult(Handshake(IpcEndpoint.Query))));
     }
 
     private static NamedPipeClient NewAdapter(Fixture fixture, IpcEndpoint endpoint, PipeClientHooks? hooks = null) =>

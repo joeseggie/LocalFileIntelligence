@@ -1,4 +1,6 @@
+using System.ComponentModel;
 using System.Runtime.Versioning;
+using System.Security;
 using System.Text;
 using System.Text.Json;
 using Json.Schema;
@@ -199,6 +201,42 @@ public sealed class McpBridgeTests
         Assert.NotEqual(peerId, AssertBridgeError(result, IpcErrorCodes.ServiceUnavailable, message: GenericMcpError));
         Assert.Equal(IpcErrorCodes.ProtocolVersionMismatch, result.DiagnosticCode);
         await AssertClosedAsync(peer.Pipe, test.Token);
+    }
+
+    [WindowsTheory]
+    [InlineData("win32")]
+    [InlineData("security")]
+    [InlineData("access")]
+    public async Task McpBridgeRedactsExpectedFactoryFailuresAndPreservesCallerCancellation(string kind)
+    {
+        const string detail = @"private synthetic C:\outside\secret.txt";
+        using CancellationTokenSource caller = new(Limit);
+        TestClock clock = new();
+        bool cancel = false;
+        McpQueryClient bridge = new(() =>
+        {
+            clock.Advance(Budget);
+            if (cancel)
+            {
+                caller.Cancel();
+            }
+
+            throw kind switch
+            {
+                "win32" => new Win32Exception(detail),
+                "security" => new SecurityException(detail),
+                _ => new UnauthorizedAccessException(detail),
+            };
+        }, clock, Budget);
+
+        var result = Assert.IsType<McpQueryOutcome.Completed>(await SearchBridgeAsync(bridge, caller.Token));
+        AssertBridgeError(result, IpcErrorCodes.AccessDenied, message: DeniedMcpError);
+        Assert.DoesNotContain(detail, result.Text, StringComparison.Ordinal);
+        Assert.Null(result.DiagnosticCode);
+
+        cancel = true;
+        var cancelled = await Assert.ThrowsAnyAsync<OperationCanceledException>(() => SearchBridgeAsync(bridge, caller.Token));
+        Assert.Equal(caller.Token, cancelled.CancellationToken);
     }
 
     [WindowsFact]

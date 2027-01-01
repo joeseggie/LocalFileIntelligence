@@ -637,6 +637,13 @@ bridge does not load credentials, start a service, or fall back to an owner
 operation, SQLite, or the filesystem. The client verifies the server before
 asking for a capability.
 
+`NamedPipeClient.CreateInstalledQuery` accepts the expected owner SID and a
+deferred capability reader. It fixes the installed query endpoint and retains
+connected-handle and SCM server verification before invoking the reader.
+It does not provision credentials; that remains LFI-083. Expected Windows
+identity construction failures from the bridge factory return a fixed,
+non-retryable `ACCESS_DENIED`; caller cancellation still takes precedence.
+
 The bridge preflights DTOs through the v1 encoder with no pipe or credential
 access. Invalid DTO values return a distinct invalid-arguments outcome. The
 future SDK tool layer binds raw MCP arguments and emits protocol errors rather
