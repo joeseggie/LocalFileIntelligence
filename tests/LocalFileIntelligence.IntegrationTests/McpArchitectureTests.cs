@@ -19,15 +19,7 @@ public sealed class McpArchitectureTests
         {
             TypeReference type = metadata.GetTypeReference(handle);
             string ns = metadata.GetString(type.Namespace), name = metadata.GetString(type.Name);
-            Assert.False(HasPrefix(ns, "LocalFileIntelligence.Infrastructure") && !HasPrefix(ns, "LocalFileIntelligence.Infrastructure.Ipc")
-                || HasPrefix(ns, "System.IO.Pipes") || HasPrefix(ns, "System.ServiceProcess") || HasPrefix(ns, "Microsoft.Data.Sqlite")
-                || ns == "System.IO" && name is "File" or "FileStream" or "Directory" or "FileInfo" or "DirectoryInfo"
-                || ns == "Microsoft.Win32.SafeHandles" && name == "SafeFileHandle"
-                || ns == "System.Diagnostics" && name is "Process" or "ProcessStartInfo"
-                || ns == "LocalFileIntelligence.Infrastructure.Ipc" && name is
-                    "RootManagementClient" or "IRootManagementClient" or "OwnerSettingsClient" or "IOwnerSettingsClient"
-                    or "DashboardStatusReader" or "OwnerActivityReader",
-                $"McpServer references {ns}.{name}.");
+            Assert.False(IsDisallowedType(ns, name), $"McpServer references {ns}.{name}.");
         }
 
         foreach (MemberReferenceHandle handle in metadata.MemberReferences)
@@ -37,6 +29,31 @@ public sealed class McpArchitectureTests
                 new[] { "OpenControlSessionAsync", "CreateInstalledControlForCurrentUser", "CreateInstalledControl" });
         }
     }
+
+    [Theory]
+    [InlineData(typeof(File), true)]
+    [InlineData(typeof(StreamReader), true)]
+    [InlineData(typeof(StreamWriter), true)]
+    [InlineData(typeof(FileSystemWatcher), true)]
+    [InlineData(typeof(System.IO.MemoryMappedFiles.MemoryMappedFile), true)]
+    [InlineData(typeof(System.IO.Enumeration.FileSystemEnumerable<>), true)]
+    [InlineData(typeof(System.Runtime.InteropServices.NativeLibrary), true)]
+    [InlineData(typeof(System.Diagnostics.Process), true)]
+    [InlineData(typeof(Stream), false)]
+    [InlineData(typeof(TextWriter), false)]
+    public void TypeGuardAllowsStdioAbstractionsButNotFileOrNativeAccess(Type type, bool disallowed) =>
+        Assert.Equal(disallowed, IsDisallowedType(Assert.IsType<string>(type.Namespace), type.Name));
+
+    private static bool IsDisallowedType(string ns, string name) =>
+        HasPrefix(ns, "LocalFileIntelligence.Infrastructure") && !HasPrefix(ns, "LocalFileIntelligence.Infrastructure.Ipc")
+        || (HasPrefix(ns, "System.IO") && !(ns == "System.IO" && name is ("Stream" or "TextReader" or "TextWriter" or "IOException")))
+        || HasPrefix(ns, "System.ServiceProcess") || HasPrefix(ns, "Microsoft.Data.Sqlite")
+        || ns == "Microsoft.Win32.SafeHandles" && name == "SafeFileHandle"
+        || ns == "System.Runtime.InteropServices" && name == "NativeLibrary"
+        || ns == "System.Diagnostics" && name is ("Process" or "ProcessStartInfo")
+        || ns == "LocalFileIntelligence.Infrastructure.Ipc" && name is
+            ("RootManagementClient" or "IRootManagementClient" or "OwnerSettingsClient" or "IOwnerSettingsClient"
+            or "DashboardStatusReader" or "OwnerActivityReader");
 
     private static bool HasPrefix(string ns, string prefix) =>
         ns == prefix || ns.StartsWith(prefix + ".", StringComparison.Ordinal);

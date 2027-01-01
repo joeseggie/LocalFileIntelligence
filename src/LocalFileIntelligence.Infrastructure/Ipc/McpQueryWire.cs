@@ -5,6 +5,7 @@ using LocalFileIntelligence.Contracts.V1;
 
 namespace LocalFileIntelligence.Infrastructure.Ipc;
 
+/// <summary>Wire helpers for the MCP query adapter, not general-purpose IPC serialization.</summary>
 public static class McpQueryWire
 {
     public static string GenericFailureMessage => IpcErrorCodes.GenericMessage;
@@ -31,6 +32,7 @@ public static class McpQueryWire
         }
     }
 
+    /// <summary>Encodes a query result DTO or the adapter's redacted MCP error with the MCP copy budget.</summary>
     public static bool TryWriteEnvelope<T>(T payload, bool isError, [NotNullWhen(true)] out byte[]? json) where T : class
     {
         byte[] data = IpcJson.SerializeResult(payload);

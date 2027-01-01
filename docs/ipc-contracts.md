@@ -631,10 +631,11 @@ codec rejects this detail on other operations, old pins and the query endpoint.
 
 The LFI-082 bridge is not wired into the executable. It accepts typed inputs
 for the six dispatched query operations: metadata and content search, root and
-directory listing, directory trees, and file metadata. Its factory must supply a
-query client. The bridge does not load credentials, start a service, or fall
-back to an owner operation, SQLite, or the filesystem. The client verifies the
-server before asking for a capability.
+directory listing, directory trees, and file metadata. Its factory supplies a
+fresh, unconnected query client per call; the bridge owns its disposal. The
+bridge does not load credentials, start a service, or fall back to an owner
+operation, SQLite, or the filesystem. The client verifies the server before
+asking for a capability.
 
 The bridge preflights DTOs through the v1 encoder with no pipe or credential
 access. Invalid DTO values return a distinct invalid-arguments outcome. The
@@ -646,12 +647,14 @@ path). That is a size failure, not invalid arguments or an unavailable service.
 One nonblocking admission slot per adapter process covers the call through
 disposal. This prevents one process from occupying all four service query
 slots and avoids queuing requests locally. A second valid call is busy even if
-the service has spare slots. A full service pool and a missing endpoint can
-both look like an unavailable connection. Each admitted call connects, opens
+the service has spare slots or the admitted call is still connecting to an
+absent endpoint. A missing endpoint can consume the full connect budget and
+can look like a full service pool. Each admitted call connects, opens
 a verified session, and sends at most one query. A single ten-second adapter
 deadline includes preflight, connect, handshake, query, and result preparation.
-Caller cancellation takes precedence and is not a tool error. Failures are
-not replayed.
+Caller cancellation takes precedence and is not a tool error. A deadline
+noticed after the transport has classified a non-retryable failure does not
+make that failure retryable. Failures are not replayed.
 
 | Local adapter outcome | MCP projection |
 | --- | --- |
@@ -662,7 +665,10 @@ not replayed.
 | Missing usable capability or Windows pipe access denial | `ACCESS_DENIED`, non-retryable |
 | Server identity verification failed or is unavailable | `SERVICE_UNAVAILABLE`, non-retryable |
 
-Local failures get a new correlation ID. `PROTOCOL_VERSION_MISMATCH` in a
+Local failures get a new correlation ID. Server identity failures retain the
+fixed local diagnostic `SERVER_VERIFICATION_FAILED` or
+`SERVER_VERIFICATION_UNAVAILABLE`; neither code is serialized in the tool
+response. `PROTOCOL_VERSION_MISMATCH` in a
 correlated `IpcResponse.Error` is a returned wire error; a rejected selection
 or established reply with a different version throws `IpcClientException`
 with `Kind = ProtocolError` and `ProtocolCode = PROTOCOL_VERSION_MISMATCH`.

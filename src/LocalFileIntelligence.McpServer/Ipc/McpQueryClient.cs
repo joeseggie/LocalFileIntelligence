@@ -47,6 +47,7 @@ internal sealed class McpQueryClient(Func<NamedPipeClient> createQueryClient, Ti
             }
 
             token.ThrowIfCancellationRequested();
+            // The factory transfers ownership of a fresh, unconnected query client on each call.
             NamedPipeClient client = createQueryClient();
             McpQueryOutcome.Completed outcome;
             await using (client.ConfigureAwait(false))
@@ -79,7 +80,9 @@ internal sealed class McpQueryClient(Func<NamedPipeClient> createQueryClient, Ti
         catch (IpcClientException failure)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            return deadline.IsCancellationRequested ? Expired() : McpQueryResults.ClientError(failure);
+            return deadline.IsCancellationRequested && failure.Kind is (IpcClientFailureKind.ConnectUnavailable
+                or IpcClientFailureKind.Disconnected or IpcClientFailureKind.HandshakeDeadline or IpcClientFailureKind.RequestDeadline)
+                ? Expired() : McpQueryResults.ClientError(failure);
         }
         finally
         {

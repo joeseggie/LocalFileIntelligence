@@ -14,17 +14,12 @@ public sealed class ArchitectureTests
 {
     private const string NonIpcReference = @"\bInfrastructure\b\s*(?:;|\.\s*(?!\s*Ipc\b)\w)";
     private const string NonIpcImport = @"(?:\A|;)\s*(?:global::)?LocalFileIntelligence\.Infrastructure\s*(?:;|\z|\.\s*(?!\s*Ipc\b)\w)";
-    private const string McpDisallowedApi = """
-        (?ix)
+    private const string McpDisallowedSourceReference = """
+        (?x)
         \b IpcEndpoint \s* \. \s* Control \b
         | \b using \s+ (?: static \s+ | \w+ \s* = \s* ) [^;]* \b IpcEndpoint \s* ;
-        | \b (?:ControlOperations|OpenControlSessionAsync|I?RootManagementClient|I?OwnerSettingsClient|DashboardStatusReader|OwnerActivityReader) \b
-        | \b (?:File|Directory) \s* \.
-        | \b System \s* \. \s* IO \s* \. \s* (?:File|Directory) \b
-        | \b (?:FileStream|FileInfo|DirectoryInfo|SafeFileHandle|CreateFile[AW]?) \b
-        | \b (?:ServiceController|OpenSCManager[AW]?|StartService[AW]?|ProcessStartInfo) \b
-        | \b Process \s* \. \s* Start \b
-        | "runas"
+        | \b ControlOperations \b
+        | (?i:"runas")
         """;
 
     [Fact]
@@ -228,15 +223,14 @@ public sealed class ArchitectureTests
     [InlineData("using static LocalFileIntelligence.Infrastructure.Watching.WindowsRootWatcherFactory;", true)]
     [InlineData("var endpoint = IpcEndpoint . Control;", true)]
     [InlineData("using Endpoint = LocalFileIntelligence.Contracts.V1.IpcEndpoint;", true)]
-    [InlineData("await client.OpenControlSessionAsync(token);", true)]
-    [InlineData("RootManagementClient owner = new();", true)]
-    [InlineData("File.OpenRead(path);", true)]
-    [InlineData("using static global::System.IO.Directory;", true)]
-    [InlineData("global::System.Diagnostics.Process.Start(command);", true)]
-    [InlineData("""new ProcessStartInfo { Verb = "RunAs" };""", true)]
+    [InlineData("var op = ControlOperations.OpenSession;", true)]
+    [InlineData("""var verb = "RunAs";""", true)]
     [InlineData("using LocalFileIntelligence.Infrastructure.Ipc;", false)]
     [InlineData("await client.OpenQuerySessionAsync(token);", false)]
-    [InlineData("var kind = EntryType.File; var op = QueryOperations.GetFileMetadata;", false)]
+    [InlineData("var kind = EntryType.File.ToString(); var op = QueryOperations.GetFileMetadata;", false)]
+    [InlineData("// Inspect the file. Do not call File.OpenRead.", false)]
+    [InlineData("""const string Help = "Open the directory.";""", false)]
+    [InlineData("var length = file.Length;", false)]
     public void McpSourceGuardRecognizesAdapterBoundary(string source, bool disallowed) =>
         Assert.Equal(disallowed, IsDisallowedMcpSource(source));
 
@@ -297,9 +291,10 @@ public sealed class ArchitectureTests
     private static bool IsNamespaceOrDescendant(string namespaceName, string allowedNamespace) =>
         namespaceName == allowedNamespace || namespaceName.StartsWith(allowedNamespace + ".", StringComparison.Ordinal);
 
+    // The compiled guard checks runtime APIs; source checks catch imports and inlined references.
     private static bool IsDisallowedMcpSource(string source) =>
         Regex.IsMatch(source, NonIpcReference, RegexOptions.CultureInvariant)
-        || Regex.IsMatch(source, McpDisallowedApi, RegexOptions.CultureInvariant);
+        || Regex.IsMatch(source, McpDisallowedSourceReference, RegexOptions.CultureInvariant);
 
     private static bool IsWireType(Type type, Assembly contracts)
     {

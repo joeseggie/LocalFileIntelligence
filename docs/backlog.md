@@ -120,6 +120,10 @@ deletes missed during downtime on persistently gapped unfenced roots: old rows
 and raw FTS terms can remain until targeted verification, a complete scan or
 unregistration.
 
+LFI-084 should assess whether a bounded initial pipe connect can distinguish a
+missing service from a saturated query pool. Until then, a concurrent call in
+the same MCP process reports busy while the admitted call waits for the endpoint.
+
 LFI-065 implements headless Desktop tray and instance policy. The native icon,
 WinUI integration and interactive acceptance checks remain pending on LFI-060.
 This does not satisfy the LFI-065 dependency of LFI-086.

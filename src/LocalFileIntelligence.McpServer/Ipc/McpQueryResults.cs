@@ -45,8 +45,10 @@ internal static class McpQueryResults
             LocalError(IpcErrorCodes.IndexBusy, retryable: true),
         IpcClientFailureKind.ConnectionAccessDenied or IpcClientFailureKind.CapabilityUnavailable =>
             LocalError(IpcErrorCodes.AccessDenied),
-        IpcClientFailureKind.ServerVerificationUnavailable or IpcClientFailureKind.ServerVerificationFailed =>
-            LocalError(IpcErrorCodes.ServiceUnavailable),
+        IpcClientFailureKind.ServerVerificationUnavailable =>
+            LocalError(IpcErrorCodes.ServiceUnavailable, diagnosticCode: "SERVER_VERIFICATION_UNAVAILABLE"),
+        IpcClientFailureKind.ServerVerificationFailed =>
+            LocalError(IpcErrorCodes.ServiceUnavailable, diagnosticCode: "SERVER_VERIFICATION_FAILED"),
         IpcClientFailureKind.InvalidRequest when failure.ProtocolCode == IpcErrorCodes.SizeLimitExceeded =>
             LocalError(IpcErrorCodes.SizeLimitExceeded),
         IpcClientFailureKind.ProtocolError when failure.ProtocolCode == IpcErrorCodes.ProtocolVersionMismatch =>
@@ -54,11 +56,11 @@ internal static class McpQueryResults
         _ => GenericError(Guid.NewGuid()),
     };
 
-    internal static McpQueryOutcome.Completed LocalError(string code, bool retryable = false) =>
-        SemanticError(IpcError.Create(code, Guid.NewGuid(), retryable));
+    internal static McpQueryOutcome.Completed LocalError(string code, bool retryable = false, string? diagnosticCode = null) =>
+        SemanticError(IpcError.Create(code, Guid.NewGuid(), retryable), diagnosticCode);
 
-    private static McpQueryOutcome.Completed SemanticError(IpcError error) =>
-        Error(new(error.Code, error.Message, error.Retryable, error.CorrelationId));
+    private static McpQueryOutcome.Completed SemanticError(IpcError error, string? diagnosticCode = null) =>
+        Error(new(error.Code, error.Message, error.Retryable, error.CorrelationId), diagnosticCode);
 
     private static McpQueryOutcome.Completed GenericError(Guid correlationId, string? diagnosticCode = null) =>
         Error(new(IpcErrorCodes.ServiceUnavailable, McpQueryWire.GenericFailureMessage, Retryable: false, correlationId),

@@ -6,7 +6,7 @@ using LocalFileIntelligence.Contracts.V1;
 using LocalFileIntelligence.Infrastructure.Identity;
 using LocalFileIntelligence.Infrastructure.Ipc;
 using LocalFileIntelligence.McpServer.Ipc;
-using static LocalFileIntelligence.IntegrationTests.NamedPipeClientTests;
+using static LocalFileIntelligence.IntegrationTests.McpBridgeTests;
 using static LocalFileIntelligence.IntegrationTests.PipeAuthorizationFixture;
 using static LocalFileIntelligence.IntegrationTests.SqliteConnectionFactoryTests;
 using static LocalFileIntelligence.IntegrationTests.WorkerDiagnosticsTests;

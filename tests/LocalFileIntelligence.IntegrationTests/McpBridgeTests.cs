@@ -1,3 +1,4 @@
+using System.Runtime.Versioning;
 using System.Text;
 using System.Text.Json;
 using Json.Schema;
@@ -8,15 +9,24 @@ using LocalFileIntelligence.Infrastructure.Ipc;
 using LocalFileIntelligence.McpServer.Ipc;
 using LocalFileIntelligence.Storage;
 using LocalFileIntelligence.WindowsService.Ipc;
+using static LocalFileIntelligence.IntegrationTests.NamedPipeClientTests;
 using static LocalFileIntelligence.IntegrationTests.NamedPipeEndpointTests;
-using static LocalFileIntelligence.IntegrationTests.RootTreeEnumeratorTests;
 using static LocalFileIntelligence.IntegrationTests.SqliteConnectionFactoryTests;
+using TestClock = LocalFileIntelligence.IntegrationTests.RootTreeEnumeratorTests.TestClock;
 
 namespace LocalFileIntelligence.IntegrationTests;
 
-public sealed partial class NamedPipeClientTests
+[Collection(nameof(WorkerHostCollection))]
+[SupportedOSPlatform("windows")]
+public sealed class McpBridgeTests
 {
     private const string GenericMcpError = "The local indexing service could not complete the request.";
+    private const string UnavailableMcpError = "The local indexing service is unavailable.";
+    private const string BusyMcpError = "The index is busy or has changed. Retry within the deadline or restart paging.";
+    private const string DeniedMcpError = "Access is denied.";
+    private const string SizeMcpError = "The request or result exceeds a size limit. Narrow the request.";
+    private const string VerificationFailedDiagnostic = "SERVER_VERIFICATION_FAILED";
+    private const string VerificationUnavailableDiagnostic = "SERVER_VERIFICATION_UNAVAILABLE";
     private static readonly Lazy<JsonSchema> SearchOutputSchema = new(() =>
     {
         using JsonDocument catalogue = JsonDocument.Parse(
@@ -74,8 +84,6 @@ public sealed partial class NamedPipeClientTests
             QueryOperations.GetDirectoryTree, new() { RootId = 1, RelativePath = supplementary }, test.Token), IpcErrorCodes.SizeLimitExceeded);
         AssertBridgeError(await SearchBridgeAsync(other, test.Token), IpcErrorCodes.IndexBusy, retryable: true);
         Assert.Equal(0, factoryCalls);
-        AssertBridgeError(McpQueryResults.ClientError(new(IpcClientFailureKind.InvalidRequest,
-            protocolCode: IpcErrorCodes.SizeLimitExceeded)), IpcErrorCodes.SizeLimitExceeded);
 
         await peer.ReplyAsync(admitted, new PipeReply.Result<SearchFilesResult>(EmptyMetadataPage()), test.Token);
         AssertBridgeOutput(await pending, isError: false);
@@ -83,14 +91,16 @@ public sealed partial class NamedPipeClientTests
     }
 
     [WindowsTheory]
-    [InlineData(IpcErrorCodes.ProtocolVersionMismatch, IpcErrorCodes.ServiceUnavailable, true, false)]
-    [InlineData(IpcErrorCodes.InvalidRequest, IpcErrorCodes.ServiceUnavailable, false, false)]
-    [InlineData(IpcErrorCodes.UnknownOperation, IpcErrorCodes.ServiceUnavailable, false, false)]
-    [InlineData("SYNTHETIC_PRIVATE_CODE", IpcErrorCodes.ServiceUnavailable, false, false)]
-    [InlineData(IpcErrorCodes.IndexBusy, IpcErrorCodes.IndexBusy, false, true)]
-    [InlineData(IpcErrorCodes.ServiceUnavailable, IpcErrorCodes.ServiceUnavailable, false, true)]
+    [InlineData(IpcErrorCodes.ProtocolVersionMismatch, IpcErrorCodes.ServiceUnavailable, true, false, GenericMcpError)]
+    [InlineData(IpcErrorCodes.AccessDenied, IpcErrorCodes.AccessDenied, true, false, DeniedMcpError)]
+    [InlineData(IpcErrorCodes.InvalidRequest, IpcErrorCodes.ServiceUnavailable, false, false, GenericMcpError)]
+    [InlineData(IpcErrorCodes.UnknownOperation, IpcErrorCodes.ServiceUnavailable, false, false, GenericMcpError)]
+    [InlineData("SYNTHETIC_PRIVATE_CODE", IpcErrorCodes.ServiceUnavailable, false, false, GenericMcpError)]
+    [InlineData(IpcErrorCodes.ControlTimeout, IpcErrorCodes.ServiceUnavailable, false, false, UnavailableMcpError)]
+    [InlineData(IpcErrorCodes.IndexBusy, IpcErrorCodes.IndexBusy, false, true, BusyMcpError)]
+    [InlineData(IpcErrorCodes.ServiceUnavailable, IpcErrorCodes.ServiceUnavailable, false, true, UnavailableMcpError)]
     public async Task McpBridgeProjectsWireErrorsWithOnlyApprovedDetails(string wireCode, string projectedCode, bool handshake,
-        bool retryable)
+        bool retryable, string message)
     {
         const string peerMessage = @"private synthetic C:\outside\secret.txt";
         using CancellationTokenSource test = new(Limit);
@@ -107,20 +117,67 @@ public sealed partial class NamedPipeClientTests
         }
 
         Guid correlationId = Guid.NewGuid();
+        bool versionMismatch = wireCode == IpcErrorCodes.ProtocolVersionMismatch;
         byte[] body = JsonSerializer.SerializeToUtf8Bytes(new
         {
-            protocolVersion = new { major = handshake ? 2 : 1, minor = IpcProtocolVersion.Current.Minor },
+            protocolVersion = new { major = versionMismatch ? 2 : 1, minor = IpcProtocolVersion.Current.Minor },
             requestId = request.RequestId,
             error = new { code = wireCode, message = peerMessage, retryable = true, correlationId },
         });
         await IpcFrames.WriteAsync(peer.Pipe, body, test.Token);
         var result = Assert.IsType<McpQueryOutcome.Completed>(await pending);
-        AssertBridgeError(result, projectedCode, retryable, correlationId,
-            message: retryable ? null : GenericMcpError);
-        Assert.Equal(handshake ? IpcErrorCodes.ProtocolVersionMismatch : null, result.DiagnosticCode);
+        AssertBridgeError(result, projectedCode, retryable, correlationId, message);
+        Assert.Equal(versionMismatch ? IpcErrorCodes.ProtocolVersionMismatch : null, result.DiagnosticCode);
         Assert.DoesNotContain("private synthetic", result.Text, StringComparison.Ordinal);
         Assert.DoesNotContain("SYNTHETIC_PRIVATE_CODE", result.Text, StringComparison.Ordinal);
         await AssertClosedAsync(peer.Pipe, test.Token);
+    }
+
+    [WindowsTheory]
+    [InlineData(IpcClientFailureKind.ConnectUnavailable, null, IpcErrorCodes.ServiceUnavailable, true, UnavailableMcpError, null)]
+    [InlineData(IpcClientFailureKind.Disconnected, null, IpcErrorCodes.ServiceUnavailable, true, UnavailableMcpError, null)]
+    [InlineData(IpcClientFailureKind.HandshakeDeadline, null, IpcErrorCodes.IndexBusy, true, BusyMcpError, null)]
+    [InlineData(IpcClientFailureKind.RequestDeadline, null, IpcErrorCodes.IndexBusy, true, BusyMcpError, null)]
+    [InlineData(IpcClientFailureKind.ConnectionAccessDenied, null, IpcErrorCodes.AccessDenied, false, DeniedMcpError, null)]
+    [InlineData(IpcClientFailureKind.CapabilityUnavailable, null, IpcErrorCodes.AccessDenied, false, DeniedMcpError, null)]
+    [InlineData(IpcClientFailureKind.ServerVerificationFailed, null, IpcErrorCodes.ServiceUnavailable, false, UnavailableMcpError,
+        VerificationFailedDiagnostic)]
+    [InlineData(IpcClientFailureKind.ServerVerificationUnavailable, null, IpcErrorCodes.ServiceUnavailable, false, UnavailableMcpError,
+        VerificationUnavailableDiagnostic)]
+    [InlineData(IpcClientFailureKind.ProtocolError, IpcErrorCodes.ProtocolVersionMismatch, IpcErrorCodes.ServiceUnavailable, false,
+        GenericMcpError, IpcErrorCodes.ProtocolVersionMismatch)]
+    [InlineData(IpcClientFailureKind.ProtocolError, IpcErrorCodes.InvalidRequest, IpcErrorCodes.ServiceUnavailable, false,
+        GenericMcpError, null)]
+    [InlineData(IpcClientFailureKind.InvalidRequest, IpcErrorCodes.SizeLimitExceeded, IpcErrorCodes.SizeLimitExceeded, false,
+        SizeMcpError, null)]
+    [InlineData(IpcClientFailureKind.InvalidRequest, IpcErrorCodes.InvalidRequest, IpcErrorCodes.ServiceUnavailable, false,
+        GenericMcpError, null)]
+    [InlineData(IpcClientFailureKind.Disposed, null, IpcErrorCodes.ServiceUnavailable, false, GenericMcpError, null)]
+    public async Task McpBridgeProjectsClassifiedClientFailures(IpcClientFailureKind kind, string? protocolCode, string projectedCode,
+        bool retryable, string message, string? diagnosticCode)
+    {
+        using CancellationTokenSource test = new(Limit);
+        Guid first = await AssertProjectionAsync(deadlineElapsed: false);
+        Assert.NotEqual(first, await AssertProjectionAsync(deadlineElapsed: !retryable));
+
+        async Task<Guid> AssertProjectionAsync(bool deadlineElapsed)
+        {
+            TestClock clock = new();
+            McpQueryClient bridge = new(() =>
+            {
+                IpcClientException failure = new(kind, protocolCode: protocolCode);
+                if (deadlineElapsed)
+                {
+                    // Advance after classification, before the bridge observes the failure.
+                    clock.Advance(Budget);
+                }
+
+                throw failure;
+            }, clock, Budget);
+            var result = Assert.IsType<McpQueryOutcome.Completed>(await SearchBridgeAsync(bridge, test.Token));
+            Assert.Equal(diagnosticCode, result.DiagnosticCode);
+            return AssertBridgeError(result, projectedCode, retryable, message: message);
+        }
     }
 
     [WindowsFact]
@@ -172,22 +229,31 @@ public sealed partial class NamedPipeClientTests
     }
 
     [WindowsTheory]
-    [InlineData(true, IpcErrorCodes.ServiceUnavailable)]
-    [InlineData(false, IpcErrorCodes.AccessDenied)]
-    public async Task McpBridgeFailsClosedBeforeSendingCredentials(bool unverified, string expected)
+    [InlineData(IpcClientFailureKind.ServerVerificationFailed, IpcErrorCodes.ServiceUnavailable, VerificationFailedDiagnostic)]
+    [InlineData(IpcClientFailureKind.ServerVerificationUnavailable, IpcErrorCodes.ServiceUnavailable, VerificationUnavailableDiagnostic)]
+    [InlineData(IpcClientFailureKind.CapabilityUnavailable, IpcErrorCodes.AccessDenied, null)]
+    public async Task McpBridgeFailsClosedBeforeSendingCredentials(IpcClientFailureKind kind, string expected, string? diagnosticCode)
     {
         using CancellationTokenSource test = new(Limit);
         using Peer peer = new(IpcEndpoint.Query);
-        PipeClientHooks hooks = unverified ? Verified with
+        PipeClientHooks hooks = kind == IpcClientFailureKind.CapabilityUnavailable ? Verified with { ReadCapability = null } : Verified with
         {
-            VerifyServer = static (_, _, _) => ValueTask.FromResult(PipeServerVerification.Failed),
+            VerifyServer = (_, _, _) => ValueTask.FromResult(kind == IpcClientFailureKind.ServerVerificationFailed
+                ? PipeServerVerification.Failed : PipeServerVerification.Unavailable),
             ReadCapability = static (_, _) => throw new Xunit.Sdk.XunitException("Unverified IPC must not load a capability."),
-        } : Verified with { ReadCapability = null };
+        };
         McpQueryClient bridge = new(() => peer.CreateClient(hooks));
         Task accept = peer.Pipe.WaitForConnectionAsync(test.Token);
         Task<McpQueryOutcome> pending = SearchBridgeAsync(bridge, test.Token);
         await accept;
-        AssertBridgeError(await pending, expected);
+        var result = Assert.IsType<McpQueryOutcome.Completed>(await pending);
+        AssertBridgeError(result, expected);
+        Assert.Equal(diagnosticCode, result.DiagnosticCode);
+        if (diagnosticCode is not null)
+        {
+            Assert.DoesNotContain(diagnosticCode, result.Text, StringComparison.Ordinal);
+        }
+
         await AssertClosedAsync(peer.Pipe, test.Token);
     }
 
@@ -225,13 +291,19 @@ public sealed partial class NamedPipeClientTests
     [WindowsTheory]
     [InlineData(false, false)]
     [InlineData(true, false)]
+    [InlineData(false, true)]
     [InlineData(true, true)]
     public async Task McpBridgeDeadlinesAfterConnectAreBusy(bool send, bool transportDeadline)
     {
         using CancellationTokenSource test = new(Limit);
         using Peer peer = new(IpcEndpoint.Query);
         TestClock clock = new();
-        PipeClientHooks hooks = transportDeadline ? Verified with { Clock = clock, RequestBudget = Budget } : Verified;
+        PipeClientHooks hooks = transportDeadline ? Verified with
+        {
+            Clock = clock,
+            HandshakeBudget = send ? null : Budget,
+            RequestBudget = send ? Budget : null,
+        } : Verified;
         McpQueryClient bridge = new(() => peer.CreateClient(hooks), transportDeadline ? new TestClock() : clock,
             transportDeadline ? Budget * 2 : Budget);
         Task accept = peer.Pipe.WaitForConnectionAsync(test.Token);
