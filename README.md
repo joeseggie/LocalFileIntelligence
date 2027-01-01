@@ -145,7 +145,9 @@ Enter handling and page-status text. Rendered keyboard/focus, Narrator announcem
 high contrast, DPI, and wrapping and scrolling of long paths remain pending under
 LFI-060 acceptance. This does not complete Phase 7.
 
-`McpServer` fails explicitly until Phase 8.
+LFI-080 adds a [standalone stdio handshake](docs/mcp-contracts.md#lifecycle-and-transport)
+using the official MCP C# Core SDK 2.5.0. It negotiates only `2025-11-25`.
+There are no tools, resources, prompts, profiles or index access yet.
 
 ## Build and run
 
