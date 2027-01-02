@@ -24,7 +24,9 @@ The Phase 8 tool, resource and prompt contracts are unchanged and not served yet
 ## LFI-081 input and disconnect handling
 
 Wrap the SDK input stream with a 1 MiB per-line byte limit and cancel the session
-on EOF. Oversized lines fail closed with a redacted diagnostic. This adds a
+on EOF. Oversized lines, and input containing byte `0xFE` or `0xFF` (never valid
+UTF-8, but present in the UTF-16/32 byte-order marks the SDK reader would honor),
+cancel the session and fail closed with a redacted diagnostic. This adds a
 finite transport limit: clients must keep each encoded line within it and wait
 for responses before closing stdin. The SDK's newline framing, protocol version,
 and Phase 8 tool, resource, and prompt schemas are unchanged. Existing clients

@@ -5,6 +5,8 @@ internal sealed class BoundedInputStream(Stream input, CancellationTokenSource d
     internal const int MaxLineBytes = 1024 * 1024;
     private int _lineBytes;
 
+    internal bool Rejected { get; private set; }
+
     public override bool CanRead => true;
     public override bool CanSeek => false;
     public override bool CanWrite => false;
@@ -30,13 +32,18 @@ internal sealed class BoundedInputStream(Stream input, CancellationTokenSource d
 
             foreach (byte value in pending.AsSpan(0, count))
             {
+                // 0xFE and 0xFF never occur in UTF-8. The SDK's reader would switch to UTF-16/32 on their
+                // byte-order marks, where a raw '\n' byte need not end a line.
+                if (value >= 0xFE || (value != (byte)'\n' && ++_lineBytes > MaxLineBytes))
+                {
+                    Rejected = true;
+                    await disconnect.CancelAsync();
+                    throw new IOException("MCP input rejected.");
+                }
+
                 if (value == (byte)'\n')
                 {
                     _lineBytes = 0;
-                }
-                else if (++_lineBytes > MaxLineBytes)
-                {
-                    throw new IOException("MCP input limit exceeded.");
                 }
             }
 

@@ -36,8 +36,10 @@ Stdout is reserved for MCP. There are no SDK logging providers or config-file
 reads. Idle stdin EOF or cooperative console cancellation exits `0` without
 stderr. EOF also cancels in-flight SDK handlers; clients must wait for replies
 before closing stdin. Each input line is limited to 1,048,576 bytes excluding the
-newline (including any carriage return); exceeding the limit terminates the
-session with `MCP_SESSION_FAILED` on stderr and exit `1`. The first Ctrl+C requests cancellation; a second uses the console's
+newline (including any carriage return). Exceeding the limit, or sending byte
+`0xFE` or `0xFF` (as in UTF-16/32 byte-order marks), cancels in-flight handlers
+and terminates the session with `MCP_SESSION_FAILED` on stderr and exit `1`.
+The first Ctrl+C requests cancellation; a second uses the console's
 default termination behavior. Arguments, including `--profile`, are rejected
 before starting the transport (`USAGE_ERROR` on stderr, exit `2`). Known I/O,
 setup, and SDK exceptions, including cancellation exceptions that escape the

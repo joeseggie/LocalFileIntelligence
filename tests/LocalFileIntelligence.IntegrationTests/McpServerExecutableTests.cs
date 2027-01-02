@@ -108,6 +108,52 @@ public sealed class McpServerExecutableTests(ITestOutputHelper testOutput)
             peer => peer.SendRawAsync(new string('x', BoundedInputStream.MaxLineBytes + 1))));
     }
 
+    [Theory]
+    [InlineData(new byte[] { 0xFF, 0xFE })]
+    [InlineData(new byte[] { 0xFE, 0xFF })]
+    [InlineData(new byte[] { 0x00, 0x00, 0xFE, 0xFF })]
+    public async Task InputRejectsUtf16AndUtf32MarksSplitAcrossReads(byte[] mark)
+    {
+        using CancellationTokenSource disconnect = new();
+        await using BoundedInputStream input = new(new MemoryStream(mark), disconnect);
+        byte[] buffer = new byte[1];
+
+        await Assert.ThrowsAsync<IOException>(async () =>
+        {
+            while (await input.ReadAsync(buffer) != 0)
+            {
+                Assert.Equal(0, buffer[0]);
+            }
+        });
+
+        Assert.True(input.Rejected);
+        Assert.True(disconnect.IsCancellationRequested);
+    }
+
+    [Fact]
+    public async Task CancellingAnActiveRequestKeepsTheChildSessionUsable()
+    {
+        Assert.Equal((0, "", ""), await RunTestHostAsync(async (peer, child, token) =>
+        {
+            await StartBlockingRequestAsync(peer, child, token);
+            await peer.SendRawAsync("""{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":900}}""");
+            Assert.Equal(McpTestHost.Cancelled, await child.StandardError.ReadLineAsync(token));
+            AssertEmptyObject((await peer.RequestAsync("ping")).GetProperty("result"));
+            child.StandardInput.Close();
+        }));
+    }
+
+    [Fact]
+    public async Task OversizedInputCancelsAnActiveRequestAndFails()
+    {
+        string expectedError = McpTestHost.Cancelled + Environment.NewLine + "MCP_SESSION_FAILED" + Environment.NewLine;
+        Assert.Equal((1, "", expectedError), await RunTestHostAsync(async (peer, child, token) =>
+        {
+            await StartBlockingRequestAsync(peer, child, token);
+            await peer.SendRawAsync(new string('x', BoundedInputStream.MaxLineBytes + 1));
+        }));
+    }
+
     [Fact]
     public async Task InputLimitCountsBytesAcrossReadsAndResetsAtNewlines()
     {
@@ -127,20 +173,18 @@ public sealed class McpServerExecutableTests(ITestOutputHelper testOutput)
         Assert.True(disconnect.IsCancellationRequested);
     }
 
-    [Fact]
-    public async Task ConsoleCancellationExitsARealProcessWithInputOpenOnLinux()
-    {
-        if (!OperatingSystem.IsLinux())
-        {
-            return;
-        }
+    [LinuxFact]
+    public Task ConsoleCancellationExitsARealProcessWithInputOpenOnLinux() => AssertConsoleCancellationExitsAsync();
 
+    [WindowsFact]
+    public Task ConsoleCancellationExitsARealProcessWithInputOpenOnWindows() => AssertConsoleCancellationExitsAsync();
+
+    private async Task AssertConsoleCancellationExitsAsync() =>
         Assert.Equal((0, "", ""), await RunExecutableAsync(async peer =>
         {
             await peer.RequestAsync("initialize", Initialize(PinnedProtocol));
             await peer.NotifyInitializedAsync();
         }, cancelWithSignal: true));
-    }
 
     [Fact]
     public async Task DisconnectCancelsAnInFlightSdkRequest()
@@ -314,6 +358,13 @@ public sealed class McpServerExecutableTests(ITestOutputHelper testOutput)
                 start.ArgumentList.Add(argument);
             }
 
+            // Ctrl+Break can target only a process group; a private console keeps it away from the test runner.
+            if (cancelWithSignal && OperatingSystem.IsWindows())
+            {
+                start.CreateNewProcessGroup = true;
+                start.CreateNoWindow = true;
+            }
+
             using CancellationTokenSource deadline = new(TestTimeout);
             if (challengeLogging)
             {
@@ -334,11 +385,12 @@ public sealed class McpServerExecutableTests(ITestOutputHelper testOutput)
 
                 if (cancelWithSignal)
                 {
-                    using Process signal = Process.Start(new ProcessStartInfo("/bin/kill")
-                    {
-                        UseShellExecute = false,
-                        ArgumentList = { "-INT", child.Id.ToString(System.Globalization.CultureInfo.InvariantCulture) },
-                    }) ?? throw new InvalidOperationException("Could not send cancellation signal.");
+                    string pid = child.Id.ToString(System.Globalization.CultureInfo.InvariantCulture);
+                    ProcessStartInfo kill = OperatingSystem.IsWindows()
+                        ? new(TestHostExecutable()) { ArgumentList = { McpTestHost.SendBreakArgument, pid } }
+                        : new("/bin/kill") { ArgumentList = { "-INT", pid } };
+                    using Process signal = Process.Start(kill)
+                        ?? throw new InvalidOperationException("Could not send cancellation signal.");
                     await signal.WaitForExitAsync(deadline.Token);
                     Assert.Equal(0, signal.ExitCode);
                 }
@@ -374,6 +426,52 @@ public sealed class McpServerExecutableTests(ITestOutputHelper testOutput)
         }
     }
 
+    private static async Task<(int ExitCode, string Stdout, string Stderr)> RunTestHostAsync(
+        Func<ProtocolPeer, Process, CancellationToken, Task> exchange)
+    {
+        ProcessStartInfo start = new(TestHostExecutable())
+        {
+            UseShellExecute = false,
+            RedirectStandardInput = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            StandardInputEncoding = Utf8,
+            StandardOutputEncoding = Utf8,
+            StandardErrorEncoding = Utf8,
+            ArgumentList = { McpTestHost.ServeArgument },
+        };
+        using CancellationTokenSource deadline = new(TestTimeout);
+        using Process child = Process.Start(start) ?? throw new InvalidOperationException("The test host did not launch.");
+        try
+        {
+            await exchange(new ProtocolPeer(child.StandardInput, child.StandardOutput, deadline.Token), child, deadline.Token);
+            Task<string> tail = child.StandardOutput.ReadToEndAsync(deadline.Token);
+            Task<string> error = child.StandardError.ReadToEndAsync(deadline.Token);
+            await child.WaitForExitAsync(deadline.Token);
+            return (child.ExitCode, await tail, await error);
+        }
+        finally
+        {
+            if (!child.HasExited)
+            {
+                child.Kill();
+            }
+
+            await child.WaitForExitAsync().WaitAsync(TestTimeout);
+        }
+    }
+
+    private static async Task StartBlockingRequestAsync(ProtocolPeer peer, Process child, CancellationToken cancellationToken)
+    {
+        await peer.RequestAsync("initialize", Initialize(PinnedProtocol));
+        await peer.NotifyInitializedAsync();
+        await peer.SendRawAsync(JsonSerializer.Serialize(new { jsonrpc = "2.0", id = 900, method = McpTestHost.BlockingMethod, @params = new { } }));
+        Assert.Equal(McpTestHost.Started, await child.StandardError.ReadLineAsync(cancellationToken));
+    }
+
+    private static string TestHostExecutable() => Path.Combine(AppContext.BaseDirectory,
+        "LocalFileIntelligence.IntegrationTests" + (OperatingSystem.IsWindows() ? ".exe" : ""));
+
     private static string Artifact(string extension) =>
         Path.Combine(AppContext.BaseDirectory, "LocalFileIntelligence.McpServer" + extension);
 
@@ -406,6 +504,17 @@ public sealed class McpServerExecutableTests(ITestOutputHelper testOutput)
     }
 
     private static void AssertEmptyObject(JsonElement value) => Assert.Empty(value.EnumerateObject());
+
+    private sealed class LinuxFactAttribute : FactAttribute
+    {
+        public LinuxFactAttribute()
+        {
+            if (!OperatingSystem.IsLinux())
+            {
+                Skip = "Sends SIGINT, which requires Linux.";
+            }
+        }
+    }
 
     private sealed class FaultingInput(Exception failure) : MemoryStream
     {
