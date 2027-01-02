@@ -349,7 +349,9 @@ public sealed partial class WorkerHostTests
         TaskCompletionSource<SqliteConnectionFactory> opened = new(TaskCreationOptions.RunContinuationsAsynchronously);
         TaskCompletionSource held = new(TaskCreationOptions.RunContinuationsAsynchronously);
         TaskCompletionSource release = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        PipeServerTiming timing = checkpoint is "deadline" or "deadline-before"
+        bool deadline = checkpoint is "deadline" or "deadline-before";
+        TestClock clock = new();
+        PipeServerTiming timing = deadline
             ? PipeServerTiming.Default with { Control = TimeSpan.FromSeconds(3) }
             : PipeServerTiming.Default;
         Guid instance = Guid.NewGuid();
@@ -362,7 +364,8 @@ public sealed partial class WorkerHostTests
         using StringWriter error = new(CultureInfo.InvariantCulture);
         Task<int> host = RunForegroundAsync(Data, output, error, stop.Token, new(
             BeforeMigration: (factory, _) => { opened.SetResult(factory); return Task.CompletedTask; },
-            Ipc: new(NameSuffix: instance, Timing: timing, DecorateAuthorization: inner => new FixturePipeAuthorizationReader(
+            Ipc: new(NameSuffix: instance, Timing: timing, Clock: deadline ? clock : null,
+                DecorateAuthorization: inner => new FixturePipeAuthorizationReader(
                 find: (profile, token) =>
                 {
                     Interlocked.Increment(ref handshakes);
@@ -400,14 +403,20 @@ public sealed partial class WorkerHostTests
                 await ExecuteAsync(factory, "UPDATE mcp_clients SET credential_generation = credential_generation + 1;");
                 release.TrySetResult();
             }
+            else if (deadline)
+            {
+                clock.Advance(timing.Control);
+            }
             var (status, failure) = await pending.WaitAsync(stop.Token);
             Assert.Equal(checkpoint == "before" ? OwnerSettingsStatus.Denied : OwnerSettingsStatus.OutcomeUnknown, status);
             Assert.Equal(1, Volatile.Read(ref handshakes));
-            if (checkpoint is "deadline" or "deadline-before")
+            if (deadline)
             {
                 IpcError timeout = Assert.IsType<IpcError>(failure);
                 Assert.Equal(IpcErrorCodes.ControlTimeout, timeout.Code);
                 Assert.NotEqual(Guid.Empty, timeout.CorrelationId);
+                // Expire the best-effort read grace only after the client consumes the terminal reply.
+                clock.Advance(timing.TerminalWrite);
             }
             release.TrySetResult();
 

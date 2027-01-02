@@ -90,3 +90,9 @@ confirmed removal resetting those rows, and 1,244.6 ms for the separate
 leave rules, rows and queue unchanged. These measurements and same-user
 foreground pipe tests do not prove installed identity enforcement or rendered
 WinUI interaction.
+
+The foreground mutation-fencing tests advance the server's test clock after
+authorization reaches the selected checkpoint, then expire the terminal-reply
+grace only after the client reads `CONTROL_TIMEOUT`. This keeps deadline and
+before/after-commit assertions independent of runner scheduling without changing
+the production best-effort reply window.
