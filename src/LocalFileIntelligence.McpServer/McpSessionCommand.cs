@@ -11,7 +11,7 @@ internal static class McpSessionCommand
     internal const string ServerName = "local-file-intelligence";
 
     internal static async Task<int> RunProcessAsync(
-        IReadOnlyList<string> arguments, Func<StreamServerTransport> createTransport, TextWriter error, CancellationToken cancellationToken)
+        IReadOnlyList<string> arguments, Stream input, Stream output, TextWriter error, CancellationToken cancellationToken)
     {
         if (arguments.Count != 0)
         {
@@ -21,7 +21,9 @@ internal static class McpSessionCommand
 
         try
         {
-            await using StreamServerTransport transport = createTransport();
+            using CancellationTokenSource stop = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            await using BoundedInputStream boundedInput = new(input, stop);
+            await using StreamServerTransport transport = new(boundedInput, output, ServerName);
             string version = typeof(McpSessionCommand).Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()
                 ?.InformationalVersion ?? throw new InvalidOperationException("The MCP executable version is missing.");
             McpServerOptions options = new()
@@ -31,7 +33,11 @@ internal static class McpSessionCommand
             };
 
             await using SdkServer server = SdkServer.Create(transport, options);
-            await server.RunAsync(cancellationToken);
+            await server.RunAsync(stop.Token);
+            return 0;
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
             return 0;
         }
         catch (Exception failure) when (failure is IOException or UnauthorizedAccessException or InvalidOperationException

@@ -5,6 +5,7 @@ using System.Reflection.Metadata.Ecma335;
 using System.Reflection.PortableExecutable;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Text.Json.Serialization;
 using LocalFileIntelligence.McpServer;
 using ModelContextProtocol.Server;
@@ -24,7 +25,7 @@ public sealed class McpServerExecutableTests(ITestOutputHelper testOutput)
     private static readonly JsonSerializerOptions WireJson = new() { DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull };
     private static readonly TimeSpan TestTimeout = TimeSpan.FromSeconds(20);
 
-    [WindowsFact]
+    [Fact]
     public async Task DiscoversOnlyThePinnedProtocolAndNeverLogsClientData()
     {
         Assert.Equal((0, "", ""), await RunExecutableAsync(async peer =>
@@ -56,7 +57,7 @@ public sealed class McpServerExecutableTests(ITestOutputHelper testOutput)
         }, challengeLogging: true));
     }
 
-    [WindowsTheory]
+    [Theory]
     [InlineData(DiscoveryProtocol)]
     [InlineData("2025-06-18")]
     [InlineData("2099-01-01")]
@@ -69,17 +70,134 @@ public sealed class McpServerExecutableTests(ITestOutputHelper testOutput)
         }));
     }
 
-    [WindowsFact]
+    [Fact]
     public async Task RejectsProfileArgumentsWithoutEchoingTheirValue()
     {
         Assert.Equal((2, "", "USAGE_ERROR" + Environment.NewLine),
             await RunExecutableAsync(arguments: ["--profile", "synthetic-id"]));
     }
 
-    [WindowsFact]
+    [Fact]
     public async Task EmptyStdinExitsCleanlyWithoutOutput()
     {
         Assert.Equal((0, "", ""), await RunExecutableAsync());
+    }
+
+    [Fact]
+    public async Task MalformedMessagesAndCancellationKeepTheSessionUsable()
+    {
+        Assert.Equal((0, "", ""), await RunExecutableAsync(async peer =>
+        {
+            await peer.SendRawAsync("{\"jsonrpc\":\"2.0\",\"id\":42,\"method\":\"synthetic\",\"params\":");
+            JsonElement error = await peer.ReadAsync();
+            Assert.Equal(42, error.GetProperty("id").GetInt32());
+            AssertError(error, -32700);
+            await peer.SendRawAsync("{invalid synthetic-note-not-for-logs");
+            Assert.Equal(PinnedProtocol, (await peer.RequestAsync("initialize", Initialize(PinnedProtocol)))
+                .GetProperty("result").GetProperty("protocolVersion").GetString());
+            await peer.NotifyInitializedAsync();
+            await peer.SendRawAsync("""{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":99,"reason":"synthetic-note-not-for-logs"}}""");
+            AssertEmptyObject((await peer.RequestAsync("ping")).GetProperty("result"));
+        }, challengeLogging: true));
+    }
+
+    [Fact]
+    public async Task OversizedInputFailsClosedWithRedactedDiagnostic()
+    {
+        Assert.Equal((1, "", "MCP_SESSION_FAILED" + Environment.NewLine), await RunExecutableAsync(
+            peer => peer.SendRawAsync(new string('x', BoundedInputStream.MaxLineBytes + 1))));
+    }
+
+    [Fact]
+    public async Task InputLimitCountsBytesAcrossReadsAndResetsAtNewlines()
+    {
+        using CancellationTokenSource disconnect = new();
+        byte[] bytes = Utf8.GetBytes(new string('x', BoundedInputStream.MaxLineBytes) + "\n" +
+            new string('y', BoundedInputStream.MaxLineBytes) + "\n");
+        await using BoundedInputStream input = new(new MemoryStream(bytes), disconnect);
+        byte[] buffer = new byte[777];
+        int total = 0;
+        int count;
+        while ((count = await input.ReadAsync(buffer)) != 0)
+        {
+            total += count;
+        }
+
+        Assert.Equal(bytes.Length, total);
+        Assert.True(disconnect.IsCancellationRequested);
+    }
+
+    [Fact]
+    public async Task ConsoleCancellationExitsARealProcessWithInputOpenOnLinux()
+    {
+        if (!OperatingSystem.IsLinux())
+        {
+            return;
+        }
+
+        Assert.Equal((0, "", ""), await RunExecutableAsync(async peer =>
+        {
+            await peer.RequestAsync("initialize", Initialize(PinnedProtocol));
+            await peer.NotifyInitializedAsync();
+        }, cancelWithSignal: true));
+    }
+
+    [Fact]
+    public async Task DisconnectCancelsAnInFlightSdkRequest()
+    {
+        using CancellationTokenSource deadline = new(TestTimeout);
+        using CancellationTokenSource disconnect = new();
+        TaskCompletionSource started = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource cancelled = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        string pipeName = $"lfi-mcp-test-{Guid.NewGuid():N}";
+        await using NamedPipeServerStream serverPipe = new(pipeName, PipeDirection.InOut, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous);
+        await using NamedPipeClientStream client = new(".", pipeName, PipeDirection.InOut, PipeOptions.Asynchronous);
+        Task listening = serverPipe.WaitForConnectionAsync(deadline.Token);
+        await client.ConnectAsync(deadline.Token);
+        await listening;
+        await using BoundedInputStream input = new(serverPipe, disconnect);
+        await using StreamServerTransport transport = new(input, serverPipe);
+#pragma warning disable MCPEXP002
+        McpServerOptions options = new()
+        {
+            ProtocolVersion = PinnedProtocol,
+            RequestHandlers =
+            [
+                new McpServerRequestHandler
+                {
+                    Method = "lfi/test",
+                    Handler = async (_, token) =>
+                    {
+                        started.TrySetResult();
+                        try
+                        {
+                            await Task.Delay(Timeout.InfiniteTimeSpan, token);
+                        }
+                        catch (OperationCanceledException) when (token.IsCancellationRequested)
+                        {
+                            cancelled.TrySetResult();
+                            throw;
+                        }
+
+                        return (JsonNode?)null;
+                    },
+                },
+            ],
+        };
+#pragma warning restore MCPEXP002
+        await using ModelContextProtocol.Server.McpServer sdk = ModelContextProtocol.Server.McpServer.Create(transport, options);
+        Task session = sdk.RunAsync(disconnect.Token);
+        StreamWriter writer = new(client, Utf8, leaveOpen: true);
+        using StreamReader reader = new(client, Utf8, leaveOpen: true);
+        ProtocolPeer peer = new(writer, reader, deadline.Token);
+        await peer.RequestAsync("initialize", Initialize(PinnedProtocol));
+        await peer.NotifyInitializedAsync();
+        await peer.SendRawAsync("""{"jsonrpc":"2.0","id":9,"method":"lfi/test","params":{}}""");
+        await started.Task.WaitAsync(deadline.Token);
+        await writer.DisposeAsync();
+        await client.DisposeAsync();
+        await cancelled.Task.WaitAsync(deadline.Token);
+        await session.WaitAsync(deadline.Token);
     }
 
     [Theory]
@@ -89,7 +207,7 @@ public sealed class McpServerExecutableTests(ITestOutputHelper testOutput)
     {
         using StringWriter error = new();
         Exception failure = unsupportedRead ? new NotSupportedException(NoteSentinel) : new IOException(NoteSentinel);
-        int exitCode = await McpSessionCommand.RunProcessAsync([], () => new StreamServerTransport(new FaultingInput(failure), Stream.Null),
+        int exitCode = await McpSessionCommand.RunProcessAsync([], new FaultingInput(failure), Stream.Null,
             error, CancellationToken.None).WaitAsync(TestTimeout);
 
         Assert.Equal(1, exitCode);
@@ -110,7 +228,7 @@ public sealed class McpServerExecutableTests(ITestOutputHelper testOutput)
         await client.ConnectAsync(deadline.Token);
         await listening;
 
-        Task<int> session = McpSessionCommand.RunProcessAsync([], () => new StreamServerTransport(server, server), error, stop.Token);
+        Task<int> session = McpSessionCommand.RunProcessAsync([], server, server, error, stop.Token);
         try
         {
             await using StreamWriter input = new(client, Utf8, leaveOpen: true);
@@ -172,9 +290,10 @@ public sealed class McpServerExecutableTests(ITestOutputHelper testOutput)
     }
 
     private async Task<(int ExitCode, string Stdout, string Stderr)> RunExecutableAsync(
-        Func<ProtocolPeer, Task>? exchange = null, bool challengeLogging = false, params string[] arguments)
+        Func<ProtocolPeer, Task>? exchange = null, bool challengeLogging = false, bool cancelWithSignal = false,
+        params string[] arguments)
     {
-        string executable = Artifact(".exe");
+        string executable = Artifact(OperatingSystem.IsWindows() ? ".exe" : "");
         Assert.True(File.Exists(executable), $"Build the McpServer apphost before running these tests: {executable}");
         DirectoryInfo fixture = Directory.CreateDirectory(Path.Combine(AppContext.BaseDirectory, $"mcp-fixture-{Guid.NewGuid():N}"));
         try
@@ -213,7 +332,21 @@ public sealed class McpServerExecutableTests(ITestOutputHelper testOutput)
                     await exchange(new ProtocolPeer(child.StandardInput, child.StandardOutput, deadline.Token));
                 }
 
-                child.StandardInput.Close();
+                if (cancelWithSignal)
+                {
+                    using Process signal = Process.Start(new ProcessStartInfo("/bin/kill")
+                    {
+                        UseShellExecute = false,
+                        ArgumentList = { "-INT", child.Id.ToString(System.Globalization.CultureInfo.InvariantCulture) },
+                    }) ?? throw new InvalidOperationException("Could not send cancellation signal.");
+                    await signal.WaitForExitAsync(deadline.Token);
+                    Assert.Equal(0, signal.ExitCode);
+                }
+                else
+                {
+                    child.StandardInput.Close();
+                }
+
                 Task<string> tail = child.StandardOutput.ReadToEndAsync(deadline.Token);
                 await child.WaitForExitAsync(deadline.Token);
                 return (child.ExitCode, await tail, await error);
@@ -289,6 +422,13 @@ public sealed class McpServerExecutableTests(ITestOutputHelper testOutput)
             int id = ++_nextId;
             await SendAsync(new { jsonrpc = "2.0", id, method, @params = parameters ?? new { } });
 
+            JsonElement response = await ReadAsync();
+            Assert.Equal(id, response.GetProperty("id").GetInt32());
+            return response;
+        }
+
+        internal async Task<JsonElement> ReadAsync()
+        {
             string? line = await output.ReadLineAsync(cancellationToken);
             Assert.NotNull(line);
             Assert.DoesNotContain(ClientSentinel, line, StringComparison.Ordinal);
@@ -296,11 +436,16 @@ public sealed class McpServerExecutableTests(ITestOutputHelper testOutput)
             Assert.DoesNotContain(NoteSentinel, line, StringComparison.Ordinal);
             using JsonDocument response = JsonDocument.Parse(line);
             Assert.Equal("2.0", response.RootElement.GetProperty("jsonrpc").GetString());
-            Assert.Equal(id, response.RootElement.GetProperty("id").GetInt32());
             return response.RootElement.Clone();
         }
 
         internal Task NotifyInitializedAsync() => SendAsync(new { jsonrpc = "2.0", method = "notifications/initialized" });
+
+        internal async Task SendRawAsync(string line)
+        {
+            await input.WriteLineAsync(line.AsMemory(), cancellationToken);
+            await input.FlushAsync(cancellationToken);
+        }
 
         private async Task SendAsync(object message)
         {
