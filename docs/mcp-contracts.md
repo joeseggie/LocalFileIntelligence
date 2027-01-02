@@ -1,6 +1,6 @@
 # MCP v1 contracts
 
-Status: LFI-080 serves the MCP handshake over stdio. The Phase 8 tools, resources
+Status: LFI-080 and LFI-081 serve the MCP handshake over stdio. The Phase 8 tools, resources
 and prompts below are not exposed yet. The LFI-082 query bridge is not wired into
 stdio. `contracts/mcp/v1/tools.json` is the normative nine-tool inventory. Its
 input/output schemas are self-contained JSON Schema 2020-12, with no remote
@@ -34,20 +34,25 @@ task augmentation or arbitrary filesystem resource access.
 
 Stdout is reserved for MCP. There are no SDK logging providers or config-file
 reads. Idle stdin EOF or cooperative console cancellation exits `0` without
-stderr. The first Ctrl+C requests cancellation; a second uses the console's
+stderr. EOF also cancels in-flight SDK handlers; clients must wait for replies
+before closing stdin. Each input line is limited to 1,048,576 bytes excluding the
+newline (including any carriage return). Exceeding the limit, or sending byte
+`0xFE` or `0xFF` (as in UTF-16/32 byte-order marks), cancels in-flight handlers
+and terminates the session with `MCP_SESSION_FAILED` on stderr and exit `1`.
+The first Ctrl+C requests cancellation; a second uses the console's
 default termination behavior. Arguments, including `--profile`, are rejected
 before starting the transport (`USAGE_ERROR` on stderr, exit `2`). Known I/O,
 setup, and SDK exceptions, including cancellation exceptions that escape the
 SDK's normal shutdown path, exit `1` with `MCP_SESSION_FAILED` on stderr, without
-client data or exception text. Unexpected runtime failures are not translated.
+client data or exception text. Known input read failures also cancel active
+handlers before shutdown; cooperative cancellation is not a read failure.
+Unexpected runtime failures are not translated.
 
-**Current limits:** SDK 2.5.0 reads unbounded lines. At EOF it lets ordinary
-in-flight handlers finish and drops late replies; it does not cancel them on
-disconnect. It can drop malformed lines (such as invalid JSON, unsupported
-request IDs or batch arrays) without a reply, and can return `-32603` instead of
-`-32602` for invalid initialize parameters or log levels. LFI-081 owns the
-malformed-message test matrix and must bound input and implement cancel-on-EOF
-before any IPC-backed tools are enabled. The
+**Current limits:** SDK 2.5.0 can drop malformed lines (such as invalid JSON
+without a recoverable ID, unsupported request IDs or batch arrays) without a
+reply, and can return `-32603` instead of `-32602` for invalid initialize
+parameters or log levels. A malformed request with a recoverable ID can receive
+the SDK's redacted `-32700` error. The
 [query bridge](ipc-contracts.md#mcp-query-bridge) bounds encoded IPC requests and
 result copies. The full SDK-encoded response cap and propagation of MCP
 protocol cancellation through IPC are still pending.

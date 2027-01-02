@@ -2,6 +2,9 @@
   <PropertyGroup>
     <TargetFramework>net11.0</TargetFramework>
     <IsTestProject>true</IsTestProject>
+    <!-- McpTestHost supplies the entry point so process tests can launch synthetic MCP handlers. -->
+    <GenerateProgramFile>false</GenerateProgramFile>
+    <UseAppHost>true</UseAppHost>
   </PropertyGroup>
   <ItemGroup>
     <PackageReference Include="CommunityToolkit.Mvvm" />

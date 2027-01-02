@@ -1,5 +1,4 @@
 using LocalFileIntelligence.McpServer;
-using ModelContextProtocol.Server;
 
 using CancellationTokenSource stop = new();
 Lock signalGate = new();
@@ -18,7 +17,7 @@ ConsoleCancelEventHandler cancel = (_, eventArgs) =>
 Console.CancelKeyPress += cancel;
 try
 {
-    return await McpSessionCommand.RunProcessAsync(args, static () => new StdioServerTransport(McpSessionCommand.ServerName),
+    return await McpSessionCommand.RunProcessAsync(args, Console.OpenStandardInput(), Console.OpenStandardOutput(),
         Console.Error, stop.Token);
 }
 finally

@@ -134,8 +134,8 @@ keyboard, screen-reader, high-contrast and DPI validation remain open. The shell
 does not yet render root management, settings, activity or explorer workflows.
 
 LFI-080 adds the standalone [MCP stdio executable](mcp-contracts.md#lifecycle-and-transport)
-and pins `2025-11-25`. LFI-081 still owns bounded input and the full disconnect
-and cancellation checks. LFI-082 adds the query bridge without wiring it into
+and pins `2025-11-25`. LFI-081 bounds input and cancels in-flight work on
+disconnect. LFI-082 adds the query bridge without wiring it into
 stdio. Profile provisioning (LFI-083), tools, resources and prompts (LFI-084),
 scoped audit (LFI-085) and real-client interoperability (LFI-086) remain open.
 
