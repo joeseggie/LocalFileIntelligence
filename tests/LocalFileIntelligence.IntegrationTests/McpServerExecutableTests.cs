@@ -258,6 +258,56 @@ public sealed class McpServerExecutableTests(ITestOutputHelper testOutput)
         Assert.Equal("MCP_SESSION_FAILED" + Environment.NewLine, error.ToString());
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ReadFailureCancelsAnActiveHandlerAndReturnsFailure(bool synchronousFailure)
+    {
+        using CancellationTokenSource deadline = new(TestTimeout);
+        TaskCompletionSource started = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource cancelled = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        string pipeName = $"lfi-mcp-failure-{Guid.NewGuid():N}";
+        await using NamedPipeServerStream server = new(pipeName, PipeDirection.InOut, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous);
+        await using NamedPipeClientStream client = new(".", pipeName, PipeDirection.InOut, PipeOptions.Asynchronous);
+        Task listening = server.WaitForConnectionAsync(deadline.Token);
+        await client.ConnectAsync(deadline.Token);
+        await listening;
+        using StringWriter error = new();
+        await using FailingAfterStartInput input = new(server, started.Task, synchronousFailure);
+        Task<int> session = McpSessionCommand.RunProcessAsync([], input, server, error, deadline.Token, options =>
+        {
+#pragma warning disable MCPEXP002
+            options.RequestHandlers =
+            [
+                new McpServerRequestHandler
+                {
+                    Method = "lfi/test/failure",
+                    Handler = async (_, token) =>
+                    {
+                        using CancellationTokenRegistration registration = token.Register(() => cancelled.TrySetResult());
+                        started.TrySetResult();
+                        await cancelled.Task;
+                        token.ThrowIfCancellationRequested();
+                        return (JsonNode?)null;
+                    },
+                },
+            ];
+#pragma warning restore MCPEXP002
+        });
+        await using StreamWriter writer = new(client, Utf8, leaveOpen: true);
+        using StreamReader reader = new(client, Utf8, leaveOpen: true);
+        ProtocolPeer peer = new(writer, reader, deadline.Token);
+        await peer.RequestAsync("initialize", Initialize(PinnedProtocol));
+        await peer.NotifyInitializedAsync();
+        await peer.SendRawAsync("""{"jsonrpc":"2.0","id":9,"method":"lfi/test/failure","params":{}}""");
+        await started.Task.WaitAsync(deadline.Token);
+        // Unblock a read already pending when the handler started.
+        await peer.SendRawAsync(" ");
+        await cancelled.Task.WaitAsync(deadline.Token);
+        Assert.Equal(1, await session.WaitAsync(deadline.Token));
+        Assert.Equal("MCP_SESSION_FAILED" + Environment.NewLine, error.ToString());
+    }
+
     [WindowsFact]
     public async Task CancellingTheInitializedSessionExitsCleanlyWhileInputIsOpen()
     {
@@ -358,11 +408,12 @@ public sealed class McpServerExecutableTests(ITestOutputHelper testOutput)
                 start.ArgumentList.Add(argument);
             }
 
-            // Ctrl+Break can target only a process group; a private console keeps it away from the test runner.
+            // The helper owns a real console; only its child's process group receives Ctrl+Break.
             if (cancelWithSignal && OperatingSystem.IsWindows())
             {
-                start.CreateNewProcessGroup = true;
-                start.CreateNoWindow = true;
+                start.FileName = TestHostExecutable();
+                start.ArgumentList.Add(McpTestHost.ConsoleChildArgument);
+                start.ArgumentList.Add(executable);
             }
 
             using CancellationTokenSource deadline = new(TestTimeout);
@@ -375,9 +426,19 @@ public sealed class McpServerExecutableTests(ITestOutputHelper testOutput)
             }
 
             using Process child = Process.Start(start) ?? throw new InvalidOperationException("McpServer did not launch.");
-            Task<string> error = child.StandardError.ReadToEndAsync(deadline.Token);
+            int signalProcessId = child.Id;
             try
             {
+                if (cancelWithSignal && OperatingSystem.IsWindows())
+                {
+                    string? marker = await child.StandardError.ReadLineAsync(deadline.Token);
+                    Assert.NotNull(marker);
+                    Assert.StartsWith(McpTestHost.ConsoleChildStarted, marker, StringComparison.Ordinal);
+                    signalProcessId = int.Parse(marker[McpTestHost.ConsoleChildStarted.Length..],
+                        System.Globalization.CultureInfo.InvariantCulture);
+                }
+
+                Task<string> error = child.StandardError.ReadToEndAsync(deadline.Token);
                 if (exchange is not null)
                 {
                     await exchange(new ProtocolPeer(child.StandardInput, child.StandardOutput, deadline.Token));
@@ -385,7 +446,7 @@ public sealed class McpServerExecutableTests(ITestOutputHelper testOutput)
 
                 if (cancelWithSignal)
                 {
-                    string pid = child.Id.ToString(System.Globalization.CultureInfo.InvariantCulture);
+                    string pid = signalProcessId.ToString(System.Globalization.CultureInfo.InvariantCulture);
                     ProcessStartInfo kill = OperatingSystem.IsWindows()
                         ? new(TestHostExecutable()) { ArgumentList = { McpTestHost.SendBreakArgument, pid } }
                         : new("/bin/kill") { ArgumentList = { "-INT", pid } };
@@ -407,7 +468,7 @@ public sealed class McpServerExecutableTests(ITestOutputHelper testOutput)
             {
                 if (!child.HasExited)
                 {
-                    child.Kill();
+                    child.Kill(entireProcessTree: true);
                 }
 
                 await child.WaitForExitAsync().WaitAsync(TestTimeout);
@@ -520,6 +581,35 @@ public sealed class McpServerExecutableTests(ITestOutputHelper testOutput)
     {
         public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default) =>
             ValueTask.FromException<int>(failure);
+    }
+
+    private sealed class FailingAfterStartInput(Stream inner, Task started, bool synchronousFailure) : MemoryStream
+    {
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            if (started.IsCompleted && synchronousFailure)
+            {
+                throw new IOException(NoteSentinel);
+            }
+
+            return ReadCoreAsync(buffer, cancellationToken);
+        }
+
+        private async ValueTask<int> ReadCoreAsync(Memory<byte> buffer, CancellationToken cancellationToken)
+        {
+            int count = await inner.ReadAsync(buffer, cancellationToken);
+            if (started.IsCompleted)
+            {
+                if (synchronousFailure)
+                {
+                    return count;
+                }
+
+                throw new IOException(NoteSentinel);
+            }
+
+            return count;
+        }
     }
 
     private sealed class ProtocolPeer(StreamWriter input, StreamReader output, CancellationToken cancellationToken)

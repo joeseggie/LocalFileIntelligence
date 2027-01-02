@@ -20,10 +20,10 @@ internal static class McpSessionCommand
             return 2;
         }
 
+        using CancellationTokenSource stop = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        await using BoundedInputStream boundedInput = new(input, stop);
         try
         {
-            using CancellationTokenSource stop = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            await using BoundedInputStream boundedInput = new(input, stop);
             await using StreamServerTransport transport = new(boundedInput, output, ServerName);
             string version = typeof(McpSessionCommand).Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()
                 ?.InformationalVersion ?? throw new InvalidOperationException("The MCP executable version is missing.");
@@ -47,7 +47,7 @@ internal static class McpSessionCommand
 
             return boundedInput.Rejected ? await FailAsync(error) : 0;
         }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested && !boundedInput.Rejected)
         {
             return 0;
         }

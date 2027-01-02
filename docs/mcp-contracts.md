@@ -44,7 +44,9 @@ default termination behavior. Arguments, including `--profile`, are rejected
 before starting the transport (`USAGE_ERROR` on stderr, exit `2`). Known I/O,
 setup, and SDK exceptions, including cancellation exceptions that escape the
 SDK's normal shutdown path, exit `1` with `MCP_SESSION_FAILED` on stderr, without
-client data or exception text. Unexpected runtime failures are not translated.
+client data or exception text. Known input read failures also cancel active
+handlers before shutdown; cooperative cancellation is not a read failure.
+Unexpected runtime failures are not translated.
 
 **Current limits:** SDK 2.5.0 can drop malformed lines (such as invalid JSON
 without a recoverable ID, unsupported request IDs or batch arrays) without a

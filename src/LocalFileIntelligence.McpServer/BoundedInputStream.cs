@@ -21,9 +21,10 @@ internal sealed class BoundedInputStream(Stream input, CancellationTokenSource d
         }
 
         byte[] pending = new byte[Math.Min(buffer.Length, 4096)];
-        Task<int> read = input.ReadAsync(pending.AsMemory(), cancellationToken).AsTask();
+        Task<int>? read = null;
         try
         {
+            read = input.ReadAsync(pending.AsMemory(), cancellationToken).AsTask();
             int count = await read.WaitAsync(cancellationToken);
             if (count == 0)
             {
@@ -36,8 +37,6 @@ internal sealed class BoundedInputStream(Stream input, CancellationTokenSource d
                 // byte-order marks, where a raw '\n' byte need not end a line.
                 if (value >= 0xFE || (value != (byte)'\n' && ++_lineBytes > MaxLineBytes))
                 {
-                    Rejected = true;
-                    await disconnect.CancelAsync();
                     throw new IOException("MCP input rejected.");
                 }
 
@@ -50,9 +49,17 @@ internal sealed class BoundedInputStream(Stream input, CancellationTokenSource d
             pending.AsMemory(0, count).CopyTo(buffer);
             return count;
         }
+        catch (Exception failure) when (failure is IOException or UnauthorizedAccessException or InvalidOperationException
+            or ArgumentException or NotSupportedException
+            || failure is OperationCanceledException && !cancellationToken.IsCancellationRequested)
+        {
+            Rejected = true;
+            await disconnect.CancelAsync();
+            throw;
+        }
         finally
         {
-            if (read.IsCompleted)
+            if (read is null || read.IsCompleted)
             {
                 Array.Clear(pending);
             }
