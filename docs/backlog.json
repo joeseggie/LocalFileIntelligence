@@ -266,7 +266,8 @@
     {
       "id": "LFI-081", "phase": 8, "title": "stdio transport", "dependsOn": ["LFI-080"],
       "scope": "Implement SDK stdio lifecycle, clean stdout, stderr diagnostics, cancellation and EOF shutdown.",
-      "acceptance": ["Real process tests cover initialize, malformed messages, cancellation and EOF.", "Only protocol JSON reaches stdout; diagnostics contain no personal data."]
+      "acceptance": ["Real process tests cover initialize, malformed messages, cancellation and EOF.", "Only protocol JSON reaches stdout; diagnostics contain no personal data."],
+      "status": "SDK stdio input is bounded and disconnect cancels active handlers. Real-process SIGINT coverage runs on Linux; Windows console signal validation remains pending."
     },
     {
       "id": "LFI-082", "phase": 8, "title": "IPC client integration", "dependsOn": ["LFI-081", "LFI-052", "LFI-054"],

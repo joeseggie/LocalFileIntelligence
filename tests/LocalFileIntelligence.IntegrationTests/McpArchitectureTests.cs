@@ -40,13 +40,14 @@ public sealed class McpArchitectureTests
     [InlineData(typeof(System.Runtime.InteropServices.NativeLibrary), true)]
     [InlineData(typeof(System.Diagnostics.Process), true)]
     [InlineData(typeof(Stream), false)]
+    [InlineData(typeof(SeekOrigin), false)]
     [InlineData(typeof(TextWriter), false)]
     public void TypeGuardAllowsStdioAbstractionsButNotFileOrNativeAccess(Type type, bool disallowed) =>
         Assert.Equal(disallowed, IsDisallowedType(Assert.IsType<string>(type.Namespace), type.Name));
 
     private static bool IsDisallowedType(string ns, string name) =>
         HasPrefix(ns, "LocalFileIntelligence.Infrastructure") && !HasPrefix(ns, "LocalFileIntelligence.Infrastructure.Ipc")
-        || (HasPrefix(ns, "System.IO") && !(ns == "System.IO" && name is ("Stream" or "TextReader" or "TextWriter" or "IOException")))
+        || (HasPrefix(ns, "System.IO") && !(ns == "System.IO" && name is ("Stream" or "TextReader" or "TextWriter" or "IOException" or "SeekOrigin")))
         || HasPrefix(ns, "System.ServiceProcess") || HasPrefix(ns, "Microsoft.Data.Sqlite")
         || ns == "Microsoft.Win32.SafeHandles" && name == "SafeFileHandle"
         || ns == "System.Runtime.InteropServices" && name == "NativeLibrary"

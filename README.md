@@ -146,7 +146,8 @@ high contrast, DPI, and wrapping and scrolling of long paths remain pending unde
 LFI-060 acceptance. This does not complete Phase 7.
 
 LFI-080 adds a [standalone stdio handshake](docs/mcp-contracts.md#lifecycle-and-transport)
-using the official MCP C# Core SDK 2.5.0. It negotiates only `2025-11-25`.
+using the official MCP C# Core SDK 2.5.0. LFI-081 bounds input lines and cancels
+active requests on disconnect. It negotiates only `2025-11-25`.
 There are no tools, resources, prompts, profiles or index access yet.
 
 The partial LFI-082 [query bridge](docs/ipc-contracts.md#mcp-query-bridge) maps

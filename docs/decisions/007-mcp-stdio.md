@@ -20,3 +20,13 @@ counter-offer for a mismatched `initialize` version and rejects discovery probes
 for the unsupported 2026 revision before a session is established. This is the
 first running MCP entry point, so no prior client-visible behavior regresses.
 The Phase 8 tool, resource and prompt contracts are unchanged and not served yet.
+
+## LFI-081 input and disconnect handling
+
+Wrap the SDK input stream with a 1 MiB per-line byte limit and cancel the session
+on EOF. Oversized lines fail closed with a redacted diagnostic. This adds a
+finite transport limit: clients must keep each encoded line within it and wait
+for responses before closing stdin. The SDK's newline framing, protocol version,
+and Phase 8 tool, resource, and prompt schemas are unchanged. Existing clients
+that send larger lines or close stdin while awaiting a response must change their
+behavior; no IPC-backed tools are exposed yet.
